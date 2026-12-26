@@ -507,3 +507,65 @@ fn the_continue_after_a_wall_names_the_helpers_the_limit_ended() {
     assert_eq!(host.sent.borrow().as_slice(), ["[fleet wall door] login probe"]);
     assert_eq!(told.load(Ordering::SeqCst), 0, "login probe must not mark helpers told");
 }
+
+fn run_freeze_ask_case(freeze_dir: &str, entry_frozen: bool, deadman: &str) -> (usize, usize, bool, String, Vec<String>) {
+    use crate::walldoor::{FreezerSeam, Seams, Sight, BY, ROLE};
+    let world = World::new();
+    let global = world.duty.global_dir.clone();
+    if freeze_dir != crate::lifecycle::FREEZE_RECORD_DIR {
+        fs::write(global.join("settings.json"), json!({"proxy.freeze_record_dir": freeze_dir}).to_string()).unwrap();
+    }
+    let home = world.root.join("moved-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".claude.json"), json!({"oauthAccount": {"emailAddress": "now@example.com"}}).to_string()).unwrap();
+    let _ = fs::remove_file(rest_path(&global, SEAT));
+    let rested = crate::wake::rest::mark(&global, SEAT, "walled", BY, ROLE, Some(NOW + 600.0), NOW - 60.0).unwrap();
+    fs::write(global.join(".state/wall-door.json"), json!({SEAT: {"until": NOW + 130_000.0, "since": NOW - 500.0, "rest_at": rested.at, "resume_at": NOW + 300.0,
+        "pooled": true, "stopped": false, "frozen": entry_frozen, "was_frozen": !entry_frozen, "hold": "freeze", "home": home, "account": "walled@example.com", "resumed": null, "released": null}}).to_string()).unwrap();
+    let freeze = global.join(".state").join(freeze_dir);
+    fs::create_dir_all(&freeze).unwrap();
+    let record = freeze.join(format!("{SEAT}.json"));
+    fs::write(&record, json!({"seat": SEAT, "frozen_at": NOW - 500.0, "until": NOW + 3000.0, "reason": "walled", "deadman": deadman}).to_string()).unwrap();
+    let thawed = record.clone();
+    let door = Door::new(&global).with_freezer(FreezerSeam {
+        freeze: Arc::new(|_, _, _, _| Ok(false)), retained: Arc::new(|_| Ok(false)),
+        thaw: Arc::new(move |_, _| { let _ = fs::remove_file(&thawed); Ok(true) }),
+    });
+    let host = FakeHost::default();
+    let settings = DutyRecipeSettings { global: &global };
+    let waker = DutyWaker { duty: &world.duty, register: &world.register, host_name: "orca", host: &host, settings: &settings, now: NOW, asking: None };
+    let said = RefCell::new(Vec::new());
+    let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
+    let tell = |_: &str, text: &str, _: &str| said.borrow_mut().push(text.to_owned());
+    let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None };
+    let at = home.display().to_string();
+    let (seat_home, login, served) = (|_: &str| Some(at.clone()), |_: &str| Err("its process started before its home moved".to_owned()), |_: &str, _: f64| None);
+    let sight = Sight { home: &seat_home, login: &login, served: &served };
+    let mut lines = Vec::new();
+    for look in 0..7 { lines.extend(door.tick_for(&seams, NOW + f64::from(look), Some(&sight))); }
+    assert!(matches!(crate::wake::read::rest_record(&global, SEAT), crate::wake::Reader::Read(r) if r.ended.is_none()), "{deadman}: only a served turn ends the rest");
+    let told = said.borrow().iter().filter(|t| t.starts_with("[ACT]")).count();
+    (host.sends.get(), told, record.exists(), world.entry().to_string(), lines)
+}
+
+// danger: stuck: a walled seat whose account moved rests until a hand ends it, or a hand's freeze is undone.
+#[test]
+fn the_door_thaws_its_own_freeze_to_ask_for_the_new_login_and_leaves_a_hands() {
+    for (deadman, want_sent, want_told) in [("pid:1:wallfront", 1, 0), ("pid:1:by-hand", 0, 1)] {
+        let (sent, told, kept, entry, lines) = run_freeze_ask_case("freeze", true, deadman);
+        assert_eq!(sent, want_sent, "{deadman}: {lines:?} {entry}");
+        assert_eq!(told, want_told, "{deadman}: {lines:?} {entry}");
+        assert_eq!(kept, want_sent == 0, "{deadman}");
+    }
+}
+
+#[test]
+fn thaw_to_ask_reads_configured_freeze_dir_and_thaws_wallfront_refreeze_when_entry_frozen_is_false() {
+    // 1. Hand freeze in configured `proxy.freeze_record_dir` must stay untouched.
+    let (sent, told, kept, entry, lines) = run_freeze_ask_case("freeze-alt", true, "pid:1:by-hand");
+    assert_eq!((sent, told, kept), (0, 1, true), "hand freeze in custom freeze_record_dir must never be thawed: {lines:?} {entry}");
+
+    // 2. Wallfront refreeze on disk while wall-door.json has frozen=false must still be thawed for the proof turn.
+    let (sent, told, kept, entry, lines) = run_freeze_ask_case("freeze", false, "pid:2:wallfront");
+    assert_eq!((sent, told, kept), (1, 0, false), "wallfront refreeze must be thawed even when entry.frozen is false: {lines:?} {entry}");
+}

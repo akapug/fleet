@@ -61,7 +61,7 @@ fn draw_projects(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     }
     let fab_now = doc.get("fab_now").filter(|f| f.is_object()).map_or_else(String::new, fab_now_html);
     let ship_card = doc.get("ship").filter(|s| s.is_object()).map_or_else(String::new, |s| ship_card_html(s, crate::signed::withheld(data)));
-    let dnote = if door.is_some() { "A project's own link opens its light, team and ship mode here." } else { "Your door is not serving, so nothing here writes." };
+    let dnote = if door.is_some() { "A project's own link opens its light, team and ship mode here." } else { data.facts.get("no_door").and_then(Value::as_str).unwrap_or("Your door is not serving, so nothing here writes.") };
     format!(r#"<h1>Projects <small>{total} projects the registry knows, not retired or shelved, {age}; {which}</small></h1>{fab_now}<div class="tiles">{tiles}</div>{note}{form}<div class="nodes">{}</div>{nav}{ship_card}<p class="notice">Basic: each project's light, team, native open work, lanes, newest land and ship mode. Historical story/day/week health is not supplied by the native task list. {dnote}</p>{}"#, if cards.is_empty() { r#"<p class="sub">No project matches.</p>"# } else { &cards }, same_cli(&["fleet projects list", "fleet team KEY", "fleet ship mode --project P --json", "fab task list --all-projects --json"]))
 }
 
@@ -130,7 +130,7 @@ fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>, withheld: boo
     let land_line = if let Some(p) = r.get("land_problem").filter(|v| v.is_object()) { format!("{}: {}", sopt(p, "state").unwrap_or("unknown"), sopt(p, "why").unwrap_or("")) }
         else if let Some(l) = r.get("land").filter(|v| v.is_object()) { format!("landed {} ago", ago_words(iopt(l, "age_s").unwrap_or(0))) } else { "no land on file".into() };
     let ship_line = r.get("ship").filter(|v| v.is_object()).map_or_else(|| sopt(r, "ship_mode").or_else(|| sopt(r, "mode")).unwrap_or("gated, the default").to_owned(), |s| ship_mode_line(Some(s)));
-    let seen = iopt(r, "last_seen_age_s").or_else(|| fopt(r, "last_seen").map(|t| (now_epoch() - t).max(0.0) as i64)).map_or_else(|| "never seen".into(), |a| format!("seen {} ago", ago_words(a)));
+    let seen = iopt(r, "last_seen_age_s").or_else(|| fopt(r, "last_seen").map(|t| (now_epoch() - t).max(0.0) as i64)).map_or_else(|| "no session recorded".into(), |a| format!("seen {} ago", ago_words(a)));
     let (own_q, home_q) = (qenc(name), qenc(home));
     let change = door.filter(|_| !name.is_empty()).map_or_else(String::new, |_| {
         let to = crate::owner_forms::href("project", name);
@@ -146,7 +146,7 @@ fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>, withheld: boo
         None => esc(sopt(r, "summary").or_else(|| sopt(r, "description")).or_else(|| sopt(r, "why")).unwrap_or("")),
     };
     let lnk = |p: String, t: &str| format!(r#"<a href="{}">{}</a>"#, esc(&p), esc(t));
-    format!(r#"<div class="node"><h3><span class="pill {tone}">{}{}</span> {}{ret}{also}</h3><p class="sub">{}</p><dl><dt>Team</dt><dd>{}</dd><dt>Work</dt><dd>{}</dd><dt>Burn-down</dt><dd>{}</dd><dt>Lanes</dt><dd>{}</dd><dt>Last land</dt><dd>{}</dd><dt>Ship</dt><dd>{}</dd><dt>Activity</dt><dd>{}</dd></dl><p class="sub">{}</p>{change}</div>"#, esc(col), if authored { " SET" } else { "" }, esc(name), esc(&said), lnk(format!("/seats?group=project&project={own_q}"), &team_line), lnk(format!("/work?project={own_q}"), &work_line), esc(&burndown_line(r.get("burndown"))), lnk(format!("/lanes?project={home_q}"), &lane_line), lnk(format!("/landed?project={home_q}"), &land_line), esc(&ship_line), esc(&seen), foot_html)
+    format!(r#"<div class="node"><h3><span class="pill {tone}">{}{}</span> {}{ret}{also}</h3><p class="sub">{}</p><dl><dt>Team</dt><dd>{}</dd><dt>Work</dt><dd>{}</dd><dt>Burn-down</dt><dd>{}</dd><dt>Lanes</dt><dd>{}</dd><dt>Last land</dt><dd>{}</dd><dt>Ship</dt><dd>{}</dd><dt>Session activity</dt><dd>{}</dd></dl><p class="sub">{}</p>{change}</div>"#, esc(col), if authored { " SET" } else { "" }, esc(name), esc(&said), lnk(format!("/seats?group=project&project={own_q}"), &team_line), lnk(format!("/work?project={own_q}"), &work_line), esc(&burndown_line(r.get("burndown"))), lnk(format!("/lanes?project={home_q}"), &lane_line), lnk(format!("/landed?project={home_q}"), &land_line), esc(&ship_line), esc(&seen), foot_html)
 }
 
 fn fab_now_html(card: &Value) -> String {
@@ -256,10 +256,12 @@ fn draw_pulse(data: &PageData) -> String {
     tiles.push_str(&lands_tile(snap.and_then(|s| s.get("lands")), "Lands"));
     if let Some(l) = snap.and_then(|s| s.get("lanes")).filter(|l| sopt(l, "state") == Some("ok")) {
         let board_age_s = uopt(l, "board_age_s").map_or_else(String::new, |s| format!("; board held {} ago", ago_words(s as i64)));
-        tiles.push_str(&tile("/capacity", "Free lanes", &uopt(l, "free_lanes").unwrap_or(0).to_string(), &format!("{}, on {} of {} seats{board_age_s}", sopt(l, "basis").unwrap_or("basis unread"), uopt(l, "free_seats").unwrap_or(0), uopt(l, "seats").unwrap_or(0)), false));
+        let read = uopt(l, "seats_read").unwrap_or(0);
+        let free = if read == 0 { "not read".into() } else { uopt(l, "free_lanes").unwrap_or(0).to_string() };
+        tiles.push_str(&tile("/capacity", "More helpers can start", &free, &format!("read on {read} of {} seats{board_age_s}", uopt(l, "seats").unwrap_or(0)), false));
     } else {
         let l = snap.and_then(|s| s.get("lanes"));
-        tiles.push_str(&tile("/capacity", "Free lanes", l.and_then(|x| sopt(x, "state")).unwrap_or("UNKNOWN"), l.and_then(|x| sopt(x, "why")).unwrap_or("capacity is reported per seat"), true));
+        tiles.push_str(&tile("/capacity", "More helpers can start", l.and_then(|x| sopt(x, "state")).unwrap_or("UNKNOWN"), l.and_then(|x| sopt(x, "why")).unwrap_or("capacity is reported per seat"), true));
     }
     let pb = if pace_warn { format!(r#"<p class="notice warn">{}</p>"#, crate::decisions::free_text(&pace)) } else { format!(r#"<p class="sub">{}</p>"#, crate::decisions::free_text(&pace)) };
     format!(r#"<h1>Pulse <small>how the fleet is running, beside what the machines read, {age}; each seat's own word and dots are on the <a href="/seats">Agent roster</a></small></h1><div class="tiles">{tiles}</div><h2 id="pace">Capacity and pace</h2>{pb}{}"#, same_cli(&["fleet capacity; fleet burn; this page with ?format=json"]))
@@ -321,7 +323,7 @@ fn pool_tile(r: &Value) -> String {
     // only legal breaks are at the separators. The sub is pre-escaped, so it goes
     // through tile_sub (which does not re-escape).
     let sub = break_identities(&sub);
-    let card = tile_sub(if weekly { "/capacity" } else { "#pace" }, sopt(r, "name").unwrap_or("pool"), &pool_tile_value(r), &sub,
+    let card = tile_sub(if weekly { "/capacity" } else { "#pace" }, &crate::capacity_page::short_pool_name(sopt(r, "name").unwrap_or("pool")), &pool_tile_value(r), &sub,
          sopt(r, "act") == Some("spent") || fopt(r, "left_pct").is_none());
     // The fold is OUTSIDE the <a class="tile">: a <details> inside an anchor would
     // make the whole card a click target that also toggles, and the fold's summary
@@ -536,8 +538,8 @@ fn quota_resets_cell(fam: &str, a: &Value, inv: Option<&Value>, door: Option<&st
     redeem_cell(n, m, door)
 }
 
-// The relative device door supports budget declarations, not loopback forms.
-fn forms_door(door: Option<&str>) -> Option<&str> {
+// The relative device door supports budget declarations and Work's take-out list, not loopback forms.
+pub(crate) fn forms_door(door: Option<&str>) -> Option<&str> {
     door.filter(|d| d.starts_with("http://"))
 }
 

@@ -6,11 +6,15 @@
 //! What stays: for each test its newest green, however old, which is the lower end of a hunt, and the green on the head before,
 //! which is that end when the newest falls (none of the last hours stands in for it); every red and every answer that
 //! is none, and all that was ever said of a test that was red once; every answer of a tree that is not main's
-//! own, which is a hunt's; every row that is no answer; and all rows of the last hours. Age alone decides what may go: a part
-//! that stands still holds nothing back.
+//! own, which is a hunt's; every other row that is no answer; and all rows of the last hours. Age alone decides what may go: a
+//! part that stands still holds nothing back.
+//!
+//! Of the older rows that are no answer, those of the line that nobody follows go, and a landing that a listing has seen keeps
+//! how many tests were chosen for it, not their names: only the round that lists it next orders by them. A pass is written as a
+//! batch of one, which is shorter.
 
 use crate::kinds::{Answer, Check, Oid, Proof, TestId};
-use crate::log::{Entry, Event, PassedBatch};
+use crate::log::{Entry, Event, PassedBatch, PassedTest};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -88,9 +92,17 @@ pub(crate) fn fold(rows: &[Entry], now_ms: u64) -> Vec<Entry> {
         let Some(&head) = heads.get(&place.commit) else { continue };
         listed.extend(reads.iter().map(|(t, _)| t).filter(|t| green.get(t).is_some_and(|g| head <= g.head)).map(|t| (t, n)));
     }
+    let seen = rows.iter().rposition(|e| matches!(e.event, Event::Listed { .. })).unwrap_or(0);
     let mut kept: Vec<Entry> = Vec::new();
     for (n, e) in old.iter().enumerate() {
         match &e.event {
+            Event::Line(_) => {}
+            Event::Landed(l) if n < seen && !l.chosen.is_empty() => {
+                let mut l = l.clone();
+                l.touched.unnamed = l.chosen_count();
+                l.chosen = Vec::new();
+                kept.push(Entry::new(e.seq, e.at_ms, Event::Landed(l)));
+            }
             Event::Answered(Proof { check: Check::Test(t), answer: Answer::Passed, place, .. }) if heads.contains_key(&place.commit) && green.get(t).is_some_and(|g| !g.is_in(n)) => {}
             Event::PassedBatch(b) if heads.contains_key(&b.place.commit) => {
                 let tests: Vec<_> = b.tests.iter().filter(|item| green.get(&item.test).is_none_or(|g| g.is_in(n))).cloned().collect();
@@ -101,6 +113,11 @@ pub(crate) fn fold(rows: &[Entry], now_ms: u64) -> Vec<Entry> {
                         kept.push(Entry::new(e.seq, e.at_ms, Event::PassedBatch(PassedBatch { tests, ..b.clone() })));
                     }
                 }
+            }
+            Event::Answered(Proof { check: Check::Test(t), answer: Answer::Passed, place, inputs, runner, job, started_ms, ended_ms, core_ms }) if heads.contains_key(&place.commit) => {
+                let tests = vec![PassedTest { test: t.clone(), inputs: inputs.clone(), core_ms: None }];
+                let batch = PassedBatch { place: place.clone(), runner: runner.clone(), job: job.clone(), started_ms: *started_ms, ended_ms: *ended_ms, core_ms: *core_ms, tests };
+                kept.push(Entry::new(e.seq, e.at_ms, Event::PassedBatch(batch)));
             }
             Event::Listed { place, reads, guards, gone } => {
                 let reads = reads.iter().filter(|(t, _)| listed.get(t).is_none_or(|from| *from <= n)).cloned().collect();
@@ -125,7 +142,7 @@ mod tests {
         let oid = |n: u64| Oid::try_from(format!("{n:040x}")).unwrap();
         let place = |n: u64| Place { commit: oid(n + 100), tree: oid(n + 200), parent: oid(n + 99) };
         let test = TestId::try_from(["crate-a".to_string(), "suite".into(), "late_green".into()]).unwrap();
-        let land = |n: u64| Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: n, waited: vec![], undoes: None, unread: false });
+        let land = |n: u64| Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: n, waited: vec![], undoes: None, unread: false, none_owed: None });
         let listed = |n: u64, r: &str| Event::Listed { place: place(n), reads: vec![(test.clone(), Some(r.into()))], guards: vec![], gone: vec![] };
         let passed = |n: u64, r: &str, at: u64| Event::Answered(Proof { check: Check::Test(test.clone()), place: place(n), answer: Answer::Passed, inputs: Some(r.into()), runner: "box".into(), job: format!("j{n}"), started_ms: at, ended_ms: at, core_ms: 1 });
         let events = vec![

@@ -60,7 +60,7 @@ pub fn owes_cause(row: &Row, at: f64) -> bool {
     verdict(created, due, at) == "late"
 }
 
-/// The seconds a closed row took: its stamped `due_truth.taken_s` when present, else `closed.at` − `created`.
+/// The seconds a closed row took: its stamped `due_truth.taken_s` when present, else `closed_at` − `created`.
 /// None when the row carries no readable taken span.
 pub fn taken_s(row: &Row) -> Option<f64> {
     if let Some(t) = row
@@ -71,14 +71,18 @@ pub fn taken_s(row: &Row) -> Option<f64> {
     {
         return Some(t);
     }
-    let at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64)?;
+    let at = closed_at(row)?;
     let taken = at - f(row, "created")?;
     (taken.is_finite() && taken >= 0.0).then_some(taken)
 }
 
-/// The instant a closed row closed (`closed.at`), for ordering "last" rows; None when it never closed.
+/// The instant a closed row closed (`closed.at`, or `at` on a cold-slimmed closed row), for ordering "last" rows;
+/// None when it never closed.
 pub fn closed_at(row: &Row) -> Option<f64> {
-    row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64)
+    row.get("closed")
+        .and_then(|c| c.get("at"))
+        .and_then(Value::as_f64)
+        .or_else(|| (crate::record::closed(row) && !row.contains_key("closed")).then(|| f(row, "at")).flatten())
 }
 
 /// The median of `xs` (the mean of the two middles on an even count); None on an empty slice.

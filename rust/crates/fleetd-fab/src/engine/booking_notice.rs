@@ -112,7 +112,8 @@ impl Policy {
     }
 }
 
-fn said(t: u64) -> String {
+/// A stamp's wall clock, `{Day} {HH}:{MM}Z`.
+pub(crate) fn said(t: u64) -> String {
     let day = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(t / 86400 % 7) as usize];
     format!("{day} {:02}:{:02}Z", t / 3600 % 24, t / 60 % 60)
 }

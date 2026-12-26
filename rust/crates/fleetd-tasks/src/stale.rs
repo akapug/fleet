@@ -1,8 +1,9 @@
+//! The timer's pass also withdraws the chat asks whose every named task ended after they were written ([`end_asks`]).
 
 use crate::git::{Git, How};
 use crate::settings::Settings;
 use crate::text::repr;
-use crate::{argv, clock, Tasks, TaskUnion};
+use crate::{argv, clock, record, Tasks, TaskUnion};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Map, Value};
@@ -185,6 +186,9 @@ fn due_past<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, 
     for (id, row) in rows {
         let row: &Map<String, Value> = row.borrow();
         if crate::record::closed(row) {
+            continue;
+        }
+        if fleetd_bones::row_block::after_wait(row).is_some() {
             continue;
         }
         let held = row.get("due").filter(|v| !matches!(v, Value::Null | Value::Bool(false)));
@@ -370,6 +374,17 @@ fn fmt_age(seconds: i64) -> String {
         format!("{}h", seconds / 3600)
     } else {
         format!("{}m", (seconds / 60).max(1))
+    }
+}
+
+pub mod late_probe {
+    use std::sync::Mutex;
+    static LATE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pub(crate) fn set(ids: Vec<String>) {
+        *LATE.lock().unwrap_or_else(|e| e.into_inner()) = ids;
+    }
+    pub fn take() -> Vec<String> {
+        std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -591,6 +606,7 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
     let (items, unmeasured) = aged(rows, now, bound);
     let due_after = st.stale_due_after_s;
     let (late, late_unread) = due_past(rows, now, due_after);
+    late_probe::set(late.iter().map(|l| l.id.clone()).collect());
     let mut late_by_owner: BTreeMap<&str, Vec<&Late>> = BTreeMap::new();
     for item in &late {
         late_by_owner.entry(item.owner.as_str()).or_default().push(item);
@@ -735,6 +751,24 @@ pub const TICK_USAGE: &str = "usage: fleetd tick stale run [--state-root DIR] [-
 pub fn read_fold(st: &Settings, tasks: &Tasks) -> Result<BTreeMap<String, Map<String, Value>>, String> {
     let (view, _rows) = fold_read(st, tasks)?;
     Ok(view.iter().map(|(id, row)| (id.clone(), (**row).clone())).collect())
+}
+
+pub fn end_asks(root: &Path, tasks: &Tasks, dry: bool) -> Result<Vec<(String, String, Vec<String>)>, String> {
+    let store = fleetd_chat::store::resolve_chat_store(root, None);
+    let settings = fleetd_chat::settings::Settings::new(root);
+    fleetd_chat::pending::Pending { store: &store, settings: &settings }.end_asks(
+        |ids| {
+            let rows = tasks.rows_where(|row| row.get("id").and_then(Value::as_str).is_some_and(|id| ids.contains(id)) && record::closed(row))?;
+            Ok(rows
+                .iter()
+                .filter_map(|row| {
+                    let at = stamp(row.get("closed").and_then(|c| c.get("at"))).or_else(|| stamp(row.get("closed_at")))?;
+                    Some((row.get("id")?.as_str()?.to_owned(), at))
+                })
+                .collect())
+        },
+        dry,
+    )
 }
 
 /// [`Tasks::task_union`], the one read the sweep and the timer age. The record is live: the resident appends to it while a

@@ -142,33 +142,52 @@ fn s_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The inventory's rows by id and its revision. The inventory is stored as a map by short name (`fleet accounts set`; 28
+/// members live), the id being the key; a list of rows that each carry an `id` is the older shape and reads the same.
 pub(crate) fn load_accounts_state(store: &DecisionStore) -> Result<(BTreeMap<String, Value>, String), String> {
+    load_accounts_doc(store).map(|(rows, rev, _)| (rows, rev))
+}
+
+/// `load_accounts_state` and whether the file holds its rows as a map (a writer gives back the shape it found).
+pub(crate) fn load_accounts_doc(store: &DecisionStore) -> Result<(BTreeMap<String, Value>, String, bool), String> {
     let path = store.global_dir().join("accounts.json");
     let Some((doc, raw)) = read_json_opt(&path, store.max_bytes())? else {
-        return Ok((BTreeMap::new(), "empty".to_owned()));
+        return Ok((BTreeMap::new(), "empty".to_owned(), false));
     };
-    let (arr, rev) = match &doc {
+    let digest = || hex_encode(&sha256(&[&raw]))[..16].to_owned();
+    let no_rows = || "the accounts list answered no readable rows".to_owned();
+    let (rows, rev) = match &doc {
         Value::Object(map) => {
             if let Some(u) = map.get("unreadable").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 return Err(format!("the accounts list does not read: {u}"));
             }
-            let list = map.get("accounts").and_then(Value::as_array)
-                .ok_or_else(|| "the accounts list answered no readable rows".to_owned())?;
-            let rev = map.get("revision").and_then(Value::as_str).filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| hex_encode(&sha256(&[&raw]))[..16].to_owned());
-            (list, rev)
+            let rev = map.get("revision").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(digest);
+            (map.get("accounts").ok_or_else(no_rows)?, rev)
         }
-        Value::Array(list) => (list, hex_encode(&sha256(&[&raw]))[..16].to_owned()),
-        _ => return Err("the accounts list answered no readable rows".to_owned()),
+        Value::Array(_) => (&doc, digest()),
+        _ => return Err(no_rows()),
     };
     let mut by_id = BTreeMap::new();
-    for item in arr {
-        if let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            by_id.insert(id.to_owned(), item.clone());
+    let is_map = match rows {
+        Value::Object(map) => {
+            for (id, item) in map.iter().filter(|(id, item)| !id.is_empty() && item.is_object()) {
+                let mut row = item.clone();
+                row.as_object_mut().into_iter().for_each(|o| { o.entry("id").or_insert_with(|| json!(id)); });
+                by_id.insert(id.clone(), row);
+            }
+            true
         }
-    }
-    Ok((by_id, rev))
+        Value::Array(list) => {
+            for item in list {
+                if let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    by_id.insert(id.to_owned(), item.clone());
+                }
+            }
+            false
+        }
+        _ => return Err(no_rows()),
+    };
+    Ok((by_id, rev, is_map))
 }
 
 fn read_accounts(store: &DecisionStore, account_id: &str) -> Result<Value, (u16, String)> {

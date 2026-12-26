@@ -4,8 +4,8 @@
 //! THE CLASS: an offer named rows nobody could take, one of them waiting on a customer for five more days. A seat that
 //! cannot take what it is offered learns to ignore the offer.
 //!
-//! A ROW is held out ([`held_out_why`]) while the door, a stand-down, its own moved clock, a blocker, a named person or
-//! the owner holds it: it is work for no seat.
+//! A ROW is held out ([`held_out_why`]) while the door, a stand-down, its own moved clock, a blocker, an unanswered close
+//! proposal, a named person or the owner holds it: it is work for no seat.
 //! A ROW whose next act or criterion waits for a date still ahead is neither offered nor started. A row that says no done
 //! criterion is offered like any other, and only fleet starts no work on it ([`Rules::not_ready_why`]: lane-fill, the mover).
 //! A SEAT is refused a row ([`Rules::refusal`]) it reviews, one that needs a strong family, and, while an order keeps its
@@ -189,7 +189,7 @@ impl Rules {
     /// a live lane of its owner, or waits on the owner; `None` when a seat may take/start it.
     pub fn why_not_offer(&self, row: &Value, now: f64) -> Option<String> {
         let map = row.as_object()?;
-        crate::actuator::offer_hold(row)
+        crate::actuator::offer_hold_in(row, self.global.as_deref())
             .or_else(|| self.standing_lane_why(map, now))
             .or_else(|| self.held_why(map, now))
             .or_else(|| date_why(map, now))
@@ -215,6 +215,21 @@ impl Rules {
 
     /// Why no seat can take the open row at `now`, None when one can.
     pub fn held_why(&self, row: &Map<String, Value>, now: f64) -> Option<String> {
+        self.held_as_read(row, judged(row), now)
+    }
+
+    /// [`Rules::held_why`] and the date, but for the row's placement and stand-down: the lists of rows a seat may begin answer
+    /// those two by their own settings and the rest of a seat a hold waits for (fleetd-planner `width::Holds`). No process.
+    pub(crate) fn held_apart_why(&self, row: &Map<String, Value>, now: f64) -> Option<String> {
+        let mut read = judged(row);
+        if let Some(fields) = read.as_object_mut() {
+            fields.remove("placed");
+            fields.remove("standdown");
+        }
+        self.held_as_read(row, read, now).or_else(|| date_why(row, now))
+    }
+
+    fn held_as_read(&self, row: &Map<String, Value>, read: Value, now: f64) -> Option<String> {
         let refs = row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
         if needs_person(refs.clone()) {
             return Some("it needs a person".to_owned());
@@ -222,8 +237,7 @@ impl Rules {
         if refs.into_iter().any(fleetd_infra::owner_wait::is_wait_marker) {
             return Some("it waits on the owner".to_owned());
         }
-        let read = judged(row);
-        held_out_why(&read, now, self.lift_s, self.ask.as_ref())
+        held_out_why(&read, now, self.lift_s, self.ask.as_ref(), self.global.as_deref())
             .or_else(|| fleetd_infra::owner_wait::waits_on_owner(&read, &self.owner, &self.owner_phrases).then(|| "it waits on the owner".to_owned()))
     }
 
@@ -370,14 +384,24 @@ pub(crate) fn days_named(text: &str, written: f64) -> Vec<i64> {
 }
 
 /// The fields [`held_out_why`] and the owner's wait read, beside the comments.
-pub(super) const READ: [&str; 12] = ["standdown", "clock_move", "due", "recheck_s", "touched", "placed", "operation_blockers", "next", "note", "observed", "labels", "waits"];
+pub(super) const READ: [&str; 30] = [
+    "id", "legacy_id", "owner", "lead", "project", "about", "ev", "by", "at", "ts",
+    "custody_updated", "custody", "handoff_at", "takeover", "comment_archives",
+    "standdown", "clock_move", "due", "recheck_s", "touched", "placed", "operation_blockers", "next", "note", "observed", "labels", "waits",
+    "close_proposal", "after", "after_freed",
+];
 
-/// [`READ`], copied from an open row: its comments only when one may say BLOCKED,
-/// so a pass over the whole record copies no comment history.
 fn judged(row: &Map<String, Value>) -> Value {
     let mut out: Map<String, Value> = READ.iter().filter_map(|k| Some(((*k).to_owned(), row.get(*k)?.clone()))).collect();
-    let marked = |c: &Value| c.get("text").and_then(Value::as_str).is_some_and(|t| t.contains("BLOCKED"));
-    if let Some(comments) = row.get("comments").filter(|c| c.as_array().is_some_and(|a| a.iter().any(marked))) {
+    if let Some(refs) = row.get("refs") {
+        out.insert("refs".to_owned(), refs.clone());
+    }
+    let marked = |c: &Value| c.get("text").and_then(Value::as_str).is_some_and(|t| {
+        let up = t.to_ascii_uppercase();
+        up.contains("BLOCKED") || up.contains("HOLD") || up.contains("DROP") || fleetd_bones::row_block::is_handoff_comment(t)
+    });
+    let proposed = row.get("close_proposal").is_some_and(|p| !p.is_null());
+    if let Some(comments) = row.get("comments").filter(|c| c.as_array().is_some_and(|a| a.iter().any(marked) || proposed)) {
         out.insert("comments".to_owned(), comments.clone());
     }
     Value::Object(out)
@@ -397,13 +421,21 @@ pub fn waits_on_event(row: &Value, now: f64) -> Option<String> {
 }
 
 pub fn seat_held_out_why(records_dir: &Path, seat: &str, now: f64, bound_h: f64) -> Option<String> {
+    if let Ok(Some(rec)) = fleetd_seats::record::record_read_in_dir(records_dir, seat) {
+        if fleetd_seats::record::is_test_seat(&rec) {
+            return Some("TEST seat takes no offers".to_owned());
+        }
+        if rec.get("expert").is_some_and(|v| !v.is_null()) {
+            return Some("expert seat takes no offers".to_owned());
+        }
+    }
     match fleetd_seats::relaunchqueue::fresh_start_drain(records_dir, seat, now, bound_h) {
         Some(fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, .. }) => Some(why),
         _ => None,
     }
 }
 
-pub fn held_out_why(row: &Value, now: f64, lift_s: f64, owner_ask_re: Option<&Regex>) -> Option<String> {
+pub fn held_out_why(row: &Value, now: f64, lift_s: f64, owner_ask_re: Option<&Regex>, global: Option<&Path>) -> Option<String> {
     let cut = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
     let text = |p: &str| row.pointer(p).and_then(Value::as_str);
     if text("/placed/state") == Some("held") {
@@ -413,8 +445,14 @@ pub fn held_out_why(row: &Value, now: f64, lift_s: f64, owner_ask_re: Option<&Re
     if let Some((why, _)) = crate::actuator::standdown_hold(row, now, lift_s) {
         return Some(cut(&why, 120));
     }
-    if let Some((why, false)) = crate::actuator::row_blocker(row) {
+    if let Some(hold) = row.as_object().and_then(|m| crate::actuator::row_hold_or_drop(m, now, lift_s)) {
+        return Some(format!("marked {} by {}: {}", hold.kind, hold.by, cut(&hold.why, 120)));
+    }
+    if let Some((why, false)) = crate::actuator::row_blocker_in(row, global) {
         return Some(cut(&why, 120));
+    }
+    if row.as_object().is_some_and(|m| fleetd_bones::seat_passes::lifecycle::close_proposal_stands(m, now)) {
+        return Some("its close is already proposed and nobody has answered it".to_owned());
     }
     if let Some(why) = waits_on_event(row, now) {
         return Some(why);
@@ -433,6 +471,15 @@ mod tests {
 
     fn rules(v: Value) -> Rules {
         Rules::of(v.as_object().unwrap(), Some("(?i)owner decides")).unwrap()
+    }
+
+    #[test]
+    fn a_row_that_waits_for_another_is_held_until_it_is_freed() {
+        let r = rules(json!({}));
+        let held = |row: Value| r.held_why(row.as_object().unwrap(), 100.0);
+        let waiting = json!({"id": "task/2", "after": ["task/1"], "comments": [{"by": "seat-a", "text": "UNBLOCKED: task/1 is done", "at": 1}]});
+        assert_eq!(held(waiting).as_deref(), Some("blocked: waits for task/1"));
+        assert_eq!(held(json!({"id": "task/2", "after": ["task/1"], "after_freed": 50.0})), None);
     }
 
     fn map(rows: Vec<(&str, Value)>) -> RowMap {
@@ -526,17 +573,18 @@ mod tests {
         std::fs::write(dir.join("chat/.claims.json"), json!({
             "_fence": 1,
             "worktree:fleet:neon-14583-fix-1224": {
-                "holder": "fleet-demobc", "session": null, "lease": "aa11", "fence": 1,
+                "holder": "fleet-demodc", "session": null, "lease": "aa11", "fence": 1,
                 "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
             }
         }).to_string()).unwrap();
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demobc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demobc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demodc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demodc", "status": "open", "refs": [], "criteria": ["done"]});
         assert!(r.why_not_offer(&held, 100.0).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, 100.0), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
     /// danger: stuck: offer::Rules::standing_lane_why re-reads .claims.json and rebuilds StandingLaneCache on every row (12.4 GB spike in plan-lead-tick)
     #[test]
     fn why_not_offer_reuses_grants_and_lane_cache_across_rows() {
@@ -555,7 +603,7 @@ mod tests {
             }));
         }
         claims.insert("worktree:fleet:neon-14583-fix-1224".into(), json!({
-            "holder": "fleet-demobc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
+            "holder": "fleet-demodc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
             "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
         }));
         std::fs::write(dir.join("chat/.claims.json"), Value::Object(claims).to_string()).unwrap();
@@ -565,8 +613,8 @@ mod tests {
             }).to_string()).unwrap();
         }
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demobc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demobc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demodc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demodc", "status": "open", "refs": [], "criteria": ["done"]});
         // First call populates the per-pass cache.
         assert!(r.why_not_offer(&held, now).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, now), None);
@@ -664,6 +712,96 @@ mod tests {
         assert!(
             rchar < 512 * 1024,
             "200x Rules::why_not_offer over 5 seats and ~48 KiB .claims.json must read < 512 KiB (once per pass), read {rchar} B in {wall_ms} ms"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hold_or_drop_posted_on_row_holds_it_out_of_start() {
+        let r = rules(json!({}));
+        let held_comment = json!({
+            "id": "task/24784", "status": "open", "criteria": ["done"],
+            "comments": [{"by": "lead-a", "text": "HOLD: every program would need one more file"}]
+        });
+        let dropped_comment = json!({
+            "id": "task/24785", "status": "open", "criteria": ["done"],
+            "comments": [{"by": "seat-a", "text": "DROP: below 20/78 bar"}]
+        });
+        let unheld = json!({
+            "id": "task/24786", "status": "open", "criteria": ["done"],
+            "comments": [
+                {"by": "lead-a", "text": "HOLD: wait for measurement"},
+                {"by": "lead-a", "text": "UNHOLD: measurement passed"}
+            ]
+        });
+        let prose_only = json!({
+            "id": "task/24787", "status": "open", "criteria": ["done"],
+            "comments": [{"by": "seat-a", "text": "Hold the mutex before reading; dropped 3 stale entries."}]
+        });
+        assert!(r.held_why(held_comment.as_object().unwrap(), 100.0).is_some_and(|w| w.to_ascii_lowercase().contains("hold")));
+        assert!(r.held_why(dropped_comment.as_object().unwrap(), 100.0).is_some_and(|w| w.to_ascii_lowercase().contains("drop")));
+        assert_eq!(r.held_why(unheld.as_object().unwrap(), 100.0), None);
+        assert_eq!(r.held_why(prose_only.as_object().unwrap(), 100.0), None);
+    }
+
+    #[test]
+    fn test_seat_is_held_out_from_offers() {
+        let dir = std::env::temp_dir().join(format!("offer-test-seat-14838-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sdir = dir.join("fleetd-front/seats");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join("standin-a.json"), json!({"seat": "standin-a", "test": {"for": "verify", "until": 2000.0}}).to_string()).unwrap();
+        std::fs::write(sdir.join("standin-b.json"), json!({"seat": "standin-b", "title": "standin (TEST seat)"}).to_string()).unwrap();
+        std::fs::write(sdir.join("real-seat.json"), json!({"seat": "real-seat", "title": "worker"}).to_string()).unwrap();
+        assert!(seat_held_out_why(&sdir, "standin-a", 100.0, 2.0).is_some(), "test-marked seat must get no offers");
+        assert!(seat_held_out_why(&sdir, "standin-b", 100.0, 2.0).is_some(), "TEST-titled seat must get no offers");
+        assert_eq!(seat_held_out_why(&sdir, "real-seat", 100.0, 2.0), None, "control: real seat is not held out");
+        let rules = Rules::of_root(&dir);
+        assert!(rules.seat_held_why("standin-a", 100.0).is_some(), "Rules::of_root must hold out TEST seat");
+        assert!(rules.seat_held_why("standin-b", 100.0).is_some(), "Rules::of_root must hold out TEST-titled seat");
+        assert_eq!(rules.seat_held_why("real-seat", 100.0), None, "Rules::of_root control: real seat is not held out");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: reached-people: an expert seat opened by `fleet expert open` (carrying `"expert"` without `"role"`) or a bounded close proposal under simulated `now` would otherwise wake a large agent with a wrong offer.
+    #[test]
+    fn expert_open_seat_without_role_and_simulated_now_bounded_proposal() {
+        let dir = std::env::temp_dir().join(format!("offer-expert-14995-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sdir = dir.join("fleetd-front/seats");
+        std::fs::create_dir_all(&sdir).unwrap();
+        // Exact shape written by expertwake.rs:381-389 (no "role" field).
+        std::fs::write(
+            sdir.join("expert-land.json"),
+            json!({"seat": "expert-land", "harness": "claude-native", "expert": {"topic": "land", "sid": "s1", "until": 2000.0}}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            sdir.join("worker-a.json"),
+            json!({"seat": "worker-a", "harness": "claude-native"}).to_string(),
+        ).unwrap();
+        assert!(
+            seat_held_out_why(&sdir, "expert-land", 100.0, 2.0).is_some(),
+            "seat opened by fleet expert open (with `expert` marker and no `role`) must get no offers"
+        );
+        assert_eq!(
+            seat_held_out_why(&sdir, "worker-a", 100.0, 2.0),
+            None,
+            "control: ordinary worker seat still takes offers"
+        );
+        // Bounded close_proposal checked against the caller's simulated `now` clock (200.0 < 500.0 < 600.0).
+        let bounded = json!({
+            "id": "task/99999",
+            "status": "open",
+            "close_proposal": {"project": "alpha", "by": "seat-a", "at": 100.0, "hold_until": 500.0},
+        });
+        assert!(
+            held_out_why(&bounded, 200.0, 1800.0, None, None).is_some(),
+            "unexpired bounded close_proposal at simulated now=200 must hold out the row"
+        );
+        assert_eq!(
+            held_out_why(&bounded, 600.0, 1800.0, None, None),
+            None,
+            "expired bounded close_proposal at simulated now=600 must release the row"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

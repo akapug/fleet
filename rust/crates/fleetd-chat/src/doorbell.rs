@@ -317,11 +317,16 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
         "lead": lead, "start": ev.start, "held_at": now,
     }));
     if whole && row.get("id").is_some_and(|v| truthy(Some(v))) { entry.insert("whole".into(), json!(true)); }
-    let is_fyi = !truthy(row.get("react"))
-        && if pair_row(settings, row, &ev.room, names) { pair_fyi(settings, row, names) } else { !needs_act::needs_act(settings, row, names) };
+    // chat.wake_coalesce_s 0 holds nothing, so nothing is quiet either.
+    let quiet = settings.int("chat.wake_coalesce_s") > 0 && needs_act::asks_nothing(settings, row, &ev.room, names);
+    let is_fyi = quiet || !truthy(row.get("react"))
+        && (if pair_row(settings, row, &ev.room, names) { pair_fyi(settings, row, names) } else { !needs_act::needs_act(settings, row, names) }
+            || needs_act::named_report(settings, row, &ev.room, names));
+    if quiet { entry.insert("quiet".into(), json!(true)); }
     if is_fyi { entry.insert("fyi".into(), json!(true)); }
     else if kind == "addressed" && pointed(settings, row, names) { entry.insert("pointed".into(), json!(true)); }
     if hold_row(settings, row, names) { entry.insert("hold".into(), json!(true)); }
+    if needs_act::never_waits(row, &ev.room) { entry.insert("nowait".into(), json!(true)); }
     st.unrung.push(entry);
     trim_front(&mut st.unrung, settings.usize("beacon_doorbell.keep"));
     true
@@ -550,7 +555,7 @@ pub fn forget_read(store: &ChatStore, settings: &Settings, st: &mut DoorbellStat
 fn recent(rings: &[f64], now: f64) -> Vec<f64> {
     rings.iter().copied().filter(|&t| { let d = now - t; d > -HOUR_S && d < HOUR_S }).collect()
 }
-fn unshown(owed: &[Map<String, Value>]) -> Vec<&Map<String, Value>> { owed.iter().filter(|e| !truthy(e.get("shown"))).collect() }
+fn unshown(owed: &[Map<String, Value>]) -> Vec<&Map<String, Value>> { owed.iter().filter(|e| !truthy(e.get("shown")) && !truthy(e.get("uncarried"))).collect() }
 fn waking(unrung: &[Map<String, Value>]) -> Vec<&Map<String, Value>> { unrung.iter().filter(|e| !truthy(e.get("hold"))).collect() }
 
 fn ripe_at(settings: &Settings, st: &DoorbellState, e: &Map<String, Value>, now: f64) -> Option<f64> {
@@ -558,7 +563,12 @@ fn ripe_at(settings: &Settings, st: &DoorbellState, e: &Map<String, Value>, now:
     let at = crate::readop::parse_ts_epoch(mstr(e, "ts")?)? as f64;
     let skew = settings.int("chat.wake_future_skew_s") as f64;
     if at - now > skew { return None; }
-    let ripe = at + settings.int("chat.wake_coalesce_s") as f64;
+    let mut window = settings.int("chat.wake_coalesce_s") as f64;
+    // A row that asks nothing waits the longer window, its debounce inside it, so it rings no later than that.
+    if truthy(e.get("quiet")) {
+        window = window.max(settings.int("chat.pair_fyi_wake_window_s") as f64 - settings.number("beacon_doorbell.debounce_s"));
+    }
+    let ripe = at + window;
     if let Some(&last) = st.fyi_rung.get(mstr_or(e, "room", "")) {
         if !last.is_finite() || last > now + skew { return None; }
         return Some(ripe.max(last + settings.int("chat.pair_fyi_wake_window_s") as f64));
@@ -583,13 +593,29 @@ fn held_at(st: &DoorbellState, e: &Map<String, Value>, now: f64) -> f64 { num_va
 
 fn urgent_reason(settings: &Settings, w: &[&Map<String, Value>]) -> Option<&'static str> {
     if w.iter().any(|e| truthy(e.get("owner"))) { Some("owner") }
-    else if w.iter().any(|e| mstr(e, "kind") == Some("direct")) { Some("direct") }
+    else if w.iter().any(|e| mstr(e, "kind") == Some("direct") && !truthy(e.get("quiet"))) { Some("direct") }
     else if settings.flag("beacon_doorbell.pointed_rings_now") && w.iter().any(|e| truthy(e.get("pointed"))) { Some("pointed") }
     else { None }
 }
 
 /// Does a row held now ring immediately (`doorbell.at_once`)?
 pub fn at_once(settings: &Settings, st: &DoorbellState) -> bool { urgent_reason(settings, &waking(&st.unrung)).is_some() }
+
+fn gap_end(settings: &Settings, st: &DoorbellState) -> Option<f64> {
+    let gap = settings.number("beacon_doorbell.min_gap_s");
+    st.last.filter(|_| gap > 0.0).map(|last| last + gap)
+}
+
+/// The gap's end while it holds every row of `w` back: inside it, with no row that never waits.
+fn held_by_gap(settings: &Settings, st: &DoorbellState, w: &[&Map<String, Value>], now: f64) -> Option<f64> {
+    gap_end(settings, st).filter(|&end| now < end && !w.iter().any(|e| truthy(e.get("owner")) || truthy(e.get("nowait"))))
+}
+
+/// The gap's end when a row of `w` came inside it and is ripe by then: it rings there, not debounced again.
+fn gap_waited(settings: &Settings, st: &DoorbellState, w: &[&Map<String, Value>], now: f64) -> Option<f64> {
+    let end = gap_end(settings, st)?;
+    w.iter().any(|e| held_at(st, e, now) < end && ripe_at(settings, st, e, now).is_none_or(|r| r <= end)).then_some(end)
+}
 
 /// Why a ring is owed now, or `None` (`doorbell.due`).
 pub fn due(settings: &Settings, st: &DoorbellState, now: f64, catch_up: bool, busy: bool) -> Option<&'static str> {
@@ -598,9 +624,11 @@ pub fn due(settings: &Settings, st: &DoorbellState, now: f64, catch_up: bool, bu
         let window = settings.number("beacon_doorbell.busy_hook_s");
         return w.iter().any(|e| now - held_at(st, e, now) >= window).then_some("hook-missed");
     }
+    if held_by_gap(settings, st, &w, now).is_some() { return None; }
     if let Some(why) = urgent_reason(settings, &w) { return Some(why); }
     if catch_up && w.iter().any(|e| !young(settings, st, e, now)) { return Some("catch-up"); }
     if recent(&st.rings, now).len() >= settings.usize("beacon_doorbell.rings_per_h") { return None; }
+    if gap_waited(settings, st, &w, now).is_some_and(|end| now >= end) { return Some("debounce"); }
     if !w.is_empty() { return (now - debounce_since(settings, st, now)? >= settings.number("beacon_doorbell.debounce_s")).then_some("debounce"); }
     if !unshown(&st.owed).is_empty() { return (now - st.last? >= settings.number("beacon_doorbell.backstop_s")).then_some("backstop"); }
     None
@@ -610,9 +638,11 @@ pub fn due(settings: &Settings, st: &DoorbellState, now: f64, catch_up: bool, bu
 pub fn next_check(settings: &Settings, st: &DoorbellState, now: f64, busy: bool) -> Option<f64> {
     let w = waking(&st.unrung);
     if busy { return Some(w.iter().map(|e| held_at(st, e, now)).reduce(f64::min)? + settings.number("beacon_doorbell.busy_hook_s")); }
-    if urgent_reason(settings, &w).is_some() { return Some(now); }
+    let held = held_by_gap(settings, st, &w, now);
+    if urgent_reason(settings, &w).is_some() { return Some(held.unwrap_or(now)); }
     let mut at = if !w.is_empty() {
-        debounce_since(settings, st, now).unwrap_or(now) + settings.number("beacon_doorbell.debounce_s")
+        let debounced = debounce_since(settings, st, now).unwrap_or(now) + settings.number("beacon_doorbell.debounce_s");
+        gap_waited(settings, st, &w, now).map_or(debounced, |end| debounced.min(end))
     } else if !unshown(&st.owed).is_empty() {
         st.last? + settings.number("beacon_doorbell.backstop_s")
     } else { return None };
@@ -620,7 +650,7 @@ pub fn next_check(settings: &Settings, st: &DoorbellState, now: f64, busy: bool)
     rec.sort_by(|a, b| a.total_cmp(b));
     let cap = settings.usize("beacon_doorbell.rings_per_h");
     if cap > 0 && rec.len() >= cap { at = at.max(rec[rec.len() - cap] + HOUR_S); }
-    Some(at)
+    Some(held.map_or(at, |end| at.max(end)))
 }
 
 fn actionable(e: &Map<String, Value>) -> bool { truthy(e.get("owner")) || matches!(mstr(e, "kind"), Some("direct" | "addressed")) }
@@ -791,6 +821,31 @@ pub fn rung(settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) ->
     trim_front(&mut st.owed, settings.usize("beacon_doorbell.keep"));
     st.unrung = remaining;
     if st.unrung.is_empty() { st.since = None; }
+    true
+}
+
+pub fn settle_uncarried(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, carried: &BTreeSet<String>, whole: bool) -> bool {
+    let found = |e: &Map<String, Value>| mstr(e, "key").is_some_and(|k| carried.contains(k));
+    let unreadable = |e: &Map<String, Value>| {
+        // fail-open-allow: nothing is read here, and an open that fails keeps the row where it rings
+        fs::File::open(store.room_path(mstr_or(e, "room", ""))).is_err_and(|why| why.kind() != ErrorKind::NotFound)
+    };
+    let (back, owed): (Vec<_>, Vec<_>) = st.owed.drain(..).partition(|e| truthy(e.get("uncarried")) && found(e));
+    let (gone, unrung): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(|e| {
+        let shown = truthy(e.get("shown"));
+        !truthy(e.get("hold")) && !found(e) && (shown || whole && !truthy(e.get("owner"))) && !unreadable(e)
+    });
+    (st.owed, st.unrung) = (owed, unrung);
+    if back.is_empty() && gone.is_empty() { return false; }
+    st.owed.extend(gone.into_iter().map(|mut e| { e.insert("uncarried".into(), json!(true)); e }));
+    trim_front(&mut st.owed, settings.usize("beacon_doorbell.keep"));
+    st.unrung.extend(back.into_iter().map(|mut e| { e.remove("uncarried"); e }));
+    // The wait's `since` is that of the oldest row still unrung, never of one that left.
+    let oldest = waking(&st.unrung).iter().filter_map(|e| num_val(e.get("held_at"))).reduce(f64::min);
+    st.since = match oldest {
+        Some(at) => Some(st.since.map_or(at, |since| since.max(at))),
+        None => st.since.filter(|_| !st.unrung.is_empty()),
+    };
     true
 }
 

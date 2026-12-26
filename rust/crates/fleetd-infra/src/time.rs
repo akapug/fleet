@@ -440,7 +440,60 @@ struct Rule {
     names: (String, String),
 }
 
+#[cfg(unix)]
+const ZONE_CACHE_MAX: usize = 32;
+
+#[cfg(unix)]
+struct ZoneEntry {
+    stamp: crate::filecache::FileStamp,
+    zone: Zone,
+}
+
+#[cfg(unix)]
+static ZONE_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ZoneEntry>>> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn zone_cache() -> &'static std::sync::Mutex<Vec<ZoneEntry>> {
+    ZONE_CACHE.get_or_init(|| {
+        crate::heap::register(|| Some(vec![zone_cache_census()]));
+        std::sync::Mutex::new(Vec::new())
+    })
+}
+
+#[cfg(unix)]
+fn zone_cache_census() -> crate::heap::Reading {
+    use crate::heap::Reading;
+    let r = Reading::new(
+        "infra.time.zone_cache",
+        "time.rs:ZONE_CACHE",
+        "bounded stat-keyed cache of parsed TZif zones",
+    )
+    .bound(ZONE_CACHE_MAX);
+    let Some(held) = ZONE_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(held, |r, entries| {
+        let bytes: usize = entries
+            .iter()
+            .map(|e| std::mem::size_of::<ZoneEntry>() + e.zone.heap_bytes())
+            .sum();
+        r.entries(entries.len()).bytes(bytes as u64)
+    })
+}
+
 impl Zone {
+    #[cfg(unix)]
+    fn heap_bytes(&self) -> usize {
+        self.transitions.capacity() * std::mem::size_of::<(i64, i64)>()
+            + self.abbrs.capacity() * std::mem::size_of::<String>()
+            + self.abbrs.iter().map(String::capacity).sum::<usize>()
+            + self.first_abbr.capacity()
+            + self
+                .rule
+                .as_ref()
+                .map_or(0, |r| r.names.0.capacity() + r.names.1.capacity())
+    }
+
     /// The zone `time.localtime` reads: `$TZ` named (under /usr/share/zoneinfo), else /etc/localtime, else UTC.
     pub fn local() -> Zone {
         if let Some(name) = std::env::var("TZ").ok().filter(|n| !n.is_empty()) {
@@ -475,7 +528,29 @@ impl Zone {
     fn load_path(path: &std::path::Path) -> Result<Zone, String> {
         use std::io::Read;
         const MAX_TZIF_BYTES: u64 = 1 << 20;
+        #[cfg(unix)]
+        let pre_stamp = std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| crate::filecache::FileStamp::from_meta(&m))
+            .filter(crate::filecache::FileStamp::settled);
+        #[cfg(unix)]
+        if let Some(stamp) = pre_stamp {
+            let mut entries = zone_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = entries.iter().position(|e| e.stamp == stamp) {
+                let zone = entries[pos].zone.clone();
+                crate::filecache::touch(&mut entries, pos);
+                return Ok(zone);
+            }
+        }
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        let open_stamp = pre_stamp.filter(|pre| {
+            file.metadata()
+                .ok()
+                .filter(|m| m.file_type().is_file())
+                .is_some_and(|m| crate::filecache::FileStamp::from_meta(&m) == *pre)
+        });
         let mut bytes = Vec::new();
         file.take(MAX_TZIF_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -483,7 +558,18 @@ impl Zone {
         if bytes.len() as u64 > MAX_TZIF_BYTES {
             return Err("TZif file exceeds size bound".to_owned());
         }
-        Zone::parse(&bytes)
+        let zone = Zone::parse(&bytes)?;
+        #[cfg(unix)]
+        if let Some(stamp) = open_stamp {
+            let mut entries = zone_cache().lock().unwrap_or_else(|e| e.into_inner());
+            crate::filecache::hold_newest(
+                &mut entries,
+                ZONE_CACHE_MAX,
+                ZoneEntry { stamp, zone: zone.clone() },
+                |old, new| old.stamp == new.stamp,
+            );
+        }
+        Ok(zone)
     }
 
     /// A TZif file (RFC 8536): its version 2+ body and footer.
@@ -1204,5 +1290,28 @@ mod tests {
             oom.extend_from_slice(&count.to_be_bytes());
         }
         assert!(Zone::parse(&oom).is_err(), "claimed transitions past EOF must fail before allocation");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zone_load_caches_settled_tzif_without_rereading_disk() {
+        let zi = std::path::Path::new("/usr/share/zoneinfo");
+        let warm = Zone::load(zi, "America/Los_Angeles").expect("America/Los_Angeles zoneinfo");
+        let _ = Zone::local();
+
+        let mark = crate::proc::thread_read_mark();
+        for _ in 0..50 {
+            let again = Zone::load(zi, "America/Los_Angeles").expect("cached zone");
+            assert_eq!(again.abbr_at(1_735_128_000), warm.abbr_at(1_735_128_000));
+            let _ = Zone::local();
+        }
+        let rchar = crate::proc::thread_read_delta(mark).expect("linux thread rchar");
+        assert_eq!(rchar, 0, "50 warm Zone::load + Zone::local calls must not re-read TZif files; read {rchar} B");
+
+        let reading = zone_cache_census();
+        assert!(
+            reading.entries >= 1 && reading.bytes.is_some_and(|b| b > 0),
+            "zone cache census must report held entries: {reading:?}"
+        );
     }
 }

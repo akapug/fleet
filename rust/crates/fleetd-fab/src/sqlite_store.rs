@@ -311,11 +311,10 @@ const EPHEMERAL_JOB_EXTRA_KEYS: &[&str] = &[
     "disk_hw",
 ];
 
-/// Probe-only keys on `AttemptRecord.extra` updated by write_rate::Policy::observe on every sweep; changes to these alone
+/// Probe-only keys on `AttemptRecord.extra` updated by write_rate::observe on every sweep; changes to these alone
 /// never rewrite the `attempts` row or its `executor_report` blob.
 const EPHEMERAL_ATTEMPT_EXTRA_KEYS: &[&str] = &[
-    crate::write_rate::CLAIM,   // "write_reserved_bps"
-    crate::write_rate::SAMPLE,  // "write_sample"
+    crate::write_rate::SAMPLE, // "write_sample"
     "write_io",
 ];
 
@@ -1565,7 +1564,7 @@ fn prior_job(r: &rusqlite::Row<'_>, root: &Path, spec: &Value, attempt_count: u3
     extra.insert("prior_op_id".to_owned(), json!(r.get::<_, String>(10)?));
     for key in [
         "tree", "executor", "isolated_home", "supersede_key", "gate", "serves", "compiler_note",
-        "input", "isolated_network", "unsandboxed", "user_manager", "docker", "hub_ports",
+        "input", "isolated_network", "unsandboxed", "user_manager", "userns", "docker", "hub_ports",
         "threads_max", "suite", "scratch_explicit", "land", "python", "setup", "compile_cache",
         "min_core_speed_milli", "floor_hard",
     ] {
@@ -2185,16 +2184,23 @@ impl Tx<'_> {
                     j.finished_ms.map_or(self.now, secs)],
             )?;
         }
-        let stored: Vec<u8> = self.conn
+        Self::write_job_spec_record(self.conn, j)?;
+        Ok(())
+    }
+
+    fn write_job_spec_record(conn: &Connection, j: &JobRecord) -> Result<usize, FabError> {
+        let stored: Vec<u8> = conn
             .query_row("SELECT spec FROM job_specs WHERE project_id=? AND job_id=?", params![j.project, j.job_id], |r| r.get(0))
             .map_err(sql_err("read the job spec"))?;
         let mut spec: Value = serde_json::from_slice(&stored).map_err(|e| FabError::internal(format!("job {} spec: {e}", j.job_id)))?;
         spec[CURRENT_SPEC_KEY] = serde_json::to_value(j)?;
         let encoded = canon_encode(&spec);
         if encoded != stored {
-            self.exec("UPDATE job_specs SET spec=? WHERE project_id=? AND job_id=?", params![encoded, j.project, j.job_id])?;
+            return conn
+                .execute("UPDATE job_specs SET spec=? WHERE project_id=? AND job_id=?", params![encoded, j.project, j.job_id])
+                .map_err(sql_err("update the job spec"));
         }
-        Ok(())
+        Ok(0)
     }
 
     fn attempt_project(&self, att: &AttemptRecord) -> Result<Option<String>, FabError> {
@@ -2410,7 +2416,7 @@ fn prior_spec(j: &JobRecord) -> Result<Value, FabError> {
         "scratch_explicit": flag("scratch_explicit"), "land": or("land", Value::Null), "compiler_use": or("compiler_use", json!("none")),
         "artifacts": if !j.artifacts.is_empty() { json!(j.artifacts) } else { or("artifacts", json!([])) }, "input": or("input", Value::Null), "threads_max": or("threads_max", Value::Null),
         "python": or("python", Value::Null), "setup": or("setup", Value::Null), "compile_cache": or("compile_cache", json!("off")),
-        "docker": flag("docker"), "user_manager": flag("user_manager"), "unsandboxed": flag("unsandboxed"),
+        "docker": flag("docker"), "user_manager": flag("user_manager"), "unsandboxed": flag("unsandboxed"), "userns": flag("userns"),
         "isolated_network": or("isolated_network", Value::Null),
         "argv": j.command, "kind": kind, "tip": x.get("tip").cloned().unwrap_or(Value::Null),
         "tree": x.get("tree").or_else(|| x.get("verified_tree")).cloned().unwrap_or(Value::Null),
@@ -2441,6 +2447,38 @@ impl FabStore for SqliteStore {
 
     fn job_beyond_snapshot(&self, job_id: &str) -> Result<Option<StoreSnapshot>, FabError> {
         load_job(&self.conn, &self.root, job_id).map_err(sql_err("read a job beyond the load window"))
+    }
+
+    fn read_back_job(&self, job_id: &str) -> Result<Option<JobRecord>, FabError> {
+        Ok(load_job(&self.conn, &self.root, job_id)
+            .map_err(sql_err("durable read-back of job record"))?
+            .and_then(|mut s| s.jobs.remove(job_id)))
+    }
+
+    fn persist_job_extra(
+        &mut self,
+        job_id: &str,
+        update: &mut dyn FnMut(&mut JobRecord) -> Result<(), FabError>,
+    ) -> Result<Option<JobRecord>, FabError> {
+        if let Some(job) = self.snapshot.jobs.get_mut(job_id) {
+            update(job)?;
+            self.commit()?;
+            return Ok(self.snapshot.jobs.get(job_id).cloned());
+        }
+        let Some(mut job) = load_job(&self.conn, &self.root, job_id)
+            .map_err(sql_err("load job beyond snapshot for extra update"))?
+            .and_then(|mut s| s.jobs.remove(job_id))
+        else {
+            return Ok(None);
+        };
+        update(&mut job)?;
+        let saved = job.clone();
+        self.retire("persist job extra beyond snapshot", |conn| {
+            Tx::write_job_spec_record(conn, &saved).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(std::io::Error::other(e.message)))
+            })
+        })?;
+        Ok(Some(job))
     }
 
     fn jobs_starting(&self, project: &str, start: &str) -> Result<Vec<String>, FabError> {
@@ -3516,7 +3554,7 @@ mod perf_cure_tests {
     }
 
     /// An attempt whose executor_report differs only in probe-only fields writes no row: EPHEMERAL_ATTEMPT_EXTRA_KEYS
-    /// filters write_reserved_bps, write_sample and write_io at attempt_write_plan; the executor_report blob carries extra.
+    /// filters write_sample and write_io at attempt_write_plan; the executor_report blob carries extra.
     #[test]
     fn attempt_differing_only_in_probe_fields_writes_no_row() {
         let root = temp_root("probe-only-attempt");
@@ -3537,9 +3575,8 @@ mod perf_cure_tests {
         store.commit().unwrap();
         let v0 = data_version(&reader);
 
-        // write_rate::Policy::observe updates these three on every sweep; changing them alone writes no row.
+        // write_rate::observe updates these two on every sweep; changing them alone writes no row.
         for (key, val) in [
-            (crate::write_rate::CLAIM.to_owned(), json!(4_000_000)),
             (crate::write_rate::SAMPLE.to_owned(), json!({"at_ms": 11_000, "bps": 1000})),
             ("write_io".to_owned(), json!({"device": "nvme0n1", "boot": "boot-1", "time_ms": 11_000, "bytes": 4096})),
         ] {

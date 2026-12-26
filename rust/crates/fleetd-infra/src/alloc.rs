@@ -18,6 +18,23 @@ pub const TRIM_FREE_THRESHOLD: usize = 32 << 20;
 
 static TRIM_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// The words that load and tune this process's allocator. Both are read before `main`.
+const OWN_WORDS: [&str; 2] = ["LD_PRELOAD", "MALLOC_CONF"];
+static KEPT: std::sync::OnceLock<Vec<(&str, std::ffi::OsString)>> = std::sync::OnceLock::new();
+
+#[allow(clippy::disallowed_methods, reason = "the front's own allocator words, taken out of its environment at start so no child it starts inherits them")]
+pub fn keep_to_self() {
+    let _ = KEPT.set(OWN_WORDS.iter().filter_map(|k| Some((*k, std::env::var_os(k)?))).collect());
+    for k in OWN_WORDS {
+        std::env::remove_var(k);
+    }
+}
+
+/// What [`keep_to_self`] took, for the one child that is this server again: the next front of a reload.
+pub fn own_words() -> &'static [(&'static str, std::ffi::OsString)] {
+    KEPT.get().map_or(&[], Vec::as_slice)
+}
+
 /// Snapshot of allocator arena accounting (from preloaded jemalloc `mallctl`, or glibc `mallinfo2()`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArenaStats {
@@ -43,6 +60,8 @@ pub(crate) struct JemallocStats {
     pub active: usize,
     pub resident: usize,
     pub muzzy: usize,
+    /// Freed pieces each thread keeps for itself. They count as allocated, and only their own thread gives them back.
+    pub thread_caches: usize,
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -120,7 +139,8 @@ pub(crate) fn jemalloc_stats() -> Option<JemallocStats> {
     let muzzy = jemalloc_read_usize(mallctl, c"stats.arenas.4096.pmuzzy")
         .zip(jemalloc_read_usize(mallctl, c"arenas.page"))
         .map_or(0, |(pages, page_size)| pages.saturating_mul(page_size));
-    Some(JemallocStats { allocated, active, resident, muzzy })
+    let thread_caches = jemalloc_read_usize(mallctl, c"stats.arenas.4096.tcache_bytes").unwrap_or(0);
+    Some(JemallocStats { allocated, active, resident, muzzy, thread_caches })
 }
 
 /// The most heap profiles one folder keeps, and the most bytes they may hold: past either the oldest go first.

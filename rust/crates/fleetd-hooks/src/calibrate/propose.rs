@@ -347,9 +347,11 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                     let acts: Vec<Vec<String>> = misses.iter().filter_map(|r| r.get("precursor_act").and_then(Value::as_str).map(|a| vec![a.to_string()])).collect();
                     let at = (!acts.is_empty()).then(|| act_route_pick(cfg, &acts, &rtext, route_share, 2)).flatten();
                     if let Some(word) = top_word {
+                        let reach: Vec<String> = vec![word.clone()];
                         out.push(with_base(&base, json!({
                             "kind": "earlier", "word": word, "tweak": ["keywords", ident, "--add", word],
                             "inverse": ["keywords", ident, "--remove", word], "fires": mfires, "quiet": quiet,
+                            "reach": reach,
                             "applies": true, "score": 2.0 * misses.len() as f64,
                             "why": format!("{} owner correction(s) matched it with no firing in the turns before; the act just before used '{word}', which its own text names", misses.len())
                         })));
@@ -780,9 +782,8 @@ fn door_undo(cfg: &Cfg, rec: &Value) -> &'static str {
         let mut out = old.to_vec(); out.insert(at, ident.to_string()); out
     };
     let because = format!("calibrate undo {}", jstr(rec, "id"));
-    let shipped: Vec<String> = product.cat.default_of("door.rules").map(val::to_serde)
-        .and_then(|v| v.as_array().cloned()).map(|a| a.into_iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    if !d.get("override_before").and_then(Value::as_bool).unwrap_or(false) && compute_undo(&now_list) == shipped {
+    // No list of this machine's own stood before: take ours away whole, so the culture's list is read again as it changes.
+    if !d.get("override_before").and_then(Value::as_bool).unwrap_or(false) && compute_undo(&now_list) == before {
         let keys = vec!["door.rules".to_string()];
         let _ = product.revert_keys(Some(&keys), false, "calibrate", &RevertOpts { because: &because, ..Default::default() }, &|_| Ok(()));
         return if door_read(cfg) == (before, false) { "undone" } else { "UNKNOWN" };
@@ -987,6 +988,7 @@ pub(crate) fn undo(cfg: &Cfg, receipt_id: &str) -> (bool, String) {
 #[cfg(test)]
 mod steer_narrower_tests {
     use super::*;
+    use super::super::WHISPER;
     use std::fs;
 
     /// One firing of `store:times-in-pacific`, tallied `ignored`, on the rows that carry the
@@ -1009,6 +1011,68 @@ mod steer_narrower_tests {
         let mut by_key = HashMap::new();
         by_key.insert(entry.id.clone(), 0usize);
         StoreSnap { entries: vec![entry], by_key, digests: vec![None], generic: Generic::new(&[]), census: Census { turns: 10_000, df }, rank_multi: false, cap: 1, now: 0.0, lane: Lane::new(&[], None, &Generic::new(&[]), 0.0) }
+    }
+
+    /// One `harmful-miss` firing of the rule below: its keyword `for now` matched the correction's
+    /// text, so the rule was seen, yet it never fired in the turns before; the act just before the
+    /// correction used `tonight`, which the rule's own text names. This is the shape the live
+    /// `situational-guidance-keeps-its-condition` misses carry: the miss cell IS the keyword that
+    /// reached the rule, so an `earlier` add-word proposal has no positive cell that does not
+    /// already reach it.
+    fn miss_row(force: &str) -> Value {
+        json!({
+            "rule": "store:situational-guidance-keeps-its-condition", "force": force, "label": "harmful-miss", "how": "INFERRED",
+            "cell": ["for now"], "precursor": ["tonight"], "precursor_act": "cmd.date"
+        })
+    }
+
+    /// The store the earlier branch reads: the rule names `tonight` in its own text, so the precursor
+    /// word qualifies (`names_word`), and `for now` is already a keyword — the cell that reached.
+    fn earlier_snap_of(dir: &Path) -> StoreSnap {
+        let file = dir.join("prior-situational.md");
+        let body = "---\nid: situational-guidance-keeps-its-condition\nstatement: Store an adjustment with its reason and a short end; tonight is never enough.\nkeywords: for now, until\n---\n";
+        fs::write(&file, body).unwrap();
+        let root = StoreRoot { name: "fleet-global", scope: String::new(), dir: dir.to_path_buf() };
+        let entry = fleetd_store::store_model::parse_entry(&file, body, &root).unwrap();
+        let mut by_key = HashMap::new();
+        by_key.insert(entry.id.clone(), 0usize);
+        StoreSnap { entries: vec![entry], by_key, digests: vec![None], generic: Generic::new(&[]), census: Census { turns: 10_000, df: HashMap::new() }, rank_multi: false, cap: 1, now: 0.0, lane: Lane::new(&[], None, &Generic::new(&[]), 0.0) }
+    }
+
+    /// danger: false-green: the write half tunes store rules by itself and another family reads before it lands.
+    #[test]
+    fn an_earlier_add_word_tweak_rehearses_and_applies_with_the_added_word_as_its_witness() {
+        let dir = std::env::temp_dir().join(format!("fleetd-calibrate-earlier-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let cfg = Cfg::new(dir.clone());
+        fs::write(dir.join("settings.json"), r#"{"calibrate":{"apply":true}}"#).unwrap();
+
+        let rows = vec![miss_row(WHISPER)];
+        let snap = earlier_snap_of(&dir);
+        let proposals = propose(&cfg, &rows, Some(&snap), None);
+        let earlier: Vec<&Value> = proposals.iter().filter(|p| jstr(p, "kind") == "earlier" && has_val(p, "tweak")).collect();
+        assert!(!earlier.is_empty(), "the earlier branch offered no add-word tweak");
+        let p = earlier[0];
+        assert!(jbool(p, "applies"), "the earlier add-word tweak is not offered for a write");
+
+        // The rehearsal must witness the change: the added word reaches the rule (its own text names
+        // it), so the witness guard passes and the tweak rehearses clean.
+        let doors = door_rules(&cfg);
+        let (ok, detail) = rehearse(p, &snap, &json!({}), &doors);
+        assert!(ok, "an earlier add-word tweak did not rehearse: {detail}");
+        assert!(detail.contains("intended change witnessed"), "the rehearsal did not witness the change: {detail}");
+
+        // The whole run reaches the write step, and the witness guard is off its path: a receipt may
+        // still stop at the store verb this sandbox has no `fleet` CLI for, but never at the guard
+        // that killed all 2224 `earlier` proposals on the hub.
+        let receipts = apply(&cfg, &proposals, &snap, 0.0, None, Some(&doors), |_| {});
+        let witness: Vec<&Value> = receipts.iter().filter(|r| jstr(r, "rehearsal").contains("no reached change witness") || jstr(r, "error").contains("no reached change witness")).collect();
+        assert!(witness.is_empty(), "the run still died at the witness guard: {}", witness.iter().map(|r| jstr(r, "error").to_string()).collect::<Vec<_>>().join(" | "));
+        assert!(!receipts.is_empty(), "the run reached no receipt at all");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// danger: false-green: the write half tunes store rules by itself and another family reads

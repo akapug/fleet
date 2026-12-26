@@ -2,11 +2,51 @@
 
 use super::{fmt_g, LayerState, StackItem, P99_MIN_SAMPLES};
 use crate::settings::value;
+use fleetd_infra::filecache::{hold_newest, touch, FileStamp};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const STALL_RECEIPT_MAX_BYTES: u64 = 4 << 20;
+const STALL_CACHE_CAP: usize = 8;
+
+struct StallCacheEntry {
+    path: PathBuf,
+    stamp: FileStamp,
+    runs: Arc<BTreeMap<String, Value>>,
+    bytes: u64,
+}
+
+static STALL_CACHE: OnceLock<Mutex<Vec<StallCacheEntry>>> = OnceLock::new();
+
+fn stall_cache() -> &'static Mutex<Vec<StallCacheEntry>> {
+    STALL_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "bones.stack_pass.stall",
+                "stack_pass/stall.rs:STALL_CACHE",
+                "stat-keyed parsed desktop-stall receipt cache",
+            )
+            .bound(STALL_CACHE_CAP);
+            let Some(held) = STALL_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c.iter().map(|e| e.bytes).sum();
+                r.entries(c.len()).bytes(bytes)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn evict_stall(path: &Path) {
+    if let Ok(mut guard) = stall_cache().lock() {
+        guard.retain(|e| e.path != path);
+    }
+}
 
 /// Catalog settings governing `timer-wake p99` and `keystroke echo` on `fleet q stack`.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,7 +90,7 @@ impl StallSettings {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct StallReading {
     pub path: Option<PathBuf>,
-    pub runs: Option<BTreeMap<String, Value>>,
+    pub runs: Option<Arc<BTreeMap<String, Value>>>,
     pub error: Option<String>,
 }
 
@@ -102,19 +142,44 @@ fn resolve_path(
 }
 
 /// Read the desktop-stall receipt once per stack look (bounded, O_NOFOLLOW; never fails open).
+/// Settled regular files (`FileStamp::settled`) are cached in `STALL_CACHE` so unchanged 30 s
+/// `stack-hub` looks skip both disk reads and full JSON decoding.
 pub(crate) fn sample(
     settings: &StallSettings,
     release_root: Option<&Path>,
     global_dir: Option<&Path>,
     state_root: Option<&Path>,
 ) -> StallReading {
+    sample_at(settings, release_root, global_dir, state_root, None)
+}
+
+fn sample_at(
+    settings: &StallSettings,
+    release_root: Option<&Path>,
+    global_dir: Option<&Path>,
+    state_root: Option<&Path>,
+    now_s: Option<f64>,
+) -> StallReading {
     let path = match resolve_path(&settings.receipt_file, release_root, global_dir, state_root) {
         Ok(p) => p,
         Err(e) => return StallReading { path: None, runs: None, error: Some(e) },
     };
-    let (bytes, truncated) = match fleetd_infra::fs::read_no_follow(&path, STALL_RECEIPT_MAX_BYTES, false) {
+    if let Some(stamp) = FileStamp::of_file(&path) {
+        let settled = now_s.map_or_else(|| stamp.settled(), |t| stamp.settled_at(t));
+        if settled && stamp.len <= STALL_RECEIPT_MAX_BYTES {
+            if let Ok(mut guard) = stall_cache().lock() {
+                if let Some(pos) = guard.iter().position(|e| e.path == path && e.stamp == stamp) {
+                    let runs = Arc::clone(&guard[pos].runs);
+                    touch(&mut guard, pos);
+                    return StallReading { path: Some(path), runs: Some(runs), error: None };
+                }
+            }
+        }
+    }
+    let (bytes, truncated, meta) = match fleetd_infra::fs::read_no_follow_meta(&path, STALL_RECEIPT_MAX_BYTES, false) {
         Ok(got) => got,
         Err(e) => {
+            evict_stall(&path);
             return StallReading {
                 error: Some(format!("no desktop-stall receipt at {}: {}", path.display(), e.kind())),
                 path: Some(path),
@@ -123,6 +188,7 @@ pub(crate) fn sample(
         }
     };
     if truncated {
+        evict_stall(&path);
         return StallReading {
             error: Some(format!(
                 "desktop-stall receipt {} exceeds {} bytes",
@@ -136,6 +202,7 @@ pub(crate) fn sample(
     let doc: Value = match fleetd_infra::json::decode(&bytes) {
         Ok(v) => v,
         Err(e) => {
+            evict_stall(&path);
             return StallReading {
                 error: Some(format!("desktop-stall receipt {} did not parse as JSON: {e}", path.display())),
                 path: Some(path),
@@ -144,13 +211,25 @@ pub(crate) fn sample(
         }
     };
     let Some(runs_obj) = doc.get("runs").and_then(Value::as_object) else {
+        evict_stall(&path);
         return StallReading {
             error: Some(format!("desktop-stall receipt {} has no runs object", path.display())),
             path: Some(path),
             runs: None,
         };
     };
-    let runs = runs_obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let runs: Arc<BTreeMap<String, Value>> = Arc::new(runs_obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    let stamp = FileStamp::from_meta(&meta);
+    if meta.file_type().is_file() && FileStamp::of_file(&path) == Some(stamp) {
+        if let Ok(mut guard) = stall_cache().lock() {
+            hold_newest(
+                &mut guard,
+                STALL_CACHE_CAP,
+                StallCacheEntry { path: path.clone(), stamp, runs: Arc::clone(&runs), bytes: meta.len() },
+                |a, b| a.path == b.path,
+            );
+        }
+    }
     StallReading { path: Some(path), runs: Some(runs), error: None }
 }
 
@@ -681,6 +760,71 @@ mod tests {
         let items = items(&s, &reading, run_stamp("steady_1213_2359Z", 1.0e9).expect("a stamped run") + 60.0);
         let wake = items.iter().find(|i| i.item == "timer-wake p99").expect("the wake item");
         assert_ne!(wake.state, LayerState::Unmeasured, "a read receipt measures the leg: {wake:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: stack-hub runs stall::sample every 30 s and re-read + JSON-decoded the ~600 KiB receipt uncached (~166 MB/3h)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stall_sample_caches_settled_receipt_and_invalidates_edits() {
+        let dir = std::env::temp_dir().join(format!("stall-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("staging")).unwrap();
+        let path = dir.join("staging/desktop-stall-1108-full.json");
+        let pad = "x".repeat(3200);
+        let mk_receipt = |p99: f64| {
+            let mut runs = Map::new();
+            for i in 0..180usize {
+                runs.insert(
+                    format!("steady_1225_{:02}{:02}Z", i / 60, i % 60),
+                    json!({
+                        "placement": {"in_app_slice": true, "nice": 0, "cgroup": "app.slice"},
+                        "self_cost_pct": 0.5,
+                        "pad": pad,
+                        "phases": [{"phase": "steady", "wake": {"wakes": 60000, "p99_ms": p99, "max_ms": 3.1}}]
+                    }),
+                );
+            }
+            json!({"runs": runs}).to_string()
+        };
+        std::fs::write(&path, mk_receipt(0.9)).unwrap();
+        let future = Some(fleetd_infra::time::now_epoch() + 10.0);
+        let s = StallSettings::read(&Map::new()).unwrap();
+
+        let c0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let cold = sample_at(&s, None, None, Some(&dir), future);
+        let cold_b = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(c0);
+        assert!(cold.runs.as_ref().is_some_and(|r| r.len() == 180));
+        assert!(cold_b >= 500_000, "cold read should read full ~600 KiB receipt, got {cold_b}");
+
+        let w0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..10 {
+            let warm = sample_at(&s, None, None, Some(&dir), future);
+            assert_eq!(warm, cold);
+        }
+        let warm_b = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(w0);
+        assert!(warm_b < 32 * 1024, "10 warm stall::sample calls over ~600 KiB receipt read {warm_b} B (expected < 32 KiB)");
+
+        // Edit invalidates immediately (even before settling).
+        std::fs::write(&path, mk_receipt(2.5)).unwrap();
+        let edited = sample(&s, None, None, Some(&dir));
+        assert_eq!(
+            edited.runs.as_ref().and_then(|r| r.get("steady_1225_0000Z"))
+                .and_then(|v| v["phases"][0]["wake"]["p99_ms"].as_f64()),
+            Some(2.5)
+        );
+
+        // Corrupt JSON fails closed and evicts cached runs.
+        std::fs::write(&path, "{").unwrap();
+        assert!(sample_at(&s, None, None, Some(&dir), future).runs.is_none());
+
+        // Symlink fails closed (O_NOFOLLOW) and never serves cached runs.
+        let target = dir.join("staging/real.json");
+        std::fs::write(&target, mk_receipt(1.1)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(sample_at(&s, None, None, Some(&dir), future).runs.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

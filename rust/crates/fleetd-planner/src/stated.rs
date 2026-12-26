@@ -921,10 +921,9 @@ pub(crate) fn lock(settings: &Settings, file: &Path) -> std::io::Result<LockGuar
         }
         builder.create(dir)?;
     }
-    let wait = settings.number("usagestated.lock_wait_s").unwrap_or(30.0);
-    let poll = settings.number("usagestated.lock_poll_s").unwrap_or(0.005);
-    let wait_s = if wait.is_finite() { wait.clamp(0.0, 3600.0) } else { 30.0 };
-    let poll_s = if poll.is_finite() { poll.clamp(0.001, 60.0) } else { 0.005 };
+    let spec = settings.spec();
+    let wait_s = spec.number(&fleetd_infra::settings_spec::planner::USAGESTATED_LOCK_WAIT_S);
+    let poll_s = spec.number(&fleetd_infra::settings_spec::planner::USAGESTATED_LOCK_POLL_S);
     let deadline = Instant::now()
         .checked_add(fleetd_infra::time::safe_duration_secs(wait_s))
         .unwrap_or_else(Instant::now);

@@ -30,10 +30,26 @@ pub struct Memo {
     pub running: Option<i64>,
     /// How many of `running` only wait for a machine; None where the memo does not say.
     pub waiting: Option<i64>,
+    /// How many of `running` fleet itself started (`Resident::helpers`); the rest are the seat's own subagents.
+    pub helpers: i64,
     pub cap: Value,
     pub at: f64,
     pub session_id: Option<String>,
     pub transcript_path: Option<String>,
+}
+
+impl Memo {
+    /// The places its helpers take, as the spawn door judges them; None when the count did not read.
+    pub fn taken(&self, s: &Settings) -> Option<i64> {
+        let px = crate::ceilings::parked_x(s, Some(&self.name), self.family.as_deref());
+        Some(crate::ceilings::places_taken(self.cap.as_i64(), self.running?, self.waiting, px))
+    }
+
+    /// The count of a memo too old to be read as now, with its age: said beside UNKNOWN, never taken for a free place.
+    pub fn last_said(&self, now: f64) -> Option<String> {
+        let alive = self.running?;
+        Some(format!("the last count, {:.0} min old: {alive} alive, {} of them only waiting", ((now - self.at) / 60.0).max(0.0), self.waiting.unwrap_or(0)))
+    }
 }
 
 /// Per `(base_family, project)` `(at, running_child_subagents)` series loaded from `.state/lane-capacity.jsonl`.
@@ -56,7 +72,7 @@ pub struct Room {
     /// Live active ambient account name from a fresh Orca `agy-usage.json`, when present.
     pub agy_ambient_account: Option<String>,
     /// Seats with a fresh stated wall, before the family fold. True if every wall names a reset.
-    pub stated_seat_walls: BTreeMap<String, bool>,
+    pub stated_seat_walls: BTreeMap<String, Option<f64>>,
     /// Seats with an open walldoor hold at `now` (`seat -> refusal reason`), loaded once per round from `wall-door.json`.
     pub wall_door_refusals: BTreeMap<String, String>,
     /// Recent `(at, running_child_lanes)` samples per `(base_family, project)` from `.state/lane-capacity.jsonl`,
@@ -107,18 +123,26 @@ impl Room {
         // accounts. Neither identifies which seat is blocked. Resolve that before merging.
         let ttl = stated::ttl_s(s).min(most);
         let wall_pct = s.number("usagestated.wall_pct").unwrap_or(100.0);
-        let mut stated_seat_walls = BTreeMap::new();
+        let mut stated_seat_walls: BTreeMap<String, Option<f64>> = BTreeMap::new();
         let members = stated::account_seats(&rows);
         for ((family, account, _), row) in stated::pool_rows(&rows) {
-            let reset = row.resets_at.is_some();
-            let active = if reset {
+            let resets_at = row.resets_at.filter(|t| t.is_finite() && *t > 0.0);
+            let active = if resets_at.is_some() {
                 stated::standing(row, now, wall_pct, ttl) == Some(stated::Standing::Wall)
             } else {
                 row.used_pct >= wall_pct && now - row.read_at <= ttl
             };
             if active {
                 for seat in members.get(&(family, account)).into_iter().flatten() {
-                    *stated_seat_walls.entry(seat.clone()).or_insert(true) &= reset;
+                    stated_seat_walls
+                        .entry(seat.clone())
+                        .and_modify(|cur| {
+                            *cur = match (*cur, resets_at) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                _ => None,
+                            };
+                        })
+                        .or_insert(resets_at);
                 }
             }
         }
@@ -561,6 +585,7 @@ pub fn memo_at(path: &Path, max: u64) -> Result<Option<Memo>, String> {
         free: int(&doc["free"]),
         running: int(&doc["running"]),
         waiting: int(&doc["waiting"]),
+        helpers: int(&doc["helpers"]).unwrap_or(0),
         cap: doc["effective"].clone(),
         at,
         session_id: doc.get("subagents").and_then(|s| text(&s["session_id"])),
@@ -595,14 +620,13 @@ pub fn lane_places(global: &Path) -> fleetd_tasks::resident::lanecap::Places {
         let mut out = BTreeMap::new();
         for seat in seats {
             let Some(memo) = memo_at(&crate::pace::memo_path(&dir, seat), max).ok().flatten() else { continue };
-            let (Some(running), Some(effective)) = (memo.running, memo.cap.as_i64()) else { continue };
-            let px = crate::ceilings::parked_x(&s, Some(seat), memo.family.as_deref());
+            let (Some(taken), Some(effective)) = (memo.taken(&s), memo.cap.as_i64()) else { continue };
             out.insert(seat.clone(), fleetd_tasks::resident::lanecap::SeatPlaces {
                 project: memo.project.unwrap_or_else(|| "-".to_string()),
-                taken: crate::ceilings::taken_of(effective, running, memo.waiting, px),
+                taken,
                 effective,
                 at: memo.at,
-                finishing: crate::board::finish_first(Some(running), memo.waiting, &s).is_some(),
+                finishing: crate::board::finish_first(memo.running, memo.waiting, &s).is_some(),
             });
         }
         Ok(out)
@@ -849,13 +873,7 @@ pub fn refused_of(room: &Room, seat: &str) -> Option<String> {
 /// matching `lane-capacity.jsonl`'s `window_avg` unit so `modes::per_lane`'s fallback stays continuous below `wl.avg = 1.0`.
 pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>], s: &Settings) -> Vec<Spender<'a>> {
     memos.iter().zip(refused).map(|(m, r)| {
-        let px = crate::ceilings::parked_x(s, Some(&m.name), m.family.as_deref());
-        let running = m.running.map(|run| match m.cap.as_i64() {
-            Some(eff) => crate::ceilings::taken_of(eff, run, m.waiting, px),
-            None if px <= 1.0 => run.max(0),
-            None => (run - m.waiting.unwrap_or(0).clamp(0, run.max(0))).max(0),
-        });
-        Spender { name: &m.name, family: m.family.as_deref(), project: m.project.as_deref(), running, refused: r.as_deref() }
+        Spender { name: &m.name, family: m.family.as_deref(), project: m.project.as_deref(), running: m.taken(s), refused: r.as_deref() }
     }).collect()
 }
 
@@ -942,9 +960,13 @@ pub(crate) fn spend_roster(inputs: &Inputs, room: &Room, s: &Settings) -> Option
 
 fn seat_row(m: &Memo, s: &Settings, verdicts: &BTreeMap<String, Result<String, String>>) -> Value {
     let (live, live_why) = live_of(verdicts, &m.name);
-    json!({"name": m.name, "family": m.family, "family_word": m.family.as_deref().map(|f| family_word(f, s)),
+    let mut row = json!({"name": m.name, "family": m.family, "family_word": m.family.as_deref().map(|f| family_word(f, s)),
            "project": m.project, "room": m.free, "running": m.running, "parked": m.waiting, "cap": m.cap, "at": m.at, "live": live,
-           "live_why": live_why})
+           "live_why": live_why});
+    if crate::board::finish_first(m.running, m.waiting, s).is_some() {
+        row["finishing"] = json!(true);
+    }
+    row
 }
 
 pub(crate) fn room_json(p: &Pool) -> Value {
@@ -1568,8 +1590,12 @@ pub fn seat_headroom(doc: &Value) -> Result<std::collections::BTreeMap<String, S
         out.insert(
             name.to_owned(),
             SeatHeadroom {
-                free_lanes: int(&seat["room"]),
-                running: int(&seat["running"]),
+                free_lanes: if seat["finishing"] == true { Some(0) } else { int(&seat["room"]) },
+                // The places taken, as the spawn door counts them: a helper that only waits for a machine takes none.
+                running: match (int(&seat["running"]), int(&seat["parked"]), int(&seat["cap"]), int(&seat["room"])) {
+                    (Some(alive), Some(waiting), Some(cap), Some(free)) if waiting > 0 => Some((alive - waiting).max(cap - free).max(0)),
+                    (alive, ..) => alive,
+                },
                 cap: int(&seat["cap"]),
                 drain_usd: None,
             },
@@ -1585,7 +1611,7 @@ mod v1_tests {
     #[test]
     fn a_seat_row_carries_its_verdict_as_true_false_or_null_with_a_reason() {
         let memo = Memo { name: "s1".into(), family: Some("anthropic".into()), project: Some("p".into()), free: Some(2),
-                          running: Some(0), waiting: None, cap: Value::Null, at: 5.0, session_id: None, transcript_path: None };
+                          running: Some(0), waiting: None, helpers: 0, cap: Value::Null, at: 5.0, session_id: None, transcript_path: None };
         let s = Settings::empty();
         let mut answers = BTreeMap::new();
         answers.insert("s1".to_owned(), Ok("Listening".to_owned()));
@@ -1694,6 +1720,14 @@ mod v1_tests {
             Some(&SeatHeadroom { free_lanes: Some(0), running: Some(2), cap: Some(2), drain_usd: None })
         );
         assert!(!fast.contains_key("stale"));
+        // Three alive of a limit of 3 and two of them only wait: one place is taken, as the door counts, so the seat is under it.
+        let memo = |alive: i64, waiting: i64, free: i64| std::fs::write(state.join(format!("{MEMO_PREFIX}w1.json")),
+            json!({"v": 1, "seat": "w1", "at": now - 10.0, "free": free, "running": alive, "waiting": waiting, "effective": 3}).to_string()).unwrap();
+        memo(3, 2, 2);
+        assert_eq!(headroom_at(&dir, now).unwrap()["w1"].under_cap(), Some((1, 3)), "a helper that only waits takes no place");
+        // Half of them and three at the least wait: it is to finish first, so nothing offers it another piece of work.
+        memo(5, 4, 1);
+        assert_eq!(headroom_at(&dir, now).unwrap()["w1"].free_lanes, Some(0), "it finishes first");
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
@@ -1884,7 +1918,7 @@ mod v1_tests {
             ("demo-gemini-unbound", json!({"seat": "demo-gemini-unbound", "family": "gemini-agy", "project": "proj-main"})),
             ("demo-codex", json!({"seat": "demo-codex", "family": "codex", "project": "proj-main"})),
             ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
-            ("fleet-demoqb-claude", json!({"seat": "fleet-demoqb-claude", "family": "anthropic", "project": "proj-main"})),
+            ("fleet-demorb-claude", json!({"seat": "fleet-demorb-claude", "family": "anthropic", "project": "proj-main"})),
         ] {
             std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
         }
@@ -1930,7 +1964,7 @@ mod v1_tests {
         assert!(pa_wall.contains("team-a-claude spent"), "{pa_wall}");
 
         // 5. Non-homed Claude seat: gets claude max pool only, NOT team-a-claude!
-        let r_cl = read(&inputs, &room, &dir, "fleet-demoqb-claude", &census, now);
+        let r_cl = read(&inputs, &room, &dir, "fleet-demorb-claude", &census, now);
         assert_eq!(wall(&r_cl), None, "non-homed claude seat must not be walled by foreign homed pool: {r_cl}");
         let cl_names: Vec<&str> = r_cl["own"]["rooms"].as_array().unwrap()
             .iter().filter_map(|r| r["name"].as_str()).collect();
@@ -2077,6 +2111,7 @@ mod v1_tests {
                 free: Some(3),
                 running: Some(running),
                 waiting: Some(waiting),
+                helpers: 0,
                 cap: json!(4),
                 at: now - 10.0,
                 session_id: None,

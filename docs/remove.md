@@ -16,8 +16,8 @@ systemctl --user daemon-reload
 
 | Place | When Fleet writes it | How to remove it |
 |---|---|---|
-| `~/.gemini/config/hooks.json` | an agent of that program is added or starts | delete Fleet's entries: the one named `fleet`, or under `hooks` those whose `command` starts with `: fleet`; yours stay |
-| `~/.codex/hooks.json` | an agent of that program is added or starts | delete Fleet's entries: the one named `fleet`, or under `hooks` those whose `command` starts with `: fleet`; yours stay |
+| `~/.gemini/config/hooks.json` | an agent of that program is added or starts | delete the entry named `fleet` |
+| `~/.codex/hooks.json` | an agent of that program is added or starts | under `hooks`, delete the entries whose `command` starts with `: fleet`; yours stay |
 | `~/.gemini/config/rules/fleet-seat-guide.md` | an agent of that program starts, and at each upgrade | `rm ~/.gemini/config/rules/fleet-seat-guide.md` |
 | `~/.grok/rules/fleet-seat-guide.md` | an agent of that program starts, and at each upgrade | `rm ~/.grok/rules/fleet-seat-guide.md` |
 | `~/.gemini/antigravity-cli/settings.json` | an agent of that program starts: its project folder is marked as trusted | delete your agents' folders from the list |
@@ -40,7 +40,7 @@ systemctl --user daemon-reload
 
 Notes about sent messages in `$XDG_RUNTIME_DIR/fleet-chat-intents` are gone after a restart.
 
-In Orca, Fleet can leave a workspace for `~/.fleet/orca-panes` and a short note under a project's name: remove both in Orca. Earlier releases also kept push test verdicts in the project's `.git/fleet-push-verdicts`; if present, you can delete that folder.
+In Orca, Fleet can leave a workspace for `~/.fleet/orca-panes` and a short note under a project's name: remove both in Orca. Fleet can also keep the results of push tests in the project's `.git/fleet-push-verdicts`; if that folder is there, you can delete it.
 
 **Uninstalling?** Back up anything you need first. If Fleet's hooks are in your own Claude Code settings (0.1.2 could add them, and so does a folder you list in `door.hook_homes`), take them out while the server still runs: `fleet seat supervise --remove-hooks ~/.claude` shows what would go, and `--apply` at the end does it. Your own hooks stay. A `settings.json.fleet-backup` beside the file is a copy Fleet made before it wrote there; 0.1.2 made none. Removing `~/.fleet`, `~/.fab` and `~/.local/share/fabd` erases chat, tasks and keys. Take any config backup you still need out of the folder named above. Then remove the cache with the lines below. Fleet locks the folder of each lane in `<project>-wt`: copy out what you still need, then `git worktree remove -f -f FOLDER` deletes it with every change you did not commit. Remove the three `export` lines from your shell profile.
 

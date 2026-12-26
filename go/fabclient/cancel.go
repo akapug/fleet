@@ -14,19 +14,24 @@ import (
 // only names the box. Never invent a reason for a cross-seat cancellation.
 func CancelFields(project, jobID, key, reason string) map[string]any {
 	fields := map[string]any{"project": project, "job": jobID, "key": key}
-	by := map[string]any{}
-	for name, env := range map[string]string{"seat": "FLEET_CHAT_NAME", "session": "CLAUDE_CODE_SESSION_ID"} {
-		if value := os.Getenv(env); value != "" {
-			by[name] = value
-		}
-	}
-	if len(by) > 0 {
+	if by := caller(); len(by) > 0 {
 		fields["by"] = by
 	}
 	if reason != "" {
 		fields["reason"] = reason
 	}
 	return fields
+}
+
+// caller is the seat and session this client runs for, as its environment names them.
+func caller() map[string]any {
+	by := map[string]any{}
+	for name, env := range map[string]string{"seat": "FLEET_CHAT_NAME", "session": "CLAUDE_CODE_SESSION_ID"} {
+		if value := os.Getenv(env); value != "" {
+			by[name] = value
+		}
+	}
+	return by
 }
 
 // CancelSettle bounds how long a signalled client follows its cancelled job before it prints what the job's log holds

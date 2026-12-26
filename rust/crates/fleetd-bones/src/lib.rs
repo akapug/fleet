@@ -29,6 +29,7 @@ pub mod q;
 pub mod registry;
 pub mod rollout;
 mod rollout_alias;
+pub mod row_block;
 pub mod seat_passes;
 pub mod sensors;
 pub mod settings;
@@ -78,10 +79,14 @@ pub struct Bones {
     pulse_mood: Arc<Mutex<Option<loops::SeatClause>>>,
     /// Why a seat cannot answer now (duty 2's rest, archive and roster), bound via `bind_away`: whom a duty asks (holder.rs).
     away: Arc<Mutex<Option<holder::Away>>>,
+    keeper: Arc<Mutex<Option<holder::Keeper>>>,
     /// Keyed DM door for `retro-complete` breach pages (`bind_retro_tell`), bound by the front.
     retro_tell: Arc<Mutex<Option<bnw::Tell>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
+
+/// Cheap in-memory reader of a clock job's newest pass sub-step timings (`Ctx::time_part`).
+pub type PassPartsRead = Arc<dyn Fn(&str) -> Vec<clock::PartSpent> + Send + Sync>;
 
 impl Bones {
     /// Start the clock on a state root: read the settings, register every ledger job (none of them mounted), open the
@@ -154,6 +159,7 @@ impl Bones {
                     mounted_at: None,
                     queryable: false,
                     look: r.looks(),
+                    offload: r.offloads(),
                     more: None,
                     no_body: r.no_body(&services),
                 },
@@ -210,6 +216,7 @@ impl Bones {
             measured: Arc::new(Mutex::new(None)),
             pulse_mood: Arc::new(Mutex::new(None)),
             away: Arc::default(),
+            keeper: Arc::default(),
             retro_tell: Arc::new(Mutex::new(retro_tell)),
             thread: Mutex::new(thread),
         };
@@ -254,6 +261,11 @@ impl Bones {
         *hold(&self.away) = Some(away);
     }
 
+    /// Bind duty 2's answer to whose a path is; unbound, a duty no setting names a seat for is the lead's.
+    pub fn bind_keeper(&self, keeper: holder::Keeper) {
+        *hold(&self.keeper) = Some(keeper);
+    }
+
     /// Bind the keyed DM door used when a `retro-complete/<id>` duty breaches without a close row.
     pub fn bind_retro_tell(&self, tell: bnw::Tell) {
         *hold(&self.retro_tell) = Some(tell);
@@ -264,18 +276,34 @@ impl Bones {
         Arc::clone(&self.retro_tell)
     }
 
-    /// Whom a duty asks, over this kernel's settings file and the `bind_away` answer, each read at the ask.
+    /// Whom a duty asks, over this kernel's settings file and the `bind_away` and `bind_keeper` answers, each read at the ask.
     pub fn duties(&self) -> holder::Duties {
-        let cell = Arc::clone(&self.away);
+        let (away, keeper) = (Arc::clone(&self.away), Arc::clone(&self.keeper));
         holder::Duties::new(&self.root, Arc::new(move |seat: &str| {
-            let away = hold(&cell).clone();
+            let away = hold(&away).clone();
             away.and_then(|f| f(seat))
+        }), Arc::new(move |path: &str| {
+            let keeper = hold(&keeper).clone();
+            keeper.and_then(|f| f(path))
         }))
     }
 
     /// Shared live cell for the pulse mood clause so `mount_pulse` sees bindings made before or after it.
     pub(crate) fn pulse_mood_cell(&self) -> Arc<Mutex<Option<loops::SeatClause>>> {
         Arc::clone(&self.pulse_mood)
+    }
+
+    /// Cheap in-memory reader of the newest pass's named sub-step timings for `job` (`Ctx::time_part`).
+    pub fn pass_parts_reader(&self) -> PassPartsRead {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move |job: &str| {
+            clock::hold(&shared.pass_records)
+                .iter()
+                .rev()
+                .find(|r| r.name == job && !r.parts.is_empty())
+                .map(|r| r.parts.clone())
+                .unwrap_or_default()
+        })
     }
 
     /// Mount a body on a ledger registration (its owner's call). A job the ledger does not hold, or one mounted already,
@@ -652,6 +680,7 @@ fn mount_body(
             mounted_at: None,
             queryable,
             look: false,
+            offload: false,
             more: None,
             no_body: None,
         });

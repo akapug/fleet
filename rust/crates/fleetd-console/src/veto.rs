@@ -112,9 +112,14 @@ fn read_live_release(global: &Path, project: &str) -> Option<LiveRelease> {
             .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
         return Some(LiveRelease { commit, flipped_at_s });
     }
-    // Fall back to the live release symlink/manifest under the estate root when its home_repo matches this project's checkout.
-    let estate = global.parent().unwrap_or(global);
-    if let Some(dir) = crate::console_follow::live_release_dir(estate) {
+    // Fall back to the live release symlink/manifest under the fleet artifact estate
+    // (`<global>/artifacts/fleet`, matching `seats_readiness.rs`) or legacy/test estate roots.
+    let estates = [
+        global.join("artifacts/fleet"),
+        global.to_path_buf(),
+        global.parent().unwrap_or(global).to_path_buf(),
+    ];
+    if let Some(dir) = estates.iter().find_map(|e| crate::console_follow::live_release_dir(e)) {
         let manifest = read_json_opt(&dir.join("artifact-manifest.json"), 1 << 20).ok().flatten().map(|(v, _)| v);
         let matches_repo = match (
             project_checkout(global, project),
@@ -461,11 +466,13 @@ pub(crate) fn draw_section(facts: &Map<String, Value>, door: Option<&str>) -> St
     if items.is_empty() {
         return String::new();
     }
-    // Keep private words off unsigned responses: show only the count when not signed in.
+    // Keep private words off unsigned responses: show only the count when not signed in. One who is signed in and has no
+    // presses here reads why (crate::http).
     if door.is_none() {
+        // The heading already says how many: the line under it says only what to do.
         let n = items.len();
-        let s = if n == 1 { "" } else { "s" };
-        return format!(r#"<h2>{HEADING} <small>{n}</small></h2><p class="sub">{n} change{s} you can take out. Sign in to see them.</p>"#);
+        let how = facts.get("no_door").and_then(Value::as_str).map_or_else(|| "Sign in to see them.".to_owned(), |why| format!("They are not listed here: {}", esc(why)));
+        return format!(r#"<h2>{HEADING} <small>{n}</small></h2><p class="sub">{how}</p>"#);
     }
     let multi_project = items.iter().filter_map(|r| r.get("project").and_then(Value::as_str)).collect::<HashSet<_>>().len() > 1;
     let cards = |some: &[Value]| some.iter().map(|item| card(item, multi_project)).collect::<String>();
@@ -607,7 +614,7 @@ mod tests {
     fn a_visitor_reads_the_count_and_nothing_of_the_change() {
         let facts = json!({"veto": {"state": "ok", "items": [{"sentence": "Changed secret.rs.", "author": "alice", "commit": "a".repeat(40)}]}});
         let html = draw_section(facts.as_object().unwrap(), None);
-        assert!(html.contains("1 change you can take out. Sign in to see them."), "{html}");
+        assert!(html.contains("<h2>Changes you can take out <small>1</small></h2><p class=\"sub\">Sign in to see them.</p>"), "{html}");
         assert!(!html.contains("secret") && !html.contains("alice") && !html.contains("<form"), "{html}");
     }
 
@@ -615,5 +622,48 @@ mod tests {
     fn a_commit_subject_loses_its_head_and_task_number() {
         assert_eq!(plain_subject("fix(land,console): keep the list short\n"), "keep the list short");
         assert_eq!(plain_subject("Note: task/12 stays readable"), "Note: stays readable");
+    }
+
+    /// danger: lost-data: live release resolution must read `<global>/artifacts/fleet`
+    /// so flagged deletions report live vs not-live accurately instead of failing to Unknown.
+    #[test]
+    fn read_live_release_finds_artifacts_fleet_release_link() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("veto-live-rel-{}-{nanos}", std::process::id()));
+        let global = root.join("_global");
+        let checkout = root.join("fleet-repo");
+        let live_sha = "5b0139b37375eaf1883a280565676c76595657d6";
+        let rel_dir = global.join("artifacts/fleet/releases").join(live_sha);
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        std::fs::write(
+            rel_dir.join("artifact-manifest.json"),
+            json!({
+                "commit": live_sha,
+                "minted_at": 1_798_204_017,
+                "home_repo": checkout.to_str().unwrap(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("releases").join(live_sha),
+            global.join("artifacts/fleet/current"),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join("registry.json"),
+            json!({"version": 1, "projects": {"fleet-main": {"path": checkout.to_str().unwrap()}}}).to_string(),
+        )
+        .unwrap();
+
+        let got = read_live_release(&global, "fleet-main").expect("must resolve artifacts/fleet live release");
+        assert_eq!(got.commit, live_sha);
+        assert_eq!(got.flipped_at_s, Some(1_798_204_017));
+        assert!(read_live_release(&global, "other-project").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -10,7 +10,7 @@ export const descriptor: RungDescriptor = {
   facts: [
     "setting:spawn_door.lastgood.enabled", "payload:tool_input", "setting:spawn_door.lastgood.agent_types",
     "setting:spawn_door.lastgood.paths", "setting:spawn_door.lastgood.crate_dirs", "setting:spawn_door.lastgood.commits",
-    "setting:spawn_door.lastgood.budget_ms", "git.path_log",
+    "setting:spawn_door.lastgood.budget_ms", "git.path_log", "realm.of",
   ],
 };
 
@@ -118,6 +118,20 @@ function addedText(rows: readonly Map[]): string {
   }
 }
 
+/** The caller's line on whose realm the named paths are, "" when they are its own or nobody's: three seats at most, each with
+ * the first path of its own, so it stays under 300 characters. */
+function realmLine(host: Host, at: string, paths: readonly string[]): string {
+  const seats: string[] = [];
+  const said: string[] = [];
+  for (const row of host.fact("realm.of", { at, paths })) {
+    if (seats.includes(row.seat) || seats.length === 3) continue;
+    seats.push(row.seat);
+    said.push(cut(row.seat, 32) + " (" + cut(row.path.split("/").pop() ?? "", 20) + ")");
+  }
+  if (!said.length) return "";
+  return "realm of " + said.join(", ") + ". Look facts up; ask it only what stands nowhere: what was tried, why, what is under way.";
+}
+
 export function judge(facts: Facts, host: Host): Verdict {
   if (!truthy(host.fact("setting", "spawn_door.lastgood.enabled"))) return ABSTAIN;
   const raw = host.fact("payload", "tool_input");
@@ -135,11 +149,12 @@ export function judge(facts: Facts, host: Host): Verdict {
     commits: int(host.fact("setting", "spawn_door.lastgood.commits"), "spawn_door.lastgood.commits"),
     budget_ms: int(host.fact("setting", "spawn_door.lastgood.budget_ms"), "spawn_door.lastgood.budget_ms"),
   });
+  const realm = realmLine(host, facts.cwd, names);
   // A call with no brief in words has no end to add to.
-  if (rows === null || !rows.length || !prompt) return ABSTAIN;
+  if (rows === null || !rows.length || !prompt) return realm ? { kind: "note", text: "[fleet spawn-door] " + realm } : ABSTAIN;
   return {
     kind: "rewrite",
     fields: { prompt: prompt + addedText(rows as unknown as readonly Map[]) },
-    note: "[fleet spawn-door] the last commits on the paths this brief names go to the helper, at the end of its brief.",
+    note: "[fleet spawn-door] the last commits on the paths this brief names go to the helper, at the end of its brief." + (realm ? " " + realm : ""),
   };
 }

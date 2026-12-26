@@ -377,6 +377,7 @@ mod tests {
             waited: vec![],
             undoes: None,
             unread: false,
+            none_owed: None,
         }
     }
     fn types_proof(n: usize, parts: &[&str], answer: Answer) -> Proof {

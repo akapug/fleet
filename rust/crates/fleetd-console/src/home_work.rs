@@ -139,6 +139,7 @@ pub(crate) fn read_work(tasks: Option<&TaskRows>, settings: &ConsoleSettings) ->
             let mut doc = Map::new();
             doc.insert("state".into(), json!("ok"));
             doc.insert("gate".into(), json!(gate_open(&rows, settings)));
+            doc.insert("gate_projects".into(), json!(settings.ledger_projects));
             doc.insert("gate_why".into(), Value::Null);
             doc.insert("notes".into(), json!([]));
             doc.insert("read_at".into(), json!(now_s()));
@@ -182,6 +183,9 @@ fn seat_bucket(global: &Path, row: &Value, now: f64) -> Option<&'static str> {
     else { None }
 }
 
+/// Up: at work or listening. Home's count and a chat room's are this one.
+pub(crate) fn is_up(global: &Path, row: &Value, now: f64) -> bool { matches!(seat_bucket(global, row, now), Some("working" | "listening")) }
+
 fn seats_fact(global: &Path, seats: &PageData) -> (Value, Value, Value) {
     let Some(rows) = seats.facts.get("records").and_then(Value::as_array).filter(|_| seats.state == "ok") else {
         let why = seats.sources.first().and_then(|s| s.why.clone()).unwrap_or_else(|| "the seat roster did not read".into());
@@ -200,7 +204,7 @@ fn seats_fact(global: &Path, seats: &PageData) -> (Value, Value, Value) {
     counts.insert("cut_off_seats".into(), json!(cut_off));
     counts.insert("up".into(), json!(n(&counts["working"]) + n(&counts["listening"])));
     counts.insert("state".into(), json!("ok"));
-    counts.insert("total".into(), json!(rows.iter().filter(|r| !crate::live::is_inactive_seat(r["state"].as_str())).count()));
+    counts.insert("total".into(), json!(crate::pages_people_trace::agents_of(rows).count()));
     let pick = |r: &Value| json!({"seat": str_of(r, "seat"), "state": str_of(r, "state"), "reason": str_of(r, "reason")});
     // The paused are listed beside the down; one that rests for pace answers what is asked of it, and has nothing to end.
     let down: Vec<Value> = rows.iter().filter(|r| match seat_bucket(global, r, now) {
@@ -208,6 +212,13 @@ fn seats_fact(global: &Path, seats: &PageData) -> (Value, Value, Value) {
         Some("resting") => SEATS_RESTING.contains(&str_of(r, "state")) && !answers(r),
         _ => false,
     }).map(pick).collect();
+    let resting_answering = rows.iter().filter(|r| {
+        seat_bucket(global, r, now) == Some("resting")
+            && (answers(r) || fleetd_seats::wake::rest::says_answers(str_of(r, "state")))
+    }).count() as u64;
+    if resting_answering > 0 {
+        counts.insert("resting_answering".into(), json!(resting_answering));
+    }
     let not_read: Vec<Value> = rows.iter().filter(|r| SEATS_NOT_READ.contains(&str_of(r, "state"))).map(pick).collect();
     (Value::Object(counts), Value::Array(down), Value::Array(not_read))
 }
@@ -216,8 +227,10 @@ fn mood_fact(seats: &PageData, store: &BackingStore) -> Value {
     let Some(rows) = seats.facts.get("records").and_then(Value::as_array).filter(|_| seats.state == "ok") else {
         return unknown_fact("the seat roster could not be read; each seat's face and dots on the Agent roster");
     };
-    let roll = crate::roster::mood_rollup(rows, store.root(), &store.global_dir());
-    json!({"state": "ok", "counts": roll["counts"], "seats": roll["seats"].as_array().map_or(0, Vec::len), "stale": roll["stale"], "no_reading": roll["no_reading"]})
+    // A mood is one of the agents every page counts, so those that left say none.
+    let here: Vec<Value> = crate::pages_people_trace::agents_of(rows).cloned().collect();
+    let roll = crate::roster::mood_rollup(&here, store.root(), &store.global_dir());
+    json!({"state": "ok", "here": here.len(), "counts": roll["counts"], "seats": roll["seats"].as_array().map_or(0, Vec::len), "stale": roll["stale"], "no_reading": roll["no_reading"]})
 }
 
 fn mood_counts(counts: &Value) -> String {
@@ -247,18 +260,6 @@ pub(crate) fn health_fact(health: &PageData) -> Value {
             if why.contains(": nothing yet") && health.facts.get("reasons").is_none_or(all) { json!({"state": "unknown", "why": why, "absent": true}) } else { unknown_fact(why) }
         }
     }
-}
-
-/// The owner's asks (and `waits:owner` rows) past their date, out of every open task row.
-fn asks_late_fact(rows: &[Value], settings: &ConsoleSettings) -> Value {
-    let label = settings.owner_ask_label.trim();
-    let now = now_s();
-    let asks: Vec<&Value> = rows.iter().filter(|r| {
-        (!label.is_empty() && r.get("labels").and_then(Value::as_array).is_some_and(|ls| ls.iter().any(|l| l.as_str() == Some(label))))
-            || fleetd_infra::owner_wait::marked_waits_on_owner(r)
-    }).collect();
-    let late = asks.iter().filter(|r| crate::decisions::stamp_epoch(&crate::decisions::field_str(r, "due")).is_some_and(|due| (due as i64) < now as i64)).count();
-    json!({"state": "ok", "late": late, "open": asks.len()})
 }
 
 fn share_left(pool: &Value) -> Option<f64> {
@@ -325,27 +326,11 @@ fn reboot_fact(store: &BackingStore) -> Value {
 
 fn read_extra_tiles(store: &BackingStore, settings: &ConsoleSettings, live: &LiveSources, cache: Option<&Arc<crate::cache::PageCache>>, facts: &mut Map<String, Value>) {
     facts.insert("projects".into(), page_fact(store, cache, settings, "projects", |d| crate::projects::home_counts(store, &d)));
-    facts.insert("lands".into(), match crate::estate_readers::land_summary(store) {
-        Ok(s) => json!({"state": "ok", "day": s.day, "hour": s.hour, "repos": s.repos, "partial": s.stopped.is_some(), "stopped": s.stopped, "newest_age_s": s.newest.map(|(age, _)| age)}),
-        Err(why) if why == crate::engine_lands::STILL_READING => json!({"state": "unknown", "why": why, "pending": true}),
-        Err(why) => unread_fact(&why, format!("the land ledger did not read: {why}")),
-    });
     facts.insert("map".into(), page_fact(store, cache, settings, "map", |d| {
         let mut unread: Vec<String> = d.get("unanswered").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().or_else(|| v.get("source").and_then(Value::as_str)).map(str::to_owned)).collect();
         if unread.is_empty() { unread = d.get("sources").and_then(Value::as_array).into_iter().flatten().filter(|s| s.get("readable").and_then(Value::as_bool) == Some(false) && s["state"] != fleetd_store::map_index::STATE_NOT_SET_UP).filter_map(|s| s.get("source").and_then(Value::as_str).map(str::to_owned)).collect(); }
         json!({"state": "ok", "regions": d.get("regions").and_then(Value::as_array).map_or(0, Vec::len), "unread": unread})
     }));
-    let mut supply = page_fact(store, cache, settings, "quota", |d| supply_counts(&d));
-    // A brand-new install with zero seats has no accounts.json yet (`absent: true`). Once any seat
-    // exists, missing accounts.json is no longer an innocent fresh-install absence: strip `absent`
-    // so Home reports "not read: supply".
-    let has_seats = facts.get("seats").is_none_or(|s| s["state"] != "ok" || n(&s["total"]) > 0);
-    if has_seats {
-        if let Some(obj) = supply.as_object_mut() {
-            obj.remove("absent");
-        }
-    }
-    facts.insert("supply".into(), supply);
     facts.insert("settings".into(), if let Some(data) = crate::live::read("settings", live, settings, &Map::new()) {
         if data.state == "ok" { json!({"state": "ok", "keys": data.facts.get("keys").and_then(Value::as_u64).unwrap_or(0), "not_default": data.facts.get("not_default").and_then(Value::as_u64).unwrap_or(0)}) }
         else { unknown_fact(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("settings product did not read")) }
@@ -359,6 +344,24 @@ fn read_extra_tiles(store: &BackingStore, settings: &ConsoleSettings, live: &Liv
         })
     });
     facts.insert("nodes".into(), page_fact(store, cache, settings, "nodes", |d| node_counts(&d)));
+}
+
+/// Home's supply tile, over the pools as Capacity lists them: its week's rooms folded into one by the same board read.
+fn supply_tile(store: &BackingStore, settings: &ConsoleSettings, cache: Option<&Arc<crate::cache::PageCache>>, board: Result<Arc<Value>, String>, facts: &mut Map<String, Value>) {
+    let mut supply = page_fact(store, cache, settings, "quota", |mut d| {
+        if let Some(pools) = d.get_mut("pools").and_then(Value::as_array_mut) { crate::live::fold_week(pools, board); }
+        supply_counts(&d)
+    });
+    // A brand-new install with zero seats has no accounts.json yet (`absent: true`). Once any seat
+    // exists, missing accounts.json is no longer an innocent fresh-install absence: strip `absent`
+    // so Home reports "not read: supply".
+    let has_seats = facts.get("seats").is_none_or(|s| s["state"] != "ok" || n(&s["total"]) > 0);
+    if has_seats {
+        if let Some(obj) = supply.as_object_mut() {
+            obj.remove("absent");
+        }
+    }
+    facts.insert("supply".into(), supply);
 }
 
 /// The boxes counted from the /nodes page's own document: THE one count of them, on Home and on Pulse.
@@ -405,19 +408,34 @@ fn supply_counts(d: &Value) -> Value {
         families.push((str_of(pool, "family"), row));
     }
     let families: Vec<Value> = families.into_iter().map(|(_, row)| row).collect();
-    json!({"state": "ok", "families": families, "pools": pools.len(), "spent": pools.iter().filter(|p| crate::capacity_page::pool_empty(p)).count(), "unread": pools.iter().filter(|p| str_of(p, "state") == "UNKNOWN").count(), "shared": shared, "lowest": lowest, "claude": claude})
+    let budgets = crate::live::budgets(pools);
+    let spent = budgets.iter().filter(|b| b.iter().all(|p| crate::capacity_page::pool_empty(p))).count();
+    let unread = budgets.iter().filter(|b| b.iter().any(|p| crate::capacity_page::Outlook::of(p).left.is_none())).count();
+    json!({"state": "ok", "families": families, "pools": budgets.len(), "spent": spent, "unread": unread, "shared": shared, "lowest": lowest, "claude": claude})
 }
 
 /// Home's count of open work, the rows Work lists.
 fn work_counts(rows: &[Value], settings: &ConsoleSettings) -> Value {
     let doing = being_worked_on(rows);
-    json!({"state": "ok", "open": rows.len(), "doing": doing, "gate": gate_open(rows, settings)})
+    json!({"state": "ok", "open": rows.len(), "doing": doing, "gate": gate_open(rows, settings), "gate_projects": settings.ledger_projects})
 }
 
 /// Every open row the Work page holds, as its reader keeps them (live.rs `work`, or [`read_work`]).
 fn held_rows(work: &PageData) -> Option<&[Value]> {
     let rows = work.facts.get("rows").or_else(|| work.facts.get("document")?.get("tasks"));
     rows.and_then(Value::as_array).filter(|_| work.state == "ok").map(Vec::as_slice)
+}
+
+/// Facts the running release says itself.
+fn own_facts(store: &BackingStore, facts: &mut Map<String, Value>) {
+    facts.insert("release".into(), release_fact());
+    facts.insert("pages".into(), crate::registry::pages_json());
+    facts.insert("page_groups".into(), crate::registry::page_groups_json());
+    facts.insert("experimental_pages".into(), crate::registry::experimental_pages_json());
+    if let Some(Value::Object(obj)) = crate::backing::read_cached_bounded_bytes(&store.run_path("artifact-manifest.json"), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        if let Some(notes @ Value::Array(_)) = obj.get("notes") { facts.insert("notes".into(), notes.clone()); }
+        if let (Some(art), Some(rel)) = (obj.get("artifact").and_then(Value::as_str).filter(|s| !s.is_empty()), facts.get_mut("release").and_then(Value::as_object_mut)) { rel.insert("artifact".into(), json!(art)); }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,11 +450,17 @@ pub(crate) fn read_home(
     mut front: PageData,
 ) -> PageData {
     let mut facts = Map::new();
-    facts.insert("release".into(), release_fact());
+    let began = std::time::Instant::now();
+    let mut laps: Vec<(&str, f64)> = Vec::new();
+    let mut lap = |part: &'static str| laps.push((part, began.elapsed().as_secs_f64()));
     fresh_tiles(store, settings, chat, decisions, &mut facts);
+    lap("queues and rooms");
     let seat_data = crate::http::held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill);
+    lap("agents");
     let (seats, down, not_read) = seats_fact(&store.global_dir(), &seat_data);
     facts.insert("seats".into(), seats);
+    // Agents from the last front's read date the draw (http.rs stamp).
+    if let Some(at) = seat_data.facts.get("kept_at") { facts.insert("kept_at".into(), at.clone()); }
     // Health's own count of the same front reading and the same seats (crate::health_page), taken before any word is
     // hidden.
     let mut health = health_fact(&front);
@@ -455,18 +479,16 @@ pub(crate) fn read_home(
         Some(rows) => Ok(std::borrow::Cow::Borrowed(rows)),
         None => work_rows(tasks, live).map(std::borrow::Cow::Owned),
     };
-    facts.insert("asks_late".into(), read.as_ref().map_or_else(unknown_fact, |rows| asks_late_fact(rows, settings)));
     facts.insert("said_twice".into(), crate::said_twice::fact(store, settings, read.as_deref().ok().unwrap_or(&[])));
     facts.insert("work".into(), read.map_or_else(|why| json!({"state": "unknown", "why": why}), |rows| work_counts(&rows, settings)));
+    lap("health and tasks");
     read_extra_tiles(store, settings, live, cache, &mut facts);
+    lap("other tiles");
+    // A slow read says where its time went: the seconds gone when each part ended.
+    if began.elapsed().as_secs_f64() > 2.0 { eprintln!("console: Home was read slowly, seconds at the end of each part: {laps:?}"); }
+    facts.insert("main".into(), crate::ops_readings::main_fact(&store.global_dir(), live.op.as_ref()));
     facts.insert("not_read_here".into(), json!([]));
-    facts.insert("pages".into(), crate::registry::pages_json());
-    facts.insert("page_groups".into(), crate::registry::page_groups_json());
-    facts.insert("experimental_pages".into(), crate::registry::experimental_pages_json());
-    if let Some(Value::Object(obj)) = crate::backing::read_cached_bounded_bytes(&store.run_path("artifact-manifest.json"), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-        if let Some(notes @ Value::Array(_)) = obj.get("notes") { facts.insert("notes".into(), notes.clone()); }
-        if let (Some(art), Some(rel)) = (obj.get("artifact").and_then(Value::as_str).filter(|s| !s.is_empty()), facts.get_mut("release").and_then(Value::as_object_mut)) { rel.insert("artifact".into(), json!(art)); }
-    }
+    own_facts(store, &mut facts);
     facts.insert("read_at".into(), json!(now_s()));
     PageData::ready(home_reports(&facts), facts)
 }
@@ -475,15 +497,29 @@ pub(crate) fn read_home(
 fn fresh_tiles(store: &BackingStore, settings: &ConsoleSettings, chat: Option<&ChatPage>, decisions: Option<&DecisionStore>, facts: &mut Map<String, Value>) {
     facts.insert("on_you".into(), on_you_fact(decisions, settings));
     facts.insert("chat".into(), chat_fact(chat, settings));
+    facts.insert("asks_late".into(), decisions.map_or_else(|| unknown_fact(TASKS_NOT_BOUND), |d| d.read_asked(settings)));
     facts.insert("reboot".into(), reboot_fact(store));
+    facts.insert("lands".into(), lands_fact(store));
 }
 
-/// A held Home brought up to this draw: its fresh tiles read again and its sources said over what it now carries.
+fn lands_fact(store: &BackingStore) -> Value {
+    match crate::estate_readers::land_summary(store) {
+        Ok(s) => json!({"state": "ok", "at": now_s(), "day": s.day, "hour": s.hour, "repos": s.repos, "partial": s.stopped.is_some(), "stopped": s.stopped, "newest_age_s": s.newest.map(|(age, _)| age)}),
+        Err(why) if why == crate::engine_lands::STILL_READING => json!({"state": "unknown", "why": why, "pending": true}),
+        Err(why) => unread_fact(&why, format!("the land ledger did not read: {why}")),
+    }
+}
+
+/// Home brought up to this draw: a held one has its fresh tiles read again; every one has its pools folded by the board
+/// read Capacity folds them by. Its sources are said over what it now carries.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn refresh_held_home(
     held: PageData, store: &BackingStore, settings: &ConsoleSettings, chat: Option<&ChatPage>, decisions: Option<&DecisionStore>,
+    cache: Option<&Arc<crate::cache::PageCache>>, board: Result<Arc<Value>, String>, from_hold: bool,
 ) -> PageData {
     let mut facts = held.facts;
-    fresh_tiles(store, settings, chat, decisions, &mut facts);
+    if from_hold { fresh_tiles(store, settings, chat, decisions, &mut facts); }
+    supply_tile(store, settings, cache, board, &mut facts);
     PageData::ready(home_reports(&facts), facts)
 }
 
@@ -622,6 +658,7 @@ fn draw_going(f: &Map<String, Value>, settings: &ConsoleSettings, going: &[Going
     let mut out = on_you_line(fact("on_you"), settings, now, n(&fact("asks_late")["late"]));
     out.push_str(&crate::look_home::going(going));
     out.push_str(&crate::look_home::facts(&[("AI left", ai_left(fact("supply"), settings, now)), ("Landed", vec![landed_words(fact("lands"), fact("read_at"), now)])]));
+    out.push_str(&crate::ops_readings::old_red_sentence(fact("main"), now, &fleetd_infra::time::Zone::local()));
     let troubles = troubles(f);
     let health = fact("health");
     out.push_str(&format!("<p id=\"fleet-state\">{}{}</p>", verdict(health, &troubles), small_age(fact("read_at"), now)));
@@ -657,7 +694,7 @@ fn landed_words(lands: &Value, read_at: &Value, now: f64) -> String {
         else {
             let least = if stopped_words(lands).is_some() { "at least " } else { "" };
             match (n(&lands["hour"]), lands["newest_age_s"].as_u64()) {
-                (0, Some(age)) => format!("{least}0 in the last hour, the newest {} ago", ago_words(age.saturating_add(read_at.as_f64().map_or(0, |at| (now - at).max(0.0) as u64)))),
+                (0, Some(age)) => format!("{least}0 in the last hour, the newest {} ago", ago_words(age.saturating_add(lands["at"].as_f64().or(read_at.as_f64()).map_or(0, |at| (now - at).max(0.0) as u64)))),
                 (hour, _) => format!("{least}{hour} in the last hour"),
             }
         };
@@ -679,17 +716,22 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
     };
     let warn = !troubles.is_empty() || health["wrong"].as_u64() != Some(0);
     out.push_str(&crate::look_home::headline("fleet-state", word, &format!("{who} {verdict}{age}"), warn));
-    out.push_str(&crate::look_home::reasons(&troubles, REASONS_SHOWN));
+    out.push_str(&crate::ops_readings::old_red_sentence(fact("main"), now, &fleetd_infra::time::Zone::local()));
+    if !troubles.is_empty() {
+        out.push_str(&crate::look_home::reasons(&troubles, REASONS_SHOWN));
+    }
     out.push_str(&crate::said_twice::line(fact("said_twice"), false));
     out.push_str(&mood_line(fact("mood")));
 
     let held = read_age(fact("read_at"), now);
     let mut tiles = opt_tile("/seats", "Agents up", fact("seats"), |s| {
-        (format!("{} working", n(&s["working"])), format!("{}{held}", agents_words(s)), n(&s["down"]) > 0)
+        (format!("{} working", n(&s["working"])), format!("of {}; {}{held}", n(&s["total"]), agents_words(s)), n(&s["down"]) > 0)
     });
     tiles.push_str(&later_tile("/landed", "Landed in 24 h", fact("lands"), "no change has landed here yet", |l| {
         // The newest land was this old when it was read; it has aged since.
-        let since = fact("read_at").as_f64().map_or(0, |at| (now - at).max(0.0) as u64);
+        // The count is of this draw, or else of the page's own read.
+        let at = if l["at"].is_number() { &l["at"] } else { fact("read_at") };
+        let (since, held) = (at.as_f64().map_or(0, |at| (now - at).max(0.0) as u64), read_age(at, now));
         let newest = l["newest_age_s"].as_u64().map_or_else(|| "none on file".to_owned(), |a| format!("newest {} ago", ago_words(a.saturating_add(since))));
         match stopped_words(l) {
             Some(stopped) => (format!("{}+", n(&l["day"])), format!("{stopped}{held}"), true),
@@ -722,7 +764,10 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
 
 /// The agents that are not working, each in one count: beside the number that work, on both of Home's tiles.
 fn agents_words(s: &Value) -> String {
-    let mut said = format!("{} listening, {} paused, ", n(&s["listening"]), n(&s["resting"]));
+    let ans = n(&s["resting_answering"]);
+    let paused = n(&s["resting"]).saturating_sub(ans);
+    let mut said = format!("{} listening, {paused} paused, ", n(&s["listening"]));
+    if ans > 0 { said += &format!("{ans} resting for pace, "); }
     if n(&s["cut_off"]) > 0 { said += &format!("{} cut off, ", n(&s["cut_off"])); }
     said + &format!("{} down, {} not read", n(&s["down"]), n(&s["not_read"]))
 }
@@ -743,7 +788,8 @@ fn plan_name(pool: &str) -> String {
 fn mood_line(mood: &Value) -> String {
     if mood["state"] != "ok" { return "<p class=\"moods\"><a href=\"/seats\">Moods</a> <small>not read</small></p>".to_owned(); }
     let said: u64 = fleetd_seats::mood::LEVELS.iter().map(|(level, _, _)| n(&mood["counts"][level.to_string()])).sum();
-    format!("<p class=\"moods\"><a href=\"/seats\">{}</a> <small>how {said} agent{} last said they are</small></p>", mood_counts(&mood["counts"]), plural(said))
+    let here = n(&mood["here"]).max(said);
+    format!("<p class=\"moods\"><a href=\"/seats\">{}</a> <small>how {said} of {here} agent{} last said they are</small></p>", mood_counts(&mood["counts"]), plural(here))
 }
 
 fn listed(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
@@ -823,7 +869,10 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
     let said_twice = crate::said_twice::line(f.get("said_twice").unwrap_or(&Value::Null), signed_in);
     let mut tiles = String::new();
     tiles.push_str(&opt_tile("/on-you", "On you", &f["on_you"], |o| { let (d, a) = (n(&o["decisions"]), n(&o["asks"])); let pl = |n: u64| if n == 1 { "" } else { "s" }; let vague = match n(&o["vague_asks"]) { 0 => String::new(), v => format!("; {v} other ask{}", pl(v)) }; let p = n(&o["panes"]); let asked = match p { 0 if o["panes_unread"] == true => "; the agents' windows were not read".to_owned(), 0 => String::new(), p => format!(", {p} question{} in agents' windows", pl(p)) }; ((d + a + p).to_string(), format!("{d} decision{}, {a} thing{} to do{asked}{vague}", pl(d), pl(a)), d + a + p > 0) }));
-    tiles.push_str(&opt_tile("/work", "Work", &f["work"], |w| (n(&w["open"]).to_string(), format!("open tasks; {}; {} being worked on", crate::work_page::own_list_words(n(&w["gate"])), n(&w["doing"])), false)));
+    tiles.push_str(&opt_tile("/work", "Work", &f["work"], |w| {
+        let projects: Vec<String> = w["gate_projects"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        (n(&w["open"]).to_string(), format!("open tasks; {}; {} being worked on", crate::work_page::own_list_words(n(&w["gate"]), &projects), n(&w["doing"])), false)
+    }));
     tiles.push_str(&opt_tile("/on-you?tab=asked", "Things you asked for", f.get("asks_late").unwrap_or(&Value::Null), |a| (format!("{} late", n(&a["late"])), format!("of {} open", n(&a["open"])), n(&a["late"]) > 0)));
     let chat = &f["chat"];
     tiles.push_str(&if chat["state"] == "ok" {
@@ -864,7 +913,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
     tiles.push_str(&later_tile("/map", "Map", &f["map"], "no map has been made here yet", |m| {
         let unread: Vec<&str> = m["unread"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let tail = if unread.is_empty() { "no source unread".to_owned() } else { format!("not read: {}", unread.join(", ")) };
-        (n(&m["regions"]).to_string(), format!("regions to search; {tail}"), !unread.is_empty())
+        (n(&m["regions"]).to_string(), format!("sources to search; {tail}"), !unread.is_empty())
     }));
     tiles.push_str(&opt_tile("/health", "Next restart", &f["reboot"], |r| (if r["saved"].as_bool() == Some(true) { "planned" } else { "nothing planned" }.to_owned(), r["next"].as_str().unwrap_or("").to_owned(), false)));
     tiles.push_str(&later_tile("/capacity", "AI budget left", &f["supply"], NO_AI_ACCOUNT, |s| {
@@ -904,7 +953,13 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
             }).collect();
             let gone = down.len() - resting;
             let rest = if resting > 0 { format!("; {resting} paused beside them") } else { String::new() };
-            let (head, says) = if gone == 0 { ("Agents paused", format!("{resting} that answer nothing until their rest ends")) } else { ("Agents down", format!("{gone} meant to be awake with no process{rest}")) };
+            let ans = n(&f["seats"]["resting_answering"]);
+            let pace_note = if ans > 0 { format!(" ({ans} more resting for pace still answer)") } else { String::new() };
+            let (head, says) = if gone == 0 {
+                ("Agents paused", format!("{resting} that {} nothing until their rest ends{pace_note}", if resting == 1 { "answers" } else { "answer" }))
+            } else {
+                ("Agents down", format!("{gone} meant to be awake with no process{rest}"))
+            };
             cards.push_str(&format!(r#"<h2>{head} <small>{says}; each opens its page</small></h2><div class="nodes">{each}</div>"#));
             if door.is_none() {
                 cards.push_str(&format!(r#"<p class="notice">{}</p>"#, crate::pages_b2::READS_ONLY));
@@ -925,7 +980,9 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
         let items: String = notes_list.iter().filter_map(Value::as_str).map(|s| format!("<li>{}</li>", esc(s))).collect();
         format!(r#"<details><summary>Fleet notes ({})</summary><ul>{items}</ul></details>"#, notes_list.len())
     };
-    format!(r#"{map_form}{said_twice}<div class="home-grid-tools" data-home-tools hidden><button type="button" data-customize aria-pressed="false" aria-controls="home-tiles">Customize tiles</button><details><summary>Hidden tiles (<span data-hidden-count>0</span>)</summary><div data-hidden-tiles></div></details><button type="button" data-reset-tiles>Reset layout</button><span role="status" aria-live="polite">Drag a Move handle, or use its arrow keys. Saved in this browser only.</span></div><div class="tiles" id="home-tiles" data-home-grid>{tiles}</div>{notes_html}{cards}"#)
+    let age = read_age(f.get("read_at").unwrap_or(&Value::Null), now_s());
+    let age = age.strip_prefix("; ").map_or_else(String::new, |a| format!(r#"<p class="sub">Numbers {a}.</p>"#));
+    format!(r#"{map_form}{age}{said_twice}<div class="home-grid-tools" data-home-tools hidden><button type="button" data-customize aria-pressed="false" aria-controls="home-tiles">Customize tiles</button><details><summary>Hidden tiles (<span data-hidden-count>0</span>)</summary><div data-hidden-tiles></div></details><button type="button" data-reset-tiles>Reset layout</button><span role="status" aria-live="polite">Drag a Move handle, or use its arrow keys. Saved in this browser only.</span></div><div class="tiles" id="home-tiles" data-home-grid>{tiles}</div>{notes_html}{cards}"#)
 }
 
 #[cfg(test)]
@@ -946,7 +1003,13 @@ mod ledger_tests {
         assert!(html.contains("12 cores free; read 32m ago"), "the snapshot's own age: {html}");
         f.insert("read_at".into(), json!(now - 5.0));
         f["nodes"]["at"] = json!(now - 5.0);
+        let said = |f: &Map<String, Value>| [draw_now(f, &ConsoleSettings::default(), now), draw_going(f, &ConsoleSettings::default(), &[], now)];
+        assert!(said(&f).iter().all(|h| !h.contains("Main is red") && !h.contains("main is red is not known")));
         assert!(!draw_now(&f, &ConsoleSettings::default(), now).contains("; read "), "a fresh number says nothing");
+        f.insert("main".into(), json!({"state": "red", "since": now - 600.0, "tests": 3, "check": false}));
+        assert!(said(&f).iter().all(|h| !h.contains("Main is red")), "a red of ten minutes is the landing's own affair");
+        f.insert("main".into(), json!({"state": "red", "since": now - 4000.0, "tests": 3, "check": false}));
+        for html in said(&f) { assert!(html.contains("Main is red since <time") && html.contains("</time>: 3 tests fail."), "{html}"); }
     }
 
     fn rows(projects: &[(&str, &str)]) -> Vec<Value> {

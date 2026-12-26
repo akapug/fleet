@@ -3,7 +3,7 @@
 //! Main itself stays the truth about what is on main. A part that swaps the head and dies before it appends finds, at its
 //! next start, a commit on main that the log does not name, and appends it then.
 
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Fault, Landed, NAMED_CHOSEN, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Fault, Landed, NAMED_CHOSEN, NoneOwed, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
 use fleetd_infra::fs::LockGuard;
 use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
@@ -358,6 +358,8 @@ pub const HELD: &str = "another process writes this log";
 
 /// A log is short up to here: half a second to read. The old one is closed whole beside it.
 const SHORT: u64 = 128 << 20;
+/// One day in milliseconds, for pruning packed closed logs.
+const DAY_MS: u64 = 86_400_000;
 
 /// Maximum passing single-test rows held before writing them as a batch.
 const PASS_MAX_ROWS: usize = 512;
@@ -377,6 +379,9 @@ struct Held {
     /// So long it may be, and at this length it is folded.
     short: u64,
     fold_at: u64,
+    /// Days to keep packed closed logs (`*.until-*.zst`) beside the active log.
+    /// None until somebody who knows the project says how many days of packs it keeps.
+    keep_days: Option<u64>,
     /// The file ends in half a line that could not be cut off: nothing may follow it.
     torn: bool,
     /// Catalog of tests observed from `Event::Listed` rows already written to the current file.
@@ -385,6 +390,10 @@ struct Held {
     /// and buffer passing single-test answers across writes up to `pass_max_rows` / `pass_max_wait_ms`.
     /// Always true in `Rows::open`; the reader accepts both long and short rows.
     compact_write: bool,
+    /// Phase 1 (default false): readers accept digest-table + RLE `read_runs`/`input_runs` rows while
+    /// writes stay 100% program-25-compatible (`reads`/`inputs`). Flip true in Phase 2 once all live
+    /// readers carry this decoder to cut `Listed` and `PassedBatch` wire size ~15x.
+    compact_digests: bool,
     /// Passing single-test answers whose append returned already, waiting to be compacted and written to disk.
     /// Never dropped on a failed write: stays ahead of any later row and flushes before readers see the tip.
     waiting: Vec<(u64, Event)>,
@@ -520,9 +529,92 @@ impl Catalog {
         }
     }
 
-    fn encode_batch(&self, batch: &PassedBatch) -> WirePassedBatch {
+    /// Encodes `reads` in exact order as a per-row unique digest table plus RLE spans `(TestSpan, Option<digest_idx>)`.
+    /// Contiguous catalog index runs of length >= 2 sharing the same digest collapse into `TestSpan::Range(start, count)`.
+    fn encode_read_runs(&self, reads: &[(TestId, Option<String>)]) -> (Vec<String>, Vec<(TestSpan, Option<u32>)>) {
+        let mut digests: Vec<String> = Vec::new();
+        let mut dig_index: HashMap<&str, u32> = HashMap::new();
+        let refs: Vec<(TestRef, Option<u32>)> = reads
+            .iter()
+            .map(|(t, d)| (self.encode_ref(t), intern_digest(d.as_deref(), &mut digests, &mut dig_index)))
+            .collect();
+        let mut runs: Vec<(TestSpan, Option<u32>)> = Vec::new();
+        let mut i = 0;
+        while i < refs.len() {
+            match &refs[i] {
+                (TestRef::Idx(start), di) => {
+                    let (start, di) = (*start, *di);
+                    let mut j = i + 1;
+                    while j < refs.len() {
+                        if let (TestRef::Idx(next), next_di) = &refs[j] {
+                            if *next_di == di && start.checked_add((j - i) as u32) == Some(*next) {
+                                j += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let count = (j - i) as u32;
+                    let span = if count >= 2 { TestSpan::Range(start, count) } else { TestSpan::Idx(start) };
+                    runs.push((span, di));
+                    i = j;
+                }
+                (TestRef::Full(t), di) => {
+                    runs.push((TestSpan::Full(t.clone()), *di));
+                    i += 1;
+                }
+            }
+        }
+        (digests, runs)
+    }
+
+    fn decode_reads(
+        &self,
+        reads: Vec<(TestRef, Option<String>)>,
+        digests: Vec<String>,
+        read_runs: Vec<(TestSpan, Option<u32>)>,
+    ) -> Result<Vec<(TestId, Option<String>)>, String> {
+        if read_runs.is_empty() {
+            if !digests.is_empty() {
+                return Err("listed row carries digests without read_runs".into());
+            }
+            return reads.into_iter().map(|(r, d)| Ok((self.decode_ref(r)?, d))).collect();
+        }
+        if !reads.is_empty() {
+            return Err("listed row carries both reads and read_runs".into());
+        }
+        let mut out: Vec<(TestId, Option<String>)> = Vec::new();
+        for (span, dig_idx) in read_runs {
+            let digest = match dig_idx {
+                None => None,
+                Some(di) => Some(digests.get(di as usize).cloned().ok_or_else(|| format!("unknown listed digest index {di}"))?),
+            };
+            match span {
+                TestSpan::Idx(idx) => {
+                    let test = self.tests.get(idx as usize).cloned().ok_or_else(|| format!("unknown catalog test index {idx}"))?;
+                    out.push((test, digest));
+                }
+                TestSpan::Range(start, count) => {
+                    let end = start.checked_add(count).ok_or_else(|| format!("catalog range overflow: {start}+{count}"))? as usize;
+                    if end > self.tests.len() {
+                        return Err(format!("catalog range {start}..{end} out of bounds (len {})", self.tests.len()));
+                    }
+                    out.reserve(count as usize);
+                    for test in &self.tests[start as usize..end] {
+                        out.push((test.clone(), digest.clone()));
+                    }
+                }
+                TestSpan::Full(test) => {
+                    out.push((test, digest));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn encode_batch(&self, batch: &PassedBatch, compact_digests: bool) -> WirePassedBatch {
         let mut refs: Vec<TestRef> = Vec::with_capacity(batch.tests.len());
-        let mut inputs: Vec<(u32, Option<String>)> = Vec::new();
+        let mut raw_inputs: Vec<(u32, Option<String>)> = Vec::new();
         let mut cores: Vec<(u32, u64)> = Vec::new();
         for (pos, item) in batch.tests.iter().enumerate() {
             let pos_u32 = pos as u32;
@@ -530,13 +622,13 @@ impl Catalog {
                 Some(&idx) => {
                     refs.push(TestRef::Idx(idx));
                     if self.digests[idx as usize] != item.inputs {
-                        inputs.push((pos_u32, item.inputs.clone()));
+                        raw_inputs.push((pos_u32, item.inputs.clone()));
                     }
                 }
                 None => {
                     refs.push(TestRef::Full(item.test.clone()));
                     if item.inputs.is_some() {
-                        inputs.push((pos_u32, item.inputs.clone()));
+                        raw_inputs.push((pos_u32, item.inputs.clone()));
                     }
                 }
             }
@@ -581,6 +673,12 @@ impl Catalog {
                 }
             }
         }
+        let (inputs, digests, input_runs) = if compact_digests && !raw_inputs.is_empty() {
+            let (digests, runs) = encode_input_runs(&raw_inputs);
+            (Vec::new(), digests, runs)
+        } else {
+            (raw_inputs, Vec::new(), Vec::new())
+        };
         WirePassedBatch {
             place: batch.place.clone(),
             runner: batch.runner.clone(),
@@ -590,6 +688,8 @@ impl Catalog {
             core_ms: batch.core_ms,
             tests: spans,
             inputs,
+            digests,
+            input_runs,
             cores,
         }
     }
@@ -618,9 +718,39 @@ impl Catalog {
                 }
             }
         }
-        for (pos, inputs) in wire.inputs {
-            let item = tests.get_mut(pos as usize).ok_or_else(|| format!("batch inputs override position {pos} out of bounds"))?;
-            item.inputs = inputs;
+        if wire.input_runs.is_empty() {
+            if !wire.digests.is_empty() {
+                return Err("passed_batch carries digests without input_runs".into());
+            }
+            for (pos, inputs) in wire.inputs {
+                let item = tests.get_mut(pos as usize).ok_or_else(|| format!("batch inputs override position {pos} out of bounds"))?;
+                item.inputs = inputs;
+            }
+        } else {
+            if !wire.inputs.is_empty() {
+                return Err("passed_batch carries both inputs and input_runs".into());
+            }
+            for (span, dig_idx) in wire.input_runs {
+                let digest = match dig_idx {
+                    None => None,
+                    Some(di) => Some(wire.digests.get(di as usize).cloned().ok_or_else(|| format!("unknown batch digest index {di}"))?),
+                };
+                match span {
+                    PosSpan::Pos(pos) => {
+                        let item = tests.get_mut(pos as usize).ok_or_else(|| format!("batch input_runs position {pos} out of bounds"))?;
+                        item.inputs = digest;
+                    }
+                    PosSpan::Range(start, count) => {
+                        let end = start.checked_add(count).ok_or_else(|| format!("batch input_runs range overflow: {start}+{count}"))? as usize;
+                        if end > tests.len() {
+                            return Err(format!("batch input_runs range {start}..{end} out of bounds (len {})", tests.len()));
+                        }
+                        for item in &mut tests[start as usize..end] {
+                            item.inputs = digest.clone();
+                        }
+                    }
+                }
+            }
         }
         for (pos, core_ms) in wire.cores {
             let item = tests.get_mut(pos as usize).ok_or_else(|| format!("batch core_ms override position {pos} out of bounds"))?;
@@ -638,6 +768,42 @@ impl Catalog {
     }
 }
 
+/// Interns an optional digest string into a per-row unique digest table, returning its index.
+fn intern_digest<'a>(digest: Option<&'a str>, digests: &mut Vec<String>, dig_index: &mut HashMap<&'a str, u32>) -> Option<u32> {
+    let s = digest?;
+    if let Some(&di) = dig_index.get(s) {
+        return Some(di);
+    }
+    let di = u32::try_from(digests.len()).ok()?;
+    digests.push(s.to_owned());
+    dig_index.insert(s, di);
+    Some(di)
+}
+
+/// Encodes per-position input overrides as a per-row unique digest table plus RLE position spans.
+fn encode_input_runs(inputs: &[(u32, Option<String>)]) -> (Vec<String>, Vec<(PosSpan, Option<u32>)>) {
+    let mut digests: Vec<String> = Vec::new();
+    let mut dig_index: HashMap<&str, u32> = HashMap::new();
+    let indexed: Vec<(u32, Option<u32>)> = inputs
+        .iter()
+        .map(|(pos, d)| (*pos, intern_digest(d.as_deref(), &mut digests, &mut dig_index)))
+        .collect();
+    let mut runs: Vec<(PosSpan, Option<u32>)> = Vec::new();
+    let mut i = 0;
+    while i < indexed.len() {
+        let (start, di) = indexed[i];
+        let mut j = i + 1;
+        while j < indexed.len() && indexed[j].1 == di && start.checked_add((j - i) as u32) == Some(indexed[j].0) {
+            j += 1;
+        }
+        let count = (j - i) as u32;
+        let span = if count >= 2 { PosSpan::Range(start, count) } else { PosSpan::Pos(start) };
+        runs.push((span, di));
+        i = j;
+    }
+    (digests, runs)
+}
+
 /// Compact test reference on disk: catalog integer index, or inline `[part, program, name]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -646,13 +812,21 @@ enum TestRef {
     Full(TestId),
 }
 
-/// Compact test span in `WirePassedBatch`: single index, `[start, count]` contiguous range, or inline `TestId`.
+/// Compact test span in `WirePassedBatch` and `WireListed.read_runs`: single index, `[start, count]` contiguous range, or inline `TestId`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum TestSpan {
     Idx(u32),
     Range(u32, u32),
     Full(TestId),
+}
+
+/// Compact position span in `WirePassedBatch.input_runs`: single position or `[start, count]` contiguous range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PosSpan {
+    Pos(u32),
+    Range(u32, u32),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,6 +837,8 @@ struct WireLanded {
     touched: Touched,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chosen: Vec<TestRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    none_owed: Option<NoneOwed>,
     asked_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     waited: Vec<Waited>,
@@ -675,7 +851,12 @@ struct WireLanded {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireListed {
     place: Place,
+    #[serde(default)]
     reads: Vec<(TestRef, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    read_runs: Vec<(TestSpan, Option<u32>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     guards: Vec<(TestRef, bool)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -685,7 +866,12 @@ struct WireListed {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireLineListed {
     commit: Oid,
+    #[serde(default)]
     reads: Vec<(TestRef, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    read_runs: Vec<(TestSpan, Option<u32>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     guards: Vec<TestRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -704,6 +890,10 @@ struct WirePassedBatch {
     tests: Vec<TestSpan>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inputs: Vec<(u32, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    input_runs: Vec<(PosSpan, Option<u32>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cores: Vec<(u32, u64)>,
 }
@@ -999,6 +1189,12 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
                 *guard = Some((cur, cached));
                 return Ok(out);
             }
+            Some((mut cur, cached)) if cur.stamp.same_inode(stamp) && stamp.len == cur.read_to && probes_ok(&mut file, &cur) => {
+                cur.stamp = stamp;
+                let out = render(&cached);
+                *guard = Some((cur, cached));
+                return Ok(out);
+            }
             Some((mut cur, cached)) if cur.stamp.same_inode(stamp) && stamp.len > cur.read_to && probes_ok(&mut file, &cur) => {
                 cur.stamp = stamp;
                 (cur, cached)
@@ -1007,6 +1203,12 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
         };
         slot.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
         scan_delta(&mut file, &mut cur.read_to, &mut state)?;
+        if let Ok(meta) = file.metadata() {
+            let post = FileStamp::of(&meta);
+            if post.same_inode(stamp) && post.len == cur.read_to {
+                cur.stamp = post;
+            }
+        }
         let (head, tail) = read_probes(&mut file, cur.read_to).map_err(fault)?;
         cur.head_probe = head;
         cur.tail_probe = tail;
@@ -1035,6 +1237,31 @@ pub(crate) fn read_probes(file: &mut File, read_to: u64) -> std::io::Result<(Vec
     Ok((head, tail))
 }
 
+/// True when `line`'s event header is one of the catalog-decodable kinds (`listed`, `landed`, compact `passed_batch`,
+/// or `line.listed`), so `DecodeEntry` parses it once instead of failing `Entry` first and double-parsing megabytes.
+fn prefer_compact(line: &[u8], catalog_has_entries: bool) -> bool {
+    let head = &line[..line.len().min(96)];
+    let needle = b"\"event\":{\"";
+    let Some(pos) = head.windows(needle.len()).position(|w| w == needle) else {
+        return false;
+    };
+    let rest = &head[pos + needle.len()..];
+    if rest.starts_with(b"listed\":") || rest.starts_with(b"landed\":") || rest.starts_with(b"line\":{\"listed\":") {
+        return true;
+    }
+    if rest.starts_with(b"passed_batch\":") {
+        let probe = &line[..line.len().min(512)];
+        let legacy = probe.windows(7).any(|w| w == b"\"test\":");
+        if catalog_has_entries && !legacy {
+            return true;
+        }
+        if !legacy {
+            return line.windows(13).any(|w| w == b"\"input_runs\":") || line.windows(10).any(|w| w == b"\"digests\":");
+        }
+    }
+    false
+}
+
 /// One whole line: its number, and its entry when this version knows the kind; `strange` hears of any other.
 pub(crate) fn whole(line: &[u8], catalog: &Catalog, strange: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(u64, Option<Entry>), String> {
     #[derive(Deserialize)]
@@ -1048,18 +1275,10 @@ pub(crate) fn whole(line: &[u8], catalog: &Catalog, strange: &mut dyn FnMut(&str
         seq: u64,
         event: serde_json::Value,
     }
-    let e = match serde_json::from_slice::<Entry>(line) {
-        // An older row names all that was chosen; what is held of it is what a row keeps now.
-        Ok(entry) => {
-            let long = match &entry.event {
-                Event::Landed(l) if l.chosen.len() > NAMED_CHOSEN => Some(Entry::new(entry.seq, entry.at_ms, Event::Landed(l.clone().kept()))),
-                _ => None,
-            };
-            return Ok((entry.seq, Some(long.unwrap_or(entry))));
-        }
-        Err(e) => e,
-    };
-    if let Ok(decoded) = serde_json::from_slice::<DecodeEntry>(line) {
+    let try_compact = || -> Result<Option<(u64, Entry)>, String> {
+        let Ok(decoded) = serde_json::from_slice::<DecodeEntry>(line) else {
+            return Ok(None);
+        };
         let resolved = if let Some(mut w) = decoded.event.landed {
             w.touched.unnamed += w.chosen.len().saturating_sub(NAMED_CHOSEN) as u64;
             // Collected in place: without this it keeps the room of the whole list.
@@ -1071,28 +1290,49 @@ pub(crate) fn whole(line: &[u8], catalog: &Catalog, strange: &mut dyn FnMut(&str
                 place: w.place,
                 touched: w.touched,
                 chosen,
+                none_owed: w.none_owed,
                 asked_at_ms: w.asked_at_ms,
                 waited: w.waited,
                 undoes: w.undoes,
                 unread: w.unread,
             }))
         } else if let Some(w) = decoded.event.listed {
-            let reads = w.reads.into_iter().map(|(r, d)| Ok((catalog.decode_ref(r)?, d))).collect::<Result<Vec<_>, String>>()?;
+            let reads = catalog.decode_reads(w.reads, w.digests, w.read_runs)?;
             let guards = w.guards.into_iter().map(|(r, on)| Ok((catalog.decode_ref(r)?, on))).collect::<Result<Vec<_>, String>>()?;
             let gone = w.gone.into_iter().map(|r| catalog.decode_ref(r)).collect::<Result<Vec<_>, String>>()?;
             Some(Event::Listed { place: w.place, reads, guards, gone })
         } else if let Some(w) = decoded.event.passed_batch {
             Some(Event::PassedBatch(catalog.decode_batch(w)?))
         } else if let Some(w) = decoded.event.line.and_then(|l| l.listed) {
-            let reads = w.reads.into_iter().map(|(r, d)| Ok((catalog.decode_ref(r)?, d))).collect::<Result<Vec<_>, String>>()?;
+            let reads = catalog.decode_reads(w.reads, w.digests, w.read_runs)?;
             let guards = w.guards.into_iter().map(|r| catalog.decode_ref(r)).collect::<Result<Vec<_>, String>>()?;
             let gone = w.gone.into_iter().map(|r| catalog.decode_ref(r)).collect::<Result<Vec<_>, String>>()?;
             Some(Event::Line(Line::Listed { commit: w.commit, reads, guards, gone }))
         } else {
             None
         };
-        if let Some(event) = resolved {
-            return Ok((decoded.seq, Some(Entry::new(decoded.seq, decoded.at_ms, event))));
+        Ok(resolved.map(|event| (decoded.seq, Entry::new(decoded.seq, decoded.at_ms, event))))
+    };
+    let tried_compact = prefer_compact(line, !catalog.tests.is_empty());
+    if tried_compact {
+        if let Some((seq, entry)) = try_compact()? {
+            return Ok((seq, Some(entry)));
+        }
+    }
+    let e = match serde_json::from_slice::<Entry>(line) {
+        // An older row names all that was chosen; what is held of it is what a row keeps now.
+        Ok(entry) => {
+            let long = match &entry.event {
+                Event::Landed(l) if l.chosen.len() > NAMED_CHOSEN => Some(Entry::new(entry.seq, entry.at_ms, Event::Landed(l.clone().kept()))),
+                _ => None,
+            };
+            return Ok((entry.seq, Some(long.unwrap_or(entry))));
+        }
+        Err(e) => e,
+    };
+    if !tried_compact {
+        if let Some((seq, entry)) = try_compact()? {
+            return Ok((seq, Some(entry)));
         }
     }
     let Ok(whole) = serde_json::from_slice::<Whole>(line) else { return Err(e.to_string()) };
@@ -1154,13 +1394,17 @@ pub(crate) fn stops(kind: &str) -> Result<(), String> {
 /// How the name of a closed log ends once it is packed.
 const PACKED: &str = "zst";
 
-/// The bytes of a log, of a closed one that is packed too.
+/// The bytes of a log, of a closed one that is packed too. For a packed closed log, holds a shared flock
+/// while it is read so pruning skips that pack until every reader has finished with it.
 fn text(path: &Path) -> Result<Box<dyn BufRead>, Fault> {
     let fault = |e: String| Fault(format!("{}: {e}", path.display()));
-    let file = BufReader::with_capacity(SCAN_BUF_BYTES, File::open(path).map_err(|e| fault(e.to_string()))?); // fail-open-allow: the error goes out with the path
-    if path.extension().is_none_or(|x| x != PACKED) {
-        return Ok(Box::new(file));
+    let packed = path.extension().is_some_and(|x| x == PACKED);
+    if !packed {
+        let file = File::open(path).map_err(|e| fault(e.to_string()))?; // fail-open-allow: the error goes out with the path
+        return Ok(Box::new(BufReader::with_capacity(SCAN_BUF_BYTES, file)));
     }
+    let locked = fleetd_infra::fs::open_shared_locked(path).map_err(|e| fault(e.to_string()))?;
+    let file = BufReader::with_capacity(SCAN_BUF_BYTES, locked);
     Ok(Box::new(BufReader::new(StreamingDecoder::new(file).map_err(|e| fault(e.to_string()))?)))
 }
 
@@ -1168,9 +1412,83 @@ fn beside(path: &Path, end: &str) -> PathBuf {
     PathBuf::from(format!("{}.{end}", path.display()))
 }
 
-/// Packs the closed logs that lie beside this one, also those that a process before this one had no time for. A plain one
-/// goes only when the packed one was read back and says the same.
-fn pack_closed(path: &Path) -> Result<(), Fault> {
+/// Parses `<begins><digits>` (unpacked) or `<begins><digits>.<PACKED>` (packed) into `(ms, is_packed)`.
+fn closed_stamp(name: &str, begins: &str) -> Option<(u64, bool)> {
+    let rest = name.strip_prefix(begins)?;
+    let zst_suffix = format!(".{PACKED}");
+    let (digits, packed) = match rest.strip_suffix(&zst_suffix) {
+        Some(d) => (d, true),
+        None => (rest, false),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((digits.parse().ok()?, packed))
+}
+
+/// Deletes packed closed logs (`<log>.until-<ms>.zst`) older than `keep_days` relative to the log's
+/// clock (`now_ms`, floored at the newest closed stamp), while never deleting:
+/// - any pack within the newest `keep_days` days;
+/// - the newest closed pack itself (so `answered::closed_ms` never loses the last fold timestamp);
+/// - any pack currently held by an active reader (`try_lock` returns `WouldBlock`).
+fn prune_packed(path: &Path, keep_days: u64, now_ms: u64) -> Result<(), Fault> {
+    let fault = |at: &Path, e: std::io::Error| Fault(format!("{}: {e}", at.display()));
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Ok(()) };
+    let begins = format!("{}.until-", name.to_string_lossy());
+    #[cfg(unix)]
+    let active_node = std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    let mut newest_ms: Option<u64> = None;
+    let mut packed: Vec<(u64, PathBuf)> = Vec::new();
+    for there in std::fs::read_dir(dir).map_err(|e| fault(dir, e))? {
+        let there = there.map_err(|e| fault(dir, e))?;
+        let Some((ms, is_packed)) = there.file_name().to_str().and_then(|n| closed_stamp(n, &begins)) else {
+            continue;
+        };
+        if !is_packed {
+            #[cfg(unix)]
+            if let Some(active) = active_node {
+                if std::fs::metadata(there.path()).ok().map(|m| (m.dev(), m.ino())) == Some(active) {
+                    continue;
+                }
+            }
+            newest_ms = newest_ms.max(Some(ms));
+            continue;
+        }
+        newest_ms = newest_ms.max(Some(ms));
+        packed.push((ms, there.path()));
+    }
+    if packed.is_empty() {
+        return Ok(());
+    }
+    let ref_ms = now_ms.max(newest_ms.unwrap_or(0));
+    let cutoff = ref_ms.saturating_sub(keep_days.saturating_mul(DAY_MS));
+    packed.sort_by_key(|(ms, _)| *ms);
+    let mut removed = false;
+    for (ms, pack_path) in packed {
+        if ms >= cutoff || Some(ms) == newest_ms {
+            continue;
+        }
+        let _lock = match LockGuard::try_existing(&pack_path) {
+            Ok(g) => g,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock) => continue,
+            Err(e) => return Err(fault(&pack_path, e)),
+        };
+        match std::fs::remove_file(&pack_path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(fault(&pack_path, e)),
+        }
+    }
+    if removed {
+        fleetd_infra::fs::sync_dir(dir).map_err(|e| fault(dir, e))?;
+    }
+    Ok(())
+}
+
+/// Packs the closed logs that lie beside this one, also those that a process before this one had no time for,
+/// then, where `keep_days` is known, prunes packed logs past it that no reader still needs. A plain one goes only when the packed
+/// one was read back and says the same.
+fn pack_closed(path: &Path, keep_days: impl Into<Option<u64>>, now_ms: u64) -> Result<(), Fault> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let fault = |at: &Path, e: std::io::Error| Fault(format!("{}: {e}", at.display()));
@@ -1178,7 +1496,7 @@ fn pack_closed(path: &Path) -> Result<(), Fault> {
     let begins = format!("{}.until-", name.to_string_lossy());
     for there in std::fs::read_dir(dir).map_err(|e| fault(dir, e))? {
         let there = there.map_err(|e| fault(dir, e))?;
-        let is = |n: &str| n.strip_prefix(&begins).is_some_and(|ms| ms.bytes().all(|b| b.is_ascii_digit()));
+        let is = |n: &str| n.strip_prefix(&begins).is_some_and(|ms| !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()));
         if !there.file_name().to_str().is_some_and(is) {
             continue;
         }
@@ -1207,17 +1525,22 @@ fn pack_closed(path: &Path) -> Result<(), Fault> {
         std::fs::rename(&part, &packed).and_then(|()| fleetd_infra::fs::sync_dir(dir)).map_err(|e| fault(&packed, e))?;
         std::fs::remove_file(&plain).map_err(|e| fault(&plain, e))?;
     }
-    Ok(())
+    keep_days.into().map_or(Ok(()), |days| prune_packed(path, days, now_ms))
 }
 
 /// It takes a second or more, and nobody waits for it.
-fn pack_later(path: &Path) {
+fn pack_later(path: &Path, keep_days: Option<u64>, now_ms: u64) {
     let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        if let Err(Fault(why)) = pack_closed(&path) {
-            eprintln!("a closed log is not packed: {why}");
-        }
-    });
+    std::thread::Builder::new()
+        .name("land-log-pack".into())
+        .spawn(move || {
+            fleetd_infra::dutyio::fold("land-log-pack", || {
+                if let Err(Fault(why)) = pack_closed(&path, keep_days, now_ms) {
+                    eprintln!("a closed log is not packed: {why}");
+                }
+            });
+        })
+        .expect("spawn land-log-pack");
 }
 
 /// Reads a log to show it, and only that: the rows of a kind this version does not know are passed over and counted. The
@@ -1386,7 +1709,29 @@ impl Rows {
     /// The file stays locked while this lives: a second writer, of this process or another, is refused.
     /// Reads both legacy and compact rows, and writes compact rows (`Event::PassedBatch` and catalog-indexed `Landed`/`Listed`) directly.
     pub fn open(path: &Path) -> Result<Self, Fault> {
-        Self::open_with(path, true)
+        Self::open_with(path, true, None)
+    }
+
+    /// Like [`Rows::open`], keeping the newest `keep_days` days of packed closed logs beside `path`.
+    /// Without a number, as in [`Rows::open`], the project is not known and no pack is deleted.
+    pub fn open_keeping(path: &Path, keep_days: impl Into<Option<u64>>) -> Result<Self, Fault> {
+        Self::open_with(path, true, keep_days.into())
+    }
+
+    /// Updates how many days of packed closed logs are kept beside this log, kicking off a prune pass if changed.
+    pub fn set_keep_days(&self, keep_days: u64) {
+        let wake = {
+            let mut held = self.lock();
+            if held.keep_days == Some(keep_days) {
+                None
+            } else {
+                held.keep_days = Some(keep_days);
+                held.file.is_some().then(|| (held.path.clone(), held.rows.last().map_or(0, |e| e.at_ms)))
+            }
+        };
+        if let Some((path, now_ms)) = wake {
+            pack_later(&path, Some(keep_days), now_ms);
+        }
     }
 
     /// Whether the file of this name is still the one this process holds. Its lock keeps nobody from another file of that name:
@@ -1409,16 +1754,19 @@ impl Rows {
     /// Test helper: opens the log writing legacy uncompacted rows to build mixed long+short test fixtures.
     #[cfg(test)]
     fn open_legacy(path: &Path) -> Result<Self, Fault> {
-        Self::open_with(path, false)
+        Self::open_with(path, false, None)
     }
 
-    fn open_with(path: &Path, compact_write: bool) -> Result<Self, Fault> {
+    fn open_with(path: &Path, compact_write: bool, keep_days: Option<u64>) -> Result<Self, Fault> {
         let fault = |e: String| Fault(format!("{}: {e}", path.display()));
         let file = OpenOptions::new().read(true).append(true).create(true).open(path).map_err(|e| fault(e.to_string()))?; // fail-open-allow: the error goes out with the path
         let lock = LockGuard::try_exclusive(path).map_err(|e| fault(format!("{HELD} ({e}). Next: ask again when it has ended")))?;
         let (rows, len, catalog) = entries(path, Box::new(BufReader::new(&file)), &mut stops)?;
-        pack_later(path);
-        file.set_len(len).map_err(|e| fault(e.to_string()))?;
+        let now_ms = rows.last().map_or(0, |e| e.at_ms);
+        pack_later(path, keep_days, now_ms);
+        if file.metadata().map_err(|e| fault(e.to_string()))?.len() != len {
+            file.set_len(len).map_err(|e| fault(e.to_string()))?;
+        }
         let held = Held {
             rows,
             file: Some(file),
@@ -1427,6 +1775,7 @@ impl Rows {
             len,
             short: SHORT,
             fold_at: SHORT,
+            keep_days,
             catalog,
             compact_write,
             ..Held::default()
@@ -1452,8 +1801,9 @@ impl Rows {
 
 /// The lines of these rows, the first with the number `n`.
 /// When `compact_write` is true, encodes `Landed`, `Listed`, `PassedBatch`, and `Line::Listed` against `catalog`.
+/// When `compact_digests` is also true, encodes `Listed.reads` and `PassedBatch.inputs` with per-row digest tables + RLE spans.
 /// Always updates `catalog` on `Event::Listed` so toggling compact writing later sees prior listings.
-fn lines(n: usize, rows: &[Entry], catalog: &mut Catalog, compact_write: bool) -> Result<Vec<u8>, Fault> {
+fn lines(n: usize, rows: &[Entry], catalog: &mut Catalog, compact_write: bool, compact_digests: bool) -> Result<Vec<u8>, Fault> {
     #[derive(Serialize)]
     struct Row<E: Serialize> {
         seq: usize,
@@ -1478,6 +1828,7 @@ fn lines(n: usize, rows: &[Entry], catalog: &mut Catalog, compact_write: bool) -
                     place: l.place.clone(),
                     touched: l.touched.clone(),
                     chosen: l.chosen.iter().map(|t| catalog.encode_ref(t)).collect(),
+                    none_owed: l.none_owed,
                     asked_at_ms: l.asked_at_ms,
                     waited: l.waited.clone(),
                     undoes: l.undoes.clone(),
@@ -1486,9 +1837,17 @@ fn lines(n: usize, rows: &[Entry], catalog: &mut Catalog, compact_write: bool) -
                 serde_json::to_writer(&mut lines, &Row { seq, at_ms: e.at_ms, event: wire }).map_err(|e| Fault(e.to_string()))?;
             }
             Event::Listed { place, reads, guards, gone } => {
+                let (wire_reads, digests, read_runs) = if compact_digests && !reads.is_empty() {
+                    let (digests, read_runs) = catalog.encode_read_runs(reads);
+                    (Vec::new(), digests, read_runs)
+                } else {
+                    (reads.iter().map(|(t, d)| (catalog.encode_ref(t), d.clone())).collect(), Vec::new(), Vec::new())
+                };
                 let wire = WireEventOut::Listed(WireListed {
                     place: place.clone(),
-                    reads: reads.iter().map(|(t, d)| (catalog.encode_ref(t), d.clone())).collect(),
+                    reads: wire_reads,
+                    digests,
+                    read_runs,
                     guards: guards.iter().map(|(t, on)| (catalog.encode_ref(t), *on)).collect(),
                     gone: gone.iter().map(|t| catalog.encode_ref(t)).collect(),
                 });
@@ -1496,13 +1855,21 @@ fn lines(n: usize, rows: &[Entry], catalog: &mut Catalog, compact_write: bool) -
                 catalog.observe_listed(reads, gone);
             }
             Event::PassedBatch(b) => {
-                let wire = WireEventOut::PassedBatch(catalog.encode_batch(b));
+                let wire = WireEventOut::PassedBatch(catalog.encode_batch(b, compact_digests));
                 serde_json::to_writer(&mut lines, &Row { seq, at_ms: e.at_ms, event: wire }).map_err(|e| Fault(e.to_string()))?;
             }
             Event::Line(Line::Listed { commit, reads, guards, gone }) => {
+                let (wire_reads, digests, read_runs) = if compact_digests && !reads.is_empty() {
+                    let (digests, read_runs) = catalog.encode_read_runs(reads);
+                    (Vec::new(), digests, read_runs)
+                } else {
+                    (reads.iter().map(|(t, d)| (catalog.encode_ref(t), d.clone())).collect(), Vec::new(), Vec::new())
+                };
                 let wire = WireEventOut::Line(WireLineOut::Listed(WireLineListed {
                     commit: commit.clone(),
-                    reads: reads.iter().map(|(t, d)| (catalog.encode_ref(t), d.clone())).collect(),
+                    reads: wire_reads,
+                    digests,
+                    read_runs,
                     guards: guards.iter().map(|t| catalog.encode_ref(t)).collect(),
                     gone: gone.iter().map(|t| catalog.encode_ref(t)).collect(),
                 }));
@@ -1536,7 +1903,7 @@ impl Held {
     fn fold(&mut self, now_ms: u64) -> Result<(), Fault> {
         let rows = crate::fold::fold(&self.rows, now_ms);
         let mut catalog = Catalog::default();
-        let text = lines(1, &rows, &mut catalog, self.compact_write)?;
+        let text = lines(1, &rows, &mut catalog, self.compact_write, self.compact_digests)?;
         if text.len() as u64 <= self.len / 2 {
             let new = beside(&self.path, "new");
             let put = || -> std::io::Result<(File, LockGuard)> {
@@ -1555,7 +1922,7 @@ impl Held {
             if let Some(dir) = self.path.parent() {
                 fleetd_infra::fs::sync_dir(dir).map_err(|e| Fault(format!("{}: {e}", dir.display())))?;
             }
-            pack_later(&self.path);
+            pack_later(&self.path, self.keep_days, now_ms);
         }
         Ok(())
     }
@@ -1592,10 +1959,10 @@ impl Held {
             let has_listed = entries.iter().any(|e| matches!(e.event, Event::Listed { .. }));
             let (lines_buf, next_catalog) = if has_listed {
                 let mut next = self.catalog.clone();
-                let buf = lines(self.rows.len() + 1, &entries, &mut next, self.compact_write)?;
+                let buf = lines(self.rows.len() + 1, &entries, &mut next, self.compact_write, self.compact_digests)?;
                 (buf, Some(next))
             } else {
-                let buf = lines(self.rows.len() + 1, &entries, &mut self.catalog, self.compact_write)?;
+                let buf = lines(self.rows.len() + 1, &entries, &mut self.catalog, self.compact_write, self.compact_digests)?;
                 (buf, None)
             };
             #[cfg(test)]
@@ -1722,7 +2089,7 @@ impl Log for Rows {
 mod tests {
     use super::*;
     use crate::clocks::Clocks;
-    use crate::kinds::{Answer, Check, Touched};
+    use crate::kinds::{Answer, Check, Touched, DEFAULT_LOG_KEEP_DAYS};
 
     impl Rows {
         fn with_compact_write(mut self, compact_write: bool) -> Self {
@@ -1737,6 +2104,11 @@ mod tests {
             if needs_timer {
                 self.timer = Some(spawn_timer(Arc::clone(&self.shared)));
             }
+            self
+        }
+
+        fn with_compact_digests(self, compact_digests: bool) -> Self {
+            self.lock().compact_digests = compact_digests;
             self
         }
 
@@ -1768,6 +2140,69 @@ mod tests {
         }
     }
 
+    // danger: stuck: the engine's readers wait for its log: a fold that makes it no shorter is never kept, and a day of rounds
+    // that write one answer a test and name hundreds of tests a landing grows without end; or a shorter one says something else
+    #[test]
+    fn a_folded_day_of_rounds_is_short_and_says_the_same() {
+        const TESTS: u64 = 2_000;
+        const HEADS: u64 = 60;
+        const APART_MS: u64 = 6 * 60_000;
+        let oid = |n: u64| Oid::try_from(format!("{n:040x}")).unwrap();
+        let place = |n: u64| Place { commit: oid(n + 1000), tree: oid(n + 2000), parent: oid(n + 999) };
+        let test = |t: u64| TestId::try_from(["crate-a".to_string(), "suite".into(), format!("some_module::a_test_with_a_name_as_long_as_ours_are_{t}")]).unwrap();
+        // Every head changes what nearly every test reads, and twenty names with it.
+        let reads = |n: u64| Some(format!("{n:064x}"));
+        let mut events: Vec<(u64, Event)> = vec![(0, Event::Line(Line::Begun { place: place(0), of: oid(1000), left_out: vec![] }))];
+        for n in 1..=HEADS {
+            let (at, first) = (n * APART_MS, (n - 1) * 20);
+            let listed: Vec<u64> = (first..first + TESTS).collect();
+            let chosen: Vec<TestId> = listed.iter().rev().take(600).map(|t| test(*t)).collect();
+            let landed = Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen, asked_at_ms: at, waited: vec![], undoes: None, unread: false, none_owed: None };
+            events.push((at, Event::Landed(landed.kept())));
+            events.push((at, Event::Listed { place: place(n), reads: listed.iter().map(|t| (test(*t), reads(n))).collect(), guards: vec![], gone: (first.saturating_sub(20)..first).map(test).collect() }));
+            events.extend(listed.iter().map(|&t| {
+                // One stays red from the fifth head on.
+                let answer = if t == 1_500 && n >= 5 { Answer::Failed } else { Answer::Passed };
+                let proof = Proof { check: Check::Test(test(t)), place: place(n), answer, inputs: reads(n), runner: "box".into(), job: format!("job_{n}"), started_ms: at + t, ended_ms: at + t + 1, core_ms: 1 };
+                (at + 1, Event::Answered(proof))
+            }));
+        }
+        let rows: Vec<Entry> = (1..).zip(events).map(|(seq, (at, event))| Entry::new(seq, at, event)).collect();
+        let dir = std::env::temp_dir().join(format!("land-day-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (whole, short) = (dir.join("whole.jsonl"), dir.join("short.jsonl"));
+        // The rounds have stood still for longer than all rows stay.
+        let now_ms = rows.last().unwrap().at_ms + 2 * crate::fold::YOUNG_MS;
+        let written = |path: &Path, rows: &[Entry]| {
+            std::fs::write(path, lines(1, rows, &mut Catalog::default(), true, false).unwrap()).unwrap();
+            let read = entries(path, text(path).unwrap(), &mut stops).unwrap().0;
+            (std::fs::metadata(path).unwrap().len(), read)
+        };
+        let ((long, all), (folded, few)) = (written(&whole, &rows), written(&short, &crate::fold::fold(&rows, now_ms)));
+        println!("{long} bytes, folded {folded}");
+
+        let says = |rows: &[Entry]| {
+            let mut clocks = Clocks::default();
+            clocks.read(rows);
+            clocks
+        };
+        let (a, b) = (says(&all), says(&few));
+        // The rows of a written log are numbered anew: a green is told by its commit.
+        let green = |c: &Clocks| c.all().map(|(t, k)| (t.clone(), (k.last_green.as_ref().map(|g| (g.commit.clone(), g.at_ms)), k.unsteady))).collect::<std::collections::BTreeMap<_, _>>();
+        assert!(green(&a) == green(&b));
+        assert!(a.listed().count() as u64 == TESTS && a.listed().all(|t| a.reads(t) == b.reads(t)));
+        let open = |rows: &[Entry]| crate::heads::open_reds(rows).into_iter().map(|r| (r.test, r.first_red, r.last_green, r.suspects, r.job)).collect::<Vec<_>>();
+        assert!(open(&all) == open(&few) && open(&all).len() == 1);
+        let chosen = |rows: &[Entry]| rows.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l.chosen_count()) } else { None }).collect::<Vec<_>>();
+        assert_eq!(chosen(&all), chosen(&few));
+        let newest = [place(HEADS).commit.to_string()];
+        let stand = |path: &Path| crate::answered::on(path, &newest, now_ms).unwrap();
+        assert!(!stand(&whole).is_empty() && stand(&whole) == stand(&short));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(folded < 4 << 20, "{folded} bytes of {long}");
+    }
+
     // danger: stuck: landing stands still, and a red is let through: each round writes an answer for each of 17,000 tests and the log is
     // read whole at every start, so in days no engine starts in the memory it has; or what is left out of it held a red
     #[test]
@@ -1791,7 +2226,7 @@ mod tests {
         };
         for n in 1..=8 {
             let at_ms = n * 3 * HOUR;
-            let landed = Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes: None, unread: false };
+            let landed = Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes: None, unread: false, none_owed: None };
             let reads = |t: u64| Some(format!("{:064x}", if t.is_multiple_of(2) { n } else { 1 }));
             both(at_ms, vec![Event::Landed(landed), Event::Listed { place: place(n), reads: (0..TESTS).filter(|t| n == 1 || t.is_multiple_of(2)).map(|t| (test(t), reads(t))).collect(), guards: vec![], gone: vec![] }]);
             // Two are red: one from the second head to the third, one since the seventh. A tenth is asked at the first head only.
@@ -1863,7 +2298,7 @@ mod tests {
         std::fs::copy(&path, dir.join("log.jsonl.until-7")).unwrap();
         let second = dir.join("log.jsonl.until-8");
         std::fs::hard_link(&path, &second).unwrap();
-        pack_closed(&path).unwrap();
+        pack_closed(&path, DEFAULT_LOG_KEEP_DAYS, 30 * HOUR).unwrap();
         // A second name of the log that is written on is no closed one.
         assert!(!beside(&second, PACKED).exists());
         std::fs::remove_file(&second).unwrap();
@@ -1886,6 +2321,19 @@ mod tests {
         assert_eq!(held.len(), 100);
         let same = || log.after(0, usize::MAX).unwrap().iter().zip(&held).filter(|(a, b)| std::ptr::eq(&a.event, &b.event)).count();
         std::thread::scope(|s| (0..20).map(|_| s.spawn(same)).collect::<Vec<_>>().into_iter().for_each(|r| assert_eq!(r.join().unwrap(), 100)));
+    }
+
+    #[test]
+    fn a_pack_later_thread_folds_its_reads_under_its_spawn_name() {
+        let dir = std::env::temp_dir().join(format!("land-pack-fold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.jsonl");
+        std::fs::write(&path, b"{}\n").unwrap();
+        pack_later(&path, None, 0);
+        crate::testwait::until("the pack thread's fold under land-log-pack", || {
+            fleetd_infra::dutyio::snapshot().iter().any(|(name, ..)| name == "land-log-pack")
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn test_oid(n: u64) -> Oid {
@@ -1939,9 +2387,9 @@ mod tests {
             .append_all(
                 100,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None, unread: false }),
+                    Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None, unread: false, none_owed: None }),
                     Event::Listed { place: p1.clone(), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into())), (t3.clone(), Some("d3".into()))], guards: vec![], gone: vec![] },
-                    Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: touched_other.clone(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None, unread: false }),
+                    Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: touched_other.clone(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None, unread: false, none_owed: None }),
                     Event::Line(Line::Listed { commit: p2.commit.clone(), reads: vec![(t1.clone(), Some("d1".into()))], guards: vec![], gone: vec![] }),
                     test_proof(&t1, &p2, Answer::Passed, "d1", "box-a", "j1", 100),
                     test_proof(&t2, &p2, Answer::Passed, "d2", "box-a", "j1", 100),
@@ -1984,7 +2432,7 @@ mod tests {
             .append_all(
                 200,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None, unread: false }),
+                    Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None, unread: false, none_owed: None }),
                     test_proof(&t1, &p3, Answer::Passed, "d1", "box-b", "j2", 200),
                     test_proof(&t2, &p3, Answer::Passed, "d2", "box-b", "j2", 200),
                     test_proof(&t3, &p3, Answer::Passed, "d3", "box-b", "j2", 200),
@@ -2072,6 +2520,7 @@ mod tests {
             waited: vec![],
             undoes: None,
             unread: false,
+            none_owed: None,
         };
         let catalog_reads: Vec<(TestId, Option<String>)> = (0..1000).map(|t| (test(t), Some(digest(t, 1)))).collect();
         let listed1 = Event::Listed { place: h1.clone(), reads: catalog_reads.clone(), guards: vec![], gone: vec![] };
@@ -2111,7 +2560,7 @@ mod tests {
         let chosen: Vec<TestId> = (0..733).map(|i| test((i * 17 + 3) % 998)).collect();
         let land2 = Landed {
             change: ChangeId("lane/rung3d-bench-1223".into()),
-            author: "fleet-demobc".into(),
+            author: "fleet-demodc".into(),
             place: h2.clone(),
             touched: Touched {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
@@ -2124,6 +2573,7 @@ mod tests {
             waited: vec![],
             undoes: None,
             unread: false,
+            none_owed: None,
         };
 
         let h2_events = vec![
@@ -2334,6 +2784,7 @@ mod tests {
                 waited: vec![],
                 undoes: None,
                 unread: false,
+                none_owed: None,
             }),
             Event::Answered(Proof {
                 check: Check::Test(t1.clone()),
@@ -2403,9 +2854,9 @@ mod tests {
         let compact_path = dir.join("compact.jsonl");
 
         let phase_a = vec![
-            Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None, unread: false }),
+            Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None, unread: false, none_owed: None }),
             Event::Listed { place: p1.clone(), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into())), (t3.clone(), Some("d3".into()))], guards: vec![], gone: vec![] },
-            Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: Touched::default(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None, unread: false }),
+            Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: Touched::default(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None, unread: false, none_owed: None }),
             Event::Line(Line::Listed { commit: p2.commit.clone(), reads: vec![(t1.clone(), Some("d1".into()))], guards: vec![], gone: vec![] }),
             test_proof(&t1, &p2, Answer::Passed, "d1", "box-a", "j1", 100),
             test_proof(&t2, &p2, Answer::Passed, "d2", "box-a", "j1", 100),
@@ -2427,7 +2878,7 @@ mod tests {
 
         // Append Phase B delta (uses catalog indices from Phase A + PassedBatch that clears t3's RED).
         let phase_b = vec![
-            Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None, unread: false }),
+            Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None, unread: false, none_owed: None }),
             test_proof(&t1, &p3, Answer::Passed, "d1", "box-a", "j2", 200),
             test_proof(&t2, &p3, Answer::Passed, "d2", "box-a", "j2", 200),
             test_proof(&t3, &p3, Answer::Passed, "d3", "box-a", "j2", 200),
@@ -2592,6 +3043,7 @@ mod tests {
                 waited: vec![],
                 undoes: None,
                 unread: false,
+                none_owed: None,
             });
             compact.append(head * 10_000, land.clone()).unwrap();
             legacy.append(head * 10_000, land).unwrap();
@@ -2673,6 +3125,7 @@ mod tests {
             change: ChangeId("c1".into()), author: "a".into(), place: p1.clone(), touched: Touched::default(),
             chosen: vec![], asked_at_ms: HOUR, waited: vec![], undoes: None,
         unread: false,
+        none_owed: None,
         }))
         .chain(std::iter::once(Event::Listed {
             place: p1.clone(),
@@ -2693,6 +3146,7 @@ mod tests {
         let h2_events: Vec<Event> = std::iter::once(Event::Landed(Landed {
             change: ChangeId("c2".into()), author: "b".into(), place: p2.clone(), touched: Touched::default(),
             chosen: tests[..20].to_vec(), asked_at_ms: 4 * HOUR, waited: vec![], undoes: None, unread: false,
+            none_owed: None,
         }))
         .chain((0..120).map(|i| test_proof(&tests[i], &p2, if i == 5 { Answer::Failed } else { Answer::Passed }, &digests[i], "box", "j2", 4 * HOUR)))
         .collect();
@@ -2702,6 +3156,7 @@ mod tests {
         let h3_events: Vec<Event> = std::iter::once(Event::Landed(Landed {
             change: ChangeId("c3".into()), author: "c".into(), place: p3.clone(), touched: Touched::default(),
             chosen: tests[..20].to_vec(), asked_at_ms: 8 * HOUR, waited: vec![], undoes: None, unread: false,
+            none_owed: None,
         }))
         .chain((0..120).map(|i| test_proof(&tests[i], &p3, Answer::Passed, &digests[i], "box", "j3", 8 * HOUR)))
         .collect();
@@ -2762,6 +3217,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// danger: stuck: when a live writer appends while a multi-second scan runs, cur.read_to overtakes pre-scan stamp.len,
+    /// causing the next reader to see stamp.len == cur.read_to with cur.stamp != stamp and rescan a 500 MB log from byte 0 forever
+    #[test]
+    fn incremental_cache_does_not_rescan_from_zero_when_append_lands_during_scan() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        let dir = temp_log_dir("land-inc-append-during-scan");
+        let path = dir.join("land.jsonl");
+        let initial = "a".repeat(512 * 1024);
+        std::fs::write(&path, &initial).unwrap();
+
+        let cache = IncrementalCache::<u64>::new(8, "test.inc", "test", "cap", |_| 8);
+        let scans = AtomicUsize::new(0);
+        let bytes_scanned = AtomicU64::new(0);
+        let appended_during_first = AtomicBool::new(false);
+        let scan = |file: &mut File, read_to: &mut u64, state: &mut u64| -> Result<(), Fault> {
+            scans.fetch_add(1, Ordering::SeqCst);
+            if !appended_during_first.swap(true, Ordering::SeqCst) {
+                let mut w = OpenOptions::new().append(true).open(&path).unwrap();
+                w.write_all("b".repeat(256).as_bytes()).unwrap();
+                w.sync_data().unwrap();
+            }
+            file.seek(SeekFrom::Start(*read_to)).map_err(|e| Fault(e.to_string()))?;
+            let got = std::io::copy(file, &mut std::io::sink()).map_err(|e| Fault(e.to_string()))?;
+            bytes_scanned.fetch_add(got, Ordering::SeqCst);
+            *read_to += got;
+            *state = *read_to;
+            Ok(())
+        };
+
+        let len1 = (initial.len() + 256) as u64;
+        assert_eq!(cache.read(&path, scan, |s| *s).unwrap(), len1);
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+        // Call 2 with no new bytes: stamp.len == cur.read_to, must NOT rescan from byte 0.
+        assert_eq!(cache.read(&path, scan, |s| *s).unwrap(), len1);
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "append during first scan busted cache on call 2");
+        assert_eq!(bytes_scanned.load(Ordering::SeqCst), len1);
+
+        // Same-inode mtime bump with identical bytes must NOT rescan from byte 0.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        OpenOptions::new().write(true).open(&path).unwrap().set_modified(past).unwrap();
+        assert_eq!(cache.read(&path, scan, |s| *s).unwrap(), len1);
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "same-inode mtime bump with matching probes busted cache");
+
+        // Subsequent append must scan only the 256 B delta.
+        {
+            let mut w = OpenOptions::new().append(true).open(&path).unwrap();
+            w.write_all("c".repeat(256).as_bytes()).unwrap();
+        }
+        let len2 = len1 + 256;
+        assert_eq!(cache.read(&path, scan, |s| *s).unwrap(), len2);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        assert_eq!(bytes_scanned.load(Ordering::SeqCst), len2, "append must scan delta only");
+
+        // Truncation and inode swap still rebuild cleanly from byte 0.
+        OpenOptions::new().write(true).open(&path).unwrap().set_len(128).unwrap();
+        assert_eq!(cache.read(&path, scan, |s| *s).unwrap(), 128);
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
+
+        let rotated = dir.join("land.jsonl.rot");
+        std::fs::write(&rotated, "d".repeat(128)).unwrap();
+        std::fs::rename(&rotated, &path).unwrap();
+        assert_eq!(cache.read(&path, scan, |s| *s).unwrap(), 128);
+        assert_eq!(scans.load(Ordering::SeqCst), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_long_list_of_an_older_row_reads_as_its_first_names_and_a_count() {
         let names: Vec<[String; 3]> = (0..NAMED_CHOSEN + 3).map(|n| ["app".into(), "suite".into(), format!("t{n}")]).collect();
@@ -2781,8 +3303,439 @@ mod tests {
             // Every follower of a log holds its landings: room for the names it dropped was 40 MB in each of them.
             assert_eq!(l.chosen.capacity(), NAMED_CHOSEN);
             // Written again it says the same.
-            let text = lines(1, std::slice::from_ref(&entry), &mut catalog.clone(), true).unwrap();
+            let text = lines(1, std::slice::from_ref(&entry), &mut catalog.clone(), true, false).unwrap();
             assert_eq!(whole(&text[..text.len() - 1], &catalog, &mut |_| Ok(())).unwrap().1.unwrap(), entry);
         }
+    }
+
+    #[test]
+    fn rows_open_on_clean_log_preserves_stamp_and_still_trims_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("land-log-noop-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.jsonl");
+        {
+            let rows = Rows::open(&path).unwrap();
+            rows.append(100, Event::Read { tip: Oid::try_from("a".repeat(40)).unwrap(), by: "ann".into(), family: "f".into() }).unwrap();
+        }
+        let clean_len = std::fs::metadata(&path).unwrap().len();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        OpenOptions::new().write(true).open(&path).unwrap().set_modified(past).unwrap();
+        let stamp_before = FileStamp::of(&std::fs::metadata(&path).unwrap());
+        {
+            let rows = Rows::open(&path).unwrap();
+            assert_eq!(rows.after(0, 10).unwrap().len(), 1);
+        }
+        let stamp_after = FileStamp::of(&std::fs::metadata(&path).unwrap());
+        assert_eq!(stamp_before, stamp_after, "Rows::open on a clean log must not bump mtime/ctime");
+
+        // Torn tail is still truncated.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"seq\":2,\"torn").unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > clean_len);
+        {
+            let rows = Rows::open(&path).unwrap();
+            assert_eq!(rows.after(0, 10).unwrap().len(), 1);
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), clean_len, "torn half-line tail must be truncated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: packed closed logs grow ~100 MB/day forever unless pruned past keep_days,
+    // while deleting the newest pack breaks answered::closed_ms (false-green on thinned commits)
+    // and deleting a pack an active reader holds cuts off that reader.
+    #[test]
+    fn pack_pruning_deletes_expired_keeps_window_newest_and_active_reader_packs() {
+        let dir = temp_log_dir("land-pack-prune");
+        let path = dir.join("proj.jsonl");
+        let seed_log = Rows::open(&path).unwrap();
+        let p = test_place(900, 1);
+        seed_log
+            .append(
+                100 * DAY_MS,
+                Event::Landed(Landed {
+                    change: ChangeId("c1".into()),
+                    author: "a".into(),
+                    place: p.clone(),
+                    touched: Touched::default(),
+                    chosen: vec![],
+                    asked_at_ms: 100 * DAY_MS,
+                    waited: vec![],
+                    undoes: None,
+                    unread: false,
+                    none_owed: None,
+                }),
+            )
+            .unwrap();
+        drop(seed_log);
+
+        let seed_bytes = std::fs::read(&path).unwrap();
+        let make_plain = |day: u64| {
+            let p = dir.join(format!("proj.jsonl.until-{}", day * DAY_MS));
+            std::fs::write(&p, &seed_bytes).unwrap();
+            p
+        };
+        let packed_at = |day: u64| dir.join(format!("proj.jsonl.until-{}.zst", day * DAY_MS));
+
+        // Create plain closed logs spanning days 10, 40, 69, 70, 95 (with now = day 100, keep_days = 30 -> cutoff = day 70).
+        for day in [10, 40, 69, 70, 95] {
+            make_plain(day);
+        }
+        // Pack first at day 95 with default 30 days? First pack all at day 95 with 100 days so all 5 exist as .zst,
+        // then test active reader + pruning cleanly at day 100 with 30 days.
+        pack_closed(&path, 100, 95 * DAY_MS).unwrap();
+        for day in [10, 40, 69, 70, 95] {
+            assert!(packed_at(day).is_file(), "day {day} pack must exist after initial packing");
+        }
+
+        // Hold an active reader on expired day 40 pack via text() (shared flock).
+        let reader_40 = text(&packed_at(40)).unwrap();
+        // A fork on another thread holds a second descriptor of a reader's open file until its child runs its program, and
+        // so for a moment past the reader's end. Here it holds it to the end of the test.
+        let forked = fleetd_infra::fs::open_shared_locked(&packed_at(40)).unwrap();
+        let _in_the_child = forked.try_clone().unwrap();
+
+        // Prune at day 100 with default 30 days (cutoff = day 70):
+        // - day 10, day 69 (< 70, not newest, no reader) -> DELETED
+        // - day 40 (< 70, not newest, BUT held by active reader) -> KEPT
+        // - day 70, day 95 (>= 70) -> KEPT
+        pack_closed(&path, DEFAULT_LOG_KEEP_DAYS, 100 * DAY_MS).unwrap();
+        assert!(!packed_at(10).exists(), "expired day 10 pack without reader must be deleted");
+        assert!(!packed_at(69).exists(), "expired day 69 pack without reader must be deleted");
+        assert!(packed_at(40).is_file(), "expired day 40 pack held by active reader must stay");
+        assert!(packed_at(70).is_file(), "day 70 pack on cutoff boundary must stay");
+        assert!(packed_at(95).is_file(), "day 95 pack within 30 days must stay");
+
+        // Once the reader drops its handle, the next prune pass deletes day 40.
+        drop((reader_40, forked));
+        pack_closed(&path, DEFAULT_LOG_KEEP_DAYS, 100 * DAY_MS).unwrap();
+        assert!(!packed_at(40).exists(), "day 40 pack must be deleted once its reader finishes");
+        assert!(packed_at(70).is_file() && packed_at(95).is_file());
+
+        // Custom keep_days = 7 at day 100 (cutoff = day 93): day 70 goes, day 95 stays.
+        pack_closed(&path, 7, 100 * DAY_MS).unwrap();
+        assert!(!packed_at(70).exists(), "day 70 pack must go under keep_days=7");
+        assert!(packed_at(95).is_file(), "day 95 pack must stay under keep_days=7");
+
+        // Even when ALL packs are older than keep_days (now = day 200, keep_days = 30, or keep_days = 0),
+        // the newest pack (day 95) MUST stay so answered::closed_ms still knows when the log was last folded.
+        pack_closed(&path, DEFAULT_LOG_KEEP_DAYS, 200 * DAY_MS).unwrap();
+        assert!(packed_at(95).is_file(), "newest closed pack must stay even past keep_days for answered::closed_ms");
+        pack_closed(&path, 0, 200 * DAY_MS).unwrap();
+        assert!(packed_at(95).is_file(), "newest closed pack must stay even with keep_days=0");
+        // End-to-end check with answered::on: a commit listed before the day-95 fold stays excluded (not false-green).
+        let old_p = test_place(901, 1);
+        let old_t = test_id("thinned_check");
+        {
+            let log_check = Rows::open_keeping(&path, 0).unwrap();
+            log_check
+                .append_all(
+                    10 * DAY_MS,
+                    vec![
+                        Event::Listed { place: old_p.clone(), reads: vec![(old_t.clone(), Some("d".into()))], guards: vec![], gone: vec![] },
+                        test_proof(&old_t, &old_p, Answer::Passed, "d", "box", "j", 10 * DAY_MS),
+                    ],
+                )
+                .unwrap();
+        }
+        assert!(
+            crate::answered::on(&path, &[old_p.commit.to_string()], 200 * DAY_MS).unwrap().is_empty(),
+            "newest pack must keep answered::on from trusting commits listed before the last fold"
+        );
+
+        // Verify Project row JSON defaults log_keep_days to 30 and honors custom N.
+        let base_row = serde_json::json!({
+            "url": "/tmp/p", "trunk": "main", "secrets": [], "types": [], "test": [],
+            "parts": [], "door_core_ms": 1, "chosen_core_ms": 1
+        });
+        let p_default = crate::project::named("p", &[format!("p={base_row}")]).unwrap();
+        assert_eq!(p_default.log_keep_days, 30);
+        let mut custom_row = base_row.clone();
+        custom_row["log_keep_days"] = serde_json::json!(14);
+        let p_custom = crate::project::named("p", &[format!("p={custom_row}")]).unwrap();
+        assert_eq!(p_custom.log_keep_days, 14);
+
+        // Verify Rows::open_keeping triggers background pruning with custom N.
+        make_plain(80);
+        pack_closed(&path, 100, 100 * DAY_MS).unwrap();
+        assert!(packed_at(80).is_file() && packed_at(95).is_file());
+        let reopened = Rows::open_keeping(&path, 7).unwrap();
+        crate::testwait::until("open_keeping prunes expired pack day 80", || !packed_at(80).exists());
+        assert!(packed_at(95).is_file(), "newest day 95 pack must stay after open_keeping(7)");
+        drop(reopened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: a caller that does not know the project's log_keep_days deleted its packs by the default number.
+    #[test]
+    fn a_log_opened_without_the_projects_keep_days_deletes_no_pack() {
+        struct At(u64);
+        impl crate::seams::Time for At {
+            fn now_ms(&self) -> u64 {
+                self.0
+            }
+        }
+        let home = temp_log_dir("land-pack-unknown-keep");
+        let path = crate::desk::log_of(&home, "p");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let beat = Event::Beat { part: "x".into(), round: 1, did: "y".into(), ended: None };
+        Rows::open(&path).unwrap().append(100 * DAY_MS, beat).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let old = dir.join(format!("{name}.until-{}.zst", 60 * DAY_MS));
+        std::fs::write(&old, b"a pack 40 days old").unwrap();
+        let plain = dir.join(format!("{name}.until-{}", 99 * DAY_MS));
+        std::fs::copy(&path, &plain).unwrap();
+        let row = serde_json::json!({
+            "url": "/tmp/p", "trunk": "main", "secrets": [], "types": [], "test": [],
+            "parts": [], "door_core_ms": 1, "chosen_core_ms": 1, "log_keep_days": 90
+        });
+        let project = crate::project::named("p", &[format!("p={row}")]).unwrap();
+        // The first open of this desk is the read's, which is given no number. What the read answers is not this test's.
+        let desk = crate::desk::Desk::new(&home);
+        let _ = desk.read(&project, &"1".repeat(40), "bob", &|_| None, &At(100 * DAY_MS));
+        crate::testwait::until("the closed log is packed", || !plain.exists());
+        // Packing and pruning hold one lock, so this returns after that pass has ended.
+        pack_closed(&home.join("none"), 90, 0).unwrap();
+        assert!(old.is_file(), "a pack 40 days old of a project that keeps 90 days was deleted");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // danger: false-green: Phase 1 readers must decode digest-table + RLE read_runs/input_runs rows identically to full rows
+    #[test]
+    fn phase1_readers_decode_digest_table_listed_and_passed_batch() {
+        let dir = temp_log_dir("land-digest-rle-read");
+        let path = dir.join("log.jsonl");
+        let p1 = test_place(701, 1);
+        let p2 = test_place(702, 2);
+        let t0 = test_id("alpha");
+        let t1 = test_id("beta");
+        let t2 = test_id("gamma");
+        let d_old = "a".repeat(64);
+        let d_new = "b".repeat(64);
+        let d_other = "c".repeat(64);
+
+        let line1 = serde_json::json!({
+            "seq": 1, "at_ms": 100,
+            "event": { "listed": {
+                "place": p1,
+                "reads": [[t0, d_old], [t1, d_old], [t2, d_old]]
+            }}
+        });
+        let line2 = serde_json::json!({
+            "seq": 2, "at_ms": 200,
+            "event": { "listed": {
+                "place": p2,
+                "reads": [],
+                "digests": [d_new, d_other],
+                "read_runs": [[[0, 2], 0], [2, 1]]
+            }}
+        });
+        let line3 = serde_json::json!({
+            "seq": 3, "at_ms": 300,
+            "event": { "passed_batch": {
+                "place": p2,
+                "runner": "box",
+                "job": "j1",
+                "started_ms": 250,
+                "ended_ms": 300,
+                "core_ms": 10,
+                "tests": [[0, 3]],
+                "digests": [d_other, d_new],
+                "input_runs": [[[0, 2], 0], [2, null]]
+            }}
+        });
+        std::fs::write(&path, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
+
+        let got = read(&path).expect("Phase 1 reader must decode digest-table read_runs and input_runs");
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got[1].event,
+            Event::Listed {
+                place: p2.clone(),
+                reads: vec![(t0.clone(), Some(d_new.clone())), (t1.clone(), Some(d_new.clone())), (t2.clone(), Some(d_other.clone()))],
+                guards: vec![],
+                gone: vec![],
+            }
+        );
+        assert_eq!(
+            got[2].event,
+            Event::PassedBatch(PassedBatch {
+                place: p2,
+                runner: "box".into(),
+                job: "j1".into(),
+                started_ms: 250,
+                ended_ms: 300,
+                core_ms: 10,
+                tests: vec![
+                    PassedTest { test: t0, inputs: Some(d_other.clone()), core_ms: None },
+                    PassedTest { test: t1, inputs: Some(d_other), core_ms: None },
+                    PassedTest { test: t2, inputs: None, core_ms: None },
+                ],
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: false-green: default Phase 1 writes must remain 100% program-25-compatible while opt-in compact_digests cuts Listed + PassedBatch >10x with exact roundtrip & fold parity
+    #[test]
+    fn compact_digests_stays_off_by_default_and_shrinks_listed_and_passed_batch_with_exact_parity() {
+        let dir = temp_log_dir("land-digest-rle-roundtrip");
+        let p25_path = dir.join("p25.jsonl");
+        let diet_path = dir.join("diet.jsonl");
+        let n_tests = 2_000usize;
+        let tests: Vec<TestId> = (0..n_tests).map(|i| test_id(&format!("t{i:04}"))).collect();
+        let d1 = [
+            "1".repeat(64),
+            "2".repeat(64),
+            "3".repeat(64),
+            "4".repeat(64),
+        ];
+        let d2 = [
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "d".repeat(64),
+        ];
+        let p1 = test_place(801, 1);
+        let p2 = test_place(802, 2);
+        let p3 = test_place(803, 3);
+        let extra = test_id("brand_new_test");
+
+        let reads1: Vec<(TestId, Option<String>)> = tests.iter().enumerate().map(|(i, t)| (t.clone(), Some(d1[i / 500].clone()))).collect();
+        // Round 2: all 2,000 cataloged tests get new crate digests, plus a None digest, plus a brand-new test at the end.
+        let mut reads2: Vec<(TestId, Option<String>)> = tests
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), if i == 777 { None } else { Some(d2[i / 500].clone()) }))
+            .collect();
+        reads2.push((extra.clone(), Some(d2[0].clone())));
+
+        // PassedBatch written BEFORE round 2's Event::Listed (matching round_parts), so every test's digest differs from catalog!
+        let batch_before_listed = Event::PassedBatch(PassedBatch {
+            place: p2.clone(),
+            runner: "box".into(),
+            job: "job_round_parts".into(),
+            started_ms: 150,
+            ended_ms: 190,
+            core_ms: 42,
+            tests: tests
+                .iter()
+                .enumerate()
+                .map(|(i, t)| PassedTest {
+                    test: t.clone(),
+                    inputs: if i == 1234 { None } else { Some(d2[i / 500].clone()) },
+                    core_ms: (i == 5).then_some(99),
+                })
+                .collect(),
+        });
+        let empty_listed = Event::Listed { place: p3.clone(), reads: vec![], guards: vec![], gone: vec![] };
+        let line_listed = Event::Line(Line::Listed {
+            commit: p2.commit.clone(),
+            reads: tests.iter().take(400).map(|t| (t.clone(), Some(d2[0].clone()))).collect(),
+            guards: vec![tests[0].clone()],
+            gone: vec![],
+        });
+
+        let events = vec![
+            Event::Listed { place: p1.clone(), reads: reads1, guards: vec![(tests[0].clone(), true)], gone: vec![] },
+            batch_before_listed,
+            Event::Listed { place: p2.clone(), reads: reads2, guards: vec![], gone: vec![tests[1999].clone()] },
+            empty_listed,
+            line_listed,
+        ];
+
+        Rows::open(&p25_path).unwrap().append_all(100, events.clone()).unwrap();
+        Rows::open(&diet_path).unwrap().with_compact_digests(true).append_all(100, events).unwrap();
+
+        let p25_text = std::fs::read_to_string(&p25_path).unwrap();
+        let diet_text = std::fs::read_to_string(&diet_path).unwrap();
+
+        // Phase 1 default must remain 100% program-25-compatible: no new wire keys and `"reads":[` always present.
+        assert!(!p25_text.contains("\"read_runs\":"), "default Phase 1 writer must not emit read_runs");
+        assert!(!p25_text.contains("\"input_runs\":"), "default Phase 1 writer must not emit input_runs");
+        assert!(!p25_text.contains("\"digests\":"), "default Phase 1 writer must not emit digests");
+        let empty_listed_line = p25_text.lines().nth(3).unwrap();
+        assert!(empty_listed_line.contains("\"reads\":[]"), "empty Listed must keep reads:[] for program 25");
+
+        // Opt-in compact_digests emits read_runs + input_runs and shrinks the log >10x (round 2 Listed + PassedBatch >50x).
+        assert!(diet_text.contains("\"read_runs\":"), "compact_digests must emit read_runs");
+        assert!(diet_text.contains("\"input_runs\":"), "compact_digests must emit input_runs");
+        let p25_r2_bytes = p25_text.lines().nth(1).unwrap().len() + p25_text.lines().nth(2).unwrap().len();
+        let diet_r2_bytes = diet_text.lines().nth(1).unwrap().len() + diet_text.lines().nth(2).unwrap().len();
+        assert!(
+            diet_r2_bytes * 20 < p25_r2_bytes,
+            "expected >20x reduction on round 2 Listed+PassedBatch: p25={p25_r2_bytes} B, diet={diet_r2_bytes} B"
+        );
+
+        // Exact roundtrip parity across read(), look(), Tail, and Rows::open().
+        let expected = read(&p25_path).unwrap();
+        assert_eq!(read(&diet_path).unwrap(), expected);
+        assert_eq!(look(&diet_path).unwrap().0, expected);
+        assert_eq!(Rows::open(&diet_path).unwrap().after(0, usize::MAX).unwrap(), expected);
+        let mut tail = Tail::default();
+        assert_eq!(tail.rows(&diet_path).unwrap().1, expected);
+
+        // Mixed log + fold: start with Phase 1 file, reopen with compact_digests(true), trigger fold, verify shrink + parity.
+        {
+            let mixed = Rows::open(&p25_path).unwrap().with_compact_digests(true);
+            {
+                let mut h = mixed.lock();
+                h.short = 1_000;
+                h.fold_at = 1_000;
+            }
+            mixed.append(100 + 2 * crate::fold::YOUNG_MS, Event::Beat { part: "b".into(), round: 1, did: "folded".into(), ended: None }).unwrap();
+        }
+        let folded_bytes = std::fs::metadata(&p25_path).unwrap().len() as usize;
+        assert!(folded_bytes * 2 <= p25_text.len(), "folding a Phase 1 log under compact_digests must shrink it by >=2x: before={} after={folded_bytes}", p25_text.len());
+        let after_fold = read(&p25_path).unwrap();
+        assert_eq!(after_fold.iter().filter(|e| matches!(e.event, Event::Listed { .. })).count(), 3);
+        assert_eq!(Rows::open(&p25_path).unwrap().after(0, usize::MAX).unwrap(), after_fold);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: false-green: malformed digest-table rows must fail closed rather than silently dropping reads or inputs
+    #[test]
+    fn compact_digests_fail_closed_on_malformed_wire() {
+        let p1 = test_place(850, 1);
+        let t0 = test_id("x0");
+        let t1 = test_id("x1");
+        let mut cat = Catalog::default();
+        cat.observe_listed(&[(t0.clone(), Some("d0".into())), (t1.clone(), Some("d1".into()))], &[]);
+
+        let bad_cases = [
+            // Listed with both reads and read_runs
+            serde_json::json!({"seq":1,"at_ms":1,"event":{"listed":{"place":p1,"reads":[[0,"d0"]],"digests":["d0"],"read_runs":[[0,0]]}}}),
+            // Listed with digests but empty read_runs
+            serde_json::json!({"seq":1,"at_ms":1,"event":{"listed":{"place":p1,"reads":[],"digests":["d0"]}}}),
+            // Listed with out-of-bounds digest index
+            serde_json::json!({"seq":1,"at_ms":1,"event":{"listed":{"place":p1,"reads":[],"digests":["d0"],"read_runs":[[0,1]]}}}),
+            // Listed with out-of-bounds catalog range
+            serde_json::json!({"seq":1,"at_ms":1,"event":{"listed":{"place":p1,"reads":[],"digests":["d0"],"read_runs":[[[0,5],0]]}}}),
+            // PassedBatch with both inputs and input_runs
+            serde_json::json!({"seq":1,"at_ms":1,"event":{"passed_batch":{"place":p1,"runner":"b","job":"j","started_ms":1,"ended_ms":2,"tests":[0],"inputs":[[0,"d0"]],"digests":["d0"],"input_runs":[[0,0]]}}}),
+            // PassedBatch with digests but empty input_runs
+            serde_json::json!({"seq":1,"at_ms":1,"event":{"passed_batch":{"place":p1,"runner":"b","job":"j","started_ms":1,"ended_ms":2,"tests":[0],"digests":["d0"]}}}),
+            // PassedBatch with out-of-bounds digest index
+            serde_json::json!({"seq":1,"at_ms":1,"event":{"passed_batch":{"place":p1,"runner":"b","job":"j","started_ms":1,"ended_ms":2,"tests":[0],"digests":["d0"],"input_runs":[[0,2]]}}}),
+            // PassedBatch with out-of-bounds position range
+            serde_json::json!({"seq":1,"at_ms":1,"event":{"passed_batch":{"place":p1,"runner":"b","job":"j","started_ms":1,"ended_ms":2,"tests":[0],"digests":["d0"],"input_runs":[[[0,3],0]]}}}),
+        ];
+        for (i, case) in bad_cases.iter().enumerate() {
+            let line = serde_json::to_vec(case).unwrap();
+            let res = whole(&line, &cat, &mut stops);
+            assert!(res.is_err(), "malformed case {i} must fail closed, got {res:?}");
+        }
+        // Empty-catalog PassedBatch with malformed input_runs must also fail closed (not fall through to Entry).
+        let empty_cat = Catalog::default();
+        let bad_empty_cat = serde_json::to_vec(&serde_json::json!({
+            "seq":1,"at_ms":1,"event":{"passed_batch":{"place":p1,"runner":"b","job":"j","started_ms":1,"ended_ms":2,"tests":[],"digests":["d0"],"input_runs":[[0,0]]}}
+        }))
+        .unwrap();
+        assert!(whole(&bad_empty_cat, &empty_cat, &mut stops).is_err(), "empty-catalog malformed input_runs must fail closed");
     }
 }

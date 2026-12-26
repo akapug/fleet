@@ -82,6 +82,16 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&sha256(&[data]))
 }
 
+/// One digest of several texts, each with its length before it, so no byte can move from one to the next unseen.
+pub fn digest_of_each<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut run = Sha256Running::new();
+    for text in texts {
+        run.update(&(text.len() as u64).to_le_bytes());
+        run.update(text.as_bytes());
+    }
+    run.hexdigest()
+}
+
 /// RFC 2104 HMAC-SHA256 as lowercase hex (Python `hmac.new(key, msg, hashlib.sha256).hexdigest()`): the land gate's
 /// receipt MAC, the hooks' loop signature and the notary's push-verdict MAC share this one.
 pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
@@ -97,26 +107,94 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     hex_encode(&sha256(&[&opad, &inner]))
 }
 
-#[derive(Clone)]
-pub struct Sha256Running(Sha256);
+/// It keeps its own chaining state (FIPS 180-4; the compression is `sha2`'s), because `sha2`'s hasher cannot be written
+/// down: a reader that starts again goes on from the state it saved ([`crate::ledger::Stand`]) and hashes only what the
+/// file gained.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(into = "Sha256State", try_from = "Sha256State")]
+pub struct Sha256Running {
+    state: [u32; 8],
+    /// The bytes past the last whole block, `len % 64` of them.
+    rest: [u8; 64],
+    len: u64,
+}
+
+/// [`Sha256Running`] as it is written: the chaining state, the unhashed bytes in hex, and how many bytes went in.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Sha256State(Vec<u32>, String, u64);
+
+impl From<Sha256Running> for Sha256State {
+    fn from(run: Sha256Running) -> Self {
+        Self(run.state.to_vec(), hex_encode(&run.rest[..run.held()]), run.len)
+    }
+}
+
+impl TryFrom<Sha256State> for Sha256Running {
+    type Error = &'static str;
+
+    fn try_from(Sha256State(state, held, len): Sha256State) -> Result<Self, Self::Error> {
+        let (state, held) = state.try_into().ok().zip(hex_decode_lower(&held)).ok_or("not a sha256 state")?;
+        let mut run = Self { state, rest: [0; 64], len };
+        if held.len() != run.held() { return Err("not a sha256 state"); }
+        run.rest[..held.len()].copy_from_slice(&held);
+        Ok(run)
+    }
+}
+
+type Sha256Block = sha2::digest::generic_array::GenericArray<u8, sha2::digest::typenum::U64>;
 
 impl Sha256Running {
     pub fn new() -> Self {
-        Self(Sha256::new())
+        let state = [
+            0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+        ];
+        Self { state, rest: [0; 64], len: 0 }
     }
 
-    pub fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
+    fn held(&self) -> usize {
+        (self.len % 64) as usize
+    }
+
+    /// How many bytes were fed.
+    pub(crate) fn fed(&self) -> u64 {
+        self.len
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        let held = self.held();
+        self.len += data.len() as u64;
+        if held > 0 {
+            let take = data.len().min(64 - held);
+            self.rest[held..held + take].copy_from_slice(&data[..take]);
+            data = &data[take..];
+            if held + take < 64 { return; }
+            sha2::compress256(&mut self.state, &[Sha256Block::from(self.rest)]);
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        let mut batch = [Sha256Block::default(); 64];
+        for some in blocks.chunks(batch.len()) {
+            for (to, block) in batch.iter_mut().zip(some) { to.copy_from_slice(block); }
+            sha2::compress256(&mut self.state, &batch[..some.len()]);
+        }
+        self.rest[..rest.len()].copy_from_slice(rest);
     }
 
     /// Lowercase hex of the digest so far; the hasher keeps its state.
     pub fn hexdigest(&self) -> String {
-        hex_encode(&self.0.clone().finalize())
+        hex_encode(&self.clone().finalize_bytes())
     }
 
     /// Consume this hasher and return the raw 32-byte digest.
-    pub(crate) fn finalize_bytes(self) -> [u8; 32] {
-        self.0.finalize().into()
+    pub(crate) fn finalize_bytes(mut self) -> [u8; 32] {
+        let bits = self.len.wrapping_mul(8).to_be_bytes();
+        let mut end = [0u8; 72];
+        end[0] = 0x80;
+        let zeros = 1 + (119 - self.held()) % 64;
+        end[zeros..zeros + 8].copy_from_slice(&bits);
+        self.update(&end[..zeros + 8]);
+        let mut out = [0; 32];
+        for (to, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) { *to = word.to_be_bytes(); }
+        out
     }
 }
 
@@ -420,6 +498,25 @@ mod tests {
         assert_eq!(running.finalize_bytes(), sha256(&[b"abc!"]));
     }
 
+    /// Every length around a block's end, cut anywhere and written down at the cut, is the digest `sha2` makes in one go.
+    #[test]
+    fn sha256_running_goes_on_from_a_written_state() {
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        for len in (0..200).chain([4_095, 4_096, 4_097, 10_000]) {
+            for cut in [0, 1, 55, 56, 63, 64, 65, len / 2, len] {
+                let cut = cut.min(len);
+                let mut run = Sha256Running::new();
+                run.update(&data[..cut]);
+                let mut run: Sha256Running = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+                run.update(&data[cut..len]);
+                assert_eq!(run.hexdigest(), sha256_hex(&data[..len]), "{len} bytes cut at {cut}");
+            }
+        }
+        for bad in ["[[1,2],\"\",0]", "[[1,2,3,4,5,6,7,8],\"\",1]", "[[1,2,3,4,5,6,7,8],\"0g\",1]"] {
+            assert!(serde_json::from_str::<Sha256Running>(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn sha1_matches_standard_vectors() {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
@@ -538,7 +635,6 @@ mod hardening_w3_tests {
     use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
 
     struct Scratch(PathBuf);
 
@@ -568,7 +664,8 @@ mod hardening_w3_tests {
             let _ = tx.send(sha256_file(&fifo_arg).map_err(|e| e.kind()));
         });
         let got = rx
-            .recv_timeout(Duration::from_secs(2))
+            // The event is the answer arriving; `crate::testwait::patience` is that one limit, never a guess at 2 s.
+            .recv_timeout(crate::testwait::patience())
             .expect("sha256_file must not block on a FIFO");
         let _ = handle.join();
         assert_eq!(got, Err(io::ErrorKind::InvalidInput));

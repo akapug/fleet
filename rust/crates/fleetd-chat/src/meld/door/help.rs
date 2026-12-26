@@ -71,7 +71,7 @@ impl Door<'_> {
             kv("read", if read.is_empty() { "nothing cited".to_string() } else { read.join("; ") }),
             kv("turns", turns.unwrap_or_else(|| "unreported".into())),
         ]);
-        let (_room, mut out) = self.invite(&args[0], &topic, Some(&room), None, None, Some("help"), false, false, None, false)?;
+        let (_room, mut out) = self.invite(&args[0], &topic, Some(&room), None, None, Some("help"), false, false, None, None, false)?;
         out.lines.push(t("help_asked", &[kv("spent", spent + 1)]));
         Ok(out)
     }
@@ -81,7 +81,7 @@ impl Door<'_> {
         let hold_cls = self.hold_class_flag(&mut args)?;
         if args.len() < 2 { return Err(self.refuse("advise_usage", &[kv("via", &self.via)])); }
         let (reference, kind) = (args[0].clone(), args[1].to_lowercase());
-        let joined = args[2..].join(" ");
+        let joined = super::text_of(&args[2..]);
         let mut text = if joined.trim_matches(py_space).is_empty() { body.unwrap_or("") } else { &joined }.trim_matches(py_space).to_string();
         if !meeting::ADVICE.contains(&kind.as_str()) || text.is_empty() {
             return Err(self.refuse("advise_usage", &[kv("via", &self.via)]));

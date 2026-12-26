@@ -10,7 +10,7 @@
 //!   A window larger than half of `punt.tail_hold_bytes` (`max_entry`) is still read and returned
 //!   whole, just not cached, so one oversized read never evicts more than half the held windows.
 //! - `punt.tail_hold_bytes == 0` disables the cache (rollback: every call reads its full window).
-//! - Idle entries untouched for `punt.tail_hold_idle_s` (default 600 s; 0 never) are evicted on
+//! - Idle entries untouched for `punt.tail_hold_idle_s` (default 180 s; 0 never) are evicted on
 //!   cache activity and during non-blocking `census()` sweeps so finished subagents and idle seats
 //!   never pin multi-MiB tails.
 //! - Buffers are allocated to exact size (never allowing `read_to_end` 2x `Vec` doubling),
@@ -40,8 +40,8 @@ pub const K_TAIL_HOLD_BYTES: &str = "punt.tail_hold_bytes";
 pub const K_TAIL_HOLD_VERIFY_BYTES: &str = "punt.tail_hold_verify_bytes";
 pub const K_TAIL_HOLD_IDLE_S: &str = "punt.tail_hold_idle_s";
 
-/// Catalog default for `punt.tail_hold_bytes` (128 MiB: 16 full 8 MiB windows).
-pub const DEFAULT_HOLD_BYTES: usize = 128 * 1024 * 1024;
+/// Catalog default for `punt.tail_hold_bytes` (64 MiB: 8 full 8 MiB windows; the seats past them keep their last 256 KiB).
+pub const DEFAULT_HOLD_BYTES: usize = 64 * 1024 * 1024;
 /// Hard ceiling on cache budget so heap census always carries a finite upper bound.
 const MAX_HOLD_BYTES: usize = 512 * 1024 * 1024;
 /// Catalog default for `punt.tail_hold_verify_bytes` (4 KiB overlap check).
@@ -50,9 +50,9 @@ pub const DEFAULT_VERIFY_BYTES: usize = 4096;
 const MAX_VERIFY_BYTES: usize = 1024 * 1024;
 /// Secondary entry count bound alongside the byte budget.
 const MAX_ENTRIES: usize = 256;
-/// Catalog default for `punt.tail_hold_idle_s` (10 min): finished subagents and idle seats evict
-/// well within one 15-min census tick while active seats firing hooks every few seconds stay hot.
-pub const DEFAULT_IDLE_S: u64 = 600;
+/// Catalog default for `punt.tail_hold_idle_s` (3 min): finished subagents and idle seats evict soon, while active
+/// seats firing hooks every few seconds stay hot.
+pub const DEFAULT_IDLE_S: u64 = 180;
 /// [`DEFAULT_IDLE_S`] as the TTL [`read_tail_with`] takes.
 pub const DEFAULT_IDLE: Option<Duration> = Some(Duration::from_secs(DEFAULT_IDLE_S));
 /// Catalog max for `punt.tail_hold_idle_s` (1 day).
@@ -101,7 +101,7 @@ impl Entry {
 
 /// Per-entry ceiling: half the hold budget. One oversized read can evict at most half the held
 /// windows, and any window the operator sized `punt.prompt_tail_bytes` to is cached as long as
-/// `punt.tail_hold_bytes` holds two of them (the default holds 16 shipped windows).
+/// `punt.tail_hold_bytes` holds two of them (the default holds 8 shipped windows).
 fn max_entry(budget: usize) -> usize {
     budget / 2
 }
@@ -119,7 +119,7 @@ struct TailCache {
 }
 
 /// Suffix size retained when trimming oversized multi-MiB entries under `punt.tail_hold_bytes`
-/// pressure before evicting active seats to 0 bytes (29 seats x 256 KiB = 7.4 MiB << 128 MiB cap).
+/// pressure before evicting active seats to 0 bytes (29 seats x 256 KiB = 7.4 MiB << 64 MiB cap).
 const TRIM_SUFFIX_BYTES: usize = 256 << 10;
 
 impl TailCache {
@@ -174,7 +174,7 @@ impl TailCache {
 
     /// Shrink oldest oversized entries (`> TRIM_SUFFIX_BYTES`) down to their trailing 256 KiB
     /// suffix before evicting whole seats to 0 bytes, keeping 29+ active seats warm inside the
-    /// 128 MiB `punt.tail_hold_bytes` cap while preserving full 8 MiB windows when headroom exists.
+    /// `punt.tail_hold_bytes` cap while preserving full 8 MiB windows when headroom exists.
     fn trim_oversized_to(&mut self, target_bytes: usize) {
         if target_bytes == 0 || self.total_bytes <= target_bytes {
             return;
@@ -436,7 +436,16 @@ pub fn read_tail_if_warm(
     limit: u64,
     settings: &BTreeMap<String, Value>,
 ) -> Option<TailRead> {
-    let budget = hold_bytes(settings);
+    read_tail_if_warm_with(path, limit, hold_bytes(settings), verify_bytes(settings), idle_ttl(settings))
+}
+
+fn read_tail_if_warm_with(
+    path: &Path,
+    limit: u64,
+    budget: usize,
+    verify_len: usize,
+    idle: Option<Duration>,
+) -> Option<TailRead> {
     if budget == 0 || limit == 0 {
         return None;
     }
@@ -451,7 +460,7 @@ pub fn read_tail_if_warm(
     if !covers {
         return None;
     }
-    read_tail(path, limit, settings).ok()
+    read_tail_with(path, limit, budget, verify_len, idle).ok()
 }
 
 /// Like [`read_tail_if_warm`], returning whatever warm suffix `path` already holds in the tail
@@ -502,6 +511,29 @@ pub fn read_tail_with(
     let dev = meta.dev();
     let ino = meta.ino();
     let size = meta.len();
+    if fleetd_infra::transcript::is_packed(path) {
+        if limit == 0 {
+            return Ok(TailRead {
+                bytes: Arc::new(Vec::new()),
+                slice_start: 0,
+                file_start: size,
+                truncated: size > 0,
+                dev,
+                ino,
+                size,
+            });
+        }
+        let (bytes, truncated) = fleetd_infra::transcript::tail(path, limit)?;
+        return Ok(TailRead {
+            bytes: Arc::new(bytes),
+            slice_start: 0,
+            file_start: if truncated { 1 } else { 0 },
+            truncated,
+            dev,
+            ino,
+            size,
+        });
+    }
     let want_len_u64 = size.min(limit);
     let want_len = usize::try_from(want_len_u64).unwrap_or(usize::MAX);
     if want_len == 0 {
@@ -828,6 +860,92 @@ pub fn read_tail_with(
                             }
                         }
                     }
+                } else if delta < limit
+                    && entry.file_start > new_window_start
+                    && !entry.bytes.is_empty()
+                    && entry.file_start == entry.size.saturating_sub(entry.bytes.len() as u64)
+                    && verify_len > 0
+                    && entry.bytes.len() > 128
+                {
+                    // Case 2b: append-only growth combined with a wider window request (e.g. a 256 KiB
+                    // trimmed or progressive-step suffix widened after a small append). Read only the
+                    // uncovered prefix + head overlap and tail overlap + delta, verify both against
+                    // `entry.bytes`, and splice without re-reading the already-held suffix.
+                    let prefix_len_u64 = entry.file_start - new_window_start;
+                    let vlen_head = verify_len.min(256).min(entry.bytes.len());
+                    let vlen_tail = verify_len.min(entry.bytes.len());
+                    if let (Ok(prefix_len), Ok(delta_us)) = (usize::try_from(prefix_len_u64), usize::try_from(delta)) {
+                        if let (Some(head_read_len), Some(tail_read_len)) =
+                            (prefix_len.checked_add(vlen_head), vlen_tail.checked_add(delta_us))
+                        {
+                            let prefix_ok = fh.seek(SeekFrom::Start(new_window_start)).is_ok()
+                                .then(|| read_exact_len(&mut fh, head_read_len).ok().flatten())
+                                .flatten()
+                                .filter(|buf| buf[prefix_len..] == entry.bytes[..vlen_head]);
+                            let tail_ok = prefix_ok.and_then(|prefix_buf| {
+                                fh.seek(SeekFrom::Start(entry.size - vlen_tail as u64)).ok()?;
+                                let tail_buf = read_exact_len(&mut fh, tail_read_len).ok().flatten()?;
+                                if tail_buf[..vlen_tail] != entry.bytes[entry.bytes.len() - vlen_tail..] {
+                                    return None;
+                                }
+                                let still_same = fh.metadata().is_ok_and(|m| {
+                                    m.len() == size
+                                        && m.dev() == dev
+                                        && m.ino() == ino
+                                        && stat_ns(m.mtime(), m.mtime_nsec()) == mtime_opt
+                                        && stat_ns(m.ctime(), m.ctime_nsec()) == ctime_opt
+                                });
+                                still_same.then_some((prefix_buf, tail_buf))
+                            });
+                            if let Some((prefix_buf, tail_buf)) = tail_ok {
+                                let mut merged = Vec::with_capacity(want_len);
+                                merged.extend_from_slice(&prefix_buf[..prefix_len]);
+                                merged.extend_from_slice(&entry.bytes);
+                                merged.extend_from_slice(&tail_buf[vlen_tail..]);
+                                if merged.capacity() > merged.len() {
+                                    merged.shrink_to_fit();
+                                }
+                                let merged = Arc::new(merged);
+                                let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+                                if merged.capacity() <= max_entry(hold_budget) {
+                                    if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
+                                        guard.put(
+                                            path.to_path_buf(),
+                                            Entry {
+                                                dev,
+                                                ino,
+                                                size,
+                                                file_start: new_window_start,
+                                                mtime_ns: m,
+                                                ctime_ns: c,
+                                                settled_proof: settled,
+                                                last_access: now,
+                                                bytes: Arc::clone(&merged),
+                                            },
+                                            hold_budget,
+                                            idle,
+                                            now,
+                                        );
+                                    } else {
+                                        guard.remove(path);
+                                        guard.evict_to(hold_budget);
+                                    }
+                                } else {
+                                    guard.remove(path);
+                                    guard.evict_to(hold_budget);
+                                }
+                                return Ok(TailRead {
+                                    bytes: merged,
+                                    slice_start: 0,
+                                    file_start: new_window_start,
+                                    truncated: new_window_start > 0,
+                                    dev,
+                                    ino,
+                                    size,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -945,6 +1063,15 @@ const PROMPT_INDEX_MAX_TRAILING: usize = 64 * 1024;
 /// The least tail overlap an index entry keeps, whatever `punt.tail_hold_verify_bytes` says (turn_door's
 /// `NOT_FOUND_VERIFY_MIN`): with none, a file rewritten longer in place would read as an append.
 const PROMPT_INDEX_VERIFY_MIN: usize = 64;
+/// Minimum idle TTL for the lightweight offset-only `PromptIndexCache` (1 hour): each entry is ~10-50 KiB
+/// (200x smaller than an 8 MiB `TailCache` buffer) and already hard-bounded to `MAX_ENTRIES` (256) and
+/// `PROMPT_INDEX_MAX_BYTES` (8 MiB), so seats paused 3-60 min on Fab waits or chat waits keep their
+/// offset index instead of triggering an 8 MiB cold re-read on `fleetd-body`.
+pub const PROMPT_INDEX_IDLE_S: u64 = 3600;
+
+fn prompt_index_idle_ttl(settings: &BTreeMap<String, Value>) -> Option<Duration> {
+    idle_ttl(settings).map(|d| d.max(Duration::from_secs(PROMPT_INDEX_IDLE_S)))
+}
 
 /// A line the strict scan refuses: where it starts, and whether it is not UTF-8 (which refuses the WHOLE window for the
 /// readers that decode it as one text, so it counts after a match too).
@@ -1111,7 +1238,7 @@ fn prompt_index_census() -> Reading {
     let reading = Reading::new(
         "hooks.transcript_tail.prompt_index",
         "transcript_tail.rs:PROMPT_INDEX",
-        "offset-only promptId transcript index (punt.tail_hold_idle_s idle TTL)",
+        "offset-only promptId transcript index (>= 3600 s idle TTL)",
     )
     .bound(MAX_ENTRIES)
     .bound_bytes(PROMPT_INDEX_MAX_BYTES as u64);
@@ -1210,7 +1337,8 @@ pub fn find_prompt_in_tail(
         return PromptLookup::Fallback;
     }
     let verify_len = verify_bytes(settings).max(PROMPT_INDEX_VERIFY_MIN);
-    let idle = idle_ttl(settings);
+    let tail_idle = idle_ttl(settings);
+    let idx_idle = prompt_index_idle_ttl(settings);
 
     // fail-open-allow: returns PromptLookup::Fallback so caller runs its strict read_tail path
     let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, OpenOptions::new().read(true), true) else {
@@ -1233,7 +1361,8 @@ pub fn find_prompt_in_tail(
     let cached = prompt_index()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .touch_and_clone(path, idle, now);
+        .touch_and_clone(path, idx_idle, now);
+    let had_cached = cached.is_some();
 
     let mut resolved: Option<PromptIndexEntry> = None;
 
@@ -1263,7 +1392,7 @@ pub fn find_prompt_in_tail(
                             prompt_index()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .put(path.to_path_buf(), entry.clone(), idle, now);
+                                .put(path.to_path_buf(), entry.clone(), idx_idle, now);
                         }
                         resolved = Some(entry);
                     }
@@ -1316,7 +1445,7 @@ pub fn find_prompt_in_tail(
                                         prompt_index()
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner())
-                                            .put(path.to_path_buf(), entry.clone(), idle, now);
+                                            .put(path.to_path_buf(), entry.clone(), idx_idle, now);
                                     }
                                     resolved = Some(entry);
                                 }
@@ -1328,13 +1457,26 @@ pub fn find_prompt_in_tail(
         }
     }
 
-    // Case 3: cold/rotated/truncated miss — read ONE bounded `limit` window, build compact offset
-    // index, and drop the raw 8 MiB buffer immediately (never pinning it in TailCache).
+    // Case 3: cold/rotated/truncated miss — on a genuine cold miss (`!had_cached`, never after an
+    // existing prompt-index entry rejected a rewrite or overlap mismatch), check whether `TailCache`
+    // already holds this exact covering window in memory (verified with at least `PROMPT_INDEX_VERIFY_MIN`
+    // bytes) so we build the offset index with 0 disk bytes instead of re-reading 8 MiB; otherwise read
+    // ONE bounded `limit` window directly from `fh`.
     let entry = match resolved {
         Some(e) => e,
         None => {
-            let Ok(got) = read_full(&mut fh, dev, ino, size, limit) else {
-                return PromptLookup::Fallback;
+            let (got, from_warm) = match (!had_cached)
+                .then(|| read_tail_if_warm_with(path, limit, hold_budget, verify_len, tail_idle))
+                .flatten()
+                .filter(|t| t.dev == dev && t.ino == ino && t.size == size)
+            {
+                Some(warm) => (warm, true),
+                None => {
+                    let Ok(full) = read_full(&mut fh, dev, ino, size, limit) else {
+                        return PromptLookup::Fallback;
+                    };
+                    (full, false)
+                }
             };
             let raw = got.as_slice();
             let actual_size = got.file_start.saturating_add(raw.len() as u64);
@@ -1363,28 +1505,30 @@ pub fn find_prompt_in_tail(
                 prompt_index()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .put(path.to_path_buf(), built.clone(), idle, now);
+                    .put(path.to_path_buf(), built.clone(), idx_idle, now);
                 // The same bounded tail window answers the shared `read_tail` readers next (said-done's Stop `saiddone.turn`,
                 // ownerwords, prompt_hold, state_claim). Hand it to the tail cache instead of dropping it with `got`: a Stop right
-                // after this prompt upload read the same 4 MiB again.
-                if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
-                    cache().lock().unwrap_or_else(|e| e.into_inner()).put(
-                        path.to_path_buf(),
-                        Entry {
-                            dev,
-                            ino,
-                            size,
-                            file_start: got.file_start,
-                            mtime_ns: m,
-                            ctime_ns: c,
-                            settled_proof: settled,
-                            last_access: now,
-                            bytes: Arc::clone(&got.bytes),
-                        },
-                        hold_budget,
-                        idle,
-                        now,
-                    );
+                // after this prompt upload read the same 4 MiB again. Skip when we just read it out of `TailCache`.
+                if !from_warm {
+                    if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
+                        cache().lock().unwrap_or_else(|e| e.into_inner()).put(
+                            path.to_path_buf(),
+                            Entry {
+                                dev,
+                                ino,
+                                size,
+                                file_start: got.file_start,
+                                mtime_ns: m,
+                                ctime_ns: c,
+                                settled_proof: settled,
+                                last_access: now,
+                                bytes: Arc::clone(&got.bytes),
+                            },
+                            hold_budget,
+                            tail_idle,
+                            now,
+                        );
+                    }
                 }
             }
             built
@@ -1580,16 +1724,15 @@ mod tests {
 
         tc.put(stale_a.clone(), fake_entry(vec![b'a'; 8_192], t0), budget, IDLE, t0);
         tc.put(stale_b.clone(), fake_entry(vec![b'b'; 8_192], t0), budget, IDLE, t0);
-        let t5m = t0 + Duration::from_secs(5 * 60);
-        tc.put(active_c.clone(), fake_entry(vec![b'c'; 4_096], t5m), budget, IDLE, t5m);
+        let half = t0 + Duration::from_secs(DEFAULT_IDLE_S / 2);
+        tc.put(active_c.clone(), fake_entry(vec![b'c'; 4_096], half), budget, IDLE, half);
         assert_eq!(tc.entries.len(), 3);
         assert_eq!(tc.total_bytes, 20_480);
 
-        // Refresh active_c at 9m, then advance past IDLE_TTL (10m) for stale_a/stale_b.
-        let t9m = t0 + Duration::from_secs(9 * 60);
-        assert!(tc.touch_and_clone(&active_c, budget, IDLE, t9m).is_some());
-        let t10m1 = t0 + Duration::from_secs(DEFAULT_IDLE_S + 1);
-        tc.prune_idle(t10m1, IDLE);
+        // Refresh active_c shortly before the end of IDLE, then advance past it for stale_a/stale_b.
+        let late = t0 + Duration::from_secs(DEFAULT_IDLE_S * 9 / 10);
+        assert!(tc.touch_and_clone(&active_c, budget, IDLE, late).is_some());
+        tc.prune_idle(t0 + Duration::from_secs(DEFAULT_IDLE_S + 1), IDLE);
 
         assert!(!tc.entries.contains_key(&stale_a), "stale_a must evict after IDLE_TTL");
         assert!(!tc.entries.contains_key(&stale_b), "stale_b must evict after IDLE_TTL");
@@ -1767,6 +1910,103 @@ mod tests {
         assert!(
             delta < 8 * 1024,
             "5 racy repeat reads of 6 KiB transcript read {delta} B (expected < 8 KiB via bounded probe)"
+        );
+    }
+
+    /// danger: stuck: find_prompt_in_tail re-reads 8 MiB from disk on a PromptIndexCache miss even when TailCache already holds the warm window, and evicts ~42 KiB prompt indices after 3 min
+    #[test]
+    fn find_prompt_in_tail_reuses_warm_tail_cache_and_keeps_index_past_3m_idle() {
+        let scratch = Scratch::new("prompt-index-warm");
+        let p = scratch.0.join("big-session.jsonl");
+        let mut body = String::new();
+        let pad = serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": "x".repeat(4000)}
+        })
+        .to_string();
+        for _ in 0..520 {
+            body.push_str(&pad);
+            body.push('\n');
+        }
+        let target = serde_json::json!({
+            "type": "user",
+            "sessionId": "s-warm",
+            "promptId": "p-warm-reuse",
+            "uuid": "u-warm-1",
+            "message": {"role": "user", "content": "hello"}
+        })
+        .to_string();
+        body.push_str(&target);
+        body.push('\n');
+        assert!(body.len() > 2 * 1024 * 1024, "fixture must exceed 2 MiB, got {}", body.len());
+        fs::write(&p, body.as_bytes()).unwrap();
+
+        let settings = BTreeMap::new();
+        let limit = 2 * 1024 * 1024u64;
+        // 1. Warm TailCache (e.g. via Stop saiddone/state_claim) WITHOUT warming PromptIndexCache.
+        let warm = read_tail(&p, limit, &settings).unwrap();
+        assert_eq!(warm.as_slice().len(), limit as usize);
+        drop(warm);
+
+        // 2. Cold PromptIndexCache lookup must reuse the warm TailCache window (< 64 KiB read, NOT 2 MiB!).
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let found = find_prompt_in_tail(&p, limit, "p-warm-reuse", &settings);
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(matches!(found, PromptLookup::Found { .. }), "expected PromptLookup::Found");
+        assert!(
+            delta < 64 * 1024,
+            "find_prompt_in_tail must reuse warm TailCache instead of reading 2 MiB from disk (read {delta} B)"
+        );
+
+        // 3. PromptIndexCache must survive a 5-minute idle gap (past TailCache's 180 s TTL).
+        let now = Instant::now();
+        {
+            let mut idx = prompt_index().lock().unwrap_or_else(|e| e.into_inner());
+            let idle = idx.last_idle;
+            idx.prune_idle(now + Duration::from_secs(DEFAULT_IDLE_S + 120), idle);
+            assert!(
+                idx.entries.contains_key(&p),
+                "PromptIndexCache entry (~40 KiB) must not evict after 5 min (last_idle={idle:?})"
+            );
+        }
+    }
+
+    /// danger: stuck: read_tail falls back to a full read when a cached suffix is widened after a small append, re-reading megabytes already in RAM
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_tail_append_plus_widen_reuses_held_suffix() {
+        let scratch = Scratch::new("append-plus-widen");
+        let p = scratch.0.join("grow.jsonl");
+        let mut body = Vec::with_capacity(2 * 1024 * 1024);
+        let pad_z = "z".repeat(1000);
+        for i in 0..2048u32 {
+            let line = serde_json::json!({"i": i, "pad": &pad_z}).to_string();
+            body.extend_from_slice(line.as_bytes());
+            body.push(b'\n');
+        }
+        fs::write(&p, &body).unwrap();
+
+        let warm = read_tail_with(&p, 1024 * 1024, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES, IDLE).unwrap();
+        assert_eq!(warm.as_slice().len(), 1024 * 1024);
+        drop(warm);
+
+        // Append 2 KiB, then request 1.5 MiB: must read only the ~512 KiB prefix + 2 KiB append + probes (< 640 KiB), NOT all 1.5 MiB.
+        let mut extra = serde_json::json!({"i": 9999, "pad": "y".repeat(2000)}).to_string();
+        extra.push('\n');
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            f.write_all(extra.as_bytes()).unwrap();
+        }
+        body.extend_from_slice(extra.as_bytes());
+        let want = 1_536 * 1024u64;
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let widened = read_tail_with(&p, want, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES, IDLE).unwrap();
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(widened.as_slice(), &body[body.len() - want as usize..]);
+        assert!(
+            delta < 640 * 1024,
+            "append + widen from 1 MiB to 1.5 MiB read {delta} B (expected < 640 KiB by reusing held 1 MiB suffix)"
         );
     }
 }

@@ -365,7 +365,7 @@ impl Door<'_> {
             return Err(rapid_refused(format!("name the room: fleet chat {} rapid ROOM [LINE] [--open|--agree|--split] [--hold S]", self.via)));
         }
         let room = args[0].clone();
-        let joined = args[1..].join(" ");
+        let joined = super::text_of(&args[1..]);
         let text = if joined.trim().is_empty() { body.unwrap_or("") } else { &joined }.trim().to_string();
         if [open, agree, split].into_iter().filter(|f| *f).count() > 1 { return Err(rapid_refused("one of --open, --agree, --split per call")); }
         let settings = self.poster.settings;

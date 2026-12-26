@@ -8,6 +8,7 @@ use crate::{
 };
 use serde_json::{Map, Value};
 use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -53,11 +54,13 @@ pub struct Bounds {
     pub lock_wait: Duration,
     pub lock_poll: Duration,
     pub max_row_bytes: usize,
+    /// How long one whole read of a ledger answers for its bytes to a reader that starts again ([`Stand`]).
+    pub stand_for: Duration,
 }
 
 impl Default for Bounds {
     fn default() -> Bounds {
-        Bounds { lock_wait: Duration::from_secs(30), lock_poll: Duration::from_millis(5), max_row_bytes: 64 << 10 }
+        Bounds { lock_wait: Duration::from_secs(30), lock_poll: Duration::from_millis(5), max_row_bytes: 64 << 10, stand_for: Duration::from_secs(86_400) }
     }
 }
 
@@ -67,6 +70,64 @@ struct Primed {
     start: u64,
     len: u64,
     bytes: Vec<u8>,
+}
+
+/// Where a reader stood in a ledger it had read whole and proved, written down so that the reader that starts after
+/// it goes on from there: it trusts what the running reader trusted between two reads, and no more.
+///
+/// [`Ledger::open_standing`] takes it only from the same program text, in the same boot, within `Bounds::stand_for` of the
+/// whole read, and for the very file: its device, inode, size, mode and both times as they were, or grown since by bytes
+/// that each carry the append chain on (`chain::extend`, which hashes them), its chain file proved the same way. Anything
+/// else is a whole read.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Stand {
+    /// The digest of the program text that proves and reads a ledger ([`code`]).
+    code: String,
+    boot: String,
+    whole: Whole,
+    /// The file's identity, the end of the bytes read, and the chain's last seal over them.
+    seal: Seal,
+    digest: crate::crypto::Sha256Running,
+}
+
+/// One read of a ledger's every byte against its chain: when it began (epoch seconds) and how long it took.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Whole {
+    pub at: u64,
+    pub took_s: f64,
+}
+
+impl Stand {
+    pub fn whole(&self) -> Whole {
+        self.whole
+    }
+
+    /// How far into the ledger it stands.
+    pub fn offset(&self) -> u64 {
+        self.seal.end
+    }
+}
+
+impl Whole {
+    fn begun(at: Instant) -> Whole {
+        let took = at.elapsed();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        Whole { at: now.saturating_sub(took).as_secs(), took_s: took.as_secs_f64() }
+    }
+
+    /// Whether it is younger than `limit`. One from a clock ahead of this one is not.
+    pub fn within(&self, limit: Duration) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        now.checked_sub(self.at).is_some_and(|age| age < limit.as_secs())
+    }
+}
+
+/// The text of the code a [`Stand`] rests on, as a digest: a release that changes none of it goes on from the last one's.
+fn code() -> &'static str {
+    static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        crate::crypto::digest_of_each([include_str!("ledger.rs"), include_str!("fs/chain.rs"), include_str!("crypto.rs"), include_str!("json.rs")])
+    });
+    &CODE
 }
 
 pub struct Ledger {
@@ -79,6 +140,8 @@ pub struct Ledger {
     /// the bytes it reads against the original seal before committing any rows.
     refold: bool,
     verified: u64,
+    /// The last read of the whole file against its chain, this reader's own or the one its [`Stand`] came from.
+    whole: Option<Whole>,
     key: Option<(u64, u64)>,
     offset: u64,
     digest: crate::crypto::Sha256Running,
@@ -94,6 +157,7 @@ impl Ledger {
             primed: None,
             refold: false,
             verified: 0,
+            whole: None,
             key: None,
             offset: 0,
             digest: crate::crypto::Sha256Running::new(),
@@ -106,6 +170,7 @@ impl Ledger {
 
     /// Open with a ceiling on the whole ledger, checked on the descriptor that cold verification uses.
     pub fn open_bounded(path: PathBuf, bounds: Bounds, max_bytes: Option<usize>) -> Result<Ledger, Fault> {
+        let began = Instant::now();
         let mut ledger = Self::empty(path, bounds);
         if let Some(file) = ledger.file()? {
             let (seal, bytes) = chain::verify_collect_bounded(&file, &ledger.path, &ledger.chain, max_bytes)
@@ -114,7 +179,96 @@ impl Ledger {
             ledger.primed = Some(Primed { dev: seal.dev, ino: seal.ino, start: 0, len: seal.end, bytes });
             ledger.seal = Some(seal);
         }
+        ledger.whole = Some(Whole::begun(began));
         Ok(ledger)
+    }
+
+    /// The ledger at `path` where `stand` stood in it, its bytes unread but for what was appended since; or why it does not
+    /// stand. The next [`Self::read`] takes the rows past it.
+    pub fn open_standing(path: PathBuf, bounds: Bounds, stand: Stand) -> Result<Ledger, String> {
+        let mut ledger = Self::empty(path, bounds);
+        let Stand { code: by, boot, whole, mut seal, digest } = stand;
+        if by != code() { return Err("another program text wrote it".into()); }
+        if crate::proc::host_boot_id().is_none_or(|now| now != boot) { return Err("the machine started again since".into()); }
+        if !whole.within(bounds.stand_for) { return Err("its last whole read is too old".into()); }
+        if digest.fed() != seal.end { return Err("it does not add up".into()); }
+        let said = |e: std::io::Error| format!("the ledger does not read: {e}");
+        let file = ledger.file().map_err(|f| format!("{f:?}"))?.ok_or("the ledger is gone")?;
+        let meta = file.metadata().map_err(said)?;
+        let (offset, size) = (seal.end, meta.len());
+        let same = (seal.dev, seal.ino) == (meta.dev(), meta.ino());
+        if !same || !chain::unmoved(&seal, &meta, &ledger.chain)? && !chain::extend(&mut seal, &file, &ledger.chain, size)? {
+            return Err("the ledger is another file, or was written past its chain".into());
+        }
+        (ledger.key, ledger.offset, ledger.verified) = (Some((seal.dev, seal.ino)), offset, size - offset);
+        (ledger.digest, ledger.seal, ledger.whole) = (digest, Some(seal), Some(whole));
+        Ok(ledger)
+    }
+
+    /// Where this reader stands, for the one that starts after it. None where the bytes it read are not all proved: the
+    /// file ends in a torn line, or gained something between the proof and the read.
+    pub fn stand(&mut self) -> Option<Stand> {
+        if self.refold { return None; }
+        if self.seal.as_ref()?.end < self.offset && !self.witness().ok()? { return None; }
+        let seal = self.seal.clone().filter(|s| s.end == self.offset && Some((s.dev, s.ino)) == self.key)?;
+        Some(Stand { code: code().into(), boot: crate::proc::host_boot_id()?, whole: self.whole?, seal, digest: self.digest.clone() })
+    }
+
+    /// The last read of the whole file against its chain.
+    pub fn whole(&self) -> Option<Whole> {
+        self.whole
+    }
+
+    /// Read the whole file against its chain again, on a handle of its own, for the reader that stood at `offset` with
+    /// `digest` over it: the read's own time, None when the file there is another, holds other bytes than were read,
+    /// or its chain does not prove it. `Err` is a file that would not hold still for a read of it.
+    pub fn prove_again(path: &Path, bounds: Bounds, offset: u64, digest: &str, key: (u64, u64)) -> Result<Option<Whole>, Fault> {
+        let chain = chain::chain_path(path);
+        let still = || [path, &chain].map(|p| {
+            std::fs::symlink_metadata(p).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+        });
+        let mut tries = 3;
+        loop {
+            let before = still();
+            match Self::open_resuming(path.to_path_buf(), bounds, offset, digest, key.0, key.1) {
+                Ok((ledger, same)) => return Ok(ledger.whole.filter(|_| same)),
+                Err(_) if still() == before => return Ok(None),
+                Err(why) if tries == 1 => return Err(why),
+                Err(_) => tries -= 1,
+            }
+        }
+    }
+
+    /// The complete lines of `path[from..to]`, handed to `take` one at a time as [`Self::read`] reads them (the row, None for
+    /// a line that is none; where it starts; its length) and carried into `run`: the caller judges by it that these are the
+    /// bytes it means, and nothing of a ledger's size is held.
+    pub fn each_row(path: &Path, from: u64, to: u64, run: &mut crate::crypto::Sha256Running, mut take: impl FnMut(Option<Row>, u64, usize)) -> Result<(), Fault> {
+        let said = |e: std::io::Error| Fault::Read(format!("{}: {e}", path.display()));
+        // fail-open-allow: every failure is the caller's Err
+        let mut file = crate::fs::open_no_follow(path, OpenOptions::new().read(true), true).map_err(said)?;
+        file.seek(SeekFrom::Start(from)).map_err(said)?;
+        let mut lines = BufReader::with_capacity(1 << 20, file.take(to.saturating_sub(from)));
+        let (mut at, mut raw) = (from, Vec::new());
+        while lines.read_until(b'\n', &mut raw).map_err(said)? > 0 {
+            run.update(&raw);
+            let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+            if !line.is_empty() { take(crate::json::decode::<Row>(line).ok(), at, line.len()); }
+            at += raw.len() as u64;
+            raw.clear();
+        }
+        Ok(())
+    }
+
+    /// Take [`Self::prove_again`]'s answer over the file this reader reads; the time a whole read and fold took stays.
+    pub fn proved_again(&mut self, key: (u64, u64), whole: Whole) {
+        if self.key == Some(key) {
+            self.whole = self.whole.map(|was| Whole { at: was.at.max(whole.at), took_s: was.took_s });
+        }
+    }
+
+    /// The file this reader reads (device, inode), once it read one.
+    pub fn key(&self) -> Option<(u64, u64)> {
+        self.key
     }
 
     /// Returns `(ledger, true)` when the file exists, matches `(dev, ino)` with `offset <= size`, and
@@ -128,6 +282,7 @@ impl Ledger {
         dev: u64,
         ino: u64,
     ) -> Result<(Ledger, bool), Fault> {
+        let began = Instant::now();
         let mut ledger = Self::empty(path, bounds);
         let Some(file) = ledger.file()? else {
             return Ok((ledger, false));
@@ -153,6 +308,7 @@ impl Ledger {
         }
         ledger.refold = !resumed;
         ledger.seal = Some(seal);
+        ledger.whole = Some(Whole::begun(began));
         Ok((ledger, resumed))
     }
 
@@ -202,6 +358,14 @@ impl Ledger {
     }
 
     fn read_inner(&mut self, max_bytes: Option<usize>) -> Result<Tail, Fault> {
+        let (began, first) = (Instant::now(), self.key.is_none());
+        let got = self.read_tail(max_bytes)?;
+        // The first read of a cold open parses every row: a part of what a whole read takes.
+        if let Some(whole) = self.whole.as_mut().filter(|_| first) { whole.took_s += began.elapsed().as_secs_f64(); }
+        Ok(got)
+    }
+
+    fn read_tail(&mut self, max_bytes: Option<usize>) -> Result<Tail, Fault> {
         let moved = || Fault::Read("ledger changed before checkpoint refold; reopen it".into());
         let Some(file) = self.file()? else {
             if self.refold { return Err(moved()); }

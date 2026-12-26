@@ -41,10 +41,14 @@ impl Estate {
     }
 
     /// `fleet seat rest SEAT <words>` as lead-a. -> (rc, every line and note).
-    fn rest(&self, words: &[&str]) -> (i64, String) {
-        let all = [&["seat", "rest", SEAT][..], words].concat();
+    fn rest(&self, words: &[&str]) -> (i64, String) { self.rest_as("lead-a", words) }
+
+    fn rest_as(&self, by: &str, words: &[&str]) -> (i64, String) { self.seat_as(by, "rest", words) }
+
+    fn seat_as(&self, by: &str, verb: &str, words: &[&str]) -> (i64, String) {
+        let all = [&["seat", verb, SEAT][..], words].concat();
         let req = json!({"op": WORDS_OP, "words": all});
-        let caller = json!({"name": "lead-a", "capabilities": ["seats.manage"]});
+        let caller = json!({"name": by, "capabilities": ["seats.manage"]});
         let call = Call { op: WORDS_OP, request: req.as_object().unwrap(), caller: Some(&caller), roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(60) };
         let ans = self.duty.call(&call).expect("SeatsDuty::call answered");
         let text = ["lines", "notes"].iter().filter_map(|k| ans.get(*k).and_then(Value::as_array)).flatten()
@@ -172,6 +176,70 @@ fn a_rest_without_wall_or_without_until_is_left_alone() {
     assert!(pass.tick(&estate, until + 86_400.0).is_empty());
     assert!(pass.resumed.borrow().is_empty() && pass.told.borrow().is_empty());
     assert_eq!(estate.record().because, "resting");
+}
+
+/// danger: refusal: without this a seat rests with no end and nothing asks what ends it, and the stand hides forever.
+#[test]
+fn a_rest_with_no_end_is_asked_what_ends_it_and_one_with_ends_is_not() {
+    let estate = Estate::new(json!({}));
+    // With --ends: recorded in the setter's words, and the answer does not ask.
+    let (rc, said) = estate.rest(&["--ends", "when the review lands", "--because", "resting"]);
+    assert_eq!(rc, 0, "{said}");
+    assert!(!said.contains("what ends it?"), "a rest that names its end is not asked: {said}");
+    assert_eq!(estate.record().rest.get("ends").and_then(Value::as_str), Some("when the review lands"), "the words are kept: {:?}", estate.record().rest);
+    // With no --until and no --ends: asked what ends it, in the same words.
+    let (rc, said) = estate.rest(&["--because", "resting"]);
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("what ends it?") && said.contains("--ends TEXT"), "{said}");
+    assert!(!estate.record().rest.contains_key("ends"), "nothing was recorded: {:?}", estate.record().rest);
+    // An owner's own pause stays as it is: never asked of.
+    let owner = Estate::new(json!({"chat.owner_names": ["lead-a"]}));
+    let (rc, said) = owner.rest(&["--because", "resting"]);
+    assert_eq!(rc, 0, "{said}");
+    assert!(!said.contains("what ends it?"), "an owner's pause is never asked of: {said}");
+}
+
+/// An end added to a standing rest writes only the end: its reason, setter and start stay. A date an agent adds to
+/// the owner's rest is refused: it would end it by itself. danger: lost-data: the recorded reason, setter and
+/// since-date are overwritten and nothing else holds them.
+#[test]
+fn an_end_added_to_a_standing_rest_keeps_its_reason_setter_and_start() {
+    let estate = Estate::new(json!({}));
+    assert_eq!(estate.rest(&["--because", "waiting on the review"]).0, 0);
+    let first = estate.record();
+    let (rc, said) = estate.rest_as("seat-b", &["--ends", "when the review lands"]);
+    assert_eq!(rc, 0, "{said}");
+    let now = estate.record();
+    assert_eq!((now.because.as_str(), now.by.as_str(), now.at, now.until), (first.because.as_str(), "lead-a", first.at, None), "{said}");
+    assert_eq!(now.rest.get("ends").and_then(Value::as_str), Some("when the review lands"));
+    assert_eq!(now.rest["end_added"]["by"], json!("seat-b"));
+
+    let owner = Estate::new(json!({}));
+    assert_eq!(owner.rest_as("owner", &["--because", "held"]).0, 0);
+    let held = owner.record();
+    let (rc, said) = owner.rest_as("seat-b", &["--until", "2h"]);
+    assert_eq!((rc, owner.record()), (1, held.clone()), "{said}");
+
+    // A freeze by a hand that may not end the turn dates a standing rest through the same question.
+    let freeze = ["--until", "2h", "--because", "hold it"];
+    let (rc, said) = owner.seat_as("seat-b", "freeze", &freeze);
+    assert_eq!((rc, owner.record()), (1, held), "{said}");
+    let other = Estate::new(json!({}));
+    assert_eq!(other.rest(&["--because", "waiting on the review"]).0, 0);
+    let first = other.record();
+    let (rc, said) = other.seat_as("seat-b", "freeze", &freeze);
+    assert_eq!(rc, 0, "{said}");
+    let now = other.record();
+    assert_eq!((now.because.as_str(), now.by.as_str(), now.at, now.until.is_some()), (first.because.as_str(), "lead-a", first.at, true), "{said}");
+
+    // A close replaces the rest and keeps the one it replaced; the owner's stays his to date.
+    let (rc, said) = owner.seat_as("seat-b", "close", &["--because", "consolidating", "--force"]);
+    assert_eq!(rc, 0, "{said}");
+    assert_eq!(owner.record().rest["rest_before"]["because"], json!("held"), "{said}");
+    assert!(said.contains("rest_before") && said.contains("held"), "{said}");
+    let closed = owner.record();
+    let (rc, said) = owner.rest_as("seat-b", &["--until", "2h"]);
+    assert_eq!((rc, owner.record()), (1, closed), "{said}");
 }
 
 /// seats.wall_rest_resume off (the rollback): the verb says so and the door leaves the hand's wall rest alone at its date.
@@ -600,10 +668,13 @@ fn a_later_rest_for_another_reason_over_a_wall_rest_is_no_wall_rest() {
 
         let estate = Estate::new(json!({}));
         assert_eq!(estate.rest(first).0, 0);
-        let until = estate.record().until.expect("a dated wall rest");
+        let rested = estate.record();
         let (rc, said) = estate.rest(&[]);
         assert_eq!(rc, 0, "{said}");
-        assert!(said.contains("WALL rest") && estate.record().until.is_some_and(|at| (at - until).abs() < 1.0), "{first:?}: {said}");
+        assert_eq!(estate.record(), rested, "{first:?}: {said}");
+        let pass = Pass::new();
+        pass.tick(&estate, rested.until.expect("a dated wall rest") + 1.0);
+        assert_eq!(pass.resumed.borrow().len(), 1, "{first:?}: the wall's end still brings it back");
     }
 }
 

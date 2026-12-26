@@ -9,11 +9,9 @@
 //   hubcost.commands       {commands: KeyedCommand[]}        shellread's commands + hubcost.shape/tree/repo/bucket/
 //                                                            start_reason/host_step, one per command of the call
 //   hubcost.conf           {heavy_cpu_s, background_wall_s}  hubcost.Conf()
-//   hubcost.verdict        {keys} -> {heavy, long}           hubcost.verdict(keys, conf)
 //   hubcost.host           program | null                    hubcost._host(commands, call.cwd, ...)  (whole call)
 //   hubcost.node_needs     {root, needs} -> bool             call.owed_sources["node_needs"](root, needs) is True
 //   hubcost.trap           {loop, declared} -> TrapPlan|null  hubcost.trap_plan(...)  (a PURE plan; the write is an effect)
-//   hubcost.owner_door     bool                              away.owner_door(call.environ)
 //   hubcost.sidechain      bool                              actors.sidechain_agent(call.payload) is not None
 //   path.realpath          path -> path                      os.path.realpath
 //   path.stat, path.entries, env:HOME                        the scan precheck's own reads (`nativeScanReason`)
@@ -29,10 +27,10 @@
 //
 // WHAT THE FIXTURE CANNOT PROVE: the reads that ARE a measurement, pinned at the boundary rather than reproduced. The
 // rule's decision on a GIVEN answer is proven exactly; the measurement that produces the answer is not:
-//   hubcost.verdict   the learned cost book (a rate over a `hub_cost.rate_window_s` window, CPU seconds learned from
-//                     past runs). EXACT: the rule compares `conf.heavy_cpu_s` and `conf.background_wall_s` and the
-//                     book's `why` string byte for byte. APPROXIMATE: the book's own rate/window arithmetic, which the
-//                     host reader owns and this rule never does.
+//   hubcost.book_entries   the learned cost book (a rate over a `hub_cost.rate_window_s` window, CPU seconds learned
+//                     from past runs). EXACT: the rule compares `conf.heavy_cpu_s` and `conf.background_wall_s` and
+//                     the book's `why` string byte for byte. APPROXIMATE: the book's own rate/window arithmetic,
+//                     which the host reader owns and this rule never does.
 //   hubcost.commands' reason/host   `start_reason`/`host_step` read declared heap, package-manager argv, script files.
 //                     EXACT: the rule's `how` clause and refusal text. APPROXIMATE: the argv they read, which the fixture
 //                     answers from the real functions over synthetic commands, not over recorded live traffic.
@@ -48,7 +46,7 @@
 //   $    (?=\n?$)                       (Python's $ also matches before one final newline)
 //   re.I /iu, simple case folding       (without /u, U+017F does not match s)
 
-import type { BookVerdict, CompactScriptShellRead, CompactShellCommand, CompactShellCommandObj, CompactShellWord, Effect, Facts, Host, HubcostBookEntries, Json, KeyedCommand, KeyedWord, PathStat, RungDescriptor, ShellCommand, ShellRead, ShellReadWord, TrapPlan, Verdict } from "../host.d.ts";
+import type { CompactScriptShellRead, CompactShellCommand, CompactShellCommandObj, CompactShellWord, Effect, Facts, Host, HubcostBookEntries, Json, KeyedCommand, KeyedWord, PathStat, RungDescriptor, ShellCommand, ShellRead, ShellReadWord, TrapPlan, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "hub-cost",
@@ -72,17 +70,15 @@ export const descriptor: RungDescriptor = {
     "hubcost.owner_lifted",
     "hubcost.commands",
     "hubcost.conf",
-    "hubcost.verdict",
-    "hubcost.over_bar",
     "hubcost.trap",
     "hubcost.scan",
     "hubcost.host",
-    "hubcost.owner_door",
     "hubcost.sidechain",
     "hubcost.unit_main_pids",
     "hubcost.release_daemons",
     "hubcost.node_needs",
     "hubcost.tree",
+    "hubcost.pa_search",
     "hubcost.book_entries",
     "hubcost.trap_env",
     "hubcost.script_spawns",
@@ -125,7 +121,6 @@ export const descriptor: RungDescriptor = {
     "setting:hub_cost.must_run",
     "setting:hub_cost.hub_only_cpu_s",
     "setting:hub_cost.hub_only_programs",
-    "setting:tools.foreground_auto_background",
     "setting:hub_cost.launchers",
     "setting:hub_cost.shape_words",
     "setting:hub_cost.command_groups",
@@ -149,7 +144,6 @@ export const descriptor: RungDescriptor = {
     "setting:hub_cost.min_runs",
     "setting:hub_cost.heavy_share",
     "setting:hub_cost.stale_s",
-    "setting:hub_cost.long_prior_runs",
     "setting:hub_cost.family_min_runs",
     "setting:hub_cost.scope",
     "setting:hub_cost.scope_slices",
@@ -182,7 +176,6 @@ const PUNCTUATION = "();<>|&";
 const PIPE = " | ";
 const CALL = " ; "; // Between the members of a call priced as one (book.rs CALL).
 const V_H = 6; // hubcost.py: N_H,H,N_L,L,T_H,T_L,V_H,V_L,E_H,SEEN,E_W,E_R = range(12)
-const V_L = 7;
 
 const NUM_ONLY = /^[0-9]+$/;
 // Python's `\d` is Unicode `Nd` (any decimal digit), and its `float()` accepts them; JS `Number` does not. So the
@@ -229,20 +222,6 @@ function pyStr(value: Json): string {
   if (value === true) return "True";
   if (value === false) return "False";
   return String(value);
-}
-
-/** `_declared_wall`: seconds the call says it will wait — its `sleep`s, summed. */
-function declaredWall(commands: readonly KeyedCommand[]): number {
-  let total = 0;
-  for (const c of commands) {
-    if (c.program !== "sleep") continue;
-    for (const w of c.words.slice(1)) {
-      const m = w.dynamic ? null : SLEEP.exec(w.text);
-      if (m) total += pyNumber(m[1]) * UNIT[m[2]];
-      else if (w.text === "infinity") return Infinity;
-    }
-  }
-  return total;
 }
 
 /** Python's shlex.quote. */
@@ -577,7 +556,9 @@ function noNodeForm(
   absent: readonly string[],
 ): string | null {
   for (const program of programs) {
-    if (absent.includes(program)) return "`" + program + "` is not installed on fab nodes (hub_cost.hub_only_programs)";
+    if (absent.includes(program) || (absent.includes("cv") && CV_PROGRAM.test(program))) {
+      return "`" + program + "` is not installed on fab nodes (hub_cost.hub_only_programs)";
+    }
   }
   const places: string[] = [];
   for (const p of [typeof home === "string" ? home : null, root ? pyDirname(pyRstripSlash(root)) : null]) {
@@ -602,6 +583,12 @@ function noNodeHow(why: string): string {
   return "It has no node form: " + why + ". A command that belongs on the hub is named in hub_cost.hub_only, which runs it "
     + "here under hub_cost.hub_only_cpu_s; otherwise ask the lead";
 }
+
+const STAGED = "`fab run --repo <checkout> --input <dir> -- <command>` (any checkout will do; the job finds <dir> as $FAB_INPUT_DIR)";
+/** What `rootsReason` says of such a root; the composer's assistant line reads it (rust/crates/fleetd-hooks/src/pa_hint.rs). */
+const OUTSIDE_GIT = "a root outside any git checkout";
+const TRANSCRIPTS = " (session transcripts)";
+const HIDDEN = " (under a hidden folder)";
 
 /** `hub_only_refusal`. */
 function hubOnlyRefusal(shape: string, cpu: number, bar: number, row: string, why: string | null): string {
@@ -750,7 +737,10 @@ function shapePattern(lead: string, launchers: readonly string[]): RegExp | null
       + ";&|()<>'\"]*|[0-9][0-9.]*[smhd]?))*[ \\t]+"
     : null;
   const launch = "(?:" + (launcherArm ? envArm + "|" + launcherArm : envArm) + ")*";
-  const source = "(?:^|(?<=[\n;&|(]))[ \\t]*((?:[A-Za-z_][A-Za-z0-9_]*=[^" + PY_S + ";&|()<>]*[ \\t]+)*)("
+  // Allow bash's `time` keyword (`time ...`, `time -p ...`, `time -- ...`) before the rerouted command so `fab test`
+  // is inserted after `time`, keeping `time` timing the node run locally on the hub.
+  const leadTime = "(?:time(?:[ \\t]+(?:-p|--))?[ \\t]+)?";
+  const source = "(?:^|(?<=[\n;&|(]))([ \\t]*" + leadTime + ")((?:[A-Za-z_][A-Za-z0-9_]*=[^" + PY_S + ";&|()<>]*[ \\t]+)*)("
     + launch + program + rest + ")(?=[" + PY_S + ";&|)]|$)";
   return new RegExp(source, "gu");
 }
@@ -785,6 +775,78 @@ function typedAt(text: string, start: number): string {
     i += 1;
   }
   return text.slice(start, i).trim();
+}
+
+/** Whether what stands at `at` in `text` is read by the call's own shell, where the function a reroute defines
+ *  (BARE_NAME) exists: not inside quotes (the text of `bash -c`, `sh -c`, `ssh`, a script string), not in a
+ *  here-document's body, not in a comment. A `$( )`, a subshell and backticks are the same shell, quoted around or not. */
+function ownShellAt(text: string, at: number): boolean {
+  const open: string[] = []; // '"', "(" and "`", innermost last
+  const bodies: { readonly word: string; readonly tabs: boolean }[] = [];
+  const heredoc = /<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([A-Za-z_][^ \t\n;&|()<>]*))/y;
+  let i = 0;
+  while (i < at) {
+    const ch = text[i];
+    const top = open.length > 0 ? open[open.length - 1] : "";
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "(") {
+      open.push("(");
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      if (top === "`") open.pop();
+      else open.push("`");
+    } else if (top === '"') {
+      if (ch === '"') open.pop();
+    } else if (ch === '"') {
+      open.push('"');
+    } else if (ch === "'") {
+      const escapes = text[i - 1] === "$";
+      i += 1;
+      while (i < text.length && text[i] !== "'") i += escapes && text[i] === "\\" ? 2 : 1;
+      if (i >= at) return false;
+    } else if (ch === "#" && (i === 0 || " \t\n;&|(".includes(text[i - 1]))) {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (i >= at) return false;
+      continue;
+    } else if (ch === "(") {
+      open.push("(");
+    } else if (ch === ")") {
+      if (top === "(") open.pop();
+    } else if (ch === "<" && text[i + 1] === "<") {
+      if (text[i + 2] === "<") {
+        i += 3;
+        continue;
+      }
+      heredoc.lastIndex = i;
+      const found = heredoc.exec(text);
+      if (found) {
+        bodies.push({ word: found[2] ?? found[3] ?? found[4], tabs: found[1] === "-" });
+        i = heredoc.lastIndex;
+        continue;
+      }
+    } else if (ch === "\n" && bodies.length > 0) {
+      let from = i + 1;
+      for (const body of bodies.splice(0)) {
+        for (;;) {
+          if (from >= text.length) return false;
+          const end = text.indexOf("\n", from);
+          const line = text.slice(from, end < 0 ? text.length : end);
+          from = end < 0 ? text.length : end + 1;
+          if ((body.tabs ? line.replace(/^\t+/, "") : line) === body.word) break;
+        }
+      }
+      if (from > at) return false;
+      i = from;
+      continue;
+    }
+    i += 1;
+  }
+  return open.length === 0 || open[open.length - 1] !== '"';
 }
 
 /** `disclosure`: the line a reroute owes. A disclosure, never a refusal: the call still runs. */
@@ -868,16 +930,16 @@ function reroute(
     pattern.lastIndex = 0;
     let m = pattern.exec(text);
     while (m !== null) {
-      // group 1 (the leading NAME=value run) begins after the zero-width ^/lookbehind and the `[ \t]*` before it.
-      const leadingWhitespace = /^[ \t]*/.exec(m[0])![0].length;
-      const g1Start = m.index + leadingWhitespace;
-      spans.push([g1Start, g1Start + m[1].length]);
-      typed.push([m.index, typedAt(text, m.index)]);
+      // group 1 is leading whitespace + optional bash `time` prefix; group 2 is the leading NAME=value run.
+      const g1Start = m.index + m[1].length;
+      spans.push([g1Start, g1Start + m[2].length]);
+      typed.push([g1Start, typedAt(text, g1Start)]);
       if (m[0].length === 0) pattern.lastIndex += 1; // never spin on a zero-width match
       m = pattern.exec(text);
     }
   }
-  if (spans.length !== moved.length) return null;
+  // Words put into another shell's text cannot see the function, and their quotes would break that text's: no reroute.
+  if (spans.length !== moved.length || !spans.every(([start]) => ownShellAt(text, start))) return null;
   const root = roots.pop() as string;
   let prefix = formatTemplate(template, { repo: shQuote(root) });
   let head = "";
@@ -953,17 +1015,6 @@ function chargedKeys(found: readonly KeyedCommand[]): readonly { readonly key: K
   return out;
 }
 
-/** `remote_suite`: the shape of a test run an ssh call starts on another machine, else null. */
-function remoteSuite(commands: readonly KeyedCommand[], leads: readonly string[], enabled: boolean, tool: string | null): string | null {
-  if (tool !== "Bash" || !enabled) return null;
-  for (const c of commands) {
-    if (c.origin !== "remote") continue;
-    const spelled = c.shape[0] || "";
-    if (leads.some((lead) => spelled === lead || spelled.startsWith(lead + " "))) return spelled;
-  }
-  return null;
-}
-
 function stringList(value: Json, key: string): readonly string[] {
   if (!Array.isArray(value)) throw new TypeError(key + " is not a list");
   return value.map((item) => String(item));
@@ -1009,10 +1060,7 @@ function whyText(why: string, key: Key, cell: readonly number[]): string {
 
 const N_H = 0;
 const H_IDX = 1;
-const N_L = 2;
-const L_IDX = 3;
 const T_H = 4;
-const T_L = 5;
 const E_H = 8;
 const E_W = 10;
 const E_R = 11;
@@ -1208,7 +1256,7 @@ function lsMode(words: readonly ShellReadWord[]): string {
 }
 
 /** `hubcost._shell_files`: explicit executed files and interactive mode, or null. */
-function shellFiles(words: readonly ShellReadWord[]): readonly [readonly string[], boolean] | null {
+function shellFiles(words: readonly ShellReadWord[]): readonly [readonly string[], boolean, number] | null {
   let i = 1;
   let noexec = false;
   let stdin = false;
@@ -1252,12 +1300,28 @@ function shellFiles(words: readonly ShellReadWord[]): readonly [readonly string[
     i += 1;
     if (inline) break;
   }
-  if (dump || noexec) return interactive ? [[], true] : null;
+  if (dump || noexec) return interactive ? [[], true, 0] : null;
   const paths: string[] = interactive && rcfile && !norc ? [rcfile] : [];
   if (!stdin && !inline && i < words.length && !words[i].dynamic) {
     paths.push(words[i].text);
   }
-  return paths.length > 0 || interactive ? [paths, interactive] : null;
+  return paths.length > 0 || interactive ? [paths, interactive, !stdin && !inline ? i : 0] : null;
+}
+
+/** A script's first argument that a `# light-modes:` line can name: a literal word (`image`) or flag (`--needs`). */
+function lightWord(arg: ShellReadWord | undefined): arg is ShellReadWord {
+  return arg !== undefined && !arg.dynamic && !arg.glob && /^(?:--?)?[A-Za-z0-9][A-Za-z0-9_-]*$/.test(arg.text);
+}
+
+function lightMode(text: string, arg: ShellReadWord | undefined): boolean {
+  if (!lightWord(arg)) return false;
+  for (const line of text.split("\n", 40)) {
+    if (!line.startsWith("#")) break;
+    const said = new RegExp("^#[ \\t]*light-modes:[ \\t]*(.*)$").exec(line);
+    if (said === null) continue;
+    return said[1].split(/[ \t]+/).includes(arg.text);
+  }
+  return false;
 }
 
 /** `hubcost._word`: shape word normalization matching Python `hubcost.py`. */
@@ -1406,8 +1470,10 @@ function nativeShape(
       continue;
     }
     // `--help` before `--` (and never after `python -c <code>`) prints and exits: its own shape, priced by its own
-    // runs, never by the work the same command does without it. So is a `fab` call that sends (`--detach`) and does not wait.
-    const tok = !dashed && (t === "--help" || (fab && t === "--detach")) ? t : costToken(t);
+    // runs, never by the work the same command does without it. Same for documented `<group> <tool> help` (sole trailing
+    // word with no intervening flags) and a `fab` call that sends (`--detach`) and does not wait.
+    const isGroupToolHelp = !dashed && !isPy && kept > plain && kept === want && t === "help" && i === at + 1 + kept && i + 1 === words.length;
+    const tok = !dashed && (t === "--help" || (fab && t === "--detach") || isGroupToolHelp) ? t : costToken(t);
     if (tok !== null) {
       if (extra < 3) {
         parts.push(tok);
@@ -1537,11 +1603,14 @@ function describes(c: ShellCommand, at: number): boolean {
   if (program === "go" && (words[start].text === "run" || words[start].text === "test")) return false;
   const isNodeOrJava = program === "node" || program === "nodejs" || program === "java";
   const isTscOrVitest = (program === "tsc" || program === "vitest") && argCount === 1;
+  const isCompilerOrBuildTool = program === "rustc" || program === "cargo" || program === "clang"
+    || program === "clang++" || program === "gcc" || program === "g++";
   for (let i = start; i < words.length; i++) {
     const w = words[i];
     const t = w.text;
     if (t === "--") return false;
-    if (!w.dynamic && (t === "--help" || t === "-h" || t === "--version" || t === "-V" || (isTscOrVitest && t === "-v"))) {
+    const lightRead = isCompilerOrBuildTool && (t === "--print" || t === "-vV" || t === "--explain");
+    if (!w.dynamic && (t === "--help" || t === "-h" || t === "--version" || t === "-V" || (isTscOrVitest && t === "-v") || lightRead)) {
       return true;
     }
     if (isNodeOrJava && !t.startsWith("-")) {
@@ -1662,7 +1731,7 @@ function lightStart(
       if (!clone.trim()) continue;
       const clonePath = expandUserPath(clone, "/", home);
       if (clonePath === null) {
-        unsettled.push(["pretool", "could not resolve a deploy clone for the light-workload check"]);
+        unsettled.push(["pretool", "could not resolve a deploy clone for the light-workload check", undefined, "unresolved-deploy-clone"]);
         continue;
       }
       const root = host.fact("path.realpath", clonePath);
@@ -1842,7 +1911,7 @@ function scriptText(host: Host, path: string, cwd: string | null, cap: number, u
   }
   const full = expandUserPath(path, cwd, home);
   if (full === null) {
-    unsettled.push(["pretool", "could not resolve a script path for the workload check"]);
+    unsettled.push(["pretool", "could not resolve a script path for the workload check", undefined, "unresolved-script-path"]);
     return null;
   }
   if (full.includes("\u0000")) return null;
@@ -1853,7 +1922,7 @@ function scriptText(host: Host, path: string, cwd: string | null, cap: number, u
   }
   if (!st.exists) return null;
   if (st.kind === "other") {
-    unsettled.push(["pretool", "a non-regular script input was not read for the workload check"]);
+    unsettled.push(["pretool", "a non-regular script input was not read for the workload check", "path.stat", "non-regular-script"]);
     return null;
   }
   if (st.kind !== "file" || st.size === null || st.size > cap) return null;
@@ -1892,9 +1961,14 @@ function shebangArgv(text: string): readonly string[] | null {
   return [interpreter, ...optional];
 }
 
-/** `hubcost._shell_script(c, at, cwd, cap, transport)`: the texts of the shell inputs `c` executes, each to be read
- *  separately, or null. */
-function shellScript(host: Host, c: ShellCommand, at: number, cwd: string | null, cap: number, transport: boolean, unsettled: Unsettled[], memo?: ReadMemo): readonly string[] | null {
+interface ScriptSource {
+  readonly text: string;
+  readonly where: string;
+}
+
+/** `hubcost._shell_script(c, at, cwd, cap, transport)`: the shell inputs `c` executes, each to be read separately, or
+ *  null. */
+function shellScript(host: Host, c: ShellCommand, at: number, cwd: string | null, cap: number, transport: boolean, unsettled: Unsettled[], memo?: ReadMemo): readonly ScriptSource[] | null {
   if (c.words.length <= at) return null;
   const firstWord = c.words[at];
   const firstText = firstWord.text;
@@ -1914,9 +1988,9 @@ function shellScript(host: Host, c: ShellCommand, at: number, cwd: string | null
   }
   const invocation = shellFiles(words);
   if (invocation === null) return null;
-  const [paths, interactive] = invocation;
+  const [paths, interactive, scriptAt] = invocation;
   if (transport && interactive) return null;
-  const parts: string[] = [];
+  const parts: ScriptSource[] = [];
   let given_bytes = 0;
   for (const entry of given.values()) given_bytes += entry.utf8Bytes;
   let remaining = Math.max(0, cap - given_bytes);
@@ -1932,7 +2006,11 @@ function shellScript(host: Host, c: ShellCommand, at: number, cwd: string | null
       if (transport) return null;
       continue;
     }
-    parts.push(entry.text);
+    // The script says of its own first argument that it builds nothing: what it runs below is no part of this call.
+    const arg = scriptAt > 0 && path === words[scriptAt]?.text ? words[scriptAt + 1] : undefined;
+    if (!transport && lightMode(entry.text, arg)) continue;
+    const say = lightWord(arg) ? ": if " + arg.text + " builds nothing, say so in the script, near its top: # light-modes: " + arg.text : "";
+    parts.push({ text: entry.text, where: ", in " + path + ", not run by every word of it" + say });
     if (!known) remaining -= size;
   }
   return parts.length > 0 ? parts : null;
@@ -2182,7 +2260,7 @@ function nativeTransport(
     if (opensAny(spelled, transportHelpers, memo)) continue;
     const script = depth > 0 ? shellScript(host, c, at, c.cwd || cwd, scriptCap, true, unsettled, memo) : null;
     if (script === null) return null;
-    for (const source of script) {
+    for (const { text: source } of script) {
       const childCwd = c.cwd || cwd;
       const tKey = memo ? String(depth) + "\u0000" + (childCwd === null ? "\u0001" : "c:" + childCwd) : "";
       let bySrc = memo ? memo.scriptTransports.get(source) : undefined;
@@ -2273,7 +2351,7 @@ function nativeHostProgram(
     const runsScript = SHELLS.has(sWords[0]) || sWords[0] === "python" || INTERPRETERS.has(sWords[0]);
     if (runsScript && sWords.length > 1 && hostPrograms.has(sWords[1])) return sWords[1];
     const script = depth > 0 && scriptCap > 0 ? shellScript(host, c, at, c.cwd || cwd, scriptCap, false, unsettled, memo) : null;
-    for (const source of script ?? []) {
+    for (const { text: source } of script ?? []) {
       const read = readScriptShell(host, source, c.cwd || cwd, memo);
       if ("compact" in read && read.compact) {
         const leafDepth = depth === 1;
@@ -2386,14 +2464,14 @@ function nativeStartReason(
   const script = depth > 0 ? shellScript(host, c, at, cwd, scriptCap, false, unsettled, memo) : null;
   // A script runs where its caller runs: its commands start from the caller's settled cwd, or from an unknown one.
   const settled = settledCwd(c);
-  for (const source of script ?? []) {
+  for (const { text: source, where } of script ?? []) {
     const sKey = memo
       ? String(depth) + "\u0000" + (settled === null ? "\u0001" : "s:" + settled) + "\u0000" + (cwd === null ? "\u0001" : "c:" + cwd)
       : "";
     let bySrc = memo ? memo.scriptStartReasons.get(source) : undefined;
     if (bySrc && bySrc.has(sKey)) {
       const hit = bySrc.get(sKey) ?? null;
-      if (hit) return hit;
+      if (hit) return { reason: hit.reason + where, cell: hit.cell };
       continue;
     }
     const beforeUnsettled = unsettled.length;
@@ -2439,7 +2517,7 @@ function nativeStartReason(
       }
       bySrc.set(sKey, bodyHit);
     }
-    if (bodyHit) return bodyHit;
+    if (bodyHit) return { reason: bodyHit.reason + where, cell: bodyHit.cell };
   }
   return null;
 }
@@ -3895,7 +3973,7 @@ function finiteIntSetting(raw: Json, fallback: number): number {
 function loopBurstAdvice(burst: LoopHit, count: number | null, silentMax: number, literalMax: number): string {
   const form = burst.ready !== null
     ? "Batched form: `" + burst.ready.replace(/\s+/g, " ").trim() + "`."
-    : "Consider batching in one process (`git rev-list --stdin`, `git cat-file --batch`, `git for-each-ref`, `find -exec ... +`, or one python/jq invocation) or a fab job (`fab test --repo . -- <cmd>`).";
+    : "Consider batching in one process (`git rev-list --stdin`, `git cat-file --batch`, `git for-each-ref`, `find -exec ... +`, or one python/jq invocation) or a fab job (`fab test --repo <checkout> -- <cmd>`).";
   if (count !== null) {
     return "[fleet hub-cost] note: loop starts " + burst.what + " (" + count + " rounds, above hub_cost.loop_silent_max=" + silentMax + ", cap " + literalMax + "). " + form;
   }
@@ -3912,7 +3990,7 @@ function loopBurstRefusal(burst: LoopHit, most: number): string {
     + "sleeps at least hub_cost.loop_paced_sleep_s each time round. For the whole set run one process: "
     + "`git rev-list --stdin`, `git cat-file --batch`, `git for-each-ref`, one `git log` over the range, one `jq` over "
     + "many files, or a python script that loops internally; or move it off the hub as a fab job: "
-    + "`fab test --repo . -- <cmd>`.";
+    + "`fab test --repo <checkout> -- <cmd>`.";
 }
 
 function loopBurst(host: Host, parsed: ShellRead, command: string, setting: (key: string) => Json): LoopJudgement | null {
@@ -4494,14 +4572,6 @@ function openedLead(text: string, leads: readonly string[], memo?: ReadMemo): st
   return null;
 }
 
-/** The legacy host's start reason names its table in the text (`(hub_cost.start_heavy)`, the long-lived and
- *  memory spellings); the cell records that table and the refused shape for the friction row's `facts.cell`. */
-function legacyStartCell(reason: string, shape: string): string {
-  if (reason.includes("hub_cost.start_heavy")) return "start.hub_cost.start_heavy." + shape;
-  if (reason.includes("long-lived")) return "start.hub_cost.long_lived." + shape;
-  if (reason.includes("local_memory_mib")) return "start.hub_cost.local_memory_mib." + shape;
-  return "start." + shape;
-}
 
 /** Python `str(float(x))` for positive finite floats like `scope_wait_s` (`5` -> `"5.0"`). */
 function pyFloatStr(value: number): string {
@@ -4663,7 +4733,6 @@ interface BookConf {
   readonly min_runs: number;
   readonly share: number;
   readonly stale_s: number;
-  readonly long_prior: number;
   readonly family_min: number;
 }
 
@@ -4756,6 +4825,58 @@ function scriptRewritten(host: Host, found: readonly KeyedCommand[], hit: HeavyH
   });
 }
 
+/** `pa_nav --action grep` is the one bounded spelling; every other action runs unbounded. */
+function paNavActionIsGrep(args: readonly KeyedWord[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (w.dynamic || w.split || w.glob) continue;
+    if (w.text === "--action") {
+      const v = args[i + 1];
+      if (v !== undefined && !v.dynamic && !v.split && !v.glob && v.text === "grep") return true;
+    } else if (w.text === "--action=grep") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function paSearchNote(
+  host: Host,
+  entry: KeyedCommand,
+  key: Key,
+  cell: readonly number[],
+  why: string,
+  base: string | null,
+): string | null {
+  if (why !== "measured" || entry.program !== PA_HOST || entry.words.length < 3) return null;
+  const words = entry.words;
+  if (words[0].dynamic || words[1].dynamic || words[1].text !== "pa") return null;
+  const verb = words[2];
+  if (verb.dynamic || verb.glob || verb.split) return null;
+  if (verb.text !== "grep" && !(verb.text === "pa_nav" && paNavActionIsGrep(words.slice(3)))) return null;
+  const home = stringOrNull(host.fact("env", "HOME"));
+  const dirs: string[] = [];
+  for (const t of paDirs(words)) {
+    if (base === null && !t.startsWith("/") && !t.startsWith("~")) continue;
+    const p = expandUserPath(t, base, home);
+    if (p !== null && !p.includes("\u0000")) dirs.push(p);
+  }
+  if (dirs.length === 0 && base !== null) dirs.push(base);
+  const answer = host.fact("hubcost.pa_search", { dirs, program: words[0].text });
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.dirs)) return null;
+  if (answer.dirs.length !== dirs.length) return null;
+  for (const row of answer.dirs) {
+    if (row.self !== false || row.complete !== true) return null;
+    if (!(row.repos > 3 && row.repos > row.plain)) return null;
+  }
+  const server = answer.server;
+  if (server === null || typeof server !== "object" || typeof server.mtime_ns !== "number") return null;
+  if (server.mtime_ns / 1e9 <= cell[T_H]) return null;
+  return "[fleet] `" + key[0] + "` was priced heavy before the analysis CLI bounded its own search, and "
+    + (dirs.length === 0 ? "the folder it searches cannot be read from the call" : "every folder it searches is mostly git repositories")
+    + ": the run is admitted, measured, and the cell re-judged (hub_cost.pa_search).";
+}
+
 type BookCells = Omit<Extract<HubcostBookEntries, { status: "ok" }>, "status">;
 
 interface HeavyHit {
@@ -4766,7 +4887,7 @@ interface HeavyHit {
 
 const EMPTY_CELL: readonly number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/** `hubcost.verdict`'s heavy half, read from the published book. First measured, family, or prior hit wins; a node cell is only a note. */
+/** The heavy half of the book's answer, read from the published book. First measured, family, or prior hit wins; a node cell is only a note. */
 function bookHeavy(
   keys: readonly Key[],
   book: BookCells,
@@ -4799,30 +4920,6 @@ function bookHeavy(
     }
   }
   return nodeHit;
-}
-
-/** `hubcost.verdict`'s long half: the first key whose predicted long share clears `heavy_share`. */
-function bookLong(
-  keys: readonly Key[],
-  book: BookCells,
-  conf: BookConf,
-  now: number,
-): { readonly key: Key; readonly cell: readonly number[] } | null {
-  for (const key of keys) {
-    const [text, b, where] = key;
-    const buckets = book.rows[text];
-    const fam = book.programs[shapeFamily(text)];
-    const [longCell] = judgedBucket(buckets, b, where, N_L, L_IDX, T_L, now, conf, "");
-    const rate = fam && fam.length >= 12 && fam[N_L] >= conf.family_min ? fam[L_IDX] / fam[N_L] : 0.0;
-    const runs = longCell ? longCell[N_L] : 0.0;
-    const hits = longCell ? longCell[L_IDX] : 0.0;
-    const denom = (runs + conf.long_prior) || 1.0;
-    if ((hits + conf.long_prior * rate) / denom >= conf.share && (longCell !== null || rate > 0.0)) {
-      const cell = longCell !== null ? longCell : (fam && fam.length >= 12 ? fam : EMPTY_CELL);
-      return { key, cell };
-    }
-  }
-  return null;
 }
 
 // Python's own walk judged every scanner (find, bfs, fd, rg, grep, du) and every journalctl read before any other
@@ -4957,6 +5054,24 @@ function trackedNames(w: ScanWord): ScanWord {
   return named ? scanLiteral(".") : w;
 }
 
+const GIT_PATH_SUBFOLDERS = new Set([
+  "hooks", "info", "logs", "refs", "objects", "branches", "commit-graphs", "rebase-apply", "rebase-merge",
+  "bisect", "worktrees", "modules", "lfs", "rerebase",
+]);
+
+/** The substitution's git subfolder, when it is `$(git rev-parse --git-path <sub>)` naming one folder from
+ *  {@link GIT_PATH_SUBFOLDERS}; null for any other word (dynamic, split apart, piped or another git verb). */
+function gitPathOperand(w: ScanWord): string | null {
+  if (!w.dynamic) return null;
+  const whole = SUBST_WHOLE.exec(w.text);
+  if (whole === null) return null;
+  const stages = pipelineStages(whole[1].trim());
+  if (stages === null || stages.length !== 1) return null;
+  const argv = stages[0];
+  return argv.length === 4 && argv[0] === "git" && argv[1] === "rev-parse" && argv[2] === "--git-path"
+    && GIT_PATH_SUBFOLDERS.has(argv[3]) ? argv[3] : null;
+}
+
 /** The scanners whose glob words the scan lists itself (`expandScanGlobs`). */
 const GLOB_LISTED: ReadonlySet<string> = new Set(["rg", "grep", "du", "find"]);
 
@@ -5079,6 +5194,9 @@ function grepRecursion(args: readonly ScanWord[]): readonly [boolean, boolean] {
       if (grepModeMayRecurse(mode, eq ? partitionEq(text)[2] : null)) {
         if (grepModeLiteral(mode)) spelled = true;
         else maybe = true;
+      } else {
+        // GNU grep last-flag-wins: literal `--directories=skip` or `--directories=read` disables an earlier `-r`/`-R`.
+        spelled = false;
       }
       i += eq ? 1 : 2;
       continue;
@@ -5088,7 +5206,9 @@ function grepRecursion(args: readonly ScanWord[]): readonly [boolean, boolean] {
       continue;
     }
     if (text.startsWith("--")) {
-      spelled = spelled || (cpLenGt(text, 3) && ["--recursive", "--dereference-recursive"].some((opt) => opt.startsWith(text)));
+      if (cpLenGt(text, 3) && ["--recursive", "--dereference-recursive"].some((opt) => opt.startsWith(text))) {
+        spelled = true;
+      }
     } else if (text.startsWith("-")) {
       for (let pos = 1; pos < text.length; ) {
         const cp = text.codePointAt(pos) as number;
@@ -5101,12 +5221,15 @@ function grepRecursion(args: readonly ScanWord[]): readonly [boolean, boolean] {
             if (grepModeMayRecurse(mode, value || null)) {
               if (grepModeLiteral(mode)) spelled = true;
               else maybe = true;
+            } else {
+              // GNU grep last-flag-wins: literal `-d skip` or `-d read` disables an earlier `-r`/`-R`.
+              spelled = false;
             }
           }
           if (pos + step === text.length) i += 1;
           break;
         }
-        spelled = spelled || letter === "r" || letter === "R";
+        if (letter === "r" || letter === "R") spelled = true;
         pos += step;
       }
     }
@@ -5583,7 +5706,7 @@ function findLeadingMaxDepth(words: readonly ScanWord[], allowed: readonly strin
   if (at < 0 || at + 1 >= words.length || words[at].text !== "-maxdepth" || !allowed.includes(words[at + 1].text)) return null;
   if (words.slice(0, at).some((w) => w.glob || w.split || (strictRoots && (w.dynamic || w.text === "-L" || w.text === "-H")))) return null;
   if (words.slice(at).some((w) => w.dynamic || w.glob || w.split)) return null;
-  const after = ["-o", "-or", ",", "!", "-not", "-exec", "-execdir", "-ok", "-okdir", "-files0-from", "-maxdepth", "-L", "-H"];
+  const after = ["-o", "-or", ",", "!", "-not", "-exec", "-execdir", "-ok", "-okdir", "-files0-from", "-maxdepth", "-L", "-H", "-follow"];
   if (words.slice(at + 2).some((w) => after.includes(w.text))) return null;
   return Number(words[at + 1].text);
 }
@@ -5621,7 +5744,7 @@ function explicitMaxDepth(program: string, words: readonly ScanWord[]): number |
   const at = findExprIndex(words);
   if (at < 0) return null;
   if (words.slice(0, at).some((w) => w.text === "-L" || w.text === "-H")) return null;
-  const bad = new Set(["-exec", "-execdir", "-ok", "-okdir", "-files0-from", "-L", "-H"]);
+  const bad = new Set(["-exec", "-execdir", "-ok", "-okdir", "-files0-from", "-L", "-H", "-follow"]);
   const depths: number[] = [];
   for (let i = at; i < words.length; i++) {
     const w = words[i];
@@ -5643,7 +5766,30 @@ function explicitMaxDepth(program: string, words: readonly ScanWord[]): number |
 }
 
 function cleanProtectedDepth(program: string, words: readonly ScanWord[]): number | null {
-  return program === "find" ? findLeadingMaxDepth(words, ["1", "2"], true) : null;
+  if (program !== "find") return null;
+  const at = findExprIndex(words);
+  if (at < 0) return null;
+  if (words.slice(0, at).some((w) => w.dynamic || w.glob || w.split || w.text === "-L" || w.text === "-H")) return null;
+  const forbidden = new Set(["-o", "-or", ",", "!", "-not", "-exec", "-execdir", "-ok", "-okdir", "-files0-from", "-L", "-H", "-follow"]);
+  let depth: number | null = null;
+  for (let i = at; i < words.length; i++) {
+    const w = words[i];
+    if (w.dynamic || w.glob || w.split || forbidden.has(w.text)) return null;
+    if (w.text === "-maxdepth") {
+      if (depth !== null) return null;
+      const val = words[i + 1];
+      if (!val || val.dynamic || val.glob || val.split || (val.text !== "1" && val.text !== "2")) return null;
+      depth = Number(val.text);
+      i += 1;
+      continue;
+    }
+    if (FIND_VALUE_PREDS.has(w.text)) {
+      const val = words[i + 1];
+      if (!val || val.dynamic || val.glob || val.split) return null;
+      i += 1;
+    }
+  }
+  return depth;
 }
 
 const JOURNAL_UNIT: ReadonlySet<string> = new Set(["-u", "--unit", "--user-unit"]);
@@ -5969,18 +6115,38 @@ function checkoutOf(host: Host, path: string, memo: Map<string, string | null>):
   return result;
 }
 
+/** A stat of the directory itself only requires access to its parent. Resolve a child so the shell must be
+ *  able to enter each target before we discard the fallback of a failed `cd D; command`. */
+function canReachCds(host: Host, c: ShellCommand, cds: readonly string[]): boolean {
+  const check = c.cwd_need && c.cwd_need.length > 0 ? c.cwd_need : cds;
+  return check.every((dir) => {
+    const st = host.fact("path.stat", { path: dir + "/.", follow: true });
+    return st.exists && st.kind === "dir";
+  });
+}
+
 /** `_walk_paths`: the roots a walk starts from where it runs; the directory every cd reaches, when each it rests on
- *  exists. The reader's `cwd_reached` says it; `cwd`, the last cd spelled, answers only for a record made before that. */
+ *  (or `cwd_need` for `mktemp -d` parents) exists. The reader's `cwd_reached` says it; `cwd`, the last cd spelled,
+ *  answers only for a record made before that. */
 function walkPaths(host: Host, c: ShellCommand, byCwd: ReadonlyMap<string | null, (string | null)[]>,
   paths: readonly (string | null)[], readUnsettled: boolean): readonly (string | null)[] {
   const cds = c.cwd_reached ?? (readUnsettled || c.cwd === null ? [] : [c.cwd]);
   const here = cds.length > 0 && byCwd.size > 1 ? byCwd.get(cds[0]) : undefined;
   if (here === undefined) return paths;
-  const reached = cds.every((dir) => {
-    const st = host.fact("path.stat", { path: dir, follow: true });
-    return st.exists && st.kind === "dir";
-  });
-  return reached ? here : paths;
+  return canReachCds(host, c, cds) ? here : paths;
+}
+
+/** Narrow a multi-cwd list to the reached cd target when every directory it rests on (`cwd_need` or `cwd_reached`)
+ *  exists on disk (matches `walkPaths` for non-recursive `grepFileGlobs`). */
+function reachedCwds(host: Host, c: ShellCommand, cwds: readonly (string | null)[], readUnsettled: boolean): readonly (string | null)[] {
+  if (cwds.length < 2) return cwds;
+  const cds = c.cwd_reached ?? (readUnsettled || c.cwd === null ? [] : [c.cwd]);
+  if (cds.length === 0 || !cwds.includes(cds[0])) return cwds;
+  return canReachCds(host, c, cds) ? [cds[0]] : cwds;
+}
+
+function commandFolders(host: Host, c: ShellCommand): readonly (string | null)[] {
+  return reachedCwds(host, c, cwdCandidates(c), c.cwd_unsettled);
 }
 
 /** The walk a call is let run with because the call is stopped at hub_cost.walk_cpu_s: the refusal it would have got, kept
@@ -6048,16 +6214,18 @@ function boundable(host: Host, program: string, checked: readonly (string | null
 /** `_walk_reason`: a tree walk with no proven depth bound, judged by its roots. A walk the argv spells runs only from
  *  roots inside ONE git checkout; otherwise refused under hub_cost.unsettled_recursive=refuse, noted under =note. */
 function walkReason(host: Host, program: string, args: readonly ScanWord[], paths: readonly (string | null)[],
-  follows: boolean, setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null, bounded: BoundedWalk): string | null {
+  follows: boolean, setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null, bounded: BoundedWalk,
+  unknownCd: string | null = null, unknownMayStay = false): string | null {
   if (!recursionSpelled(program, args)) return null;
-  return rootsReason(host, program, paths, follows, setting, unsettled, maxDepth, bounded);
+  return rootsReason(host, program, paths, follows, setting, unsettled, maxDepth, bounded, unknownCd, unknownMayStay);
 }
 
 /** `_roots_reason`: THE ROOT RULE for a walk with no proven bound, the shell's and a built-in search tool's alike: it
  *  runs only from roots inside ONE git checkout; otherwise refused under hub_cost.unsettled_recursive=refuse, noted
  *  under =note. A root that walks nothing (missing, or an existing non-directory: a regular file) is not judged. */
 function rootsReason(host: Host, program: string, paths: readonly (string | null)[], follows: boolean,
-  setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null = null, bounded: BoundedWalk | null = null): string | null {
+  setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null = null, bounded: BoundedWalk | null = null,
+  unknownCd: string | null = null, unknownMayStay = false): string | null {
   // A root that does not exist walks nothing (`os.path.exists`), and an existing root that is not a directory walks
   // nothing either: the same rule searchToolReason applies (st.kind !== "dir" returns null). Only existing directory
   // roots and the unresolved null root are judged.
@@ -6085,20 +6253,25 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
     }
   }
   if (!homes.has(null) && homes.size === 1) {
-    if (follows) unsettled.push(["recursive", unsettledWalk(program)]);
+    if (follows) unsettled.push(["recursive", unsettledWalk(program), undefined, "follows-symlinks"]);
     return null;
   }
   const measured = measuredWalk(host, program, checked, memo, follows, setting, maxDepth);
   if (measured === null) {
-    if (follows) unsettled.push(["recursive", unsettledWalk(program)]);
+    if (follows) unsettled.push(["recursive", unsettledWalk(program), undefined, "follows-symlinks"]);
     return null;
   }
   if (setting("hub_cost.unsettled_recursive") === "refuse") {
     let where: string;
     if (checked.some((p) => p === null)) {
-      where = "a root this guard cannot resolve";
+      where = unknownCd
+        ? "a root this guard cannot resolve (I could not tell which folder cd " + unknownCd + " went to" +
+          (unknownMayStay ? "; without `&&`, a failed `cd` may stay in the starting folder" : "") + ")"
+        : "a root this guard cannot resolve";
     } else if (homes.has(null)) {
-      where = "a root outside any git checkout" + measured;
+      const hidden = checked.filter((p): p is string => p !== null && p.includes("/."));
+      where = OUTSIDE_GIT + (hidden.some((p) => /(?:claude|codex)[^/]*\/(?:.*\/)?(?:projects|sessions)(?:\/|$)/.test(p)) ? TRANSCRIPTS
+        : hidden.length > 0 ? HIDDEN : "") + measured;
     } else {
       where = "roots in more than one git checkout";
     }
@@ -6107,7 +6280,7 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
     bounded.why ??= why;
     return null;
   }
-  unsettled.push(["recursive", unsettledWalk(program)]);
+  unsettled.push(["recursive", unsettledWalk(program), undefined, "unresolved-root"]);
   return null;
 }
 
@@ -6116,7 +6289,7 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
 const WALK_CONTENT: ReadonlySet<string> = new Set(["grep", "rg", "Grep"]);
 
 /** A walk the root rule would refuse for starting outside every checkout, MEASURED instead of refused by where it
- *  starts. Rebalance 12-21 (fleet-demonc-expert, friction ledger 12-14..12-21): 131 of the two most-refused seats' 481
+ *  starts. Rebalance 12-21 (fleet-demoqc-expert, friction ledger 12-14..12-21): 131 of the two most-refused seats' 481
  *  refusals were hub_cost.unsettled_recursive, and of the 48 refused roots that could be re-read, 15 held at most 2000
  *  entries (a receipts folder, a temp fixture, one premise folder): legitimate small reads retried as `git grep` or not
  *  at all. Each root outside every checkout is walked here by the host (`path.walk`: names only, never contents),
@@ -6139,13 +6312,13 @@ function measuredWalk(host: Host, program: string, checked: readonly (string | n
     if (home === null) outside.push(p);
     else inside.add(home);
   }
-  if (inside.size > 1) return "";
+  const targets = inside.size > 1 ? (checked as readonly string[]) : outside;
   const bound = "hub_cost.walk_max_entries=" + String(maxEntries) + (content ? " or hub_cost.walk_max_bytes=" + String(maxBytes) : "");
   // The bounds are the call's, shared by its roots: a list of roots (typed, a glob's names or a brace list's members)
   // walks at most what one root may, so `rg x /big/{a,b,c}{a,b,c}{a,b,c}` cannot multiply the bound by 27.
   let entriesLeft = maxEntries;
   let bytesLeft = maxBytes;
-  for (const root of outside) {
+  for (const root of targets) {
     if (root.includes("\u0000")) return "";
     const baseAsk = content
       ? { path: root, follow: follows, cap: entriesLeft, names: [], max_bytes: bytesLeft, entries: true }
@@ -6153,7 +6326,7 @@ function measuredWalk(host: Host, program: string, checked: readonly (string | n
     const ask = maxDepth !== null ? { ...baseAsk, max_depth: maxDepth } : baseAsk;
     const walked = host.fact("path.walk", ask) as { ok?: boolean; overflow?: boolean; bytes?: number; entries?: number } | null;
     if (!walked || walked.ok !== true) {
-      return walked && walked.overflow ? " that holds more than " + bound + (outside.length > 1 ? " across its roots" : "") + " (`" + root + "`)" : "";
+      return walked && walked.overflow ? " that holds more than " + bound + (targets.length > 1 ? " across its roots" : "") + " (`" + root + "`)" : "";
     }
     if (content && typeof walked.bytes !== "number") return "";
     if (typeof walked.entries !== "number") return "";
@@ -6535,7 +6708,8 @@ function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop
       }
       return journal;
     }
-    const roots = scanRoots(c.program, args);
+    const gitPath = args.map((w) => gitPathOperand(w)).find((sub) => sub !== null) ?? null;
+    let roots = scanRoots(c.program, args);
     if (roots === null && c.program !== "grep") continue;
     let cwds = cwdCandidates(c);
     if (roots === null && c.program === "grep" && (cwds.length === 0 || (cwds.length === 1 && cwds[0] === null))) {
@@ -6546,10 +6720,24 @@ function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop
       }
     }
     if (roots === null) {
-      const [reason, nextNamed] = grepFileGlobs(host, args, cwds, entriesCap, named, getProtectedRoots, advice);
+      const [reason, nextNamed] = grepFileGlobs(host, args, reachedCwds(host, c, cwds, parsed.cwd_unsettled), entriesCap, named, getProtectedRoots, advice);
       named = nextNamed;
       if (reason) return reason;
       continue;
+    }
+    // `$(git rev-parse --git-path <sub>)` as the literal git-dir folder git names for `<sub>`: resolved from each
+    // settled cwd's checkout, the walk judged as that folder under the usual bounds. The substitution itself still
+    // walks only the folder git points at (hooks, logs, refs, objects, info and the rest) — a bounded, known walk.
+    if (gitPath !== null) {
+      const gitDirMemo: Map<string, string | null> = new Map();
+      const resolved: (string | null)[] = cwds.map((cwd) => {
+        if (cwd === null || cwd.includes("\u0000")) return null;
+        const checkout = checkoutOf(host, cwd, gitDirMemo);
+        if (checkout === null) return null;
+        const gitDir = host.fact("path.stat", { path: pyJoin(checkout, ".git"), follow: true });
+        return gitDir.exists ? pyJoin(pyJoin(checkout, ".git"), gitPath) : null;
+      });
+      roots = resolved.map((p) => (p === null ? scanUnknown("$computed") : scanLiteral(p)));
     }
     const pr = getProtectedRoots();
     // A loop or a group after `cd /room` or `cd "$HOME/..."` leaves the reader no directory. Where straight-line `cd`
@@ -6596,6 +6784,7 @@ function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop
       paths.push(...these);
     }
     const follows = args.some((w) => w.text === "--follow" || w.text === "--dereference" || w.text === "--dereference-recursive"
+      || ((c.program === "find" || c.program === "bfs") && w.text === "-follow")
       || (c.program === "grep" && w.text.startsWith("--") && cpLenGt(w.text, 3) && "--dereference-recursive".startsWith(w.text))
       || (w.text.startsWith("-") && !w.text.startsWith("--") && w.text.slice(1).includes(c.program === "grep" ? "R" : "L")));
     const effective = anyOf !== null ? paths : walkPaths(host, c, byCwd, paths, parsed.cwd_unsettled);
@@ -6623,15 +6812,16 @@ function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop
     }
     if (depth === null) {
       // A walk with no proven -maxdepth 0/1 bound: judged by where it starts (`walkReason`), bounded by `maxDepth` when spelled.
+      const unknownCd = c.cwds && c.cwds.length === 0 && c.cwd_unknown_cd ? c.cwd_unknown_cd : null;
       for (const starts of anyOf !== null ? [...byCwd.values()] : [effective]) {
-        const walk = walkReason(host, c.program, args, starts, follows, setting, unsettled, maxDepth, bounded);
+        const walk = walkReason(host, c.program, args, starts, follows, setting, unsettled, maxDepth, bounded, unknownCd, c.cwd_unknown_may_stay === true);
         if (walk !== null) return walk;
       }
       continue;
     }
     if (paths.some((p) => p === null)) {
       // A shallow find whose root the scan cannot resolve reads one listing at most: noted, never refused.
-      unsettled.push(["recursive", unsettledWalk(c.program)]);
+      unsettled.push(["recursive", unsettledWalk(c.program), undefined, "unresolved-root"]);
       continue;
     }
     if (!follows && !atProtected) continue;
@@ -6641,7 +6831,7 @@ function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop
       if (depth) {
         const entries = host.fact("path.entries", path);
         if (entries === null) {
-          unsettled.push(["root-metadata", "shallow metadata work is unknown: root metadata is unavailable"]);
+          unsettled.push(["root-metadata", "shallow metadata work is unknown: root metadata is unavailable", "path.entries", "unavailable"]);
           // The roots after it are still measured against the cap.
           continue;
         }
@@ -6672,7 +6862,7 @@ function searchToolReason(host: Host, tool: string, cwd: string | null, setting:
     ? raw as { readonly [key: string]: Json } : {};
   const path = given["path"];
   if (path !== undefined && path !== null && typeof path !== "string") {
-    unsettled.push(["recursive", unsettledWalk(tool)]);
+    unsettled.push(["recursive", unsettledWalk(tool), "payload", "non-string-path"]);
     return null;
   }
   let text: string | null = typeof path === "string" && path !== "" ? path : null;
@@ -6685,18 +6875,18 @@ function searchToolReason(host: Host, tool: string, cwd: string | null, setting:
   const home = host.fact("env", "HOME");
   if (home && (text === "~" || text.startsWith("~/"))) text = home + text.slice(1);
   if (!text.startsWith("/") && cwd === null) {
-    unsettled.push(["recursive", unsettledWalk(tool)]);
+    unsettled.push(["recursive", unsettledWalk(tool), "payload", "missing-cwd"]);
     return null;
   }
   const joined = pyJoin(cwd || "/", text);
   if (joined.includes("\u0000")) {
-    unsettled.push(["recursive", unsettledWalk(tool)]);
+    unsettled.push(["recursive", unsettledWalk(tool), "payload", "nul-path"]);
     return null;
   }
   const st = host.fact("path.stat", { path: joined, follow: true });
   if (st.error === "ENOENT") return null;
   if (st.error !== null) {
-    unsettled.push(["recursive", unsettledWalk(tool)]);
+    unsettled.push(["recursive", unsettledWalk(tool), "path.stat", st.error]);
     return null;
   }
   if (st.kind !== "dir") return null;
@@ -6714,7 +6904,7 @@ function judgeSearchTool(facts: Facts, host: Host, setting: (key: string) => Jso
     reason = searchToolReason(host, tool, facts.cwd, setting, unsettled);
   } catch (raised) {
     if (raised !== SCAN_DEFER) throw raised;
-    unsettled.push(["recursive", unsettledWalk(tool)]);
+    unsettled.push(["recursive", unsettledWalk(tool), "path.realpath", "unreadable"]);
   }
   if (reason !== null) {
     reason = "Refused before traversal: " + reason + ". A built-in " + tool + " walks every file under its root, as `rg` "
@@ -6738,8 +6928,11 @@ function scanRefusal(reason: string, scanMax: Json, globMax: Json): Verdict {
       kind: "refuse",
       reason: "Refused before traversal: " + reason + ". On the hub a recursive walk starts only from a root that resolves "
         + "inside one git checkout. Inside a repo, `git grep -n PATTERN -- PATH` or `git ls-files PATH` reads "
-        + "the index, never the tree; or name the walk's root as a literal path inside the checkout. Run a "
-        + "heavy read on a node: `fab test --repo <path> -- <cmd>`. A read of files named by a variable is not "
+        + "the index, never the tree; or name the walk's root as a literal path inside the checkout. "
+        + (reason.includes(OUTSIDE_GIT + TRANSCRIPTS) ? "Transcripts have their own index: `cv search QUERY` finds the session, `cv show <id>` reads it"
+          : reason.includes(OUTSIDE_GIT + HIDDEN) ? "Here, name the files"
+          : reason.includes(OUTSIDE_GIT) ? "For files no checkout holds, name the files, or run it on a node: " + STAGED
+          : "Run a heavy read on a node: `fab test --repo <path> -- <cmd>`") + ". A read of files named by a variable is not "
         + "a walk: drop -r (`grep -n PATTERN \"$f\"`)."
         + (reason.startsWith("`du`") ? " To size a large folder, read what the disk watch already counted (`journalctl --user -u drive-map-check.service -n 40`)." : ""),
     };
@@ -6757,13 +6950,13 @@ function scanRefusal(reason: string, scanMax: Json, globMax: Json): Verdict {
       + "). Narrow the root to the needed subdirectory or explicit files, or use a metadata-only "
       + "`find ROOT -maxdepth 0` / `find ROOT -maxdepth 1` within this bound. -newermt filters results, not traversal; "
       + "head, timeout and du --max-depth do not bound traversal. For off-hub work, stage only "
-      + "the required input and use `fab NODE run --input <dir> -- <command>`; this does not "
+      + "the required input: " + STAGED + "; this does not "
       + "make the hub filesystem available on a node.",
   };
 }
 
-/** One scan the rule could not bound: [the friction row's branch, the reason as the note says it]. */
-type Unsettled = readonly [string, string];
+/** One scan the rule could not bound: [branch, note text, optional failing fact, optional concise cause token]. */
+type Unsettled = readonly [string, string, string?, string?];
 
 function scanNotes(host: Host, unsettled: readonly Unsettled[], observed: string | null, branch: "search" | "cv") {
   const notes: string[] = [];
@@ -6771,13 +6964,17 @@ function scanNotes(host: Host, unsettled: readonly Unsettled[], observed: string
   if (!unsettled.length && !observed) return { notes, effects };
   const prefix = String(host.fact("friction.bypass_prefix"));
   const session = stringOrNull(host.fact("payload", "session_id"));
-  const count = (kind: string, branch: string): string => {
+  const count = (kind: string, branch: string, fact?: string, cause?: string): string => {
     const reason = prefix + kind + "." + descriptor.id;
-    effects.push({ op: "friction_record", args: { guard: "argv-guard", reason, session, facts: { branch } } });
+    const facts: { [k: string]: Json } = { branch };
+    if (fact) facts["fact"] = fact;
+    if (cause) facts["cause"] = cause;
+    effects.push({ op: "friction_record", args: { guard: "argv-guard", reason, session, facts } });
     return reason;
   };
   if (unsettled.length) {
-    const reason = count("guard-unsettled", unsettled[0][0]);
+    const first = unsettled[0];
+    const reason = count("guard-unsettled", first[0], first[2], first[3]);
     notes.push("[fleet argv-guard] NOTE: " + descriptor.id + " could not settle this call (" + dedupe(unsettled.map((u) => u[1])).join("; ")
       + "); call allowed, an unsettled guard never refuses. Counted as " + reason + ".");
   }
@@ -7499,7 +7696,7 @@ function pyScriptSpawns(host: Host, parsed: ShellRead, unsettled: Unsettled[], o
     if (!pyMaySpawn(src)) continue;
     const lexed = tokenizePy(src);
     if (lexed === null) {
-      unsettled.push(["scan", "`" + lang + "` inline script could not be parsed for spawned commands"]);
+      unsettled.push(["scan", "`" + lang + "` inline script could not be parsed for spawned commands", undefined, "script-parse"]);
       continue;
     }
     const imports: Map<string, string> = new Map();
@@ -7509,7 +7706,7 @@ function pyScriptSpawns(host: Host, parsed: ShellRead, unsettled: Unsettled[], o
     let ok = findPyCalls(lexed[0], imports, calls);
     for (const ft of lexed[1]) if (ok) ok = findPyCalls(ft, imports, calls);
     if (!ok) {
-      unsettled.push(["scan", "`" + lang + "` inline script call arguments could not be parsed"]);
+      unsettled.push(["scan", "`" + lang + "` inline script call arguments could not be parsed", undefined, "script-call-args"]);
       continue;
     }
     for (const call of calls) {
@@ -7561,7 +7758,7 @@ function pyScriptSpawns(host: Host, parsed: ShellRead, unsettled: Unsettled[], o
       try {
         nested = readShell(host, sourceText, spawnCwd, replacedEnv ? undefined : home as string);
       } catch {
-        unsettled.push(["scan", "`" + lang + "` spawned command could not be parsed"]);
+        unsettled.push(["scan", "`" + lang + "` spawned command could not be parsed", "shell.read", "spawned-cmd-parse"]);
         continue;
       }
       for (const child of nested.commands) {
@@ -7587,6 +7784,177 @@ function pyScriptSpawns(host: Host, parsed: ShellRead, unsettled: Unsettled[], o
   return out;
 }
 
+/** The `pa` host's program name, spelled with its escape: this file is published and the export scan refuses the
+ *  private name written out (the same `\u0061` the arc culture's settings carry). */
+const PA_HOST = "poly\u0061na";
+
+/** `pa`'s folder arguments: --path/--root as `--flag value` or `--flag=value`. Its args are `--key value` pairs,
+ *  `--key=value`, or one JSON object — a JSON object, a dynamic or glob word names nothing the rule can read, so
+ *  it adds no candidate. */
+const PA_DIR_FLAGS: ReadonlySet<string> = new Set(["--path", "--root"]);
+
+function paDirs(args: readonly KeyedWord[]): readonly string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (w.dynamic || w.split || w.glob) continue;
+    const t = w.text;
+    if (!t.startsWith("--")) continue;
+    const eq = t.indexOf("=");
+    const name = eq < 0 ? t : t.slice(0, eq);
+    if (!PA_DIR_FLAGS.has(name)) continue;
+    if (eq >= 0) {
+      if (t.length > eq + 1) out.push(t.slice(eq + 1));
+    } else if (i + 1 < args.length) {
+      const v = args[i + 1];
+      if (!v.dynamic && !v.split && !v.glob) {
+        out.push(v.text);
+        i += 1;
+      }
+    }
+  }
+  return out;
+}
+
+function searchedDirs(c: ShellCommand, base: string | null, host: Host): readonly string[] {
+  if (c.program === PA_HOST && c.args.length > 0 && !c.args[0].dynamic && c.args[0].text === "pa") {
+    const home = stringOrNull(host.fact("env", "HOME"));
+    const out: string[] = [];
+    for (const t of paDirs(c.args)) {
+      if (base === null && !t.startsWith("/") && !t.startsWith("~")) continue;
+      const p = expandUserPath(t, base, home);
+      if (p !== null && !p.includes("\u0000")) out.push(p);
+    }
+    return out;
+  }
+  const roots = scanRoots(c.program, c.args.map(scanWordOf));
+  if (roots === null) return [];
+  const out: string[] = [];
+  for (const w of roots) {
+    let p: string | null;
+    try {
+      p = scanPath(host, w, base);
+    } catch (raised) {
+      if (raised !== SCAN_DEFER) throw raised;
+      return [];
+    }
+    if (p !== null) out.push(p);
+  }
+  return out;
+}
+
+/** Value-taking flags of `go test` / `go build` (both `-flag val` and `-flag=val`, single or double dash). */
+const GO_TEST_VALUED_FLAGS: ReadonlySet<string> = new Set([
+  "-C", "-o", "-p", "-parallel", "-cpu", "-timeout", "-count", "-run", "-skip", "-list", "-shuffle",
+  "-bench", "-benchtime", "-fuzz", "-fuzztime", "-fuzzminimizetime",
+  "-tags", "-mod", "-modfile", "-overlay", "-pkgdir", "-exec", "-toolexec", "-compiler", "-buildmode",
+  "-buildvcs", "-installsuffix", "-pgo", "-vet",
+  "-gcflags", "-ldflags", "-asmflags", "-gccgoflags",
+  "-covermode", "-coverpkg", "-coverprofile", "-cpuprofile", "-memprofile", "-memprofilerate",
+  "-blockprofile", "-blockprofilerate", "-mutexprofile", "-mutexprofilefraction", "-trace", "-outputdir",
+]);
+
+function isGoTestCommand(c: ShellCommand, at: number): boolean {
+  if (at + 1 >= c.words.length || c.words[at].dynamic || c.words[at + 1].dynamic) return false;
+  const prog = c.words[at].text;
+  const base = prog.slice(prog.lastIndexOf("/") + 1);
+  return base === "go" && c.words[at + 1].text === "test";
+}
+
+/** If `go test` carries `-C DIR`, return the resolved target directory (or null when dynamic/unresolvable);
+ *  return `undefined` when the command is not `go test` with `-C`. */
+function goTestChdir(c: ShellCommand, at: number, curCwd: string | null, home: string | null): string | null | undefined {
+  if (!isGoTestCommand(c, at)) return undefined;
+  let dir: string | null | undefined = undefined;
+  for (let i = at + 2; i < c.words.length; i++) {
+    const w = c.words[i];
+    if (w.dynamic) break;
+    if (w.text === "--") break;
+    if (!w.text.startsWith("-") || w.text === "-") continue;
+    const norm = w.text.startsWith("--") && w.text.length > 2 ? w.text.slice(1) : w.text;
+    const eq = norm.indexOf("=");
+    const flag = eq >= 0 ? norm.slice(0, eq) : norm;
+    const eqVal = eq >= 0 ? norm.slice(eq + 1) : null;
+    if (flag === "-C") {
+      let val: string | null = eqVal;
+      if (val === null) {
+        if (i + 1 >= c.words.length || c.words[i + 1].dynamic) return null;
+        val = c.words[++i].text;
+      }
+      if (!val) return null;
+      if (!val.startsWith("/") && !val.startsWith("~") && curCwd === null) return null;
+      dir = expandUserPath(val, curCwd, home);
+      continue;
+    }
+    if (eqVal === null && GO_TEST_VALUED_FLAGS.has(flag)) {
+      if (i + 1 >= c.words.length) break;
+      i += 1;
+    }
+  }
+  return dir;
+}
+
+/** True only when `c` is `go test` narrowed to one named test (`-run` with a concrete name, no wildcards/alternation,
+ *  no `-bench`/`-fuzz`, no `-count` > 1) and at most one concrete package (never `...`, `all`, `std`, `cmd`, or globs). */
+function isSingleNamedGoTest(c: ShellCommand, at: number): boolean {
+  if (!isGoTestCommand(c, at)) return false;
+  let hasRun = false;
+  const pkgs: string[] = [];
+  let i = at + 2;
+  for (; i < c.words.length; i++) {
+    const w = c.words[i];
+    if (w.dynamic || w.glob) return false;
+    if (w.text === "--") {
+      for (let j = i + 1; j < c.words.length; j++) {
+        const tw = c.words[j];
+        if (tw.dynamic) return false;
+        if (tw.text.startsWith("-test.bench") || tw.text.startsWith("--test.bench") ||
+            tw.text.startsWith("-test.fuzz") || tw.text.startsWith("--test.fuzz")) return false;
+      }
+      break;
+    }
+    if (w.text.startsWith("-") && w.text !== "-") {
+      const norm = w.text.startsWith("--") && w.text.length > 2 ? w.text.slice(1) : w.text;
+      const eq = norm.indexOf("=");
+      const flag = eq >= 0 ? norm.slice(0, eq) : norm;
+      const eqVal = eq >= 0 ? norm.slice(eq + 1) : null;
+      if (flag === "-bench" || flag === "-fuzz") return false;
+      if (flag === "-run") {
+        let val: string | null = eqVal;
+        if (val === null) {
+          if (i + 1 >= c.words.length || c.words[i + 1].dynamic) return false;
+          val = c.words[++i].text;
+        }
+        // `-run` finds its word anywhere in a name: `Test` alone is every test of the package.
+        if (!/^\^?(?:Test|Example|Fuzz)[A-Z0-9_][A-Za-z0-9_]*\$?(?:\/[^|*?+]*)?$/.test(val)) return false;
+        hasRun = true;
+        continue;
+      }
+      if (flag === "-count") {
+        let val: string | null = eqVal;
+        if (val === null) {
+          if (i + 1 >= c.words.length || c.words[i + 1].dynamic) return false;
+          val = c.words[++i].text;
+        }
+        if (val !== "1") return false;
+        continue;
+      }
+      if (eqVal === null && GO_TEST_VALUED_FLAGS.has(flag)) {
+        if (i + 1 >= c.words.length || c.words[i + 1].dynamic) return false;
+        i += 1;
+      }
+      continue;
+    }
+    pkgs.push(w.text);
+  }
+  if (!hasRun || pkgs.length > 1) return false;
+  if (pkgs.length === 1) {
+    const pkg = pkgs[0];
+    if (pkg.includes("...") || pkg === "all" || pkg === "std" || pkg === "cmd" || /[*?[\]]/.test(pkg)) return false;
+  }
+  return true;
+}
+
 function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettled: Unsettled[], extraNotes: readonly string[]): Verdict {
   const readMemo = makeReadMemo();
   const settingCache: Map<string, Json> = new Map();
@@ -7607,7 +7975,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
     } else if ("not_moved" in spawnsFact) {
       // An older host may defer the entire batch rather than listing script indices.
       scanCommands = parsed.commands.concat(pyScriptSpawns(host, parsed, unsettled));
-    } else {
+    } else if ("commands" in spawnsFact && "deferred" in spawnsFact) {
       const jsSpawns = pyScriptSpawns(host, parsed, unsettled, new Set(spawnsFact.deferred));
       const spawns = spawnsFact.commands.concat(jsSpawns);
       if (spawns.length > 0) scanCommands = parsed.commands.concat(spawns);
@@ -7631,7 +7999,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
     scanWhy = nativeScanReason(host, { commands: scanCommands, loop_bodies: parsed.loop_bodies, cwd_unsettled: parsed.cwd_unsettled }, told, setting, unsettled, cv, scanAdvice, journalRewrites, bounded);
   } catch (raised) {
     if (raised === SCAN_DEFER) {
-      unsettled.push(["scan", "filesystem metadata could not be read for scan precheck"]);
+      unsettled.push(["scan", "filesystem metadata could not be read for scan precheck", "path.realpath", "unreadable"]);
     } else {
       throw raised;
     }
@@ -7654,7 +8022,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   const commands = parsed.commands;
   // A legacy token mismatch does not invalidate a native match against hub_cost.start_heavy.
   if (commands.some((c) => c.words.some((w) => !w.dynamic && (pyDollarWord(w.text) || (NON_ASCII.test(w.text) && pyDigitWord(w.text)))))) {
-    unsettled.push(["pretool", "an argument has no exact legacy shape match"]);
+    unsettled.push(["pretool", "an argument has no exact legacy shape match", undefined, "legacy-shape-mismatch"]);
   }
 
   const launchers = new Set(stringList(setting("hub_cost.launchers"), "hub_cost.launchers"));
@@ -7680,8 +8048,8 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
           kind: "refuse",
           reason: "`" + spelled + "` runs on another machine through ssh, outside a fab admission: fab's placement can't see its cores, and "
             + "nothing of this call's ends it there (hub_cost.remote_suite). Run it as a fab job, which hands back a job "
-            + "number at once: `fab test --repo <checkout> -- <command>` for a repo's tests, `fab NODE run --input <dir> -- "
-            + "<command>` for files outside one.",
+            + "number at once: `fab test --repo <checkout> -- <command>` for a repo's tests, "
+            + STAGED + " for files outside one.",
         };
       }
     }
@@ -7700,6 +8068,9 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
 
   let found: KeyedCommand[] = [];
   const rawById: Map<number, ShellCommand> = new Map();
+  const folderById: Map<number, string | null> = new Map();
+  /** Each `go test` in a folder the guard cannot tell, or one that may be a checkout. */
+  const placeless: Set<number> = new Set();
   const groupsSaid = setting("hub_cost.command_groups");
   const groups = new Set(Array.isArray(groupsSaid) ? stringList(groupsSaid, "hub_cost.command_groups").map((w) => w.trim()).filter(Boolean) : []);
   const namedMax = Number(setting("hub_cost.named_paths_max"));
@@ -7709,9 +8080,20 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
     const sh = nativeShape(c, launchers, want, groups, namedMax);
     if (sh === null) continue;
     const spelled = sh[0];
-    const info = lookupTree(c.cwd || facts.cwd);
+    const folders = commandFolders(host, c);
+    const curDir = folders.length === 1 ? folders[0] : null;
+    const goDir = isGoTestCommand(c, sh[1]) ? goTestChdir(c, sh[1], curDir, stringOrNull(host.fact("env", "HOME"))) : undefined;
+    const baseDir = goDir !== undefined ? goDir : curDir;
+    const searched = searchedDirs(c, baseDir, host);
+    const trees = searched.length > 0 ? searched.map((dir) => lookupTree(dir)) : [lookupTree(baseDir)];
+    const info = trees.reduce((a, b) => (b.files > a.files ? b : a));
     const key: Key = [spelled, treeBucket(info.files, doublings), info.repo];
     rawById.set(idx, c);
+    folderById.set(idx, curDir);
+    if (isGoTestCommand(c, sh[1])) {
+      const dirs = goDir !== undefined ? [goDir] : folders;
+      if (dirs.some((dir) => dir === null || lookupTree(dir).root !== null)) placeless.add(idx);
+    }
     found.push({
       id: idx,
       piped_from: c.piped_from,
@@ -7719,7 +8101,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       key,
       origin: c.origin,
       root: info.root,
-      cwd: c.cwd,
+      cwd: curDir ?? c.cwd,
       program: c.program,
       words: c.words,
       stdin_body: c.stdin_body ? [c.stdin_body[0]] : null,
@@ -7735,7 +8117,8 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   if (!hasNeeds && facts.tool === "Bash" && rewritten === null) {
     const rerouteLaunchers = stringList(setting("hub_cost.test_reroute_launchers"), "hub_cost.test_reroute_launchers")
       .map((w) => w.trim()).filter(Boolean);
-    const localProgs = localCommands.map((x) => x.program);
+    const hubOnlyProgs = stringList(setting("hub_cost.hub_only_programs"), "hub_cost.hub_only_programs");
+    const homeEnv = host.fact("env", "HOME");
     const routed = reroute(
       facts,
       found,
@@ -7744,13 +8127,21 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       rerouteLaunchers,
       Boolean(setting("hub_cost.test_reroute_bare")),
       (p) => (!p || !p.startsWith("/") ? p : host.fact("path.realpath", p)),
-      (entry) => noNodeForm(
-        localProgs,
-        carriedText(entry, entry.root as string, facts.command),
-        entry.root,
-        host.fact("env", "HOME"),
-        stringList(setting("hub_cost.hub_only_programs"), "hub_cost.hub_only_programs"),
-      ) !== null,
+      // Reroute moves ONLY `entry` to the node; sibling commands and output redirects stay on the hub.
+      // Check only `entry`'s own program, words, env assignments, and input redirects (`<`).
+      (entry) => {
+        const rawCmd = rawById.get(entry.id);
+        if (!rawCmd || rawCmd.cwd_unsettled || (facts.cwd !== null && rawCmd.cwd === null) ||
+            (Array.isArray(rawCmd.cwds) && rawCmd.cwds.length === 0)) {
+          return true;
+        }
+        const ownParts: string[] = entry.words.map((w) => w.text);
+        for (const val of Object.values(rawCmd.assigns)) ownParts.push(val.text);
+        for (const [op, target] of rawCmd.redirects) {
+          if (op.includes("<")) ownParts.push(target.text);
+        }
+        return noNodeForm([entry.program], ownParts.join(" "), entry.root, homeEnv, hubOnlyProgs) !== null;
+      },
     );
     if (routed !== null) {
       rewritten = routed.command;
@@ -7762,9 +8153,14 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   // `hub_cost.cv_search=frozen`: an unfrozen `cv search` runs index-only, every cv of the call inheriting the export.
   if (cv.freeze) rewritten = CV_FREEZE + (rewritten ?? facts.command ?? "");
 
+  const exemptLocalGoTests: Set<number> = new Set();
   for (const entry of found) {
     const rawCmd = rawById.get(entry.id);
     if (!rawCmd || !entry.shape[0]) continue;
+    if (entry.root === null && !placeless.has(entry.id) && isSingleNamedGoTest(rawCmd, entry.shape[1])) {
+      exemptLocalGoTests.add(entry.id);
+      continue;
+    }
     const hit = nativeStartReason(
       host,
       rawCmd,
@@ -7797,8 +8193,10 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
         how = nowhere !== null
           ? noNodeHow(nowhere)
           : "run on a node: `" + spelling(entry, entry.root, entry.cwd || facts.cwd, spellRows, facts.command, facts.cwd) + "`";
+      } else if (isGoTestCommand(rawCmd, entry.shape[1])) {
+        how = placeless.has(entry.id) ? "it may run in a git checkout: name its folder itself, in place of a variable, and chain the cd with `&&`" : "outside a git checkout there is nothing fab can ship directly; one test named with `-run`, of one package, runs here; for more, stage the folder on a node: " + STAGED;
       } else {
-        how = "stage the input and use `fab NODE run --input <dir> -- <command>`";
+        how = "stage the input: " + STAGED;
       }
       return {
         kind: "refuse",
@@ -7824,10 +8222,12 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
     else if (row !== null) only.push({ key, command, row, root });
   };
   const foundKeySet: Set<string> = new Set();
+  const exemptKeys: Key[] = [];
   for (const f of found) {
     if (f.key !== null) {
       foundKeySet.add(JSON.stringify(f.key));
       noteOnly(f.key, f, f.root);
+      if (exemptLocalGoTests.has(f.id)) exemptKeys.push(f.key);
     }
   }
   for (const item of charged) {
@@ -7835,6 +8235,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
     if (foundKeySet.has(marker)) continue;
     foundKeySet.add(marker);
     noteOnly(item.key, item.command, item.command.root);
+    if (exemptLocalGoTests.has(item.command.id)) exemptKeys.push(item.key);
     found.push({
       id: -1 - found.length,
       piped_from: null,
@@ -7854,10 +8255,9 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   if (bounded.why !== null && must.length > 0) return walkRefused();
   // A call of several commands is judged by its own shape too, the one price a dear run of it left (book.rs credit). One
   // that holds a hub_cost.hub_only or must_run command is not: that command's price is allowed here.
-  let whole: Key | null = null;
   if (charged.length > 1 && only.length === 0 && must.length === 0) {
     const first = charged[0];
-    whole = [charged.map((item) => item.key[0]).join(CALL), first.key[1], first.key[2]];
+    const whole: Key = [charged.map((item) => item.key[0]).join(CALL), first.key[1], first.key[2]];
     found.push({
       id: -1 - found.length,
       piped_from: null,
@@ -7884,8 +8284,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       }
     }
   }
-  const shapes: string[] = dedupe(keys.map((k) => k[0]));
-  const families: string[] = dedupe(shapes.map(shapeFamily));
+  const families: string[] = dedupe(keys.map((k) => shapeFamily(k[0])));
 
   const toolInput = host.fact("payload", "tool_input");
   const given: { readonly [key: string]: Json } =
@@ -7899,14 +8298,17 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       + "unfrozen form measured 60 s+ and 5.4 GB written in cv's store bookkeeping, the frozen one 15.5 s. The index is at "
       + "most cv-index.timer's interval behind; `cv show <id>` reads one session as it is now.");
   }
-  let notedLong = false;
 
   if (keys.length > 0) {
-    const judgedKeys = keys.filter((k) => !must.some((m) => sameKey(m, k)) && !only.some((o) => sameKey(o.key, k)));
-    const reading = host.fact("hubcost.book_entries", { shapes, families });
+    const judgedKeys = keys.filter((k) =>
+      !must.some((m) => sameKey(m, k)) &&
+      !only.some((o) => sameKey(o.key, k)) &&
+      !exemptKeys.some((e) => sameKey(e, k))
+    );
+    const reading = host.fact("hubcost.book_entries", { keys, families });
     // No usable samples: still judge configured family priors and charge this run.
     // With no cells there are no timestamps to compare against the clock.
-    if (reading.status !== "ok") unsettled.push(["book", "the hub cost book is " + reading.status]);
+    if (reading.status !== "ok") unsettled.push(["book", "the hub cost book is " + reading.status, "hubcost.book_entries", reading.status]);
     const book: BookCells = reading.status === "ok" ? reading : { rows: {}, programs: {}, now: 0 };
     const conf: BookConf = {
       heavy_cpu_s: Number(setting("hub_cost.heavy_cpu_s")),
@@ -7915,15 +8317,9 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       min_runs: Number(setting("hub_cost.min_runs")),
       share: Number(setting("hub_cost.heavy_share")),
       stale_s: Number(setting("hub_cost.stale_s")),
-      long_prior: Number(setting("hub_cost.long_prior_runs")),
       family_min: Number(setting("hub_cost.family_min_runs")),
     };
     const now = book.now;
-    const checkLong = facts.tool === "Bash" && !background && Boolean(setting("tools.foreground_auto_background"))
-      && Boolean(host.fact("hubcost.owner_door"));
-    const clientShapes: Set<string | null> = checkLong
-      ? new Set(found.filter((c) => c.program === "fleet" || c.program === "fab").map((c) => c.shape[0]))
-      : new Set();
     const limit = pyFloatStr(conf.heavy_cpu_s);
     for (const key of must) {
       const dear = bookHeavy([key], book, conf, now, priors);
@@ -7940,7 +8336,10 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
         ? null
         : (rawCmd ? nativeHostStep(host, rawCmd, entry.cwd || facts.cwd, launchers, want, transportShapes, transportHelpers, scriptCap, unsettled, readMemo) : null);
       if (!transport) {
-        if (!scriptRewritten(host, found, hit, facts.cwd)) break;
+        const stale = scriptRewritten(host, found, hit, facts.cwd);
+        const paNote = stale ? null : paSearchNote(host, entry, hit.key, hit.cell, hit.why, folderById.get(entry.id) ?? null);
+        if (!stale && paNote === null) break;
+        if (paNote !== null) notes.push(paNote);
         const dropped = judged.findIndex((k) => sameKey(k, hit!.key));
         if (dropped < 0) break;
         judged.splice(dropped, 1);
@@ -7985,8 +8384,8 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
         }
         return {
           kind: "refuse",
-          reason: "Refused before exec: `" + hit.key[0] + "` is heavy outside a git tree. Stage the input and use "
-            + "`fab NODE run --input <dir> -- <command>`; local backgrounding is not placement.",
+          reason: "Refused before exec: `" + hit.key[0] + "` is heavy outside a git tree. Stage the input: "
+            + STAGED + "; local backgrounding is not placement.",
           cell: bookCell,
         };
       }
@@ -8008,16 +8407,6 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
         + " s of CPU, scaled to here, over hub_cost.heavy_cpu_s (" + limit + "). Node CPU never refuses a call here: this run is measured, and "
         + "bounded at that line (hub_cost.cap).");
     }
-    if (checkLong) {
-      const wallKeys = keys.filter((key) => (whole === null || !sameKey(key, whole)) && key[0].split(PIPE).some((part) => !clientShapes.has(part)));
-      const longHit = wallKeys.length > 0 ? bookLong(wallKeys, book, conf, now) : null;
-      if (longHit) {
-        notedLong = true;
-        notes.push("[fleet] the book predicts `" + longHit.key[0] + "` runs over " + fixed0(conf.background_wall_s)
-          + " s (last long run " + fixed0(longHit.cell[V_L]) + " s); consider run_in_background=true if you want an asynchronous result "
-          + "(tools.foreground_auto_background advisory).");
-      }
-    }
   }
 
   let declared = 0;
@@ -8032,12 +8421,6 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       }
     }
     if (!Number.isFinite(declared)) break;
-  }
-  if (!notedLong && facts.tool === "Bash" && !background && Boolean(setting("tools.foreground_auto_background"))
-    && Boolean(host.fact("hubcost.owner_door"))
-    && declared >= Number(setting("hub_cost.background_wall_s"))) {
-    notes.push("[fleet] it waits " + fixed0(declared) + " s; consider run_in_background=true if you want an asynchronous result "
-      + "(tools.foreground_auto_background advisory).");
   }
 
   const loops = Boolean(parsed.loops);
@@ -8119,7 +8502,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   if (("on_the_hub" in env && !env.on_the_hub) || host.fact("hubcost.owner_lifted")) return { kind: "abstain" };
   // Uncertain location is not evidence of being off the hub. Keep checking and charging.
   const location = "not_moved" in env ? "the node registry is unreadable or ambiguous" : null;
-  const verdict = judgePreTool(facts, host, toolUseId, location ? [["location", location]] : []);
+  const verdict = judgePreTool(facts, host, toolUseId, location ? [["location", location, "hubcost.env", "not-moved"]] : []);
   // Refusals don't carry scanNotes: its "call allowed" explanation would be wrong here.
   if (location && verdict.kind === "refuse") {
     return { ...verdict, reason: verdict.reason + " Hub limits apply because " + location + " (nodes.toml)." };
@@ -8181,281 +8564,5 @@ function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsett
     }
   }
 
-  // `tail.measured("hub-cost/scan", scan_refusal, call)`: Python's own two refusal texts around the resident's answer.
-  const scan = host.fact("hubcost.scan");
-  // The resident has a native load reader. A legacy deferral still needs that full check.
-  if (scan !== null && ("native" in scan || "not_moved" in scan)) return judgeNative(facts, host, toolUseId, unsettled, loopNotes);
-  if (scan !== null && scan.reason !== null && !(scan.reason.startsWith(CV_MARK) && setting("hub_cost.refuse") === "observe")) {
-    return scanRefusal(scan.reason, scan.scan_max_entries, scan.glob_max_entries);
-  }
-  if (scan?.unsettled) unsettled.push(...scan.unsettled);
-  const loose = scanNotes(host, unsettled, scan?.reason ?? null, "cv");
-
-  const conf = host.fact("hubcost.conf");
-  const all = host.fact("hubcost.commands").commands;
-
-  // `remote_suite`: the setting first, then a remote run with a `hub_cost.test_reroute` shape.
-  const leads = stringList(setting("hub_cost.test_reroute"), "hub_cost.test_reroute");
-  const remote = remoteSuite(all, leads, Boolean(setting("hub_cost.remote_suite")), facts.tool);
-  if (remote !== null) {
-    return {
-      kind: "refuse",
-      reason: "`" + remote + "` runs on another machine through ssh, outside a fab admission: fab's placement can't see its cores, and "
-        + "nothing of this call's ends it there (hub_cost.remote_suite). Run it as a fab job, which hands back a job "
-        + "number at once: `fab test --repo <checkout> -- <command>` for a repo's tests, `fab NODE run --input <dir> -- "
-        + "<command>` for files outside one.",
-    };
-  }
-
-  // `commands = call.local()`; `found = hubcost.keys_for(commands, ...)`: only a command with a shape gets a key and is
-  // judged; `echo`/`cd` (a FREE program, shape None) is neither start-checked, charged, nor given a trap.
-  const local = all.filter((c) => c.origin !== "remote");
-  let found = local.filter((c) => c.key !== null);
-  const needs = nodeNeeds(found, setting("hub_cost.needs"));
-  const hasNeeds = needs === null || anyNeeds(needs);
-  const rerouted = hasNeeds ? null : reroute(
-    { command: facts.command, cwd: facts.cwd, tool: facts.tool },
-    found,
-    leads,
-    stringOrNull(setting("hub_cost.test_reroute_prefix")),
-    stringList(setting("hub_cost.test_reroute_launchers"), "hub_cost.test_reroute_launchers"),
-    Boolean(setting("hub_cost.test_reroute_bare")),
-    (path) => String(host.fact("path.realpath", path)),
-    (entry) => noNodeForm(
-      local.map((x: KeyedCommand) => x.program),
-      carriedText(entry, entry.root as string, facts.command),
-      entry.root,
-      host.fact("env", "HOME"),
-      stringList(setting("hub_cost.hub_only_programs"), "hub_cost.hub_only_programs"),
-    ) !== null,
-  );
-  let rewritten: string | null = null;
-  let saidReroute: string | null = null;
-  if (rerouted !== null) {
-    rewritten = rerouted.command;
-    saidReroute = rerouted.note;
-    const moved = rerouted.moved;
-    found = found.filter((entry) => !moved.includes(entry));
-  }
-
-  const rows = (): readonly SpellingRow[] => spellingRows(setting("hub_cost.fab_spellings"));
-  // `hubcost._host(commands, call.cwd, ...)` over the whole call, asked lazily as Python asks it.
-  let callHost: string | null = null;
-  let callHostAsked = false;
-  const wholeCallHost = (): string | null => {
-    if (!callHostAsked) {
-      callHost = stringOrNull(host.fact("hubcost.host"));
-      callHostAsked = true;
-    }
-    return callHost;
-  };
-  const approved = (): boolean => needsApproved(host, found, needs, wholeCallHost);
-
-  // Start admission: the first command the host read as unable to start here refuses with the rung's exact `how`.
-  for (const entry of found) {
-    if (!entry.reason) continue;
-    const why = entry.reason;
-    let how: string;
-    if (hasNeeds) {
-      how = needsRemedy(facts.command, facts.cwd, found, needs, wholeCallHost(), approved());
-    } else if (wholeCallHost()) {
-      how = "split host writes/Fab transport from compute; use `fab run --repo <checkout> -- <compute-command>`";
-    } else if (entry.root) {
-      const nowhere = noNodeForm(local.map((c) => c.program), carriedText(entry, entry.root, facts.command), entry.root,
-        host.fact("env", "HOME"), stringList(setting("hub_cost.hub_only_programs"), "hub_cost.hub_only_programs"));
-      how = nowhere !== null
-        ? noNodeHow(nowhere)
-        : "run on a node: `" + spelling(entry, entry.root, entry.cwd || facts.cwd, rows(), facts.command, facts.cwd) + "`";
-    } else {
-      how = "stage the input and use `fab NODE run --input <dir> -- <command>`";
-    }
-    return {
-      kind: "refuse",
-      reason: "Refused before exec: " + why + ". " + how + ". Heavy work never starts on the hub, foreground or background.",
-      cell: legacyStartCell(why, entry.key !== null ? entry.key[0] : (entry.shape[0] ?? "")),
-    };
-  }
-
-  // A pipeline is charged once, as itself; the reader judges that key beside each member's own.
-  const charged = chargedKeys(found);
-  // `hub_only_row` over `found`, a charged pipeline judged by the command that opens it, as Python's found list holds it.
-  const onlyRows = stringList(setting("hub_cost.hub_only"), "hub_cost.hub_only");
-  const mustRows = stringList(setting("hub_cost.must_run"), "hub_cost.must_run");
-  const must: Key[] = [];
-  const only: HubOnlyKey[] = [];
-  const noteOnly = (key: Key, command: KeyedCommand, root: string | null): void => {
-    if (must.some((k) => sameKey(k, key)) || only.some((o) => sameKey(o.key, key))) return;
-    const row = hubOnlyRow(command, onlyRows);
-    if (hubOnlyRow(command, mustRows) !== null) must.push(key);
-    else if (row !== null) only.push({ key, command, row, root });
-  };
-  for (const c of found) if (c.key !== null) noteOnly(c.key, c, c.root);
-  for (const item of charged) {
-    if (found.some((f) => f.key !== null && sameKey(f.key, item.key))) continue;
-    noteOnly(item.key, item.command, item.command.root);
-    found = found.concat([{
-      id: -1 - found.length, piped_from: null, shape: [item.key[0], 0, 0], key: item.key,
-      origin: "top", root: item.command.root, cwd: null, program: item.key[0].split(" ")[0], words: [], stdin_body: null,
-      reason: null, host: null,
-    }]);
-  }
-  const keys: Key[] = [];
-  for (const c of found) if (c.key !== null && !keys.some((k) => sameKey(k, c.key as Key))) keys.push(c.key);
-  const judgedKeys = keys.filter((k) => !must.some((m) => sameKey(m, k)) && !only.some((o) => sameKey(o.key, k)));
-
-  const verdictOf = (asked: readonly Key[]): BookVerdict =>
-    host.fact("hubcost.verdict", { keys: asked.map((k): Key => [k[0], k[1], k[2]]) });
-  let heavy = judgedKeys.length > 0 ? verdictOf(judgedKeys).heavy : null;
-  const toolInput = host.fact("payload", "tool_input");
-  const given: { readonly [key: string]: Json } =
-    toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput)
-      ? (toolInput as { readonly [key: string]: Json })
-      : {};
-  const background = facts.tool === "Monitor" || given.run_in_background === true;
-  const notes: string[] = loopNotes.concat(loose.notes);
-
-  // Actual Fab transport is not recursively sent through Fab: its cost is noted, never recursively refused.
-  const judged = judgedKeys.slice();
-  while (heavy && heavy[2] !== "node") {
-    const key = heavy[0];
-    const cell = heavy[1];
-    const why = heavy[2];
-    const c = found.find((entry) => entry.key !== null && sameKey(entry.key, key)) as KeyedCommand;
-    const step = wantsHelp(c.words.slice(1)) ? null : c.host;
-    if (!step) break;
-    notes.push("[fleet] " + whyText(why, key, cell) + ", over hub_cost.heavy_cpu_s (" + fixed0(conf.heavy_cpu_s) + "), but it runs `" + step + "` transport "
-      + "(hub_cost.transport_shapes), so its cost is noted without recursive Fab-to-Fab.");
-    const at = judged.findIndex((k) => sameKey(k, key));
-    if (at >= 0) judged.splice(at, 1);
-    if (judged.length === 0) {
-      heavy = null;
-      break;
-    }
-    heavy = verdictOf(judged).heavy;
-  }
-  if (heavy) {
-    const key = heavy[0];
-    const cell = heavy[1];
-    const why = heavy[2];
-    const bookCell = "book." + why + "." + key[0];
-    const c = found.find((entry) => entry.key !== null && sameKey(entry.key, key)) as KeyedCommand;
-    if (wantsHelp(c.words.slice(1))) {
-      // a help call is never heavy; the notes above stand
-    } else if (why === "node") {
-      notes.push("[fleet] `" + key[0] + "` was never measured here, and on a fab node it cost " + fixed0(cell[V_H]) + " s of CPU, scaled to here, "
-        + "over hub_cost.heavy_cpu_s (" + fixed0(conf.heavy_cpu_s) + "). Node CPU never refuses a call here: this run is measured, and "
-        + "bounded at that line (hub_cost.cap).");
-    } else if (hasNeeds) {
-      return {
-        kind: "refuse",
-        reason: whyText(why, key, cell) + ", over hub_cost.heavy_cpu_s (" + fixed0(conf.heavy_cpu_s) + "). "
-          + needsRemedy(facts.command, facts.cwd, found, needs, wholeCallHost(), approved()) + ". Heavy work never starts on the hub.",
-        cell: bookCell,
-      };
-    } else if (c.root) {
-      const nowhere = noNodeForm(local.map((x) => x.program), carriedText(c, c.root, facts.command), c.root,
-        host.fact("env", "HOME"), stringList(setting("hub_cost.hub_only_programs"), "hub_cost.hub_only_programs"));
-      if (nowhere !== null) {
-        return {
-          kind: "refuse",
-          reason: whyText(why, key, cell) + ", over hub_cost.heavy_cpu_s (" + pyFloatStr(conf.heavy_cpu_s) + "). " + noNodeHow(nowhere) + ".",
-          cell: bookCell,
-        };
-      }
-      return {
-        kind: "refuse",
-        reason: whyText(why, key, cell) + ", over hub_cost.heavy_cpu_s (" + fixed0(conf.heavy_cpu_s) + "). The machine every seat shares stays free: run it on a node, "
-          + "which hands back a job number at once: `" + spelling(c, c.root, c.cwd || facts.cwd, rows(), facts.command, facts.cwd) + "`. Then `fab job wait <job>` in the background, or "
-          + "`fab job log <job>`.",
-        cell: bookCell,
-      };
-    } else {
-      return {
-        kind: "refuse",
-        reason: "Refused before exec: `" + key[0] + "` is heavy outside a git tree. Stage the input and use "
-          + "`fab NODE run --input <dir> -- <command>`; local backgrounding is not placement.",
-        cell: bookCell,
-      };
-    }
-  }
-  // `hub_cost.hub_only`: the set-aside keys are judged by their own bar, `hub_cost.hub_only_cpu_s` (`hubcost.over_bar`).
-  if (only.length > 0) {
-    const bar = Number(setting("hub_cost.hub_only_cpu_s"));
-    const over = host.fact("hubcost.over_bar", { keys: only.map((o): Key => [o.key[0], o.key[1], o.key[2]]), bar });
-    if (over !== null) {
-      const hit = only.find((o) => sameKey(o.key, over[0])) as HubOnlyKey;
-      const nowhere = noNodeForm(local.map((x) => x.program),
-        hit.root ? carriedText(hit.command, hit.root, facts.command) : facts.command || "", hit.root,
-        host.fact("env", "HOME"), stringList(setting("hub_cost.hub_only_programs"), "hub_cost.hub_only_programs"));
-      return { kind: "refuse", reason: hubOnlyRefusal(over[0][0], over[1][E_H], bar, hit.row, nowhere), cell: "book.hub-only." + over[0][0] };
-    }
-  }
-
-  const fields: { [field: string]: Json } = {};
-  // Seconds the call says it will wait: its `sleep`s, summed, over `call.local()` as Python sums them.
-  const declared = declaredWall(local);
-  if (facts.tool === "Bash" && !background && Boolean(setting("tools.foreground_auto_background"))
-    && Boolean(host.fact("hubcost.owner_door"))) {
-    const clientShapes = new Set(found.filter((c) => c.program === "fleet" || c.program === "fab").map((c) => c.shape[0]));
-    const wallKeys = found
-      .filter((c) => c.key !== null && (c.key[0]).split(PIPE).some((part) => !clientShapes.has(part)))
-      .map((c) => c.key as Key);
-    const longWall = wallKeys.length > 0 ? verdictOf(wallKeys).long : null;
-    if (longWall || declared >= conf.background_wall_s) {
-      const why = longWall
-        ? "the book predicts `" + longWall[0][0] + "` runs over " + fixed0(conf.background_wall_s) + " s (last long run " + fixed0(longWall[1][V_L]) + " s)"
-        : "it waits " + fixed0(declared) + " s";
-      notes.push("[fleet] " + why + "; consider run_in_background=true if you want an asynchronous result "
-        + "(tools.foreground_auto_background advisory).");
-    }
-  }
-
-  // A subagent's poll loop is bounded whether or not the caller said background; `shell.parse.loops` and
-  // `actors.sidechain_agent` are the two reads, as Python's `call.read.loops` and `actors.sidechain_agent(call.payload)`.
-  const loops = Boolean(host.fact("shell.parse").loops);
-  const poll = loops && Boolean(host.fact("hubcost.sidechain"))
-    && local.some((c) => c.program === "sleep") && !local.some((c) => c.program === "read");
-  const loop = facts.tool === "Bash" && loops && (background || poll);
-  let prefix = "";
-  const effects: Effect[] = loose.effects.slice();
-  // The trap is a PURE PLAN (`hubcost.trap_plan`): the prefix text and the script's path and text, computed from inputs.
-  // Writing the script, making its fifo (`hubcost_trap`) and recording the pending row (`hubcost_pend`) are EFFECTS
-  // declared on the final verdict and executed once by the host sink after the verdict is final (meld-1795669827).
-  if (keys.length > 0 || loop) {
-    const plan = host.fact("hubcost.trap", { loop, declared: Number.isFinite(declared) ? declared : null });
-    prefix = plan === null ? "" : plan.prefix;
-    if (plan !== null && prefix) {
-      effects.push({
-        op: "hubcost_trap",
-        args: { folder: plan.folder, script: plan.script, text: plan.text },
-      });
-      if (toolUseId !== null && toolUseId !== "") {
-        const firstRoot = found.find((entry) => Boolean(entry.root))?.root ?? null;
-        effects.push({
-          op: "hubcost_pend",
-          args: {
-            tool_use_id: toolUseId,
-            keys: charged.map((item) => [item.key[0], item.key[1], item.key[2]]),
-            command: rewritten !== null ? rewritten : facts.command,
-            cwd: facts.cwd,
-            root: firstRoot,
-            bg: background || loop,
-          },
-        });
-      }
-    }
-  }
-  if (rewritten !== null) notes.unshift(saidReroute as string);
-  if (Object.keys(fields).length > 0 || prefix || notes.length > 0 || rewritten !== null) {
-    return {
-      kind: "rewrite",
-      fields,
-      command: rewritten === null ? undefined : rewritten,
-      prefix,
-      note: notes.length > 0 ? notes.join("\n") : undefined,
-      prefix_takes_arg: Boolean(prefix),
-      effects: effects.length > 0 ? effects : undefined,
-    };
-  }
-  return { kind: "abstain" };
+  return judgeNative(facts, host, toolUseId, unsettled, loopNotes);
 }

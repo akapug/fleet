@@ -675,6 +675,18 @@ impl Closed {
         StartOn::NotKnown(format!("its account {UNNAMED}, and capacity.homed_pools homes it to no project"))
     }
 
+    /// Why a seat of `project` does not pay for a model turn with the account `email` (None: the login does not read), or
+    /// None: an account the switch holds out, or another project's, pays only for its own project.
+    pub fn not_payer(&self, project: Option<&str>, email: Option<&str>) -> Option<String> {
+        let Some(email) = email else {
+            return (!(self.excluded.is_empty() && self.never.is_empty() && self.homed.is_empty())).then(|| "its account does not read".to_owned());
+        };
+        let folder = |p: &str| Path::new(p.trim()).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
+        if project.map(folder).is_some_and(|own| !own.is_empty() && self.homed_to(email).iter().any(|p| folder(p) == own)) { return None; }
+        if named(&self.excluded, email) { return Some(format!("switchrule.excluded_homes names {email}")); }
+        match self.start_on(project, email) { StartOn::Foreign(whose) => Some(format!("{email} is {whose}")), _ => None }
+    }
+
     /// Why no conversation of `email` is copied and none goes to it, or None.
     pub fn why(&self, email: &str) -> Option<String> {
         if named(&self.never, email) { return Some(format!("{NEVER_KEY} names {email}")); }

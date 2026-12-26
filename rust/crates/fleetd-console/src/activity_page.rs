@@ -4,6 +4,7 @@
 //! Colours live in one file, assets/console_look.css; the chart names a category's token (`--c-land`) and never a
 //! colour.
 
+use crate::activity_view::{Ask, Key};
 use crate::backing::{PageData, SourceReport};
 use crate::look;
 use crate::render::esc;
@@ -79,6 +80,32 @@ pub fn read(chat: Option<&crate::chat::ChatPage>, global: &Path, state_root: &Pa
     data
 }
 
+/// Overlay canonical `/seats` liveness (`Working` or `Listening`) onto `/activity`'s per-seat rows so a
+/// seat actively working mid-turn (with no armed chat-wait beacon) is never mislabeled "not live".
+pub(crate) fn overlay_live_seats(data: &mut PageData, seats: &PageData) {
+    if seats.state != "ok" { return; }
+    let live_now: std::collections::BTreeSet<&str> = seats
+        .facts
+        .get("records")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            let st = r.get("state").and_then(Value::as_str).unwrap_or("");
+            crate::pages_people_trace::says_working(st) || st == "Listening"
+        })
+        .filter_map(|r| r.get("seat").and_then(Value::as_str))
+        .collect();
+    if live_now.is_empty() { return; }
+    if let Some(rows) = data.facts.get_mut("activity").and_then(|a| a.get_mut("doc")).and_then(|d| d.get_mut("seats")).and_then(Value::as_array_mut) {
+        for row in rows {
+            if row.get("seat").and_then(Value::as_str).is_some_and(|s| live_now.contains(s)) {
+                row["live"] = Value::Bool(true);
+            }
+        }
+    }
+}
+
 /// A share fraction as a whole percent ("0.34" -> "34%"). A share too small to round to 1 says so instead of reading 0.
 fn pct(share: f64) -> String {
     match (share * 100.0).round() as i64 {
@@ -106,9 +133,9 @@ pub const TABS: [(&str, &str); 2] = [
 pub fn draw(data: &PageData, route: &str, query: &serde_json::Map<String, Value>) -> String {
     let on = look::tab_on(&TABS, query);
     format!(
-        "{}{}<p class=\"sub\"><a href=\"/nodes\">node history</a></p>",
+        "{}{}<p class=\"sub\"><a href=\"/nodes\">Machine history</a></p>",
         crate::navplan::strip(PAGE.key, route, query, true),
-        look::sheet(on, &if on == "chart" { chart_body(data, route, query.get("by").and_then(Value::as_str) == Some("lanes")) } else { tab_html(data, on) }),
+        look::sheet(on, &if on == "chart" { chart_body(data, &Ask::read(route, query)) } else { tab_html(data, on) }),
     )
 }
 
@@ -117,85 +144,16 @@ fn tab_html(data: &PageData, tab: &str) -> String {
     let act = data.facts.get("activity").unwrap_or(&Value::Null);
     match tab {
         "seats" => activity_html(act, seats_table),
-        _ => chart_body(data, PATH, false),
+        _ => chart_body(data, &Ask::read(PATH, &Map::new())),
     }
 }
 
 /// The first screen: the chart by agents or by lanes, under one switch whose choice is in the address.
-fn chart_body(data: &PageData, route: &str, by_lanes: bool) -> String {
-    let act = data.facts.get("activity").unwrap_or(&Value::Null);
-    let lanes = data.facts.get("lanes").unwrap_or(&Value::Null);
-    activity_html(act, |doc| if by_lanes { lanes_sheet(lanes, route) } else { chart_sheet(doc, route) })
-}
-
-/// The heading and the switch: the view that is on is a word, the other a link.
-fn head(route: &str, by_lanes: bool, what: &str) -> String {
-    let choice = |on: bool, href: String, word: &str| {
-        if on {
-            format!("<b class=\"pill ok\">{word}</b>")
-        } else {
-            format!("<a class=\"pill\" href=\"{href}\">{word}</a>")
-        }
-    };
-    let zone_word = fleetd_infra::time::UtcTimestamp::now()
-        .map(|now| fleetd_infra::time::Zone::local().abbr_at(now.as_unix_f64() as i64))
-        .filter(|abbr| !abbr.is_empty())
-        .map_or_else(String::new, |abbr| format!(" ({})", esc(&abbr)));
-    format!(
-        "<h2>Activity <small>{what}, last 48 h{zone_word}</small></h2><p class=\"chips switch\">{}{}</p>",
-        choice(!by_lanes, esc(route), "Agents"),
-        choice(by_lanes, format!("{}?by=lanes", esc(route)), "Lanes")
-    )
-}
-
-/// The lanes view: lanes running stacked by project, the lanes allowed as one line over them, and what is true now.
-fn lanes_sheet(lanes: &Value, route: &str) -> String {
-    let head = head(route, true, "lanes running, by project, per half hour");
-    let nums = |v: Option<&Value>| -> Vec<Option<f64>> { v.and_then(Value::as_array).into_iter().flatten().map(Value::as_f64).collect() };
-    let buckets: Vec<i64> = lanes.get("buckets").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect();
-    let projects = lanes.get("projects").and_then(Value::as_array).cloned().unwrap_or_default();
-    if lanes.get("ok").and_then(Value::as_bool) != Some(true) || buckets.is_empty() {
-        let why = lanes.get("why").and_then(Value::as_str).unwrap_or("the lane ledger was not read");
-        return format!("{head}<p class=\"notice warn\">UNKNOWN: {}</p>", esc(why));
+fn chart_body(data: &PageData, ask: &Ask) -> String {
+    if ask.lanes {
+        return crate::activity_view::lanes_sheet(data.facts.get("lanes").unwrap_or(&Value::Null), ask);
     }
-    let word = |p: &Value| p.get("name").and_then(Value::as_str).unwrap_or("unnamed").to_owned();
-    let color = |p: &Value| crate::activity_lanes::project_color(p.get("color").and_then(Value::as_str).unwrap_or(""));
-    let series: Vec<look::Series> = projects
-        .iter()
-        .map(|p| look::Series {
-            color: color(p),
-            about: format!("lanes of the {} project: each agent's own turn and its helpers", word(p)),
-            label: word(p),
-            values: nums(p.get("running")).into_iter().map(|v| v.unwrap_or(0.0)).collect(),
-        })
-        .collect();
-    let allowed = nums(lanes.get("allowed"));
-    let chart = look::stacked_bars(&buckets, &series, Some(("allowed", &allowed)), "Stacked bars: lanes running per project per half hour, with the lanes allowed as a line");
-    let count = |p: &Value, k: &str| p.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let (run, cap) = projects.iter().fold((0, 0), |a, p| (a.0 + count(p, "now_running"), a.1 + count(p, "now_allowed")));
-    let parts: String = projects
-        .iter()
-        .filter(|p| count(p, "now_allowed") > 0 || count(p, "now_running") > 0 || nums(p.get("running")).iter().flatten().any(|v| *v > 0.0))
-        .map(|p| format!("<span>{}{} <b>{} of {}</b></span>", look::swatch(color(p)), esc(&word(p)), count(p, "now_running"), count(p, "now_allowed")))
-        .collect();
-    let when = match (lanes.get("newest_is_now").and_then(Value::as_bool), lanes.get("newest_at").and_then(Value::as_f64)) {
-        (Some(true), _) => "Running now of allowed now".to_owned(),
-        (_, Some(at)) => format!("Running of allowed at the last sample, {}", esc(&local_time(&fleetd_infra::time::Zone::local(), at as i64))),
-        _ => "No sample yet".to_owned(),
-    };
-    let names = |k: &str| lanes.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(esc).collect::<Vec<_>>().join(", ");
-    let mut note = String::from(
-        "A lane is one agent's own turn or one helper of it. Each bar is the average of the one-minute samples in its half hour; a half hour with none is left blank. Agents that did not report are not counted. The allowed line adds each agent's lane limit",
-    );
-    if !names("unlimited").is_empty() {
-        let _ = write!(note, "; {} is set so high (100 or more) that it is no real limit, so only what it ran is counted", names("unlimited"));
-    }
-    let paused = lanes.get("paused").and_then(Value::as_array).map_or(0, Vec::len);
-    if paused > 0 {
-        let _ = write!(note, "; while an agent was paused only what it ran is counted ({paused} agents were paused at some time here; only each one's newest pause is known)");
-    }
-    note.push_str(". It does not show whether an account has credit left.");
-    format!("{head}{chart}<p>{when}: <b>{run} of {cap}</b></p><p class=\"legend\">{parts}</p><p class=\"sub\">{note}</p>")
+    activity_html(data.facts.get("activity").unwrap_or(&Value::Null), |doc| chart_sheet(doc, ask))
 }
 
 /// A section drawn from the activity document, or the document's why when it did not read.
@@ -207,41 +165,71 @@ fn activity_html(act: &Value, draw: impl Fn(&Value) -> String) -> String {
     format!("<h2>Activity</h2><p class=\"notice warn\">UNKNOWN: {}</p>", esc(why))
 }
 
-/// The agents view: the chart, then the key with each category's share of all the agent time, then the footnote.
-fn chart_sheet(doc: &Value, route: &str) -> String {
-    format!(
-        "{}{}{}{}{}",
-        head(route, false, "what each agent worked on, agents per half hour"),
-        chart(doc),
-        legend(doc),
-        meanings(doc),
-        footnote(doc)
-    )
+/// The agents view: the chart, then the key with each category's share of all the agent time (or, with a bar on, its
+/// agents in that half hour), then the footnote.
+fn chart_sheet(doc: &Value, ask: &Ask) -> String {
+    let head = ask.head("what each agent worked on, agents per half hour");
+    let step_s = doc.get("bucket_s").and_then(Value::as_i64).unwrap_or(1800);
+    let all: Vec<i64> = doc.get("buckets").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect();
+    let cats = categories(doc);
+    let skip = all.len().saturating_sub((ask.hours() * 3600 / step_s.max(1)) as usize + 1);
+    let buckets = &all[skip..];
+    let columns: Vec<(&String, &String, Option<Vec<f64>>)> = cats
+        .iter()
+        .map(|(key, label)| {
+            let col = doc.get("stack").and_then(|s| s.get(key)).and_then(Value::as_array).filter(|c| c.len() == all.len());
+            (key, label, col.map(|c| c[skip..].iter().map(|v| v.as_f64().unwrap_or(0.0)).collect()))
+        })
+        .collect();
+    if buckets.is_empty() || columns.iter().all(|c| c.2.is_none()) {
+        return format!("{head}<p class=\"notice warn\">UNKNOWN: the activity document carries no category stack</p>");
+    }
+    // A project's key carries the place of its colour ("p3:name"); the address says the name, as the lanes view does.
+    fn word(key: &str) -> &str { key.split_once(':').map_or(key, |k| k.1) }
+    let mut ask = ask.clone();
+    ask.only.retain(|n| cats.iter().any(|(key, _)| word(key) == n));
+    let on = ask.on(buckets, step_s);
+    let series: Vec<look::Series> = columns
+        .iter()
+        .filter(|c| ask.shows(word(c.0)))
+        .filter_map(|(key, label, values)| {
+            Some(look::Series { color: color(key), label: (*label).clone(), values: values.clone()?, href: ask.alone(word(key)) })
+        })
+        .collect();
+    let bar = ask.bar();
+    let chart = look::stacked_bars(&look::Bars { step_s, href: Some(&bar), on, ..look::Bars::of(buckets, &series, "Stacked bars: agents by kind of work, over time") });
+    let total: f64 = columns.iter().filter_map(|c| c.2.as_ref()).flatten().sum();
+    let keys: Vec<Key> = columns
+        .iter()
+        .filter(|(_, _, values)| values.as_ref().is_none_or(|v| v.iter().any(|v| *v > 0.0)))
+        .map(|(key, label, values)| {
+            let share = values.as_ref().map_or_else(|| "unread".to_owned(), |v| pct(v.iter().sum::<f64>() / total.max(1.0)));
+            let at = |i: usize| values.as_ref().and_then(|v| v.get(i)).map_or_else(|| "unread".to_owned(), |n| look::nice(*n));
+            Key { name: word(key).to_owned(), label: (*label).clone(), color: color(key), figure: on.map_or(share, at) }
+        })
+        .collect();
+    let moment = ask.steps(buckets, step_s).map_or(String::new(), |when| {
+        let up: f64 = series.iter().filter_map(|s| s.values.get(on?)).sum();
+        format!("<p class=\"moment\">{when} <b>{}</b> agents</p>", look::nice(up))
+    });
+    let (how, warns) = notes_of(doc);
+    format!("{head}{chart}{moment}{}{warns}<details><summary>How this is counted</summary>{}<p class=\"sub\">{how}</p></details>", ask.key(&keys, None), meanings(doc))
 }
 
-/// What counts in each category: the hover's words, for a screen with no hover. Fleet work kinds and quiet keep their
-/// own explanation; per-project series (`key` containing `:`) collapse into one shared line instead of repeating the
-/// same boilerplate bullet for every project.
+/// What counts in each category: the hover's words, for a screen with no hover. A project's name (a `key` with
+/// `:`) needs none.
 fn meanings(doc: &Value) -> String {
     let cats = categories(doc);
     let mut rows = String::new();
-    let mut has_projects = false;
     for (key, label) in &cats {
-        if key.contains(':') {
-            has_projects = true;
-            continue;
+        if let Some(a) = about(doc, key).filter(|_| !key.contains(':')) {
+            let _ = write!(rows, "<tr><td>{}</td><td>{}</td></tr>", esc(label), esc(&a));
         }
-        if let Some(a) = about(doc, key) {
-            let _ = write!(rows, "<li><b>{}</b>: {}</li>", esc(label), esc(&a));
-        }
-    }
-    if has_projects {
-        rows.push_str("<li><b>Other colours</b>: agents of that project that posted</li>");
     }
     if rows.is_empty() {
         return String::new();
     }
-    format!("<details><summary>What the words mean</summary><ul class=\"lines\">{rows}</ul></details>")
+    format!("<table><tr><th>Word</th><th>What counts</th></tr>{rows}</table>")
 }
 
 fn about(doc: &Value, key: &str) -> Option<String> {
@@ -255,12 +243,12 @@ fn category_total(doc: &Value, key: &str) -> Option<i64> {
     Some(col.iter().filter_map(Value::as_i64).sum())
 }
 
+/// The key of the per-agent table: each category and its share of all the agent time.
 fn legend(doc: &Value) -> String {
     let cats = categories(doc);
     let all: i64 = cats.iter().filter_map(|(key, _)| category_total(doc, key)).sum();
     let mut out = String::from("<p class=\"legend\">");
-    let (small, named): (Vec<_>, Vec<_>) = cats.iter().partition(|(key, _)| color(key) == crate::activity_lanes::SMALL_COLOR);
-    for (key, label) in named {
+    for (key, label) in &cats {
         let share = match category_total(doc, key) {
             Some(n) if all > 0 => pct(n as f64 / all as f64),
             Some(_) => "0".into(),
@@ -271,12 +259,6 @@ fn legend(doc: &Value) -> String {
         }
         let title = about(doc, key).unwrap_or_default();
         let _ = write!(out, "<span title=\"{}\">{}{} <b>{share}</b></span>", esc(&title), look::swatch(color(key)), esc(label));
-    }
-    let rest: Vec<(&str, i64)> = small.iter().filter_map(|(key, label)| category_total(doc, key).filter(|n| *n > 0).map(|n| (label.as_str(), n))).collect();
-    if !rest.is_empty() {
-        let names = rest.iter().map(|(label, _)| *label).collect::<Vec<_>>().join(", ");
-        let share = pct(rest.iter().map(|(_, n)| n).sum::<i64>() as f64 / all.max(1) as f64);
-        let _ = write!(out, "<span title=\"{}\">{}smaller projects <b>{share}</b></span>", esc(&names), look::swatch(crate::activity_lanes::SMALL_COLOR));
     }
     out.push_str("</p>");
     out
@@ -323,28 +305,16 @@ fn color(key: &str) -> &'static str {
     }
 }
 
-/// The chart: one bar per 30-minute bucket, each stack the seats present in it by category.
-fn chart(doc: &Value) -> String {
-    let buckets: Vec<i64> = doc.get("buckets").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect();
-    let series: Vec<look::Series> = categories(doc)
-        .into_iter()
-        .filter_map(|(key, label)| {
-            let col = doc.get("stack")?.get(&key)?.as_array()?;
-            let values: Vec<f64> = col.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect();
-            let about = about(doc, &key).unwrap_or_default();
-            (values.len() == buckets.len()).then(|| look::Series { color: color(&key), label, about, values })
-        })
-        .collect();
-    if buckets.is_empty() || series.is_empty() {
-        return "<p class=\"notice warn\">UNKNOWN: the activity document carries no category stack</p>".into();
-    }
-    look::stacked_bars(&buckets, &series, None, "Stacked bars: agents per kind of work or project per half hour")
-}
-
 /// The section's footnote: what a bucket's category means, the service senders left out, when the document was
 /// generated — a stalled writer reads stale, never fresh — and the presence warnings it carries. These are the
 /// notes activity.py writes beside its numbers, which the old board prints under its chart.
 fn footnote(doc: &Value) -> String {
+    let (inner, warns) = notes_of(doc);
+    format!("<p class=\"sub\">{inner}</p>{warns}")
+}
+
+/// The footnote's sentence, and apart from it what must be seen without a press: a document gone stale, and its warnings.
+fn notes_of(doc: &Value) -> (String, String) {
     let mut inner = String::from(
         "Blue shades are fleet's own work by kind; every other colour is another project. An agent's half hour takes the kind its chat posts speak of most; an agent that is up and posted nothing reads quiet",
     );
@@ -362,19 +332,19 @@ fn footnote(doc: &Value) -> String {
         let label = age.filter(|s| *s >= 0.0).map(fleetd_infra::time::age_hm).unwrap_or_else(|| "age unknown".into());
         let _ = write!(inner, "; generated {} ({label})", esc(&when));
     }
+    let mut out = String::new();
     if stale {
-        inner.push_str(" <span class=\"pill warn\">stale</span>");
+        out.push_str("<p class=\"sub\"><span class=\"pill warn\">stale</span> this page's document was not read again</p>");
     }
-    let mut out = format!("<p class=\"sub\">{inner}</p>");
     let warns: Vec<&str> = ["live_warning", "roster_warning"]
         .iter()
         .filter_map(|k| doc.get(k).and_then(Value::as_str))
         .filter(|w| !w.trim().is_empty())
         .collect();
     if !warns.is_empty() {
-        out.push_str(&format!("<p class=\"notice warn\">{}</p>", esc(&warns.join(" · "))));
+        let _ = write!(out, "<p class=\"notice warn\">{}</p>", esc(&warns.join(" · ")));
     }
-    out
+    (inner, out)
 }
 
 /// Per seat: how it spent the buckets it was present in, as one bar and as numbers. The producer leaves out a category
@@ -395,13 +365,17 @@ fn seats_table(doc: &Value) -> String {
     // An unread or expired census gives the producer an empty live set, not evidence of inactivity.
     let census_warned = doc.get("live_warning").and_then(Value::as_str).is_some_and(|w| !w.trim().is_empty());
     let hours_per_bucket = doc.get("bucket_s").and_then(Value::as_f64).unwrap_or(1800.0) / 3600.0;
+    let window_h = doc.get("window_s").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map(|w| w / 3600.0);
     let row = |s: &Value| {
         let marker = match s.get("live").and_then(Value::as_bool) {
             Some(true) => "",
             Some(false) if !census_warned => " <small>not live</small>",
             _ => " <small>liveness unknown</small>",
         };
-        let hours = s.get("buckets_present").and_then(Value::as_f64).map_or_else(|| "unread".into(), |b| format!("{:.1}", b * hours_per_bucket));
+        let hours = s.get("buckets_present").and_then(Value::as_f64).map_or_else(|| "unread".into(), |b| {
+            let h = b * hours_per_bucket;
+            format!("{:.1}", window_h.map_or(h, |cap| h.min(cap)))
+        });
         // The bar is the whole of it: the legend names the colours, and each part says its share on hover.
         let bar = match s.get("share").and_then(Value::as_object) {
             Some(share) => {
@@ -497,7 +471,7 @@ mod tests {
             let html = tab(&data, key);
             let href = if key == "chart" { PATH.to_owned() } else { format!("{PATH}?tab={key}") };
             assert!(html.contains(&format!("aria-current=\"page\" href=\"{href}\">{label}</a>")), "{key} marks its own link: {html}");
-            assert_eq!(html.matches("aria-current").count(), 1, "one tab is on: {html}");
+            assert_eq!(html.matches("aria-current=\"page\"").count(), 1, "one tab is on: {html}");
             assert_eq!(html.matches("<section").count(), 1, "{key} draws one section: {html}");
             assert!(!html.contains("<script") && !html.contains("onclick"), "{key} needs no script: {html}");
             bodies.insert(tab_html(&data, key));
@@ -578,7 +552,7 @@ mod tests {
         assert!(html.contains("<svg"), "{html}");
         assert!(html.contains("fleet-a") && html.contains("100%"), "{html}");
         assert!(html.contains("per half hour") && html.contains("48 h"), "{html}");
-        assert!(tab(&data, "chart").contains("<a href=\"/nodes\">node history</a>"), "{html}");
+        assert!(tab(&data, "chart").contains("<a href=\"/nodes\">Machine history</a>"), "{html}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -634,7 +608,7 @@ mod tests {
 
     #[test]
     fn chart_uses_compact_stroked_bars_and_grouped_axes_at_live_scale() {
-        let html = chart(&live_scale_doc(1_797_919_200));
+        let html = chart_sheet(&live_scale_doc(1_797_919_200), &Ask::read(PATH, &Map::new()));
         let svg = &html[html.find("<svg").unwrap()..html.find("</svg>").unwrap()];
         assert!(!svg.contains("<text"), "text in a stretched SVG is squeezed at 390 px: {svg}");
         assert_eq!(svg.matches("<path style=").count(), 9, "one path per category: {svg}");
@@ -678,5 +652,14 @@ mod tests {
             assert!(body.len() < 27_000, "full live {key} body too heavy: {} B", body.len());
         }
         assert!(html.contains("<summary>4 more agents</summary>"), "seats share tail must report omitted rows: {html}");
+    }
+
+    /// danger: false-green: without this check, 97 half-hour buckets report 48.5 hours inside "last 48 h".
+    #[test]
+    fn seats_table_caps_hours_at_window_duration() {
+        let mut doc = activity_doc();
+        doc["seats"] = json!([{"seat": "seat-a", "buckets_present": 97, "posts": 10, "live": true, "share": {"land": 1.0}}]);
+        let html = seats_table(&doc);
+        assert!(html.contains(">48.0<") && !html.contains(">48.5<"), "{html}");
     }
 }

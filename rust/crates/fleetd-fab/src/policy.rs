@@ -20,7 +20,7 @@ pub const EXPLICIT_CAPS: &[&str] = &[
     "project.onboard", "room.use",
     "room.share", "grant.share", "record.read", "records.read",
     "state.lease", "witness.put", "witness.write", "config.read", "config.write",
-    "job.unsandboxed", "job.user_manager", "job.docker",
+    "job.unsandboxed", "job.user_manager", "job.docker", "job.userns",
 ];
 
 pub const ADMIN_OPERATOR_CAPS: &[&str] = &[
@@ -164,9 +164,13 @@ impl PolicyEngine {
         if store.principal_has_grant(actor, capability, project, repo) {
             return Ok(());
         }
-        Err(FabError::forbidden(format!(
-            "principal '{actor}' lacks capability '{capability}'"
-        )))
+        // A project's plain name comes here as often as a missing right does: ids are what the store knows.
+        let unknown = project.filter(|&p| !store.snapshot().grants.iter().any(|g| !g.revoked && g.principal == actor && g.project.as_deref() == Some(p)));
+        Err(FabError::forbidden(match unknown {
+            Some(p) => format!("no project '{p}' among those principal '{actor}' may use ('{capability}'): --project takes a project's id (prj_...); \
+                without --project it is the project of the folder's remote"),
+            None => format!("principal '{actor}' lacks capability '{capability}'"),
+        }))
     }
 
     pub fn holds_grant(

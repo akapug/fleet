@@ -58,7 +58,7 @@ fn proof(check: Check, place: &Place, inputs: Option<String>, at: u64, core_ms: 
     Proof { check, place: place.clone(), answer: Answer::Passed, inputs, runner: "toy".into(), job: "j".into(), started_ms: at, ended_ms: at, core_ms }
 }
 fn landed_ev(id: String, place: &Place, touched: Touched, chosen: Vec<TestId>, at: u64) -> Event {
-    Event::Landed(Landed { change: ChangeId(id), author: "toy".into(), place: place.clone(), touched, chosen, asked_at_ms: at, waited: vec![], undoes: None, unread: false })
+    Event::Landed(Landed { change: ChangeId(id), author: "toy".into(), place: place.clone(), touched, chosen, asked_at_ms: at, waited: vec![], undoes: None, unread: false, none_owed: None })
 }
 fn kv_u64(text: &str, key: &str) -> u64 {
     text.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
@@ -316,7 +316,7 @@ fn case_log(ws: &ScaleRepo, work: &Path, fs_ty: &str, base_w: &[String], nc_w: &
 }
 
 fn case_choose(ws: &ScaleRepo) -> Value {
-    let known: Vec<ChooseKnown> = ws.tests.iter().map(|t| ChooseKnown { test: t.id.clone(), read: t.reads.clone() }).collect();
+    let known: Vec<ChooseKnown> = ws.tests.iter().map(|t| ChooseKnown { test: t.id.clone() }).collect();
     let reds: Vec<PastRed> = (0..200).map(|i| { let t = &ws.tests[(i * 83) % ws.tests.len()]; PastRed { test: t.id.clone(), paths: t.reads.iter().cloned().collect() } }).collect();
     let chooser = Chooser::new(ChooseRules::default(), &known, &reds);
     let touched = Touched { paths: [ws.crate_files[4][1].clone(), ws.non_crate[5].clone()].into(), parts: ["rust/crates/fleetd-seats".into(), "rust/crates/fleetd-store".into(), ".".into()].into(), dangers: BTreeSet::new(), unnamed: 0 };

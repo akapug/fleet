@@ -193,6 +193,32 @@ pub fn promised(records_dir: &Path, seat: &str) -> bool {
     read(records_dir, seat).is_some_and(|d| !d.contains_key(TAKEN_BACK))
 }
 
+/// The ask behind a seat's down reading when a restart WAS ASKED FOR but never came back: its promise elapsed
+/// (`TAKEN_BACK` set) and the seat is still down. `None` when no restart stands, or when its promise still stands
+/// (then [`promised`] is true and [`phrase`] answers it). The words are the queue's own ([`phrase`]), so the row can
+/// say "restart asked at ..., not back" instead of the plain CRASHED row.
+pub fn not_back(records_dir: &Path, seat: &str) -> Option<String> {
+    read(records_dir, seat)
+        .filter(|d| d.contains_key(TAKEN_BACK))
+        .map(|d| phrase(&d))
+}
+
+/// The restart fleet owes a seat whose process is gone: whether it is still inside `bound_s` of the exit fleet typed (else
+/// of the relaunch `intent`, its time and who asked), and the words for it. None where fleet ended nothing: a queue that
+/// typed nothing leaves an exit the seat's own. `bound_s` at or below 0 never runs out.
+pub fn owed_restart(records_dir: &Path, seat: &str, intent: Option<(f64, String)>, bound_s: f64, now: f64) -> Option<(bool, String)> {
+    let queued = read(records_dir, seat);
+    let typed = queued.as_ref().and_then(|d| Some((d.get(TYPED_AT)?.as_f64()?, d.get("by").and_then(Value::as_str).unwrap_or("unknown").to_owned())));
+    let held = queued.as_ref().filter(|d| typed.is_some() && d.contains_key(REFUSED_AT)).and_then(|d| d.get("held")).and_then(Value::as_str);
+    let (since, by) = typed.or(intent)?;
+    let at = crate::record::epoch_ts(since).unwrap_or_else(|| "an unread time".to_owned());
+    Some(match held {
+        Some(why) => (false, format!("the restart asked by {by} at {at} did not come back: {why}")),
+        None if bound_s > 0.0 && now - since > bound_s => (false, format!("the restart asked by {by} did not come back: no process {bound_s:.0} s after {at} ({PROMISE_S})")),
+        None => (true, format!("it is restarting since {at}, asked by {by}")),
+    })
+}
+
 /// Set on a queue once its seat was told, inside a long turn, to end it ([`LONG_TURN_S`]).
 pub const LONG_TURN_TOLD: &str = "long_turn_told";
 /// Seconds a seat's own turn may run under a queued restart before the seat is told to end it (0: never).
@@ -206,6 +232,12 @@ pub const TYPED_AT: &str = "typed_at";
 pub const SAID_AT: &str = "said_at";
 /// Set on a queue once the seat's lead was told that what it waits on does not read.
 pub const LEAD_TOLD: &str = "lead_told";
+/// Epoch seconds when a refused restart was last held by `hold_refused`.
+pub const REFUSED_AT: &str = "refused_at";
+/// Latest hook edge timestamp when a refused restart was last checked, so idle ticks at the same turn end do not spin.
+pub const REFUSED_EDGE: &str = "refused_edge";
+/// UTC day (`epoch / 86400`) when `tell_refused` last notified the seat/lead for this queued refusal.
+pub const REFUSED_TOLD_DAY: &str = "refused_told_day";
 /// The words of a reading that cannot tell whether background work runs. It is never read as none, nor as work whose time
 /// is up: a restart that meets it stays queued, and only an explicit `--now` goes past it.
 pub const UNKNOWN: &str = "whether background work runs is UNKNOWN";
@@ -239,7 +271,7 @@ pub fn write(records_dir: &Path, seat: &str, doc: &Map<String, Value>) -> Result
     // A re-ask writes a new record over the old one: the promise's clock and its take-back are the seat's, not the ask's.
     let mut doc = doc.clone();
     if let Some(was) = read(records_dir, seat) {
-        for key in [QUIET_AT, TAKEN_BACK, QUEUED_AT, DOOR_HELD, SAID_AT, FRESH_START, DRAIN_EXPIRED, LONG_TURN_TOLD] {
+        for key in [QUIET_AT, TAKEN_BACK, QUEUED_AT, DOOR_HELD, SAID_AT, FRESH_START, DRAIN_EXPIRED, LONG_TURN_TOLD, REFUSED_TOLD_DAY] {
             if let Some(v) = was.get(key) { doc.entry(key).or_insert_with(|| v.clone()); }
         }
     }
@@ -321,7 +353,7 @@ pub fn phrase(doc: &Map<String, Value>) -> String {
 }
 
 /// Ok when `seat` runs no background work of its own that an exit would end, else Err naming it, or naming why it is UNKNOWN (never read as none).
-pub fn live_work(record: &Map<String, Value>, tail: Option<&str>, marks: &[String], censuses: Option<&Censuses>, procs: Option<(&Path, &[i64])>) -> Result<(), String> {
+pub fn live_work(record: &Map<String, Value>, tail: Option<&str>, marks: &[String], censuses: Option<&Censuses>, procs: Option<(&Path, &[i64])>, unmatched_over: bool) -> Result<(), String> {
     let mut work: Vec<String> = tail.into_iter().flat_map(str::lines).map(str::trim)
         .filter(|l| marks.iter().any(|m| !m.is_empty() && l.starts_with(m.as_str())))
         .map(|l| format!("agent row \"{}\"", l.split_whitespace().filter(|w| !elapsed(w)).collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>()))
@@ -337,8 +369,17 @@ pub fn live_work(record: &Map<String, Value>, tail: Option<&str>, marks: &[Strin
             Some(path) => match running_background_of(&path, censuses) {
                 Ok(Some(mut running)) => {
                     if running.iter().any(|r| r.kind == "shell") {
-                        if let Some(Ok(None)) = procs.map(|(root, pids)| crate::working::tool_process_of(root, pids)) {
-                            running.retain(|r| r.kind != "shell");
+                        match procs.map(|(root, pids)| (crate::working::tool_process_of(root, pids), root, pids)) {
+                            Some((Ok(None), _, _)) => running.retain(|r| r.kind != "shell"),
+                            Some((Ok(Some(_)), root, pids)) => {
+                                let (held, unmatched) = crate::working::held_tasks(root, pids);
+                                running.retain(|r| r.kind != "shell" || match &r.task {
+                                    Some(task) if held.contains(task) => true,
+                                    Some(_) if !unmatched => false,
+                                    _ => !unmatched_over,
+                                });
+                            }
+                            _ => {}
                         }
                     }
                     work.extend(running.iter().map(|r| format!("{} {}", r.kind, r.what)));
@@ -422,7 +463,7 @@ mod missing_field_tests {
 
     #[test]
     fn the_unknown_names_only_the_field_that_is_missing() {
-        let said = |rec: serde_json::Value| live_work(rec.as_object().unwrap(), None, &[], None, None).unwrap_err();
+        let said = |rec: serde_json::Value| live_work(rec.as_object().unwrap(), None, &[], None, None, false).unwrap_err();
         let no_session = said(json!({"config_home": "/x"}));
         assert!(no_session.contains("names no session,") && !no_session.contains("config home"), "{no_session}");
         let no_home = said(json!({"session": "s"}));

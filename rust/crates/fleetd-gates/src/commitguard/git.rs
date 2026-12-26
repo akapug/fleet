@@ -35,6 +35,11 @@ pub struct Repo {
     pub env: Vec<(String, String)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMMITGUARD_GIT_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Repo {
     pub fn at(root: impl Into<PathBuf>) -> Repo {
         Repo { root: root.into(), env: Vec::new() }
@@ -74,7 +79,59 @@ impl Repo {
         self.git_bounded(args, stdin, drop, max_bytes, GIT_TIMEOUT)
     }
 
+    fn can_read_files(&self, drop: &[&str]) -> bool {
+        const STEERING: [&str; 10] = [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_PREFIX",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        ];
+        !STEERING.iter().any(|k| {
+            self.env.iter().any(|(ek, _)| ek == k)
+                || (std::env::var_os(k).is_some() && !drop.contains(k))
+        })
+    }
+
     fn git_bounded(&self, args: &[&str], stdin: Option<&[u8]>, drop: &[&str], max_bytes: usize, timeout: Duration) -> Out {
+        if stdin.is_none() && self.can_read_files(drop) {
+            let hit: Option<String> = match args {
+                ["rev-parse", "--show-toplevel"] => {
+                    fleetd_infra::revlist_cache::show_toplevel_no_spawn(&self.root)
+                        .and_then(|p| p.to_str().map(|s| format!("{s}\n")))
+                }
+                ["rev-parse", "--absolute-git-dir"] => {
+                    fleetd_infra::revlist_cache::gitdirs_no_spawn(&self.root)
+                        .and_then(|(g, _)| g.to_str().map(|s| format!("{s}\n")))
+                }
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"] => {
+                    fleetd_infra::revlist_cache::gitdirs_no_spawn(&self.root)
+                        .and_then(|(_, c)| c.to_str().map(|s| format!("{s}\n")))
+                }
+                ["rev-parse", "--verify", "--quiet" | "-q", "HEAD"] => {
+                    fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&self.root, "HEAD")
+                        .map(|sha| format!("{sha}\n"))
+                }
+                ["rev-parse", "--verify", "--quiet" | "-q", spec] if spec.starts_with("refs/") => {
+                    fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(&self.root, spec)
+                        .map(|sha| format!("{sha}\n"))
+                }
+                _ => None,
+            };
+            if let Some(text) = hit {
+                let bytes = text.into_bytes();
+                if bytes.len() <= max_bytes {
+                    return Out { rc: Some(0), out: bytes, err: Vec::new() };
+                }
+            }
+        }
+        #[cfg(test)]
+        COMMITGUARD_GIT_EXECS.with(|c| c.set(c.get() + 1));
         let mut cmd = Command::new("git");
         cmd.args(args).current_dir(&self.root);
         for (k, v) in &self.env {
@@ -451,13 +508,6 @@ pub fn intersect_added(per: &[Vec<Vec<u8>>]) -> Option<Vec<u8>> {
     Some(first.iter().filter(|l| keep.contains(l)).cloned().collect::<Vec<_>>().join(&b'\n'))
 }
 
-/// A blob's oid at `<ref>:<rel>` (`ref` empty: the index), or None.
-pub fn blob_oid(repo: &Repo, reference: &str, rel: &str) -> Option<String> {
-    let o = repo.git(&["rev-parse", "--verify", "--quiet", &format!("{reference}:{rel}")]);
-    let t = o.text().trim().to_owned();
-    (o.ok() && !t.is_empty()).then_some(t)
-}
-
 /// The path git reports for a hook-relative `--git-path NAME`, absolute.
 pub fn git_path(repo: &Repo, name: &str) -> Option<PathBuf> {
     let o = repo.git(&["rev-parse", "--path-format=absolute", "--git-path", name]);
@@ -624,5 +674,44 @@ mod tests {
         assert!(parse_batch_blobs(format!("{oid_bin} blob 5").as_bytes()).is_err(), "truncated header");
         assert!(parse_batch_blobs(format!("{oid_bin} blob 5\nabc").as_bytes()).is_err(), "short body");
         assert!(parse_batch_blobs(format!("{oid_bin} blob 3\nabcX").as_bytes()).is_err(), "missing trailing LF");
+    }
+
+    /// danger: stuck: live fleetd-front spawns 4-6 git rev-parse/min in commitguard/git.rs:94;
+    /// toplevel, dirs, and rev-parse HEAD must answer in-process with 0 git spawns when env is clean.
+    #[test]
+    fn commitguard_repo_rev_parse_queries_spawn_zero_git() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-cg-nospawn-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let top = std::fs::canonicalize(&top).unwrap();
+        let sh = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&top)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(top.join("a.txt"), "1\n").unwrap();
+        sh(&["add", "a.txt"]);
+        sh(&["commit", "-q", "-m", "init"]);
+        let head = sh(&["rev-parse", "HEAD"]);
+
+        let repo = Repo::at(&top);
+        let before = COMMITGUARD_GIT_EXECS.with(std::cell::Cell::get);
+        assert_eq!(repo.toplevel(), Some(top.clone()));
+        assert_eq!(repo.dirs(), Some((top.join(".git"), top.join(".git"))));
+        assert_eq!(repo.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).text().trim(), top.join(".git").to_str().unwrap());
+        assert_eq!(repo.git(&["rev-parse", "--verify", "--quiet", "HEAD"]).text().trim(), head);
+        assert_eq!(COMMITGUARD_GIT_EXECS.with(std::cell::Cell::get) - before, 0, "commitguard rev-parse queries must spawn 0 git processes");
+
+        let _ = std::fs::remove_dir_all(&top);
     }
 }

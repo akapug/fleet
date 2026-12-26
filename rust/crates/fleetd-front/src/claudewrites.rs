@@ -32,7 +32,7 @@ const USAGE: &str = concat!(
 const PAGE: &str = include_str!("../../../../docs/what-fleet-changes-in-claude-code.md");
 
 const SUBAGENT_CACHE_TTLS: &[&str] = &["1h", "5m"];
-const STATUS_MARK: &str = "[fleet seat] ";
+const STATUS_MARK: &str = fleetd_seats::seathooks::STATUSLINE_MARK;
 const HOOK_SWITCH_MARK: &str = ": fleet move_seat front-seats;";
 const MCP_PREFIX: &str = "mcp__";
 const GUIDE_BEGIN_PREFIX: &str = "<!-- fleet seat guide: begin. fleet repl";
@@ -877,7 +877,7 @@ const WRITERS: &[WriterDef] = &[
         file: "settings.json statusLine",
         homes: Some("door.hook_homes"),
         setting: Some("alive.statusline"),
-        why: "When on, the pane footer prints the seat's identity and passes stdin to any footer the home already ran.",
+        why: "In every home when on, else in the homes of the seats statusline.seats names: a footer with the plan used, or a local model's speed. Otherwise the footer you had.",
         reader: ReaderKind::PerHome(read_statusline),
     },
     WriterDef {
@@ -1009,11 +1009,14 @@ struct OutsideDef {
     off: Option<&'static str>,
 }
 
+const CODEX_HOOKS_UNDO: &str = "under `hooks`, delete the entries whose `command` starts with `: fleet`; yours stay";
+
 const OUTSIDE: &[OutsideDef] = &[
     OutsideDef {
         place: Place::Words("seats.vendor_cli_hooks_file"),
         when: "an agent of that program is added or starts",
-        undo: "delete Fleet's entries: the one named `fleet`, or under `hooks` those whose `command` starts with `: fleet`; yours stay",
+        // agy keeps a named `fleet` key; codex's row uses CODEX_HOOKS_UNDO in `outside_rows`.
+        undo: "delete the entry named `fleet`",
         off: None,
     },
     OutsideDef {
@@ -1096,20 +1099,30 @@ fn outside_rows(text: impl Fn(&str) -> Option<String>, words: impl Fn(&str) -> O
     OUTSIDE
         .iter()
         .flat_map(|def| {
-            let mut paths: Vec<String> = match def.place {
-                Place::At(path) => vec![path.to_owned()],
-                Place::Setting(key) => vec![text(key).unwrap_or_else(|| format!("UNKNOWN ({key} does not read)"))],
+            let mut entries: Vec<(Option<String>, String)> = match def.place {
+                Place::At(path) => vec![(None, path.to_owned())],
+                Place::Setting(key) => vec![(None, text(key).unwrap_or_else(|| format!("UNKNOWN ({key} does not read)")))],
                 Place::Words(key) | Place::In(key, _) => match words(key) {
-                    Some(words) => words.iter().filter_map(|w| w.split_once('=')).map(|(_, p)| match def.place {
-                        Place::In(_, leaf) => format!("{}/{leaf}", p.trim_end_matches('/')),
-                        _ => p.to_owned(),
-                    }).filter(|p| !p.starts_with("{seatdir}")).collect(),
-                    None => vec![format!("UNKNOWN ({key} does not read)")],
+                    Some(words) => words.iter().filter_map(|w| w.split_once('=')).map(|(cli, p)| {
+                        let path = match def.place {
+                            Place::In(_, leaf) => format!("{}/{leaf}", p.trim_end_matches('/')),
+                            _ => p.to_owned(),
+                        };
+                        (Some(cli.trim().to_owned()), path)
+                    }).filter(|(_, p)| !p.starts_with("{seatdir}")).collect(),
+                    None => vec![(None, format!("UNKNOWN ({key} does not read)"))],
                 },
             };
             let mut seen = HashSet::new();
-            paths.retain(|p| seen.insert(p.clone()));
-            paths.into_iter().map(|path| OutsideRow { undo: def.undo.replace("{path}", &path), when: def.when, off: def.off, path }).collect::<Vec<_>>()
+            entries.retain(|(_, p)| seen.insert(p.clone()));
+            entries.into_iter().map(|(cli, path)| {
+                let undo = if matches!(def.place, Place::Words("seats.vendor_cli_hooks_file")) && cli.as_deref() == Some("codex") {
+                    CODEX_HOOKS_UNDO.to_owned()
+                } else {
+                    def.undo.replace("{path}", &path)
+                };
+                OutsideRow { undo, when: def.when, off: def.off, path }
+            }).collect::<Vec<_>>()
         })
         .collect()
 }

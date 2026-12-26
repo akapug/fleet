@@ -15,8 +15,6 @@ fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
 fleetd-tasks = { path = "../fleetd-tasks" }
 fleetd-land = { path = "../fleetd-land" }
-# The spawn door judges a helper's place by the ONE law the board and the hand judge it by (ceilings::taken_of).
-fleetd-planner = { path = "../fleetd-planner" }
 rquickjs-sys = { version = "=0.14.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"

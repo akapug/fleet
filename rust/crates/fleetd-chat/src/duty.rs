@@ -69,6 +69,7 @@ pub struct ChatDuty {
     /// The room outbox's drain (crate::outbox), started by [`Duty::serving`] when `<root>/outbox.json` exists.
     outbox: OnceLock<crate::outbox::Watch>,
     pub(crate) pane: Option<Arc<dyn crate::beaconpass::PaneSide + Send + Sync>>,
+    pub(crate) rows: Option<Arc<crate::whose::RowReader>>,
 }
 
 /// The `cli.run` verbs duty 9 answers (`ledger/rows.jsonl` `09-chat-melds`).
@@ -113,6 +114,7 @@ impl ChatDuty {
             retire_rooms: None,
             outbox: OnceLock::new(),
             pane: None,
+            rows: None,
         }
     }
 
@@ -122,6 +124,12 @@ impl ChatDuty {
             let _ = publisher.set(crate::agreement::Publisher::new(root));
         }
         Self::build(chat_dir, root, publisher)
+    }
+
+    /// Bind the task record for the post door's whose-area line ([`crate::whose`]).
+    pub fn with_rows(mut self, rows: Arc<crate::whose::RowReader>) -> Self {
+        self.rows = Some(rows);
+        self
     }
 
     /// Bind Duty 13's `retire-rooms` step so Duty 9 serves `fleet chat retire-rooms`.
@@ -168,6 +176,12 @@ impl ChatDuty {
     /// pass's DEAF wake reads (crate::deafwake).
     pub fn beacon_post(&self, side: &dyn crate::beaconpass::PaneSide) -> Option<crate::beaconpass::Posted> {
         Some(self.census.as_ref()?.post(None, Some(side)))
+    }
+
+    /// The beacon keeper asked for one seat ([`crate::beaconcensus::Beacons::rearm_one`]); None when this duty serves no
+    /// census.
+    pub fn beacon_rearm_one(&self, seat: &str, side: &dyn crate::beaconpass::PaneSide) -> Option<(bool, String)> {
+        Some(self.census.as_ref()?.rearm_one(seat, side))
     }
 
     /// Fresh held `/proc` census from the last `census.walk`, without triggering a new walk (`None` if absent/stale).
@@ -247,6 +261,10 @@ impl ChatDuty {
         crate::reach::sweep(&self.store, &self.settings, &self.root, now, seams)
     }
 
+    pub fn sweep_repeat_ask(&self, now: f64) -> Result<crate::repeatask::Swept, String> {
+        crate::repeatask::sweep(&self.store, &self.settings, &self.root, now)
+    }
+
     /// Owed inbox row counts per seat from duty 9's incremental owed index (`None` per seat on read fault).
     pub fn owed_counts(&self, seats: &[String]) -> std::collections::BTreeMap<String, Option<i64>> {
         crate::pending::Pending { store: &self.store, settings: &self.settings }.owed_counts(seats)
@@ -301,7 +319,9 @@ impl Duty for ChatDuty {
         }
         if self.root.join(crate::outbox::SETTINGS_FILE).exists() {
             let key_of = crate::outbox::keys_in(self.store.settings_root().to_path_buf(), self.settings.foreign("seats.key_dir"));
-            self.outbox.get_or_init(|| crate::outbox::Watch::new(self.root.clone(), key_of)).start();
+            let (store, wake) = (self.store.clone(), Arc::clone(&self.wake));
+            let tell = Arc::new(move |seat: &str, row: &Value, why: &str| crate::duty_ops::tell_not_delivered(&store, &wake, seat, row, why));
+            self.outbox.get_or_init(|| crate::outbox::Watch::new(self.root.clone(), key_of, tell)).start();
         }
     }
 
@@ -535,19 +555,22 @@ impl ChatDuty {
 
     fn op_search(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let (me, req) = (caller_name(call)?, call.request);
-        let bad = || Refusal::with("invalid_request", "chat.search needs a pattern and string room, seat and since");
+        let bad = || Refusal::with("invalid_request", "chat.search needs a pattern and string room, seat, since, until and count");
         let pattern = match req.get("pattern") { Some(Value::String(s)) if !s.is_empty() => s.as_str(), _ => return Err(bad()) };
         let opt_s = |k: &str| match req.get(k) { None | Some(Value::Null) => Ok(None), Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())), _ => Err(bad()) };
         let opt_b = |k: &str| match req.get(k) { None | Some(Value::Null) => Ok(false), Some(Value::Bool(b)) => Ok(*b), _ => Err(bad()) };
-        let (room, seat, since, full, literal) = (opt_s("room")?, opt_s("seat")?, opt_s("since")?, opt_b("full")?, opt_b("literal")?);
+        let (room, seat, since, until, count, full, literal) = (opt_s("room")?, opt_s("seat")?, opt_s("since")?, opt_s("until")?, opt_s("count")?, opt_b("full")?, opt_b("literal")?);
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
         let pinned: Vec<(String, PathBuf)> = readop::authorize_search_rooms(&self.reader(&me), room, any)?
             .into_iter()
             .map(|a| (a.target, a.path))
             .collect();
-        let (lines, notes, rc) = crate::search::search_answer(
-            &self.store, &self.settings, pattern, None, Some(&pinned), seat, since, full, literal, Some(call.deadline),
+        let (lines, mut notes, rc) = crate::search::search_answer(
+            &self.store, &self.settings, pattern, None, Some(&pinned), seat, since, until, full, literal, Some(call.deadline), count,
         );
+        if room.is_none() && rc == 0 {
+            notes.push(format!("fleet chat search: private messages were not searched; your own: --room dm-{me}"));
+        }
         Ok(Value::Object(readop::answer(lines, notes, rc)))
     }
 
@@ -977,6 +1000,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(renamed["dry_run"], true);
+    }
+
+    #[test]
+    fn a_counted_search_counts_every_match_up_to_a_date() {
+        let scratch = Scratch::new("search-count");
+        let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
+        let caller = json!({"principal_id": "p-1", "name": "alice", "seat_id": "alice"});
+        run_call(&duty, "chat.join", json!({"room": "ops"}), Some(&caller)).unwrap();
+        let mut rows = String::new();
+        // 20:00 UTC is noon for the owner: the same day on both clocks.
+        for (seat, day, n) in [("seat-a", 24, 1100), ("seat-b", 24, 3), ("seat-a", 25, 2), ("seat-a", 26, 5)] {
+            for i in 0..n {
+                rows += &format!("{}\n", json!({"id": format!("{seat}{day}{i:05}"), "from": seat, "room": "ops", "ts": format!("2026-12-{day}T20:00:00Z"), "text": "a widget"}));
+            }
+        }
+        std::fs::write(scratch.0.join("chat/ops.jsonl"), rows).unwrap();
+        let ask = json!({"pattern": "widget", "since": "2026-12-24T00:00:00Z", "until": "2026-12-26T12:00:00Z", "count": "seat,day"});
+        let said = run_call(&duty, "chat.search", ask, Some(&caller)).unwrap();
+        assert_eq!(said["lines"], json!(["seat-a 2026-12-24 1100", "seat-a 2026-12-25 2", "seat-b 2026-12-24 3", "total 1105"]), "{}", said["notes"]);
     }
 
     #[test]

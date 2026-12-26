@@ -7,7 +7,28 @@ pub const TOPICS: [&str; 5] = ["design", "diagnosis", "land-review", "ops", "res
 pub const MARKER: &str = "DIAGNOSIS";
 /// The blind round's entry window, read once at the invite (`converge.setting_window`).
 pub const SETTING_WINDOW: &str = "meld.converge_entry_window_s";
+pub const WINDOW_MIN_S: i64 = 60;
+pub const WINDOW_MAX_S: i64 = 86_400;
 pub const SENDER: &str = meeting::WAKE_SENDER;
+
+/// Parse `--blind-window` (`60..=86400` seconds, optionally suffixed `s`, `m`, or `h`).
+pub fn parse_blind_window(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let (digits, scale) = if let Some(d) = s.strip_suffix('s') {
+        (d, 1i64)
+    } else if let Some(d) = s.strip_suffix('m') {
+        (d, 60i64)
+    } else if let Some(d) = s.strip_suffix('h') {
+        (d, 3600i64)
+    } else {
+        (s, 1i64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = digits.parse::<i64>().ok()?.checked_mul(scale)?;
+    (WINDOW_MIN_S..=WINDOW_MAX_S).contains(&secs).then_some(secs)
+}
 
 /// `is_converge(seed)` — the seed's NORMS stamp carries group 7.
 pub fn is_converge(seed: &str) -> bool { meeting::norms_search(seed).and_then(|m| m.converge).is_some() }

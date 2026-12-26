@@ -17,6 +17,15 @@ const SAID_MAX: usize = 4096;
 static SAID: LazyLock<Mutex<(HashSet<String>, VecDeque<String>)>> =
     LazyLock::new(|| Mutex::new((HashSet::new(), VecDeque::new())));
 
+pub(crate) fn census() -> fleetd_infra::heap::Reading {
+    fleetd_infra::heap::Reading::new("hooks.watchrenew.said", "watchrenew.rs:SAID", "SAID_MAX (4096)")
+        .bound(SAID_MAX)
+        .read(&SAID, |r, (set, q)| {
+            r.entries(set.len())
+                .bytes(fleetd_infra::heap::bytes_of(set).saturating_add(fleetd_infra::heap::bytes_of(q)))
+        })
+}
+
 /// `beacons.rearm_in_turn_s`'s shipped default (shipped_fleet.json): the catalog's own, used when no layer names it.
 const REARM_DEFAULT_S: f64 = 900.0;
 

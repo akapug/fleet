@@ -23,7 +23,7 @@ fleet door
 
 Open the private link it prints, in a browser on this computer. Then open **Chat** and its `lobby` room: `hello` is there, and you can reply. The link signs in whoever opens it, so don't share it. It works once; run `fleet door` again for a new one. You can skip this if you use the terminal.
 
-Times are US Pacific until you name your own zone: `fleet settings set clock.zone Europe/Berlin --because "I live here"`.
+To see times in your own zone, name it, for example: `fleet settings set clock.zone Europe/Berlin --because "I live here"`. Until then they are US Pacific.
 
 **2. Make a practice project.** Both the repository and its remote stay on your machine. If `~/fleet-demo` already exists, replace `fleet-demo` throughout this page with an unused folder name. The test checks that the README isn't empty.
 
@@ -53,7 +53,7 @@ fab init-local
 fab test -- sh -c 'echo hello from fab; ls'
 ```
 
-`fleet projects add` also looked for the project's test command and found `make test`. From now on it runs before any change goes to `main`. An agent can edit the Makefile too, so read such edits, or [make them wait for a reader](landing.md#set-it-up-once).
+`fleet projects add` also looked for the project's test command and found `make test`. From now on it runs before any change goes to `main`. An agent can edit the Makefile too, so read such edits, or [flag them on Work for your veto and a second reader](landing.md#land) (or set `land.dangers_mode` to `read_first` to make them wait).
 
 **4. Start the author and the reviewer.** Choose where their windows open:
 

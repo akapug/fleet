@@ -1176,7 +1176,7 @@ impl LayerReads {
 
 /// Layer 6 (`tokens`): live seat pools and account-switch pass cadence.
 pub fn tokens_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
-    let stale_after = 2.0 * s.needs.switch_every_s;
+    let stale_after = s.needs.switch_stale_after_s();
     let bar = format!(
         "no seat walled with no reset stated, none with work on a wall past {}s, switch pass inside {}s",
         fmt_g(s.needs.wall_route_grace_s),

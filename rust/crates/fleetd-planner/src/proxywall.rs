@@ -619,7 +619,11 @@ impl WallPass {
         {
             let mut guard = self.fold.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if has_ledger {
-                pace_this_thread(settings.number("seats.facts_cold_fold_mb_s").unwrap_or(8.0));
+                pace_this_thread(
+                    settings
+                        .spec()
+                        .number(&fleetd_infra::settings_spec::planner::SEATS_FACTS_COLD_FOLD_MB_S),
+                );
                 let _pace = PaceGuard;
                 guard.read(now);
             } else {

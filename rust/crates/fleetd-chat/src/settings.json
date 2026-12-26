@@ -469,6 +469,68 @@
       "not_a_switch": "empty holds no seat to a room",
       "doc": "seat=room words: a seat named here posts only in that room (several words name several rooms), by post, reply, dm and meld alike, and the refusal names the room. For a seat on trial, whose rows would read as real orders elsewhere; end it with --until. Read at each post."
     },
+    "chat.row_ask": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "not_a_switch": "empty asks about no seat's rows",
+      "doc": "<seat, family, tier or *>=<characters>/<seconds> words: the post door asks such a seat once before two kinds of row go out: one that says nearly what its own row in the same place said inside <seconds> (0.8 of the words of both in each, under the same parent), and one longer than <characters>; 0 turns that half off. What the seat said there under the same parent in the last 60 s counts with the row as one text, for both. The refusal keeps the words whole in .state under row-ask/ and the next send to that place goes, so no seat loops on it. A row to the owner and a service's row are never asked. fleet-demohc-qwen-2=600/600 asks that seat about a row over 600 characters or a near repeat inside 10 minutes."
+    },
+    "chat.whose_area": {
+      "type": "bool",
+      "default": true,
+      "doc": "The line a sender gets at the moment of sending (a chat row asking a seat [ACT], fab task add --owner, fab task handoff) when the seat has the role expert and the map of who keeps what (fleet expert who) names exactly one other keeper for the matter. The row is stored and delivered all the same. Off says nothing (rollback)."
+    },
+    "chat.whose_area_weak_words": {
+      "type": "words",
+      "default": [
+        "agent",
+        "agents",
+        "again",
+        "against",
+        "behind",
+        "call",
+        "capacity",
+        "change",
+        "chat",
+        "check",
+        "checks",
+        "console",
+        "door",
+        "files",
+        "fleet",
+        "given",
+        "goes",
+        "land",
+        "landing",
+        "line",
+        "list",
+        "live",
+        "main",
+        "new",
+        "now",
+        "old",
+        "one",
+        "page",
+        "row",
+        "rows",
+        "run",
+        "say",
+        "seat",
+        "seats",
+        "stands",
+        "system",
+        "test",
+        "tests",
+        "time",
+        "whole",
+        "words",
+        "work"
+      ],
+      "empty_ok": true,
+      "not_a_switch": "empty lets every single word name a keeper",
+      "doc": "Words that name no keeper: a match between a row and a seat's area made of these alone says nothing."
+    },
     "chat.send_check": {
       "type": "words",
       "word_grammar": "engine_of",
@@ -531,7 +593,7 @@
       "default": 600,
       "min": 0,
       "max": 3600,
-      "doc": "seconds a pair's standing room (chat.pair_room_addressed) waits after a ring of an idle seat's beacon carried that room's FYI rows before its FYI rows ring that beacon again. FYI here is deliverable.pair_fyi: a row its poster typed [FYI], or a meld HOLD turn (`[HOLD]`, `HOLDING:`) or a report lead (chat.report_leads) that names no urgency, carries no [ACT] and @-names the seat nowhere past the address `meld say` adds. The ring that comes then carries every row the room held by then; a row that needs an act (an [ACT], an @ the poster typed, an owner row, anything unclassifiable) still rings as it always did and carries the held FYI rows with it. A tool boundary is unaffected: it delivers these rows as before (chat.wake_coalesce_s). 0 rings each FYI row once chat.wake_coalesce_s and the doorbell's debounce have passed (the earlier law)"
+      "doc": "seconds a pair's standing room (chat.pair_room_addressed) waits after a ring of an idle seat's beacon carried that room's FYI rows before its FYI rows ring that beacon again. FYI here is deliverable.pair_fyi: a row its poster typed [FYI], or a meld HOLD turn (`[HOLD]`, `HOLDING:`) or a report lead (chat.report_leads) that names no urgency, carries no [ACT] and @-names the seat nowhere past the address `meld say` adds. The ring that comes then carries every row the room held by then; a row that needs an act (an [ACT], an @ the poster typed, an owner row, anything unclassifiable) still rings as it always did and carries the held FYI rows with it. The same seconds are the longest an idle seat's beacon holds any row that asks it nothing (needs_act.asks_nothing: rooms, pairs' rooms and private messages alike), whichever comes first, its next ring or this. A tool boundary is unaffected: it delivers these rows as before (chat.wake_coalesce_s). 0 rings each FYI row once chat.wake_coalesce_s and the doorbell's debounce have passed (the earlier law)"
     },
     "chat.lean": {
       "type": "bool",
@@ -577,6 +639,13 @@
       "max": 3600,
       "doc": "debounce and backstop rings one seat may receive in any hour; owner rows, DMs, pointed rows and the catch-up ring bypass it"
     },
+    "beacon_doorbell.min_gap_s": {
+      "type": "int",
+      "default": 300,
+      "min": 0,
+      "max": 86400,
+      "doc": "seconds after one ring of an idle seat before the next, which then brings every row that came meanwhile: an ordinary or addressed row, a DM and the re-ring of unread rows wait for that, while a word of the owner's, a meeting's turn, an answer to this seat's own [ACT] or [ASK], a P0 or [CLEAR] row and a row saying RED of main never do; keep it at or under chat.reach_s; 0 rings as soon as due"
+    },
     "beacon_doorbell.backstop_s": {
       "type": "int",
       "default": 720,
@@ -616,6 +685,13 @@
       "min": 1,
       "max": 100000,
       "doc": "characters of the lead row's body a ring carries whole on its one line"
+    },
+    "beacon_doorbell.event_chars": {
+      "type": "int",
+      "default": 2700,
+      "min": 0,
+      "max": 100000,
+      "doc": "how much of an event a chat.wait --follow ring fills with rows, in UTF-16 units: every waiting row whole while it fits, the lead first, wrapped into lines 20 under beacon_doorbell.event_whole_chars, and a read named only for rows that did not fit. Claude Code cuts a Monitor event at about 3000 and each of its lines at 500, so the default stays under it, that last line included. 0 brings the lead row alone on one line, cut at the delivery clip"
     },
     "beacon_doorbell.event_whole_chars": {
       "type": "int",
@@ -760,6 +836,11 @@
       "max": 1073741824,
       "type": "int"
     },
+    "chat.asleep_expert_sender_line": {
+      "default": "fleet chat: addressee @{seat} is ASLEEP with its goal ended at {ended}; no post, pane or wait of its own opens it. Ask it with `fleet expert ask {topic}`. The post was written and its row waits in {seat}'s inbox.",
+      "doc": "The one stderr line `fleet chat post`/`reply`/`dm` prints for each addressee that is a SLEEPING EXPERT: its expert mark's window has ended and its seat was stopped on purpose (fleetd-seats wake::rest::sleeping_expert, the reading the beacon census takes so no reach alarm is owed for it either). Nothing of the seat's own opens it again, so the asker is told the one command that does. {seat} the addressee's canonical name, {topic} its expert topic, {ended} when its goal ended. A warning, never a refusal: the row is written either way and waits in the seat's inbox. An expert whose window still stands, and every other addressee, are untouched.",
+      "type": "text"
+    },
     "chat.rest_held_sender_line": {
       "default": "fleet chat: addressee @{seat} is {reason}: its deliveries are held and its wait will not ring until `fleet seat rest {seat} --end`; the post was still written.",
       "doc": "The one stderr line `fleet chat post`/`reply`/`dm` prints for each addressee the owner has RESTED (fleet/chat.py warn_held_addressees): a rest holds every delivery and the seat's wait never rings, so a sender who saw only \"posted\" read a held row as a delivered one. {seat} is the addressee's canonical name and {reason} the rest's own rendering (seat_rest.phrase: RESTING, since, the owner's words, who recorded it). A warning, never a refusal: the row is written either way, and it delivers when the rest ends.",
@@ -840,7 +921,7 @@
     },
     "chat.wake_coalesce_s": {
       "default": 300,
-      "doc": "seconds a tool-boundary pass may hold a room whose pending rows are ALL FYI (fleet/wake_coalesce.py): without a window every owed FYI row costs the seat one context addition at its next boundary. The pass that next delivers, because the oldest held row has aged past the window or because an ACT row is owed, carries every held row of the room in ONE event (wake_coalesce.batch, bounded by chat.wake_batch_max), so held rows do not trickle out one per turn. 0 delivers at the first boundary (the pre-window behaviour). ACT rows (an owner row, a deadline or failure, a direct address, an unclassifiable row) are never held: the window only delays rows needs_act calls FYI, and it holds them by deciding not to deliver this pass, never by consuming a cursor, so the next eligible pass still finds every row whole. The beacon wake tiers do not read this window, with one exception: a pair room's FYI row (chat.pair_room_addressed) rings an idle seat's beacon only after it, plus the doorbell's debounce. FLEET_WAKE_COALESCE_S overrides.",
+      "doc": "seconds a tool-boundary pass may hold a room whose pending rows are ALL FYI (fleet/wake_coalesce.py): without a window every owed FYI row costs the seat one context addition at its next boundary. The pass that next delivers, because the oldest held row has aged past the window or because an ACT row is owed, carries every held row of the room in ONE event (wake_coalesce.batch, bounded by chat.wake_batch_max), so held rows do not trickle out one per turn. 0 delivers at the first boundary (the pre-window behaviour). ACT rows (an owner row, a deadline or failure, a lead address, an unclassifiable row) are never held at a boundary: the window only delays rows needs_act calls FYI, and it holds them by deciding not to deliver this pass, never by consuming a cursor, so the next eligible pass still finds every row whole. An idle seat's beacon also waits it, plus the doorbell's debounce, for an FYI row and a name below another's lead; a row that asks the seat nothing waits chat.pair_fyi_wake_window_s there instead, debounce included. FLEET_WAKE_COALESCE_S overrides.",
       "max": 3600,
       "min": 0,
       "type": "int"

@@ -223,6 +223,9 @@ pub fn writes(words: &[String]) -> bool {
     if head2(words, "seat", "mood") {
         return words.len() > 2 && (words[2] == "set" || words[2] == "kudos");
     }
+    if head2(words, "seat", "settled") {
+        return words.len() > 2 && matches!(words[2].as_str(), "add" | "set" | "drop");
+    }
     if head2(words, "accounts", "short") {
         return words.len() > 2 && ["add", "alias", "bind"].contains(&words[2].as_str());
     }

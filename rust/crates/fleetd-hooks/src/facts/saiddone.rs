@@ -13,9 +13,6 @@ use fleetd_infra::pyjson::truthy_opt as truthy;
 /// `promises.RESULT_CHARS`: how much of one tool result a turn keeps.
 const RESULT_CHARS: usize = 4000;
 const AGY_TYPES: [&str; 4] = ["USER_INPUT", "SYSTEM_MESSAGE", "PLANNER_RESPONSE", "GENERIC"];
-/// The most of a seat's state file read (the fact's own answer cap, facts/mod.rs).
-const STATE_MAX_BYTES: u64 = 1 << 20;
-
 /// `saiddone.seat_path`: `<global>/.state/said-done/<seat>.json`.
 pub fn seat_path(global_dir: &Path, seat: &str) -> PathBuf {
     global_dir.join(".state").join("said-done").join(format!("{seat}.json"))
@@ -110,9 +107,9 @@ pub(super) fn read_turn(ctx: &LiveFactContext, args: &Value) -> Result<Value, St
 pub(super) fn read_state(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = args.as_str().ok_or("saiddone.state wants one seat name")?;
     if !seat_file_name(seat) { return Err(format!("saiddone.state: a seat name no file can carry: {seat:?}")); }
-    Ok(match read_state_doc(&ctx.global_dir, seat) {
+    Ok(match read_state_doc(&ctx.global_dir, seat).as_deref() {
         Some(Value::Null) | Some(Value::Bool(false)) | None => Value::Object(Map::new()),
-        Some(doc) => doc,
+        Some(doc) => doc.clone(),
     })
 }
 
@@ -214,10 +211,12 @@ fn named_hour(text: &str) -> Option<i64> {
     None
 }
 
-/// The seat's state document as it stands, or none when it is absent, unreadable or not JSON.
-pub(crate) fn read_state_doc(global_dir: &Path, seat: &str) -> Option<Value> {
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(&seat_path(global_dir, seat), STATE_MAX_BYTES, false).ok()?;
-    fleetd_infra::json::decode::<Value>(&bytes).ok()
+/// The seat's state document as it stands, or none when it is absent, unreadable or not JSON. Read through the
+/// seat-record cache (gate-2 read rate): a settled file's repeat reads cost one stat, and the settle writer notes
+/// its own `replace_atomic` so the next read hits inside the racy window; any other writer's stamp move reads
+/// through, failing closed on (dev, ino, len, mtime, ctime).
+pub(crate) fn read_state_doc(global_dir: &Path, seat: &str) -> Option<std::sync::Arc<Value>> {
+    super::seat::read_json_cached(&seat_path(global_dir, seat)).ok().flatten()
 }
 
 fn tail_slices(raw: &[u8], cut: bool) -> Vec<&[u8]> {
@@ -506,6 +505,77 @@ mod tests {
 
     fn lines<'a>(rows: &[&'a str]) -> Vec<&'a [u8]> {
         rows.iter().map(|r| r.as_bytes()).collect()
+    }
+
+    /// This thread's read bytes, for the read-rate assertions (the seat record cache's own test reads the same counter).
+    fn rchar() -> u64 {
+        fleetd_infra::proc::thread_read_bytes().unwrap_or(0)
+    }
+
+    // danger: stuck: read_state_doc re-reads the seat's whole said-done state file on every Stop (fact eval and the
+    // settle write's py_eq) instead of hitting the record cache — the gate-2 read-rate regression this lane cures.
+    #[test]
+    fn repeat_state_doc_reads_hit_the_record_cache() {
+        let root = std::env::temp_dir().join(format!("saiddone-state-rchar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seat = "seat-cache-probe";
+        let path = seat_path(&root, seat);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Pad the doc so an uncached loop is unmistakable against the cache-hit bound.
+        let doc = serde_json::json!({"pad": "x".repeat(64 * 1024), "promises": {"p1": {"state": "open"}}});
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        // The file has settled past the racy window, so its stamp is trusted for caching.
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        assert!(read_state_doc(&root, seat).is_some(), "first read");
+        let start = rchar();
+        for _ in 0..25 {
+            let doc = read_state_doc(&root, seat).expect("state doc");
+            assert_eq!(doc["promises"]["p1"]["state"], "open");
+        }
+        let delta = rchar().saturating_sub(start);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(delta < 16 * 1024, "25 repeat read_state_doc calls read {delta} B (expected < 16 KiB; uncached reads 64 KiB each)");
+    }
+
+    // danger: lost-data: a stale cache hit would answer the settle write's py_eq with an old doc and skip a needed
+    // state write, or serve an old document to saiddone.state — the fail-closed arms are what this test pins.
+    #[test]
+    fn a_written_state_is_served_from_cache_and_a_rewrite_moves_it() {
+        let root = std::env::temp_dir().join(format!("saiddone-state-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seat = "seat-write-probe";
+        let effect = |state: Value| crate::effects::ValidatedEffect {
+            op: crate::settle::saiddone::RECORD.into(),
+            args: Map::from_iter([
+                ("seat".into(), Value::String(seat.into())),
+                ("rows".into(), Value::Array(Vec::new())),
+                ("state".into(), state),
+            ]),
+        };
+        let pad = "y".repeat(32 * 1024);
+        crate::settle::saiddone::record_under(&root, &effect(serde_json::json!({"pad": pad, "promises": {"p1": {"state": "open"}}})), 4 << 20);
+        // No settle wait: the writer noted the doc, so reads hit at once inside the racy window.
+        let start = rchar();
+        for _ in 0..10 {
+            let doc = read_state_doc(&root, seat).expect("state doc");
+            assert_eq!(doc["promises"]["p1"]["state"], "open");
+        }
+        let delta = rchar().saturating_sub(start);
+        assert!(delta < 16 * 1024, "10 reads after the write read {delta} B (expected < 16 KiB; uncached reads 32 KiB each)");
+        // An identical record leaves the file alone (py_eq over the cached doc still answers equal).
+        use std::os::unix::fs::MetadataExt as _;
+        let ino_before = std::fs::metadata(seat_path(&root, seat)).unwrap().ino();
+        crate::settle::saiddone::record_under(&root, &effect(serde_json::json!({"pad": pad, "promises": {"p1": {"state": "open"}}})), 4 << 20);
+        assert_eq!(std::fs::metadata(seat_path(&root, seat)).unwrap().ino(), ino_before, "an unchanged state is not rewritten");
+        // A changed state writes through and the cache follows the new stamp.
+        crate::settle::saiddone::record_under(&root, &effect(serde_json::json!({"promises": {"p1": {"state": "done"}}})), 4 << 20);
+        let doc = read_state_doc(&root, seat).expect("state doc");
+        assert_eq!(doc["promises"]["p1"]["state"], "done");
+        // A foreign write fails closed: the next read sees the new bytes, not the cached doc.
+        std::fs::write(seat_path(&root, seat), br#"{"promises":{"p1":{"state":"foreign"}}}"#).unwrap();
+        let doc = read_state_doc(&root, seat).expect("state doc");
+        assert_eq!(doc["promises"]["p1"]["state"], "foreign");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -35,6 +35,11 @@ pub const NOT_IN: &str = "passed and not on main";
 pub const NOT_READ: &str = "main is not read";
 /// The hunts, by their beats.
 pub const TAKE_OUT: &str = "take_out";
+/// The check behind main and the look at what came past the door: parts of an engine whose project has them.
+pub const LINTS: &str = "lints";
+pub const SCANS: &str = "scans";
+/// The word of a part that this engine does not run: it owes no beat.
+pub const OFF: &str = "off";
 const STILL: &str = "still ";
 /// The word of a hunt's beat while a job answers it: a build can take longer than a part may be silent.
 pub const AWAITED: &str = "answers are awaited";
@@ -161,6 +166,115 @@ pub fn unanswered(rows: &[Entry], now_ms: u64) -> Option<String> {
     state.say(now_ms)
 }
 
+/// Incremental state for [`left`]: tracks only open refused branches and reads on their tips
+/// without retaining every historical change row in memory.
+#[derive(Debug, Default)]
+pub(crate) struct LeftState {
+    last: HashMap<String, (Change, Option<(u64, Refusal)>)>,
+    reads: HashMap<Oid, Vec<Reader>>,
+    /// Branches whose landing was taken out of main and has not landed again since.
+    /// A `NOTHING` refusal on such a branch still rings because its author believes it is in.
+    taken_out: HashSet<String>,
+}
+
+fn is_nothing(why: &Refusal) -> bool {
+    matches!(why, Refusal::NotAllowed(s) if s == crate::words::NOTHING)
+}
+
+impl LeftState {
+    pub(crate) fn take(&mut self, e: &Entry) {
+        match &e.event {
+            Event::Asked(c) => drop(self.last.insert(branch_of(&c.id).to_owned(), (c.clone(), None))),
+            Event::Refused { change, why, .. } => {
+                let branch = branch_of(change);
+                if let Some((c, no)) = self.last.get_mut(branch) {
+                    if is_nothing(why) && !self.taken_out.contains(branch) {
+                        *no = None;
+                    } else {
+                        *no = (c.id == *change).then_some((e.at_ms, why.clone()));
+                    }
+                }
+            }
+            Event::Landed(l) => {
+                let branch = branch_of(&l.change);
+                self.last.remove(branch);
+                self.taken_out.remove(branch);
+            }
+            Event::Through { change, .. } => {
+                let branch = branch_of(change);
+                self.last.remove(branch);
+                self.taken_out.remove(branch);
+            }
+            Event::TakenOut { change, .. } => {
+                self.taken_out.insert(branch_of(change).to_owned());
+            }
+            Event::Read { tip, by, family } => {
+                let all = self.reads.entry(tip.clone()).or_default();
+                all.push((by.clone(), family.clone()));
+                for (_, no) in self.last.values_mut().filter(|(c, _)| c.tip == *tip && counts(by, family, &c.author, &c.author_family) && enough(&c.author, &c.author_family, all)) {
+                    *no = None;
+                }
+            }
+            Event::Beat { did, .. } => {
+                if let Some(g) = crate::words::giveup(did) {
+                    let lane = branch_of(&crate::kinds::ChangeId(g.lane)).to_owned();
+                    self.last.remove(&lane);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn left(&self, now_ms: u64, after_ms: u64) -> Vec<(u64, Change, Refusal)> {
+        let since = |at: u64| (after_ms..after_ms.saturating_add(86_400_000)).contains(&now_ms.saturating_sub(at));
+        let mut out: Vec<_> = self
+            .last
+            .values()
+            .filter_map(|(c, no)| no.as_ref().filter(|(at, _)| since(*at)).map(|(at, why)| (*at, c.clone(), why.clone())))
+            .collect();
+        out.sort_by_key(|(at, ..)| *at);
+        out
+    }
+
+    /// Resolves `lane` (exact branch name, `branch~N`, or unique `/<lane>` suffix) among currently refused lanes.
+    pub(crate) fn open_refusal(&self, lane: &str) -> Result<Option<(String, Change)>, crate::kinds::Fault> {
+        let wanted = lane.split('~').next().unwrap_or(lane);
+        if let Some((c, Some(_))) = self.last.get(wanted) {
+            return Ok(Some((wanted.to_owned(), c.clone())));
+        }
+        if !wanted.contains('/') {
+            let suffix = format!("/{wanted}");
+            let mut hits: Vec<(&String, &Change)> = self
+                .last
+                .iter()
+                .filter_map(|(b, (c, no))| (no.is_some() && b.ends_with(&suffix)).then_some((b, c)))
+                .collect();
+            hits.sort_by_key(|(b, _)| *b);
+            match hits.as_slice() {
+                [(b, c)] => return Ok(Some(((*b).clone(), (*c).clone()))),
+                [first, ..] => {
+                    let all: Vec<&str> = hits.iter().map(|(b, _)| b.as_str()).collect();
+                    return Err(crate::kinds::Fault(format!(
+                        "{wanted} is the end of {} refused lanes' names: {}. Nothing was given up. Next, with the whole name: fleet land giveup {} WHY",
+                        all.len(),
+                        all.join(", "),
+                        first.0
+                    )));
+                }
+                [] => {}
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn approx_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>()
+            + self.last.capacity() * std::mem::size_of::<(String, (Change, Option<(u64, Refusal)>))>()
+            + self.reads.capacity() * std::mem::size_of::<(Oid, Vec<Reader>)>()
+            + self.taken_out.capacity() * std::mem::size_of::<String>()) as u64
+    }
+}
+
 /// The changes that were refused longer ago than `after_ms`, and less than a day more, and that neither their author nor a
 /// reader has come back to.
 pub fn left(rows: &[Entry], now_ms: u64, after_ms: u64) -> Vec<(u64, &Change, &Refusal)> {
@@ -168,21 +282,44 @@ pub fn left(rows: &[Entry], now_ms: u64, after_ms: u64) -> Vec<(u64, &Change, &R
     type Last<'a> = (&'a Change, Option<(u64, &'a Refusal)>);
     let mut last: HashMap<&str, Last> = HashMap::new();
     let mut reads: HashMap<&Oid, Vec<Reader>> = HashMap::new();
+    let mut taken_out: HashSet<&str> = HashSet::new();
     for e in rows {
         match &e.event {
             Event::Asked(c) => drop(last.insert(branch_of(&c.id), (c, None))),
             Event::Refused { change, why, .. } => {
-                if let Some((c, no)) = last.get_mut(branch_of(change)) {
-                    *no = (c.id == *change).then_some((e.at_ms, why));
+                let branch = branch_of(change);
+                if let Some((c, no)) = last.get_mut(branch) {
+                    if is_nothing(why) && !taken_out.contains(branch) {
+                        *no = None;
+                    } else {
+                        *no = (c.id == *change).then_some((e.at_ms, why));
+                    }
                 }
             }
-            Event::Landed(l) => drop(last.remove(branch_of(&l.change))),
-            Event::Through { change, .. } => drop(last.remove(branch_of(change))),
+            Event::Landed(l) => {
+                let branch = branch_of(&l.change);
+                last.remove(branch);
+                taken_out.remove(branch);
+            }
+            Event::Through { change, .. } => {
+                let branch = branch_of(change);
+                last.remove(branch);
+                taken_out.remove(branch);
+            }
+            Event::TakenOut { change, .. } => {
+                taken_out.insert(branch_of(change));
+            }
             Event::Read { tip, by, family } => {
                 let all = reads.entry(tip).or_default();
                 all.push((by.clone(), family.clone()));
                 for (_, no) in last.values_mut().filter(|(c, _)| c.tip == *tip && counts(by, family, &c.author, &c.author_family) && enough(&c.author, &c.author_family, all)) {
                     *no = None;
+                }
+            }
+            Event::Beat { did, .. } => {
+                if let Some(g) = crate::words::giveup(did) {
+                    let lane = g.lane.split('~').next().unwrap_or(&g.lane);
+                    last.remove(lane);
                 }
             }
             _ => {}
@@ -286,6 +423,11 @@ pub(crate) struct SilentState {
     // When the hunts last said that a job has yet to answer them. They stop saying so when it takes longer than a job may.
     awaited_ms: u64,
     open_asks: HashMap<ChangeId, u64>,
+    // The last answer the enter part gave to a check it asks (secrets or types — the door's own checks; a test answer
+    // is the round's, not enter's). Its silence runs from here, never from an ask alone — a part that answers is not
+    // silent. A beat of its own is no answer: enter beats "went round" whether or not an ask moved, so it cannot say
+    // the asks are answered.
+    enter_ms: u64,
 }
 
 impl SilentState {
@@ -301,7 +443,8 @@ impl SilentState {
                 self.at.insert(l.place.commit.clone(), self.heads.len());
                 self.heads.push((l.place.commit.clone(), e.at_ms));
                 if l.undoes.is_none() && !l.touched.paths.is_empty() {
-                    if l.chosen.is_empty() {
+                    // An empty choice that owed nothing is an answer: the part spoke.
+                    if l.chosen_count() == 0 && l.none_owed.is_none() {
                         self.none_since = if self.none_chosen == 0 { e.at_ms } else { self.none_since };
                         self.none_chosen += 1;
                     } else {
@@ -326,6 +469,7 @@ impl SilentState {
                 let (Row::Made { place, .. } | Row::Begun { place, .. } | Row::Proven { place, .. }) = row else { return };
                 self.line_commits.insert(place.commit.clone());
             }
+            Event::Answered(p) if matches!(p.check, Check::Secrets | Check::Types(_)) => self.enter_ms = e.at_ms,
             Event::Answered(p) => {
                 if !matches!(p.check, Check::Test(_)) {
                     return;
@@ -373,8 +517,10 @@ impl SilentState {
                 out.push(Silent { part, since_ms, why });
             }
         };
-        if let Some(since) = self.open_asks.values().min() {
-            name("enter", *since, format!("{} changes were asked and have no answer", self.open_asks.len()));
+        if !self.open_asks.is_empty() {
+            // Its silence runs from its last answer, and never from before the oldest ask that waits: a door nobody asked is not silent.
+            let since = self.open_asks.values().min().map_or(now_ms, |asked| self.enter_ms.max(*asked));
+            name("enter", since, format!("{} changes were asked and have no answer", self.open_asks.len()));
         }
         if self.none_chosen >= NONE_CHOSEN && !self.own_tests {
             name("choose", self.none_since, format!("no test was chosen for the last {} changes", self.none_chosen));

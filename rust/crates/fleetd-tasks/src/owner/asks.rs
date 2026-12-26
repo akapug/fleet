@@ -12,7 +12,7 @@ use crate::clock::{iso, now, parse_duration, parse_when};
 use crate::ledger::Row;
 use crate::text::repr;
 use crate::verbs::Say;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 const HOLD_KINDS: [&str; 2] = ["owner-input", "usage-reset"];
 const PLAIN: [(&str, &str); 4] = [("--do", "do"), ("--where", "where"), ("--takes", "takes"), ("--if-not", "if_not")];
@@ -124,7 +124,7 @@ pub(crate) fn command(
                         "decision {} filed for the owner instead of a to-do, because it asks yes or no: he gets Yes, No and a box, and his answer DMs {to}",
                         s(&row, "id")
                     ));
-                    super::cards::notify_owner(q, notifier, &row, &mut say);
+                    super::cards::say_if_unreachable(notifier, &mut say);
                     return say;
                 }
             }
@@ -244,6 +244,13 @@ fn asks_yes_or_no(words: &str) -> bool {
     words.contains("yes or no") || words.contains("yes/no")
 }
 
+fn card_answers(plain: &[(&str, String)]) -> Map<String, Value> {
+    plain.iter().filter(|(_, words)| !words.trim().is_empty()).fold(Map::new(), |mut m, (key, words)| {
+        m.insert((*key).to_owned(), Value::from(words.as_str()));
+        m
+    })
+}
+
 /// The ask as a decision card: its question for a title, the whole story under it, Yes and No.
 fn file_yes_or_no(
     q: &mut Queues,
@@ -265,7 +272,7 @@ fn file_yes_or_no(
         context.push_str(&format!("\nDue: {}", due.as_str().map_or_else(|| due.as_f64().map_or_else(String::new, iso), str::to_owned)));
     }
     let (_, options) = parse_body("-\n* Yes :: go ahead\n* No :: do not", q.settings.max_options)?;
-    q.cards.file_decision(&title, &context, options, to, Vec::new(), source)
+    q.cards.file_decision(&title, &context, options, to, Vec::new(), source, &card_answers(plain))
 }
 
 enum Add {

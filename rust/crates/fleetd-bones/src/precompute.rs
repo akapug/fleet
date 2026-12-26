@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -151,13 +151,14 @@ fn is_number_non_bool(v: &Value) -> Option<f64> {
 
 /// `flagsrefresh.py` `read_flags(path)` -> `(features, fetched_at_ms, email)`.
 pub fn read_flags(path: &Path) -> (Option<JsonMap>, Option<f64>, Option<String>) {
-    try_read_flags(path).unwrap_or_default()
+    let (features, at, email) = try_read_flags(path).unwrap_or_default();
+    (features.map(Arc::unwrap_or_clone), at, email)
 }
 
 fn try_read_flags(path: &Path) -> Option<FlagsRead> {
     let doc = read_json_object_bounded(path, MAX_CONFIG_BYTES)?;
     let features = match doc.get(FEATURES) {
-        Some(Value::Object(m)) => Some(m.clone()),
+        Some(Value::Object(m)) => Some(Arc::new(m.clone())),
         _ => None,
     };
     let at = doc.get(FEATURES_AT).and_then(is_number_non_bool);
@@ -168,6 +169,61 @@ fn try_read_flags(path: &Path) -> Option<FlagsRead> {
         .and_then(Value::as_str)
         .map(String::from);
     Some((features, at, email))
+}
+
+/// Streaming reader for top-level `"cachedGrowthBookFeatures"` alone: streams in 16 KiB chunks through
+/// `serde_json::Deserializer::from_reader`, skipping unrelated top-level values with `IgnoredAny` and
+/// stopping immediately once `"cachedGrowthBookFeatures"` has been read so trailing `projects` /
+/// `oauthAccount` / `tipsHistory` tails are never read or parsed.
+/// Returns `None` on I/O error, oversized file, or unexpected JSON syntax so callers fall back to `try_read_flags`.
+/// Returns `Some(None)` when the JSON object is valid and has no object `"cachedGrowthBookFeatures"` key.
+fn try_read_features_streaming(path: &Path) -> Option<Option<Arc<JsonMap>>> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+    use std::io::BufReader;
+
+    // fail-open-allow: returning None falls back to try_read_flags
+    let f = File::open(path).ok()?;
+    let reader = BufReader::with_capacity(16 * 1024, f.take(MAX_CONFIG_BYTES));
+
+    struct EarlyStop<'a> {
+        found: &'a mut Option<Option<Arc<JsonMap>>>,
+    }
+
+    impl<'de> Visitor<'de> for EarlyStop<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a top-level JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == FEATURES {
+                    let val: Value = map.next_value()?;
+                    *self.found = Some(match val {
+                        Value::Object(m) => Some(Arc::new(m)),
+                        _ => None,
+                    });
+                    return Err(serde::de::Error::custom("early-stop"));
+                }
+                let _: IgnoredAny = map.next_value()?;
+            }
+            *self.found = Some(None);
+            Ok(())
+        }
+    }
+
+    impl<'de> DeserializeSeed<'de> for EarlyStop<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_map(self)
+        }
+    }
+
+    let mut found = None;
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let _ = EarlyStop { found: &mut found }.deserialize(&mut de);
+    found
 }
 
 /// `flagsrefresh.py` `all_true(features, force)`.
@@ -1619,7 +1675,7 @@ fn default_run_headless(
 // Refresher inner state & watch marks
 // ---------------------------------------------------------------------------
 
-type FlagsRead = (Option<JsonMap>, Option<f64>, Option<String>);
+type FlagsRead = (Option<Arc<JsonMap>>, Option<f64>, Option<String>);
 
 /// Hard cap on stat-keyed `.claude.json` flag cache entries held by `RefresherState`.
 const FLAG_CACHE_MAX: usize = 512;
@@ -2635,7 +2691,7 @@ impl PrecomputeRefresher {
             }
             if !Self::natural(&st, home, &force)
                 && live_flags.as_ref().is_some_and(|f| !f.is_empty())
-                && !all_true(live_flags.as_ref(), &force)
+                && !all_true(live_flags.as_deref(), &force)
                 && (before.contains(home) || live.contains(home))
             {
                 lost.insert(home.clone(), (at, email));
@@ -2749,7 +2805,7 @@ impl PrecomputeRefresher {
                 let pick = pool.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
                 let base = match pick {
                     Some(p) => Some(p.2.clone()),
-                    None => Self::read_flags_cached(state, &config_path(Path::new(&home))).0,
+                    None => Self::read_flags_cached(state, &config_path(Path::new(&home))).0.map(Arc::unwrap_or_clone),
                 };
                 row.insert(
                     "borrowed_from".into(),
@@ -2791,7 +2847,7 @@ impl PrecomputeRefresher {
             let cfg = config_path(Path::new(home));
             let (live_flags, at, email) = Self::read_flags_cached(state, &cfg);
             let was = lost.get(home);
-            if all_true(live_flags.as_ref(), &force) && was.is_none() {
+            if all_true(live_flags.as_deref(), &force) && was.is_none() {
                 continue;
             }
             let mut g = Map::new();
@@ -2818,7 +2874,7 @@ impl PrecomputeRefresher {
                 Vec::new()
             };
             g.insert("telemetry_on".into(), Value::Array(tel));
-            if all_true(live_flags.as_ref(), &force) {
+            if all_true(live_flags.as_deref(), &force) {
                 g.insert(
                     "write".into(),
                     Value::String("already forced by this pass".into()),
@@ -3304,13 +3360,19 @@ impl PrecomputeRefresher {
                 let seat_moved = moved
                     .iter()
                     .any(|m| matches!(m, WatchMark::SeatDir(_, _)));
-                let home_lost = moved.iter().any(|m| match m {
-                    WatchMark::HomePresent(h, ..) | WatchMark::HomeMissing(h) => {
-                        let live = Self::read_flags_cached(&mut state, &config_path(Path::new(h))).0;
-                        !all_true(live.as_ref(), &force) && !Self::natural(&st, h, &force)
-                    }
-                    WatchMark::SeatDir(_, _) => false,
-                });
+                let home_lost = !force.is_empty()
+                    && moved.iter().any(|m| match m {
+                        WatchMark::HomePresent(h, ..) => {
+                            if Self::natural(&st, h, &force) {
+                                return false;
+                            }
+                            let cfg = config_path(Path::new(h));
+                            let live = state.homes.read_features_only(&cfg);
+                            !all_true(live.as_deref(), &force)
+                        }
+                        WatchMark::HomeMissing(h) => !Self::natural(&st, h, &force),
+                        WatchMark::SeatDir(_, _) => false,
+                    });
                 if seat_moved || home_lost {
                     return Some(self.run_pass_inner(&mut state, now, false));
                 }
@@ -3367,9 +3429,9 @@ impl PrecomputeRefresher {
             let proc_env = self.env_for_pid(state, pid).unwrap_or_default();
             let mut eff_env = state.homes.compact_env(&home);
             eff_env.extend(proc_env); // As in effective_env, process values take precedence.
-            let points = arm_points(&eff_env, cfg_flags.as_ref().unwrap_or(&JsonMap::new()));
+            let points = arm_points(&eff_env, cfg_flags.as_deref().unwrap_or(&JsonMap::new()));
             let arm = points.and_then(|(arm, _)| arm);
-            sense_with_flags(row, &read, arm, &home, cfg_flags.as_ref(), &force, now, window_s);
+            sense_with_flags(row, &read, arm, &home, cfg_flags.as_deref(), &force, now, window_s);
             row.insert(
                 "arm".into(),
                 match points {
@@ -3422,7 +3484,7 @@ impl PrecomputeRefresher {
             let in_carried = carried.contains_key(&home);
             let mode = if Self::natural(st, &home, &force) {
                 "natural"
-            } else if (in_targets || in_carried) && all_true(live.as_ref(), &force) {
+            } else if (in_targets || in_carried) && all_true(live.as_deref(), &force) {
                 "forced"
             } else if in_carried || in_targets {
                 "lost"
@@ -3499,7 +3561,7 @@ impl PrecomputeRefresher {
         let mut guards = Vec::new();
         for home in &targets {
             let (live, _at, email) = Self::read_flags_cached(&mut state, &config_path(Path::new(home)));
-            if Self::natural(&st, home, &force) || all_true(live.as_ref(), &force) {
+            if Self::natural(&st, home, &force) || all_true(live.as_deref(), &force) {
                 continue;
             }
             let has_live = live.as_ref().is_some_and(|f| !f.is_empty());
@@ -3935,20 +3997,30 @@ pub struct SharedHomes(Arc<Mutex<HomeReads>>);
 impl SharedHomes {
     fn read_flags(&self, path: &Path) -> FlagsRead {
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        stamped(&mut held.flags, path, try_read_flags).unwrap_or_default()
+        held.flags(path)
+    }
+
+    /// Read only `cachedGrowthBookFeatures`, hitting either full or streamed cache on matching
+    /// `FileStamp` and streaming without reading the file tail on miss (populating `streamed_features`
+    /// so `Detector::flags_and_compact_env` also hits at 0 bytes).
+    fn read_features_only(&self, path: &Path) -> Option<Arc<JsonMap>> {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.features_only(path)
     }
 
     fn invalidate_flags(&self, path: &Path) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).flags.remove(path);
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.flags.remove(path);
+        held.streamed_features.remove(path);
     }
 
     fn compact_env(&self, home: &Path) -> BTreeMap<String, String> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).compact_env(home)
     }
 
-    fn flags_and_compact_env(&self, home: &Path) -> (Option<JsonMap>, BTreeMap<String, String>) {
+    fn flags_and_compact_env(&self, home: &Path) -> (Option<Arc<JsonMap>>, BTreeMap<String, String>) {
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (features, _, _) = stamped(&mut held.flags, &config_path(home), try_read_flags).unwrap_or_default();
+        let features = held.features_only(&config_path(home));
         (features, held.compact_env(home))
     }
 
@@ -3977,10 +4049,61 @@ pub struct Detector {
 #[derive(Default)]
 struct HomeReads {
     flags: HashMap<PathBuf, (FileStamp, FlagsRead)>,
+    /// Features-only cache populated by streaming watch-tick / latch reads so neither `PrecomputeRefresher`
+    /// nor `Detector` re-reads a rewritten `.claude.json` tail when only `cachedGrowthBookFeatures` is needed.
+    streamed_features: HashMap<PathBuf, (FileStamp, Option<Arc<JsonMap>>)>,
+    /// What those hold, each different one once: nearly every home was handed the same 1,984 features, 0.4 MiB parsed,
+    /// and the homes of all seats held 70 MiB of copies.
+    features: Vec<Weak<JsonMap>>,
     envs: HashMap<PathBuf, (FileStamp, BTreeMap<String, String>)>,
 }
 
 impl HomeReads {
+    fn intern_features(features: &mut Vec<Weak<JsonMap>>, read: &mut Option<Arc<JsonMap>>) {
+        if let Some(new) = read {
+            features.retain(|held| held.strong_count() > 0);
+            match features.iter().filter_map(Weak::upgrade).find(|held| held == new) {
+                Some(held) => *new = held,
+                None => features.push(Arc::downgrade(new)),
+            }
+        }
+    }
+
+    fn flags(&mut self, path: &Path) -> FlagsRead {
+        let Self { flags, features, .. } = self;
+        stamped(flags, path, |path| {
+            let (mut read, at, email) = try_read_flags(path)?;
+            Self::intern_features(features, &mut read);
+            Some((read, at, email))
+        }).unwrap_or_default()
+    }
+
+    fn features_only(&mut self, path: &Path) -> Option<Arc<JsonMap>> {
+        let Some(stamp) = file_stamp(path) else {
+            self.flags.remove(path);
+            self.streamed_features.remove(path);
+            return None;
+        };
+        if let Some((_, (feats, _, _))) = self.flags.get(path).filter(|(at, _)| *at == stamp) {
+            return feats.clone();
+        }
+        if let Some((_, feats)) = self.streamed_features.get(path).filter(|(at, _)| *at == stamp) {
+            return feats.clone();
+        }
+        let mut read = match try_read_features_streaming(path) {
+            Some(feats) => feats,
+            None => return self.flags(path).0,
+        };
+        Self::intern_features(&mut self.features, &mut read);
+        if file_stamp(path) == Some(stamp) {
+            if self.streamed_features.len() >= FLAG_CACHE_MAX && !self.streamed_features.contains_key(path) {
+                self.streamed_features.clear();
+            }
+            self.streamed_features.insert(path.to_path_buf(), (stamp, read.clone()));
+        }
+        read
+    }
+
     /// Cache only the home defaults used by arm_points and head_start_cause, never process overrides.
     fn compact_env(&mut self, home: &Path) -> BTreeMap<String, String> {
         stamped(&mut self.envs, &home.join("settings.json"), |path| {
@@ -4096,7 +4219,7 @@ impl Detector {
         let home = realpath_lossy(Path::new(dir));
         let force = read_words(&self.setting, "precompute.force_flags", &["tengu_sepia_moth"]);
         let (features, mut launch_env) = self.homes.flags_and_compact_env(&home);
-        if !all_true(features.as_ref(), &force) {
+        if !all_true(features.as_deref(), &force) {
             return (
                 None,
                 Some(format!(
@@ -6263,6 +6386,85 @@ mod detector_tests {
         ru.name_lost(std::slice::from_ref(&guard), 1_800_000_000.0);
         let lostu = pu.lock().unwrap().join("\n");
         assert!(!lostu.contains("relaunch that seat") && lostu.contains("unknown") && lostu.contains("ask it or look at its pane first"), "{lostu}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: 15s watch tick reads full 400 KB .claude.json files including natural homes and 200 KB tails
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_tick_skips_natural_home_and_streams_forced_flags_without_reading_tail() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-precompute-watch-rchar-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let nat_home = dir.join("nat-home");
+        let forced_home = dir.join("forced-home");
+        fs::create_dir_all(&nat_home).unwrap();
+        fs::create_dir_all(&forced_home).unwrap();
+        fs::create_dir_all(dir.join(".state")).unwrap();
+
+        let big_tail = "x".repeat(280_000);
+        let make_cfg = |flag: bool, counter: u32| -> String {
+            format!(
+                "{{\n  \"numStartups\": {counter},\n  \"cachedGrowthBookFeatures\": {{\n    \"tengu_sepia_moth\": {flag},\n    \"other_flag\": true\n  }},\n  \"tipsHistory\": \"{big_tail}\"\n}}\n"
+            )
+        };
+        let nat_cfg = nat_home.join(".claude.json");
+        let forced_cfg = forced_home.join(".claude.json");
+        fs::write(&nat_cfg, make_cfg(true, 1)).unwrap();
+        fs::write(&forced_cfg, make_cfg(true, 1)).unwrap();
+
+        let nat_key = realpath_lossy(&nat_home).to_string_lossy().into_owned();
+        let forced_key = realpath_lossy(&forced_home).to_string_lossy().into_owned();
+        let now = 1_800_000_000.0;
+        let state_doc = serde_json::json!({
+            "schema": 1,
+            "last_run": { "at": now - 10.0 },
+            "accounts": {
+                nat_key.clone(): { "natural": { "tengu_sepia_moth": true } },
+                forced_key.clone(): { "natural": { "tengu_sepia_moth": false } }
+            },
+            "launches": {
+                nat_key.clone(): { "at": now, "seat": "s-nat", "family": "claude", "proxy": false, "seen_live": false },
+                forced_key.clone(): { "at": now, "seat": "s-forced", "family": "claude", "proxy": false, "seen_live": false }
+            }
+        });
+        fs::write(dir.join(".state").join(STATE), state_doc.to_string()).unwrap();
+
+        let refresher = PrecomputeRefresher::with_overrides(
+            dir.clone(),
+            dir.join("user-home"),
+            dir.join("proc"),
+            Arc::new(|key: &str| match key {
+                "precompute.force_flags" => Some(Value::Array(vec![Value::String("tengu_sepia_moth".into())])),
+                "precompute.seats" => Some(Value::Array(vec![Value::String("all".into())])),
+                "precompute.interval_s" => Some(Value::from(3600)),
+                "precompute.guard_interval_s" => Some(Value::from(3600)),
+                _ => None,
+            }),
+            Arc::new(Vec::new),
+            Arc::new(|_| None),
+            Arc::new(|_, _| true),
+            Arc::new(|_, _, _, _| panic!("no fetch")),
+        );
+        // Prime watched marks via initial guard pass.
+        assert!(refresher.tick(now + 1.0).is_some());
+
+        // Claude Code rewrites tipsHistory / numStartups (changing byte size) while keeping forced flag true.
+        fs::write(&nat_cfg, make_cfg(true, 1002)).unwrap();
+        fs::write(&forced_cfg, make_cfg(true, 1002)).unwrap();
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        assert!(refresher.tick(now + 16.0).is_none(), "intact forced flags must not trigger a pass");
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(
+            delta < 128 * 1024,
+            "watch tick over 2x280KB-tail .claude.json read {delta} B (expected < 128 KiB: skip natural home + stop after cachedGrowthBookFeatures)"
+        );
+
+        // Dropping the forced flag on forced_home must still be detected immediately.
+        fs::write(&forced_cfg, make_cfg(false, 3)).unwrap();
+        assert!(refresher.tick(now + 31.0).is_some(), "dropped forced flag must still trigger guard pass");
 
         let _ = fs::remove_dir_all(&dir);
     }

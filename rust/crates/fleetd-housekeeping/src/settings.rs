@@ -37,30 +37,14 @@ fn settings_file_cache() -> &'static Mutex<Vec<CachedSettingsDoc>> {
     file_cache(&SETTINGS_FILE_CACHE, ["housekeeping.settings.file_cache", "fleetd-housekeeping/src/settings.rs:SETTINGS_FILE_CACHE", "stat-keyed settings.json cache for housekeeping Settings::load"], SETTINGS_FILE_CACHE_CAP)
 }
 
-const CATALOGS: [&str; 11] = [
-    include_str!("settings/gc.json"),
-    include_str!("settings/incidents.json"),
-    include_str!("settings/vitals.json"),
-    include_str!("settings/upstream-watch.json"),
-    include_str!("settings/proxy-address.json"),
-    include_str!("settings/borrowed.json"),
-    include_str!("settings/doctor.json"),
-    include_str!("settings/seat-archive.json"),
-    include_str!("settings/disk-fill.json"),
-    include_str!("settings/ledger-verify.json"),
-    include_str!("settings/devin-stores.json"),
-];
+/// `key`'s catalog row.
+fn row(key: &str) -> Option<&'static Value> {
+    fleetd_infra::json::compiled_in(fleetd_store::settings::catalog::shipped_fleet_json())["keys"].get(key)
+}
 
-fn catalog() -> &'static Map<String, Value> {
-    static PARSED: OnceLock<Map<String, Value>> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        let mut keys = Map::new();
-        for text in CATALOGS {
-            let doc: Value = serde_json::from_str(text).expect("a settings catalog is JSON");
-            keys.extend(doc.get("keys").and_then(Value::as_object).cloned().expect("a catalog holds keys"));
-        }
-        keys
-    })
+/// `key`'s catalog default; Null for a key the catalog does not have.
+pub fn default(key: &str) -> Value {
+    row(key).and_then(|r| r.get("default")).cloned().unwrap_or(Value::Null)
 }
 
 fn fits(kind: &str, value: &Value) -> bool {
@@ -177,12 +161,12 @@ impl Settings {
     /// `key`'s value: its override when one of the catalog's type is set, else the catalog default; Null for a key the
     /// catalog does not have.
     pub fn value(&self, key: &str) -> Value {
-        let row = catalog().get(key);
+        let row = row(key);
         let kind = row.and_then(|r| r.get("type")).and_then(Value::as_str).unwrap_or("");
         if let Some(v) = self.overrides.get(key).filter(|v| row.is_none() || fits(kind, v)) {
             return v.clone();
         }
-        row.and_then(|r| r.get("default")).cloned().unwrap_or(Value::Null)
+        default(key)
     }
 
     pub fn bool(&self, key: &str) -> bool {
@@ -219,15 +203,11 @@ impl Settings {
     pub fn words_raw(&self, key: &str) -> Vec<String> {
         self.raw_overrides
             .get(key)
-            .and_then(|v| v.as_array())
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| default(key))
+            .as_array()
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-            .unwrap_or_else(|| {
-                catalog()
-                    .get(key)
-                    .and_then(|r| r.get("default"))
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-                    .unwrap_or_default()
-            })
+            .unwrap_or_default()
     }
 }

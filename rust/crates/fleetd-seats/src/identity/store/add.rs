@@ -251,8 +251,12 @@ fn already_holds(tx: &mut dyn Tx, caller: &Context, add: &AddRequest) -> Result<
         }
     }
     let grants = tx.query_all(
-        "SELECT capability FROM grants WHERE principal_id=? AND project_id=? AND revoked=0",
-        &[principal, project],
+        "SELECT capability FROM grants WHERE principal_id=? AND project_id=? AND repo_id IS ? AND revoked=0",
+        &[
+            principal,
+            project,
+            caller.repo_id.clone().map(Sql::Text).unwrap_or(Sql::Null),
+        ],
     )?;
     let have: std::collections::BTreeSet<&str> = grants.iter().filter_map(|row| row.first().and_then(Sql::as_text)).collect();
     let want: std::collections::BTreeSet<&str> = add.capabilities.iter().map(String::as_str).collect();

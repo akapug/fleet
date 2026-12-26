@@ -1,60 +1,42 @@
 //! What the Activity chart draws beside the chat store's document: which project each agent belongs to, the plain words
-//! for fleet's own kinds of work, and the lane view's series from the lane-capacity ledger the bones clock writes
-//! (fleetd_bones::lanecap_sample, one row a minute). A lane is one agent's own turn or one helper of it.
+//! for fleet's own kinds of work, and the lanes each agent ran and was allowed, half hour by half hour, from the
+//! lane-capacity ledger and its roll-up (fleetd_bones::lanecap_sample). The page says a lane is one helper at work; the
+//! ledger counts an agent's own turn as one too.
 //!
 //! One word, one meaning: a project's name and colour are the same in both views of the chart, and both read the project
 //! from the ledger's row (the seat register's, else the seat's own memo), else from the seat's register record.
+//! ALLOWED is an agent's own limit as it stood then. An agent with no real limit has none, and a limit the record does
+//! not say is unknown: neither is ever filled with what the agent ran.
 
 use crate::backing::{read_cached_bounded_bytes, PageData};
-use fleetd_seats::wake::{read::rest_record_in, Reader};
+use fleetd_bones::lanecap_sample::{fold, half_hour_of, half_hours, limit_of, rows_since, HalfHour, HALF_HOURS_KEPT, HALF_HOUR_S, LEDGER, NO_LIMIT_LANES};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// A seat allowed this many lanes or more has no real limit (an owner override such as 400 means "do not cap").
-const NO_LIMIT_LANES: i64 = 100;
 /// A newest sample older than this is not "now".
 const NOW_S: f64 = 300.0;
-/// The rows held: the chart's 48 h and a little before it.
-const HOLD_S: f64 = 50.0 * 3600.0;
 
-/// Project colours (assets/console_look.css). Given out by the project's name in alphabetical order, so both views agree.
-const PROJECT_COLORS: [&str; 12] = [
+/// Project colours: the twelve hues of assets/console_look.css, then each of them paler for a name whose hue another
+/// name of the same page has.
+const PROJECT_COLORS: [&str; 24] = [
     "var(--p1)", "var(--p2)", "var(--p3)", "var(--p4)", "var(--p5)", "var(--p6)", "var(--p7)", "var(--p8)", "var(--p9)", "var(--p10)",
     "var(--p11)", "var(--p12)",
+    "color-mix(in oklab,var(--p1),var(--card))", "color-mix(in oklab,var(--p2),var(--card))", "color-mix(in oklab,var(--p3),var(--card))",
+    "color-mix(in oklab,var(--p4),var(--card))", "color-mix(in oklab,var(--p5),var(--card))", "color-mix(in oklab,var(--p6),var(--card))",
+    "color-mix(in oklab,var(--p7),var(--card))", "color-mix(in oklab,var(--p8),var(--card))", "color-mix(in oklab,var(--p9),var(--card))",
+    "color-mix(in oklab,var(--p10),var(--card))", "color-mix(in oklab,var(--p11),var(--card))", "color-mix(in oklab,var(--p12),var(--card))",
 ];
-/// The ledger the bones clock writes (fleetd_bones::lanecap_sample::LEDGER).
-const LEDGER: &str = "lane-capacity.jsonl";
-const FLEET: &str = "fleet";
+const HUES: usize = 12;
+/// Where the name hash starts. Any number would do; this one gives twelve projects of an installation twelve hues.
+const HUE_SEED: u32 = 42_624;
+pub(crate) const FLEET: &str = "fleet";
 const FLEET_COLOR: &str = "var(--w2)";
-pub(crate) const SMALL_COLOR: &str = "var(--p-small)";
-/// A project with at least this share of the page's measure (agents' half hours, lanes run, claimed core-time) is big
-/// enough to follow by eye and takes a hue; the rest share the quiet tone.
-pub(crate) const BIG_SHARE: f64 = 0.03;
-
-/// The projects (fleet aside) with at least [`BIG_SHARE`] of the agents' working half hours or of the lanes run.
-fn big_projects(doc: &Value, project_of: &BTreeMap<String, String>, sampled: &[Row]) -> BTreeSet<String> {
-    let mut agents: BTreeMap<&str, f64> = BTreeMap::new();
-    let quiet = doc.get("categories").and_then(Value::as_array).and_then(|c| c.iter().position(|c| c.get("key").and_then(Value::as_str) == Some("quiet")));
-    for (seat, row) in doc.get("grid").and_then(Value::as_object).into_iter().flatten() {
-        let n = row.as_array().into_iter().flatten().filter_map(Value::as_u64).filter(|i| Some(*i as usize) != quiet).count();
-        *agents.entry(project_of.get(seat).map_or("", String::as_str)).or_default() += n as f64;
-    }
-    let mut lanes: BTreeMap<&str, f64> = BTreeMap::new();
-    for s in sampled.iter().flat_map(|r| &r.seats) {
-        *lanes.entry(s.project.as_str()).or_default() += s.running as f64;
-    }
-    [agents, lanes]
-        .iter()
-        .flat_map(|m| {
-            let all: f64 = m.values().sum();
-            m.iter().filter(move |(p, n)| **p != FLEET && all > 0.0 && **n / all >= BIG_SHARE).map(|(p, _)| (*p).to_owned())
-        })
-        .collect()
-}
+/// The band of everything too small to follow by eye.
+pub(crate) const REST_COLOR: &str = "var(--c-quiet)";
 
 /// Fleet's kinds of work in plain words: (key, label, what counts, the chat reader's categories in it, colour).
 const KINDS: [(&str, &str, &str, &[&str], &str); 5] = [
@@ -71,7 +53,7 @@ pub(crate) fn color_of(key: &str) -> Option<&'static str> {
         return Some("var(--c-quiet)");
     }
     if let Some(n) = key.strip_prefix("p").and_then(|k| k.split_once(':')).and_then(|(n, _)| n.parse::<usize>().ok()) {
-        return Some(PROJECT_COLORS.get(n).copied().unwrap_or(SMALL_COLOR));
+        return PROJECT_COLORS.get(n).copied();
     }
     KINDS.iter().find(|(k, ..)| *k == key).map(|k| k.4)
 }
@@ -88,30 +70,26 @@ pub(crate) fn about(key: &str, label: &str) -> Option<String> {
     KINDS.iter().find(|k| k.0 == key).map(|k| format!("fleet: {}", k.2))
 }
 
-/// The page's own token for a colour word the facts carry, never the word itself.
-pub(crate) fn project_color(word: &str) -> &'static str {
-    PROJECT_COLORS.iter().chain([&FLEET_COLOR, &SMALL_COLOR]).find(|c| **c == word).copied().unwrap_or("var(--mut)")
-}
-
-/// One colour per name, in `names`' order, under the console's one project rule: "fleet" is the work blue; of the
-/// rest, each project in `big` takes the next hue in alphabetical order and every other shares the quiet tone. The
-/// Activity chart's two views and the Nodes page's project colouring all read this, so a project keeps its colour.
-pub(crate) fn project_colours(names: &[String], big: &BTreeSet<String>) -> Vec<&'static str> {
-    let mut hue = 0;
+/// The console's one project rule: "fleet" is the work blue, and every other project has the hue its own name gives it, so
+/// it wears the same one on every page and in every range. Two names of one page with the same hue: the later takes it paler.
+/// The Activity chart's two views and the Machines page all read this.
+pub(crate) fn project_colours(names: &[String]) -> Vec<&'static str> {
+    let mut given = BTreeSet::new();
     names
         .iter()
         .map(|p| {
             if p == FLEET {
-                FLEET_COLOR
-            } else if !big.contains(p) {
-                SMALL_COLOR
-            } else {
-                hue += 1;
-                PROJECT_COLORS[(hue - 1) % PROJECT_COLORS.len()]
+                return FLEET_COLOR;
             }
+            let hash = p.chars().fold(HUE_SEED, |h, c| (h ^ c as u32).wrapping_mul(16_777_619));
+            let hue = ((hash ^ (hash >> 15)) % HUES as u32) as usize;
+            PROJECT_COLORS[if given.insert(hue) { hue } else { hue + HUES }]
         })
         .collect()
 }
+
+/// One hue each for names that are no project (model families, the busiest agents), in the order given.
+pub(crate) fn hue(place: usize) -> &'static str { PROJECT_COLORS[place % PROJECT_COLORS.len()] }
 
 /// The register's project word as the page says it: fleet's own rooms and lanes are all "fleet".
 pub(crate) fn project_name(word: &str) -> String {
@@ -122,150 +100,161 @@ pub(crate) fn project_name(word: &str) -> String {
     }
 }
 
-#[derive(Clone)]
-struct Seat {
-    seat: String,
-    project: String,
-    running: i64,
-    allowed: i64,
+/// One agent in one half hour, as means over the half hour's samples.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cell {
+    pub running: f64,
+    /// The agent's own limit; None where it had none ([`Cell::free`]) or the record does not say it.
+    pub allowed: Option<f64>,
+    /// No real limit at some time of this half hour.
+    pub free: bool,
+    /// What the record had said, where this half hour was counted again.
+    pub was: Option<f64>,
+    /// The limit was read back from the settings' history, not from the record.
+    pub read_back: bool,
 }
 
-#[derive(Clone)]
-struct Row {
-    at: f64,
-    seats: Vec<Seat>,
+pub(crate) struct Agent {
+    pub name: String,
+    pub project: String,
+    pub family: String,
+    pub halves: BTreeMap<i64, Cell>,
+    /// Why some of its half hours were counted again, in the corrections' words.
+    pub why: String,
 }
 
-/// The ledger's rows so far, so a draw parses only what was appended since the last one (the ring is megabytes).
+/// One agent at the newest sample: what it runs and its own limit (None as in [`Cell::allowed`]).
+pub(crate) struct AgentNow { pub running: i64, pub allowed: Option<i64>, pub free: bool }
+
+/// Everything the lanes view draws from, for any range, group and choice.
 #[derive(Default)]
+pub(crate) struct Lanes {
+    /// The samples each half hour holds; a half hour without one is not here.
+    pub samples: BTreeMap<i64, i64>,
+    /// In the order of their names.
+    pub agents: Vec<Agent>,
+    pub newest_at: Option<f64>,
+    pub now: BTreeMap<String, AgentNow>,
+}
+
+/// The corrections beside the record (absent on most installations): a line a half hour or longer, `{from, to, agent,
+/// running?, allowed?, why?}`, and a line a mark, `{at, title}`. Every word about this machine's history is in it. The record itself stays as it was written.
+const FIXES: &str = "lane-corrections.jsonl";
+
+struct Fix { from: i64, to: i64, agent: String, running: Option<f64>, allowed: Option<f64>, why: String }
+
+fn fixes(state: &Path) -> (Vec<Fix>, Vec<Value>) {
+    let Ok(bytes) = read_cached_bounded_bytes(&state.join(FIXES), 1 << 20) else { return Default::default() };
+    let (mut out, mut marks) = (Vec::new(), Vec::new());
+    for row in bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
+        if row["title"].is_string() && row["at"].is_i64() {
+            marks.push(json!({"at": row["at"], "title": row["title"]}));
+        } else if let (Some(from), Some(to), Some(agent)) = (row["from"].as_i64(), row["to"].as_i64(), row["agent"].as_str()) {
+            out.push(Fix { from, to, agent: agent.to_owned(), running: row["running"].as_f64(), allowed: row["allowed"].as_f64(), why: row["why"].as_str().unwrap_or("the record was wrong").to_owned() });
+        }
+    }
+    (out, marks)
+}
+
+/// The record read so far: the roll-up once, then the ring's own rows, only what was appended since the last draw.
 struct Held {
-    path: PathBuf,
     ino: u64,
     off: u64,
-    rows: Vec<Row>,
+    halves: BTreeMap<i64, HalfHour>,
+    newest: Value,
+    lanes: Arc<Lanes>,
 }
 
-static HELD: Mutex<Option<Held>> = Mutex::new(None);
+static HELD: Mutex<BTreeMap<PathBuf, Held>> = Mutex::new(BTreeMap::new());
 
-fn parse(line: &[u8]) -> Option<Row> {
-    let v: Value = serde_json::from_slice(line).ok()?;
-    let at = v.get("at")?.as_f64()?;
-    let seats = v
-        .get("seats")?
-        .as_array()?
-        .iter()
-        .filter_map(|e| {
-            Some(Seat {
-                seat: e.get(0)?.as_str()?.to_owned(),
-                project: project_name(e.get(1)?.as_str()?),
-                running: e.get(3)?.as_i64()?.max(0),
-                allowed: e.get(4)?.as_i64()?.max(0),
-            })
-        })
-        .collect();
-    Some(Row { at, seats })
+/// The lanes under the word [`enrich`] put in the page's reading.
+pub(crate) fn held(record: &str) -> Option<Arc<Lanes>> {
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.iter().find(|(path, _)| word_of(path) == record).map(|(_, h)| h.lanes.clone())
 }
 
-fn rows(path: &Path, now: f64) -> Result<Vec<Row>, String> {
+/// A record's word in the page's reading, which names no folder.
+fn word_of(path: &Path) -> String { fleetd_infra::crypto::sha256_hex(path.as_os_str().as_encoded_bytes())[..16].to_owned() }
+
+fn read_lanes(state: &Path, now: f64, fixes: &[Fix]) -> Result<Arc<Lanes>, String> {
     let why = |e: std::io::Error| format!("the lane ledger did not read: {e}");
-    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(why)?;
+    let path = state.join(LEDGER);
+    let mut file = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true).map_err(why)?;
     let meta = file.metadata().map_err(why)?;
-    let mut lock = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let held = lock.get_or_insert_with(Held::default);
-    if held.path != path || held.ino != meta.ino() || held.off > meta.len() {
-        *held = Held { path: path.to_owned(), ino: meta.ino(), off: 0, rows: Vec::new() };
-    }
-    let mut bytes = Vec::new();
-    file.seek(SeekFrom::Start(held.off)).map_err(why)?;
-    file.take(32 << 20).read_to_end(&mut bytes).map_err(why)?;
-    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    held.rows.extend(bytes[..end].split(|b| *b == b'\n').filter_map(parse));
-    held.off += end as u64;
-    held.rows.retain(|r| r.at >= now - HOLD_S);
-    Ok(held.rows.clone())
-}
-
-/// The times a seat was paused, from its rest record under a pre-resolved rest directory (avoids re-reading
-/// `settings.json` per seat on every `/activity` and `/progress` build): the newest pause is the only one kept.
-fn pause_in(rest_dir: &Path, seat: &str) -> Option<(f64, f64)> {
-    let Reader::Read(rec) = rest_record_in(rest_dir, seat) else { return None };
-    let ended = rec.ended.as_ref().map(|e| serde_json::to_value(e).ok().and_then(|v| v.get("at").and_then(Value::as_f64)).unwrap_or(rec.at));
-    let to = [ended, rec.until].into_iter().flatten().fold(f64::INFINITY, f64::min);
-    Some((rec.at, to))
-}
-
-/// {project: (lanes running, lanes allowed)}.
-type ByProject = BTreeMap<String, (i64, i64)>;
-
-/// The lane view's series over the chart's own buckets. A bucket with no sample is null, never 0.
-fn lanes(global: &Path, buckets: &[i64], bucket_s: i64, now: f64, colors: &BTreeMap<String, &'static str>, sampled: &[Row]) -> Value {
-    let rest_dir = crate::seat_rest::cached_rest_dir(global);
-    let pauses: BTreeMap<&str, (f64, f64)> = sampled
-        .iter()
-        .flat_map(|r| r.seats.iter().map(|s| s.seat.as_str()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|seat| pause_in(&rest_dir, seat).map(|p| (seat, p)))
-        .collect();
-    let mut unlimited = BTreeSet::new();
-    let mut paused = BTreeSet::new();
-    // One sample as {project: (running, allowed)}.
-    let mut by_project = |r: &Row| {
-        let mut out = ByProject::new();
-        for s in &r.seats {
-            let resting = pauses.get(s.seat.as_str()).is_some_and(|(from, to)| r.at >= *from && r.at < *to);
-            let no_limit = s.allowed >= NO_LIMIT_LANES;
-            if no_limit {
-                unlimited.insert(s.seat.clone());
-            }
-            if resting {
-                paused.insert(s.seat.clone());
-            }
-            let allowed = if no_limit || resting { s.running } else { s.allowed };
-            let e = out.entry(s.project.clone()).or_default();
-            e.0 += s.running;
-            e.1 += allowed;
+    let mut lock = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = lock.remove(&path).filter(|h| h.ino == meta.ino() && h.off <= meta.len());
+    let (mut held, fresh) = match known {
+        Some(held) => {
+            let mut bytes = Vec::new();
+            file.seek(SeekFrom::Start(held.off)).map_err(why)?;
+            file.take(32 << 20).read_to_end(&mut bytes).map_err(why)?;
+            let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            let rows = bytes[..end].split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect::<Vec<Value>>();
+            (Held { off: held.off + end as u64, ..held }, rows)
         }
-        out
+        None => {
+            // A roll-up that does not read costs the days before the ring, not the page.
+            let mut halves = half_hours(state).unwrap_or_default();
+            halves.retain(|_, h| h.samples > 0);
+            // Its newest half hour is counted from the ring again, so the newest sample is always among the rows.
+            let since = halves.pop_last().map_or(i64::MIN, |(at, _)| at);
+            let (rows, off) = rows_since(&mut file, meta.len(), since).map_err(why)?;
+            (Held { ino: meta.ino(), off, halves, newest: Value::Null, lanes: Arc::default() }, rows)
+        }
     };
-    let mut sums: Vec<(usize, ByProject)> = buckets.iter().map(|_| (0, ByProject::new())).collect();
-    for r in sampled {
-        let at = r.at as i64;
-        let Some(i) = buckets.iter().rposition(|b| *b <= at).filter(|i| at < buckets[*i] + bucket_s) else { continue };
-        sums[i].0 += 1;
-        for (p, (run, allowed)) in by_project(r) {
-            let e = sums[i].1.entry(p).or_default();
-            e.0 += run;
-            e.1 += allowed;
+    fold(&mut held.halves, &fresh);
+    let oldest = half_hour_of(now) - HALF_HOURS_KEPT as i64 * HALF_HOUR_S;
+    held.halves.retain(|at, h| *at >= oldest && h.samples > 0);
+    if let Some(row) = fresh.into_iter().next_back() {
+        held.newest = row;
+    }
+    held.lanes = Arc::new(build(&held.halves, &held.newest, fixes));
+    let lanes = held.lanes.clone();
+    lock.insert(path, held);
+    Ok(lanes)
+}
+
+fn build(halves: &BTreeMap<i64, HalfHour>, newest: &Value, fixes: &[Fix]) -> Lanes {
+    let mut agents: BTreeMap<&str, Agent> = BTreeMap::new();
+    for (at, half) in halves {
+        for (name, s) in &half.seats {
+            let a = agents.entry(name).or_insert_with(|| Agent { name: name.clone(), project: String::new(), family: String::new(), halves: BTreeMap::new(), why: String::new() });
+            a.project = project_name(&s.project);
+            a.family = s.family.clone();
+            let share = |sum: i64, of: i64| sum as f64 / of.max(1) as f64;
+            // A limit half its samples do not say is not known; one that says it is as good as the whole.
+            let known = s.free == 0 && s.limits * 2 >= s.seen;
+            let mut cell = Cell {
+                running: share(s.running, half.samples),
+                allowed: known.then(|| share(s.limit, s.limits) * share(s.seen, half.samples)),
+                free: s.free > 0,
+                ..Cell::default()
+            };
+            for fix in fixes.iter().filter(|f| f.agent == *name && (f.from..f.to).contains(at)) {
+                if let Some(n) = fix.running {
+                    cell.was = Some(cell.running);
+                    cell.running = n;
+                    a.why.clone_from(&fix.why);
+                }
+                if let Some(n) = fix.allowed.filter(|_| s.free == 0) {
+                    cell.allowed = Some(n);
+                    cell.read_back = true;
+                }
+            }
+            a.halves.insert(*at, cell);
         }
     }
-    let newest = sampled.last();
-    let latest = newest.map(&mut by_project).unwrap_or_default();
-    let names: BTreeSet<&String> = sums.iter().flat_map(|(_, m)| m.keys()).chain(latest.keys()).collect();
-    let mean = |i: usize, f: &dyn Fn(&ByProject) -> i64| (sums[i].0 > 0).then(|| f(&sums[i].1) as f64 / sums[i].0 as f64);
-    let mut projects: Vec<(f64, Value)> = names
-        .into_iter()
-        .map(|p| {
-            let run: Vec<Option<f64>> = (0..buckets.len()).map(|i| mean(i, &|m| m.get(p).map_or(0, |v| v.0))).collect();
-            let total: f64 = run.iter().flatten().sum();
-            let color = if p == FLEET { FLEET_COLOR } else { colors.get(p).copied().unwrap_or("var(--mut)") };
-            let at_now = latest.get(p).copied().unwrap_or_default();
-            (total, json!({"name": p, "color": color, "running": run, "now_running": at_now.0, "now_allowed": at_now.1}))
-        })
-        .collect();
-    // fleet at the foot, then the busiest.
-    projects.sort_by(|a, b| (b.1["name"] == FLEET).cmp(&(a.1["name"] == FLEET)).then(b.0.total_cmp(&a.0)));
-    let allowed: Vec<Option<f64>> = (0..buckets.len()).map(|i| mean(i, &|m| m.values().map(|v| v.1).sum())).collect();
-    json!({
-        "ok": true,
-        "buckets": buckets,
-        "projects": projects.into_iter().map(|p| p.1).collect::<Vec<_>>(),
-        "allowed": allowed,
-        "newest_at": newest.map(|r| r.at),
-        "newest_is_now": newest.is_some_and(|r| now - r.at <= NOW_S),
-        "unlimited": unlimited,
-        "paused": paused,
-    })
+    let now = newest["seats"].as_array().into_iter().flatten().filter_map(|e| {
+        let limit = limit_of(e);
+        let free = limit.is_some_and(|l| l >= NO_LIMIT_LANES);
+        Some((e[0].as_str()?.to_owned(), AgentNow { running: e[3].as_i64()?.max(0), allowed: limit.filter(|_| !free), free }))
+    });
+    Lanes {
+        samples: halves.iter().map(|(at, h)| (*at, h.samples)).collect(),
+        now: now.collect(),
+        agents: agents.into_values().collect(),
+        newest_at: newest["at"].as_f64(),
+    }
 }
 
 /// A seat's project from its register record, for a seat the ledger does not carry (stat-cached via
@@ -288,8 +277,7 @@ fn regroup(doc: &Value, project_of: &BTreeMap<String, String>, names: &[String],
     // No spaces in a key: it must survive the signed-out reading as a name.
     // The key carries the colour's place in the palette.
     let project_key = |p: &str| {
-        let color = names.iter().position(|c| c == p).map_or(SMALL_COLOR, |i| colors[i]);
-        let at = PROJECT_COLORS.iter().position(|c| *c == color).unwrap_or(PROJECT_COLORS.len());
+        let at = names.iter().position(|c| c == p).and_then(|i| PROJECT_COLORS.iter().position(|c| *c == colors[i])).unwrap_or(0);
         format!("p{at}:{}", p.replace(' ', "_"))
     };
     let key_of = |seat: &str, idx: usize| -> String {
@@ -355,16 +343,28 @@ fn regroup(doc: &Value, project_of: &BTreeMap<String, String>, names: &[String],
 
 /// Add the lane view to the page's reading, and name the agents view's projects. `global` is fleet's global dir.
 pub(crate) fn enrich(data: &mut PageData, global: &Path, state_root: &Path) {
+    let now = fleetd_infra::time::now_epoch();
+    let state = global.join(".state");
+    let (fixes, marks) = fixes(&state);
+    let lanes = read_lanes(&state, now, &fixes);
+    let view = match &lanes {
+        Ok(l) => json!({
+            "ok": true,
+            "record": word_of(&state.join(LEDGER)),
+            "newest_at": l.newest_at,
+            "newest_is_now": l.newest_at.is_some_and(|at| now - at <= NOW_S),
+            "now": l.now.iter().map(|(name, a)| json!({"agent": name, "running": a.running, "allowed": a.allowed, "no_limit": a.free})).collect::<Vec<_>>(),
+            "marks": marks,
+        }),
+        Err(why) => json!({"ok": false, "why": why}),
+    };
+    data.facts.insert("lanes".into(), view);
     let Some(doc) = data.facts.get("activity").and_then(|a| a.get("doc")).filter(|d| d.is_object()).cloned() else {
         return;
     };
-    let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
-    let sampled = rows(&global.join(".state").join(LEDGER), now);
     let mut project_of: BTreeMap<String, String> = BTreeMap::new();
-    for r in sampled.iter().flatten() {
-        for s in &r.seats {
-            project_of.insert(s.seat.clone(), s.project.clone());
-        }
+    for a in lanes.iter().flat_map(|l| &l.agents) {
+        project_of.insert(a.name.clone(), a.project.clone());
     }
     for seat in doc.get("grid").and_then(Value::as_object).into_iter().flat_map(|g| g.keys()) {
         if !project_of.contains_key(seat) {
@@ -375,21 +375,48 @@ pub(crate) fn enrich(data: &mut PageData, global: &Path, state_root: &Path) {
     }
     let names: Vec<String> =
         project_of.values().filter(|p| *p != FLEET).cloned().collect::<BTreeSet<_>>().into_iter().collect();
-    // A hue is for a project big enough to follow by eye (3% of the agents' time or of the lanes run); the rest share one
-    // quiet tone, each still its own band under its own name. So few colours hold, the same in both views.
-    let big = big_projects(&doc, &project_of, sampled.as_deref().unwrap_or_default());
-    let colors: Vec<&'static str> = project_colours(&names, &big);
-    let by_name: BTreeMap<String, &'static str> = names.iter().cloned().zip(colors.iter().copied()).collect();
-    let buckets: Vec<i64> = doc.get("buckets").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect();
-    let bucket_s = doc.get("bucket_s").and_then(Value::as_i64).unwrap_or(1800);
-    let view = match &sampled {
-        Ok(rows) => lanes(global, &buckets, bucket_s, now, &by_name, rows),
-        Err(why) => json!({"ok": false, "why": why}),
-    };
-    data.facts.insert("lanes".into(), view);
-    if let Some(named) = regroup(&doc, &project_of, &names, &colors) {
+    if let Some(named) = regroup(&doc, &project_of, &names, &project_colours(&names)) {
         if let Some(activity) = data.facts.get_mut("activity") {
             activity["doc"] = named;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ALLOWED is an agent's own limit, over the whole time: what an agent ran never stands in for it, neither where it
+    /// has no limit nor where the record does not say it; and a half hour counted again keeps what the record had said.
+    #[test]
+    fn allowed_is_an_agents_own_limit_and_never_what_it_ran() {
+        let row = |seats: Value| json!({"at": 1_800.0, "seats": seats});
+        let ring = [
+            row(json!([
+                ["within", "p", "fam", 3, 6, "turn 1 + 2 subagents"],
+                ["at-or-over", "p", "fam", 9, 9, "turn 1 + 8 subagents"],
+                ["over", "p", "fam", 9, 9, "turn 1 + 8 subagents", 3],
+                ["no-limit", "p", "fam", 279, 401, "turn 1 + 278 subagents"]
+            ])),
+        ];
+        let mut halves = BTreeMap::new();
+        fold(&mut halves, &ring);
+        let cells = |fixes: &[Fix]| -> BTreeMap<String, Cell> { build(&halves, &ring[0], fixes).agents.into_iter().map(|a| (a.name, a.halves[&1_800].clone())).collect() };
+        let got = cells(&[]);
+        let allowed: Vec<(&str, Option<f64>, bool)> = got.iter().map(|(n, c)| (n.as_str(), c.allowed, c.free)).collect();
+        assert_eq!(allowed, [("at-or-over", None, false), ("no-limit", None, true), ("over", Some(3.0), false), ("within", Some(6.0), false)]);
+        let fix = |agent: &str, running, allowed| Fix { from: 0, to: 3_600, agent: agent.into(), running, allowed, why: String::new() };
+        let got = cells(&[fix("at-or-over", None, Some(4.0)), fix("no-limit", Some(28.0), None)]);
+        assert_eq!((got["at-or-over"].allowed, got["no-limit"].running, got["no-limit"].was), (Some(4.0), 28.0, Some(279.0)));
+    }
+
+    /// Every project its own colour, the same one whatever else is on the page.
+    #[test]
+    fn a_project_keeps_its_colour_beside_any_others() {
+        let names = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        let all = names(&["alpha", "beta", "fleet", "gamma", "no project"]);
+        let colours = project_colours(&all);
+        assert_eq!(colours.iter().collect::<BTreeSet<_>>().len(), all.len(), "{colours:?}");
+        assert_eq!(project_colours(&names(&["gamma"]))[0], colours[3]);
     }
 }

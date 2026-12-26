@@ -189,12 +189,19 @@ func JobGet(b *Binding, project, jobID string) (map[string]any, error) {
 // When submittedBy is non-empty, refuses any reply whose filters.submitted_by does not echo it
 // (an older fabd ignores submitted_by and would return every submitter's jobs).
 func JobList(b *Binding, project string, live bool, limit int, before *int64, submittedBy string) (map[string]any, error) {
+	return JobListWithState(b, project, live, "", limit, before, submittedBy)
+}
+
+func JobListWithState(b *Binding, project string, live bool, state string, limit int, before *int64, submittedBy string) (map[string]any, error) {
 	fields := map[string]any{"project": firstNonEmpty(project, b.Project)}
 	if limit > 0 {
 		fields["limit"] = limit
 	}
 	if live {
 		fields["live"] = true
+	}
+	if state != "" {
+		fields["state"] = state
 	}
 	if before != nil {
 		fields["before"] = *before

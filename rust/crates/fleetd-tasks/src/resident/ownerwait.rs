@@ -103,6 +103,7 @@ pub fn late_waiting(rows: &BTreeMap<String, Arc<Map<String, Value>>>, answered: 
     let mut out = Vec::new();
     for (id, row) in rows {
         if row_ended(row) { continue; }
+        if super::after::waiting(row) { continue; }
         let text = |f: &str| row.get(f).and_then(Value::as_str).map(str::trim).unwrap_or("");
         let Some(due) = row.get("due").and_then(Value::as_f64).filter(|d| d.is_finite() && *d > 0.0) else { continue };
         let val = Value::Object((**row).clone());

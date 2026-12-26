@@ -1162,6 +1162,13 @@ impl FleetEffectSink {
                     effect.args.get("told").unwrap_or(&Value::Null),
                 );
             }
+            "editcheck_forget" => {
+                crate::editcheck::forget_verdict(
+                    req_str(&effect.args, "command")?,
+                    Path::new(req_str(&effect.args, "path")?),
+                    req_str(&effect.args, "sha256")?,
+                );
+            }
             "commit_skill_receipt" => self.apply_commit_skill_receipt(effect)?,
             "mood_blocker_write" => self.apply_mood_blocker_write(effect)?,
             "mood_ask_mark" => crate::facts::mood::mark_asked(

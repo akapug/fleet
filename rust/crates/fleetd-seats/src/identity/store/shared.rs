@@ -598,7 +598,9 @@ mod tests {
                 store.identities()
             })
         });
-        entered_rx.recv_timeout(Duration::from_secs(2)).expect("worker entered read");
+        // The wait is for the worker entering its read, not for 2 seconds of wall clock: a crowded box takes as long
+        // as it takes. As `bodies.rs` already does for the same shape.
+        entered_rx.recv_timeout(Duration::from_secs(60)).expect("worker entered read");
 
         // Wedged past `within`: returns false promptly without deadlocking, and new reads refuse STORE_CLOSED.
         assert!(!first.retire_within(Duration::from_millis(25)));

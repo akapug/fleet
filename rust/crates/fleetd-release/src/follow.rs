@@ -35,7 +35,7 @@ impl Default for FollowSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BreakGlassRequest { pub sha: String, pub actor: String, pub reason: String, pub ttl_secs: Option<u64> }
+pub struct BreakGlassRequest { pub sha: String, pub actor: String, pub reason: String, pub ttl_secs: Option<u64>, /** It goes now, a voice call or none. */ #[serde(default)] pub now: bool }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -1,21 +1,47 @@
 
 table.act :is(td,th){padding:4px 5px;white-space:nowrap;vertical-align:middle}
 .act th{font-size:var(--t-xs);vertical-align:bottom}
-.act th i{display:block;margin:0 0 3px auto}
 table.act td:first-child{width:1%}
 /* A name breaks at its hyphens only, never between two letters. */
-table.act td:first-child code{overflow-wrap:break-word}.sheet td[data-l=Subject]{width:42%}
-.sheet td[data-l=When]{white-space:nowrap}
+table.act td:first-child code{overflow-wrap:break-word}
+.sheet table.who{width:min(100%,30rem)}.who :is(td,th)+:is(td,th){text-align:right}
 .num{text-align:right;font-variant-numeric:tabular-nums}
-.none{color:var(--mut);opacity:.6}
 .sbar{display:flex;gap:1px;height:12px;min-width:90px;border-radius:0 3px 3px 0;overflow:hidden}
-.vbar{display:block;width:100%;height:10px}
-.pair{display:grid;gap:8px 28px}
-.readings,.readings tbody{display:block}
-.readings tbody{columns:24rem;column-gap:28px}
-.readings tr{display:block;break-inside:avoid;padding:4px 0;border-bottom:1px solid var(--line)}
-.readings :is(th,td){display:block;border:0;padding:0;font-size:var(--t-xs);line-height:1.4;overflow-wrap:anywhere}
 @media (min-width:961px){#seats .legend{display:none}}
-@media (max-width:960px){.act th[title]{font-size:0}table.act td:first-child{white-space:normal}}
-@media (min-width:1200px){.pair{grid-template-columns:1fr 1fr}}
-@media (max-width:760px){table.act{display:table}.act tr{display:table-row}.act :is(th,td){display:table-cell;width:auto}table.act td:first-child{white-space:normal;overflow-wrap:normal;width:auto}.sheet td[data-l]{display:inline-block;width:auto;padding:0 12px 2px 0}.sheet td:is([data-l=Subject],[data-l=Why],[data-l=What]){display:block}.sheet .readings td{display:block}.readings td::before{content:none}}
+@media (max-width:960px){table.act td:first-child{white-space:normal;width:44%}}
+@media (max-width:760px){table.act{display:table}.act tr{display:table-row}.act :is(th,td){display:table-cell;width:auto}table.act td:first-child{white-space:normal;overflow-wrap:normal;width:auto}}
+/* The chart: a stretched drawing with HTML words over it. */
+.stack-chart{position:relative;padding:8px 0 40px 30px}
+.stack-chart svg{touch-action:pan-y pinch-zoom;display:block;width:100%;height:clamp(220px,38vh,380px)}
+.stack-chart path{fill:none}
+.stack-chart .over{stroke:var(--fg);stroke-width:1.25px;stroke-opacity:.75;vector-effect:non-scaling-stroke}
+.names{position:absolute;left:30px;right:0;top:8px;bottom:40px;pointer-events:none}
+.names b{transform:translate(-50%,-50%);color:var(--fg);background:color-mix(in srgb,var(--bg) 82%,transparent);padding:1px 4px;border-radius:3px}
+.names .over-name{right:0;transform:translateY(-115%)}
+.switch{margin:8px 0 4px}.switch>.pill{padding:5px 14px;font-size:var(--t-sm)}
+.stack-chart .grid{stroke:var(--line);vector-effect:non-scaling-stroke}
+.hit rect{width:1px;height:100%;fill:transparent;cursor:crosshair}
+.hit rect:hover{fill:var(--fg);fill-opacity:.1}
+.scale{position:absolute;left:0;top:8px;bottom:40px;width:22px}
+.scale b{right:0;transform:translateY(-50%)}
+.dates{position:absolute;left:30px;right:0;height:14px;bottom:0}
+.dates b{color:var(--fg)}
+.dates b:not(.first){transform:translateX(-50%)}
+/* A press on a bar or a name: the one that is on, and what stands over the plot (a time before the record, bars counted
+   again, a moment something changed), each with the same mark before its sentence under the chart. */
+.hit .on{fill:var(--fg);fill-opacity:.2}
+.hit a:focus{outline:none}.hit a:focus-visible rect{fill:var(--accent);fill-opacity:.35}
+.names a{color:inherit;text-decoration:none;pointer-events:auto}
+.names i{position:absolute;top:0;bottom:0}
+.names .before{background:repeating-linear-gradient(135deg,var(--line2) 0 1px,transparent 1px 7px);opacity:.7}
+.names .redo{top:auto;bottom:-5px;height:4px;background:var(--warn)}
+.names .mark{border-left:1.5px dashed var(--mut)}
+.sub :is(.redo,.mark){display:inline-block;width:14px;height:4px;margin-right:7px;vertical-align:middle;background:var(--warn)}
+.sub .mark{width:0;height:13px;margin-left:7px;background:none;border-left:1.5px dashed var(--mut)}
+.legend a{text-decoration:none}
+.legend small{font-weight:400}
+.legend a:is(:hover,.on){text-decoration:underline 2px;text-underline-offset:4px}
+.legend :is(.off,.gone){opacity:.7}.legend .rule{height:2px;vertical-align:4px;background:var(--fg)}
+.moment{font-size:var(--t-md)}
+.steps{display:inline-flex;flex-wrap:wrap;gap:0 14px;margin-right:10px;font-size:var(--t-sm);color:var(--mut)}
+@media (max-width:760px){.legend a{padding:7px 0}.view :is(a,b),.steps a{padding:6px 3px}.steps{display:flex;align-items:center;gap:0 3px;margin:0}}

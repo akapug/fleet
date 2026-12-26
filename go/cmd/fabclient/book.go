@@ -12,13 +12,15 @@ import (
 )
 
 const bookUsage = "usage: fab book [list [--hosts | --ended [--hours N]]] [--client-root DIR]\n" +
-	"       fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started]\n" +
+	"       fab book HOST --hours N --cores N [--fixed] [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started]\n" +
 	"       fab book HOST --hours N --whole WHY [--start now|drained] [--prio P] [--purpose TEXT] [--holder NAME] [--started]\n" +
 	"       fab book HOST end (--id B | --holder NAME) [--force --why TEXT] [--by NAME]\n" +
 	"       fab book HOST yield --id B --why TEXT [--by NAME]\n" +
 	"       fab book HOST started [--id B | --holder NAME]\n" +
 	"       fab book HOST touch [--id B | --holder NAME] --why TEXT\n" +
-	"       fab book HOST purpose [--id B] [--purpose TEXT | TEXT...]"
+	"       fab book HOST purpose [--id B] [--purpose TEXT | TEXT...]\n" +
+	"--cores N is N CPUs (threads), as everywhere in fab. --fixed holds whole physical cores that cover them, every thread of\n" +
+	"each: 16 CPUs = 8 cores where a core has two threads, and an odd N rounds up."
 
 func wantsHelpArg(args []string) bool {
 	if len(args) > 0 && args[0] == "help" {
@@ -430,6 +432,7 @@ func cmdBook(args []string) int {
 		book, _ := reply["book"].(map[string]any)
 		fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; fab no longer releases it as a hold without work\n",
 			fabclient.Str(book["holder"]), host, fabclient.Str(book["id"]))
+		fixedCoresSaid(host, book)
 		return 0
 	}
 	if len(argv) > 1 && argv[1] == "touch" {
@@ -517,8 +520,24 @@ func whichBooking(argv []string) (map[string]any, []string, error) {
 	return fields, rest, err
 }
 
+// fixedCoresSaid says a --fixed booking in both counts, CPUs and whole cores, and names the CPUs a started one holds: its
+// holder's work runs outside fab, so it pins itself.
+func fixedCoresSaid(host string, book map[string]any) {
+	whole := fabclient.NumInt(book["fixed"])
+	if whole == 0 {
+		return
+	}
+	both := fmt.Sprintf("%d CPUs = %d whole cores", fabclient.NumInt(book["cores"]), whole)
+	if cpus := fabclient.Str(book["fixed_cpus"]); cpus != "" {
+		fmt.Printf("  FIXED: %s (CPU %s of %s): no fab job runs on them until the booking ends; pin your run to them: taskset -c %s CMD\n", both, cpus, host, cpus)
+	} else {
+		fmt.Printf("  FIXED: %s of %s from its start\n", both, host)
+	}
+}
+
 func bookSet(b *fabclient.Binding, host string, rest []string) int {
 	started, rest := hasFlag(rest, "--started")
+	fixed, rest := hasFlag(rest, "--fixed")
 	vals, rest, err := takeFlagValues(rest, "--hours", "--prio", "--cores", "--mem-gb", "--start", "--purpose", "--holder", "--whole")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
@@ -550,10 +569,13 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 	if started {
 		fields["started"] = true
 	}
+	if fixed {
+		fields["fixed"] = true
+	}
 	for _, opt := range []struct {
 		flag, field, unit string
 	}{
-		{"--cores", "cores", "cores"},
+		{"--cores", "cores", "CPUs"},
 		{"--mem-gb", "mem_gb", "GiB"},
 	} {
 		if text := vals[opt.flag]; text != "" {
@@ -578,7 +600,14 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 	}
 	cores, gb := fabclient.NumInt(book["cores"]), fabclient.NumInt(book["mem_gb"])
 	if cores > 0 {
-		fmt.Printf("  %d cores of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
+		fmt.Printf("  %d CPUs of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
+	}
+	fixedCoresSaid(host, book)
+	if asked, _ := fields["cores"].(int); fixed && int64(asked) != int64(cores) {
+		fmt.Printf("  you asked %d CPUs: whole cores round that up to %d\n", asked, cores)
+	}
+	if fixed && !started {
+		fmt.Printf("  fab lends them while they idle until you say fab book %s started --id %s, which names the CPUs\n", host, fabclient.Str(book["id"]))
 	}
 	if gb > 0 {
 		fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)
@@ -600,9 +629,7 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 		return 0
 	}
 	fmt.Printf("  new placement on %s is refused from now on (DRAINING and ACTIVE both block it)\n", host)
-	if !started {
-		fmt.Printf("  until its run starts, fab releases it when the node shows no work for it; mark the start: fab book %s started --id %s\n", host, fabclient.Str(book["id"]))
-	}
+	fmt.Println("  whole: fab lends none of it, idle or not; it ends with its hours or when you end it")
 	jobs, _ := reply["jobs"].([]any)
 	if len(jobs) == 0 {
 		fmt.Printf("  running on %s now: no fab job\n", host)

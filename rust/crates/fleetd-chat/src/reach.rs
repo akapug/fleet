@@ -238,23 +238,47 @@ impl crate::deafwake::Seams for NoSeams {
 /// since (a background run's tool-boundary hook moves the cursor while the main thread takes no turn).
 /// A row in a generation of the room's file the live one replaced is old and counts as reached (nothing to escalate).
 /// Memoizes `seen_through` per `(room, seat)` and room metadata per `room` for the duration of one read pass.
-fn reached_cached(store: &ChatStore, owe: &Owe, seat: &str, caches: &mut ReachedCaches<'_>) -> bool {
-    let seen = *caches.seen
-        .entry((owe.room.clone(), seat.to_owned()))
-        .or_insert_with(|| crate::wait::seen_through(store, &owe.room, seat));
-    let at_or_past = match seen {
-        Some((dev, ino, off)) => (dev, ino) != (owe.dev, owe.ino) || off >= owe.end,
+fn reached_meta(
+    store: &ChatStore,
+    room: &str,
+    dev: u64,
+    ino: u64,
+    end: u64,
+    seat: &str,
+    caches: &mut ReachedCaches<'_>,
+) -> bool {
+    let seen = *caches
+        .seen
+        .entry((room.to_owned(), seat.to_owned()))
+        .or_insert_with(|| crate::wait::seen_through(store, room, seat));
+    match seen {
+        Some((sdev, sino, off)) => (sdev, sino) != (dev, ino) || off >= end,
         None => {
             use std::os::unix::fs::MetadataExt;
-            let meta = *caches.rooms
-                .entry(owe.room.clone())
-                .or_insert_with(|| std::fs::metadata(store.room_path(&owe.room)).ok().map(|st| (st.dev(), st.ino())));
-            meta != Some((owe.dev, owe.ino))
+            let meta = *caches
+                .rooms
+                .entry(room.to_owned())
+                .or_insert_with(|| std::fs::metadata(store.room_path(room)).ok().map(|st| (st.dev(), st.ino())));
+            meta != Some((dev, ino))
         }
-    };
+    }
+}
+
+fn reached_row(
+    store: &ChatStore,
+    loc: (&str, u64, u64, u64),
+    row: &Map<String, Value>,
+    seat: &str,
+    caches: &mut ReachedCaches<'_>,
+) -> bool {
+    let at_or_past = reached_meta(store, loc.0, loc.1, loc.2, loc.3, seat, caches);
     // A cursor at EOF is where a tool-boundary hook of a BACKGROUND run leaves it: a seat between turns reads the row with
     // no turn to take it. Only an owed [ACT] is retyped then (never a plain note, a review ask, a [reach] note or a HOLD).
-    at_or_past && !owed_act_no_turn(store, owe, seat, caches)
+    at_or_past && !owed_act_no_turn(store, row, seat, caches)
+}
+
+fn reached_cached(store: &ChatStore, owe: &Owe, seat: &str, caches: &mut ReachedCaches<'_>) -> bool {
+    reached_row(store, (&owe.room, owe.dev, owe.ino, owe.end), &owe.row, seat, caches)
 }
 
 /// The memo a reach pass keeps: the seat's furthest cursor per room, the room file's metadata, and the seat's hook turn
@@ -277,17 +301,20 @@ impl ReachedCaches<'_> {
 type TurnCache = HashMap<String, Option<(Option<f64>, Option<f64>, Option<f64>)>>;
 
 /// Whether `owe` is an owed [ACT] to `seat` that arrived while the seat sat between turns and no turn has opened since: its counters show its last turn ended before the row was posted and its newest turn start is not after that end.
-fn owed_act_no_turn(store: &ChatStore, owe: &Owe, seat: &str, caches: &mut ReachedCaches<'_>) -> bool {
-    if !crate::address::declared_act(owe.row.get("text").and_then(Value::as_str).unwrap_or("")) {
-        return false;
-    }
-    let Some(ts) = epoch(owe.row.get("ts")) else { return false };
+fn owed_act_no_turn_at(store: &ChatStore, ts: i64, seat: &str, caches: &mut ReachedCaches<'_>) -> bool {
     let Some((_, opened, ended)) = turn_edges(store, seat, caches) else { return false };
     // A turn was running at the row's arrival (its start after the last end), so its hook would have handed it over.
     if opened.is_some_and(|o| ended.is_none_or(|e| o > e)) {
         return false;
     }
     ended.is_some_and(|e| e < ts as f64) && opened.is_none_or(|o| ended.is_some_and(|e| o <= e))
+}
+
+fn owed_act_no_turn(store: &ChatStore, row: &Map<String, Value>, seat: &str, caches: &mut ReachedCaches<'_>) -> bool {
+    if !crate::address::declared_act(row.get("text").and_then(Value::as_str).unwrap_or("")) {
+        return false;
+    }
+    epoch(row.get("ts")).is_some_and(|ts| owed_act_no_turn_at(store, ts, seat, caches))
 }
 
 /// The seat's hook turn edges, read once a pass. None when its session or counters do not read, or date no edge at all:
@@ -587,6 +614,14 @@ pub(crate) fn read(store: &ChatStore, settings: &Settings, sender: Option<&str>,
     read_with_roster(store, settings, sender, None, now, Some(&NoSeams)).0
 }
 
+/// The rows addressed to `seat` past `chat.reach_s` that it has not fetched: how many, and the oldest one's age in
+/// seconds. A seat on another computer is never paged for them ([`sweep`]); the line that says it is silent names them.
+pub fn unfetched(store: &ChatStore, settings: &Settings, seat: &str, now: f64) -> Option<(usize, f64)> {
+    let waits = read(store, settings, None, now).reach_overdue;
+    let ages = waits.iter().filter(|w| w["seat"].as_str().is_some_and(|s| recipient_matches(s, seat))).filter_map(|w| w["age_s"].as_f64());
+    ages.fold(None, |all, age| Some(all.map_or((1, age), |(n, oldest): (usize, f64)| (n + 1, oldest.max(age)))))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_clocks(
     store: &ChatStore,
@@ -659,6 +694,9 @@ fn compute_clocks(
                         let hold = latched.is_some() && {
                             let names: Vec<String> = roster::aliases_for(store, &cf).into_iter().collect();
                             crate::deliverable::hold_row(settings, &owe.row, &names)
+                                || (crate::look::restarting(store, &shown)
+                                    && !crate::needs_act::owner_message(&owe.row, settings)
+                                    && !crate::look::direct_order(store, settings, &shown, &owe.row, now))
                         };
                         if !hold {
                             let room_slug = room.get_or_insert_with(|| slug(&owe.room));
@@ -689,6 +727,8 @@ fn compute_clocks_swept(
     let (reroute_s, reach_s) = (settings.int("chat.review_reroute_s").max(0), settings.int("chat.reach_s").max(0));
     let max_age_s = settings.int("chat.reach_max_age_s").max(0);
     let answer_s = settings.int("beacons.a2a_redeliver_s").max(0);
+    let owners = crate::needs_act::owner_names(settings);
+    let known_answer_since = latch.get(ANSWER_SINCE).and_then(|v| v["at"].as_f64());
     let mut out = Clocks {
         review_waits: Vec::new(),
         reach_overdue: Vec::new(),
@@ -697,18 +737,64 @@ fn compute_clocks_swept(
         active: swept.active,
     };
     let mut caches = ReachedCaches::new(Some(seams), now);
+    let mut files = owedindex::OpenFiles::default();
     for owe in &swept.owes {
-        let from = owe.row.get("from").and_then(Value::as_str).unwrap_or("");
-        let Some(ts) = epoch(owe.row.get("ts")) else { continue };
+        let Some(ts) = owe.ts_epoch else { continue };
         let age_s = (now - ts as f64).max(0.0);
         if max_age_s > 0 && age_s > max_age_s as f64 {
             continue;
         }
-        let review = is_review_ask(&owe.row);
+        // Pre-filter in RAM before touching disk: skip already-reached, FYI-only, ASK_CLOSE, and
+        // closed-meld rows that cannot emit a review_wait, reach_overdue, or unanswered reminder.
+        if !owe.has_custom_dm_display {
+            let can_review = owe.is_review_ask
+                && reroute_s > 0
+                && age_s >= reroute_s as f64
+                && owe.to.iter().any(|cf| {
+                    let Some(shown) = keys.get(cf) else { return false };
+                    !recipient_matches(cf, &owe.frm)
+                        && !latch.contains_key(&format!("review:{}:{}", owe.rid, fold(shown)))
+                });
+            let maybe_reach_eligible = !owe.frm.trim().is_empty()
+                && !owe.frm.eq_ignore_ascii_case(ASK_CLOSE)
+                && !owe.closed_meld_outcome
+                && !(owe.declared_fyi_only && !owners.iter().any(|o| o.eq_ignore_ascii_case(&owe.frm)));
+            let can_reach_or_unanswered = reach_s > 0
+                && age_s >= reach_s as f64
+                && maybe_reach_eligible
+                && owe.to.iter().any(|cf| {
+                    let Some(shown) = keys.get(cf) else { return false };
+                    if recipient_matches(cf, &owe.frm) || latch.contains_key(&format!("{}:{}", owe.rid, fold(shown))) {
+                        return false;
+                    }
+                    if !reached_meta(store, &owe.room, owe.dev, owe.ino, owe.end, shown, &mut caches) {
+                        return true;
+                    }
+                    if owe.explicit_ask && owed_act_no_turn_at(store, ts, shown, &mut caches) {
+                        return true;
+                    }
+                    answer_s > 0
+                        && age_s >= answer_s as f64
+                        && !owe.is_review_ask
+                        && known_answer_since.is_none_or(|a| (ts as f64) >= a.floor())
+                        && free_now(store, settings, shown, &mut caches)
+                });
+            if !can_review && !can_reach_or_unanswered {
+                continue;
+            }
+        }
+        let Ok(row) = owedindex::load_meta_row(store, &mut files, owe) else { continue };
+        let from = row.get("from").and_then(Value::as_str).unwrap_or("");
+        let Some(ts) = epoch(row.get("ts")) else { continue };
+        let age_s = (now - ts as f64).max(0.0);
+        if max_age_s > 0 && age_s > max_age_s as f64 {
+            continue;
+        }
+        let review = is_review_ask(&row);
         let mut reach: Option<bool> = None;
-        let text = owe.row.get("text").and_then(Value::as_str).unwrap_or("");
+        let text = row.get("text").and_then(Value::as_str).unwrap_or("");
         let mut room: Option<String> = None;
-        for (cf, shown) in recipients(&owe.row, keys, false) {
+        for (cf, shown) in recipients(&row, keys, false) {
             if recipient_matches(&cf, from) || !owe.to.contains(&cf) {
                 continue;
             }
@@ -731,13 +817,19 @@ fn compute_clocks_swept(
                 }
             }
             if reach_s > 0 && age_s >= reach_s as f64 && !latch.contains_key(&format!("{}:{}", owe.rid, fold(&shown))) {
-                let eligible = *reach.get_or_insert_with(|| reach_eligible(settings, &owe.row));
+                let eligible = *reach.get_or_insert_with(|| reach_eligible(settings, &row));
                 if !eligible {
                     continue;
                 }
-                if reached_cached(store, owe, &shown, &mut caches) {
+                if crate::look::restarting(store, &shown)
+                    && !crate::needs_act::owner_message(&row, settings)
+                    && !crate::look::direct_order(store, settings, &shown, &row, now)
+                {
+                    continue;
+                }
+                if reached_row(store, (&owe.room, owe.dev, owe.ino, owe.end), &row, &shown, &mut caches) {
                     if answer_s > 0 && age_s >= answer_s as f64 && !review
-                        && crate::pending::is_named_ask(&owe.row, &roster::aliases_for(store, &cf).into_iter().collect::<Vec<_>>())
+                        && crate::pending::is_named_ask(&row, &roster::aliases_for(store, &cf).into_iter().collect::<Vec<_>>())
                         && free_now(store, settings, &shown, &mut caches)
                     {
                         out.unanswered.push(json!({
@@ -746,13 +838,97 @@ fn compute_clocks_swept(
                     }
                 } else {
                     let names: Vec<String> = roster::aliases_for(store, &cf).into_iter().collect();
-                    if !crate::deliverable::hold_row(settings, &owe.row, &names) {
+                    if !crate::deliverable::hold_row(settings, &row, &names) {
                         let room_slug = room.get_or_insert_with(|| slug(&owe.room));
                         out.reach_overdue.push(json!({
                             "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
                             "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
                         }));
                     }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compute_clocks_for_sender(
+    store: &ChatStore,
+    settings: &Settings,
+    rows: &Map<String, Value>,
+    keys: &BTreeMap<String, String>,
+    mut data: owedindex::ReachSenderData,
+    sender: &str,
+    now: f64,
+) -> Clocks {
+    data.owes.sort_by(|a, b| a.ts_epoch.unwrap_or(0).cmp(&b.ts_epoch.unwrap_or(0)).then_with(|| a.rid.cmp(&b.rid)));
+    let (reroute_s, reach_s) = (settings.int("chat.review_reroute_s").max(0), settings.int("chat.reach_s").max(0));
+    let owners = crate::needs_act::owner_names(settings);
+    let sender_is_owner = owners.iter().any(|o| o.eq_ignore_ascii_case(sender));
+    let mut out = Clocks {
+        review_waits: Vec::new(),
+        reach_overdue: Vec::new(),
+        unanswered: Vec::new(),
+        owed_keys: BTreeSet::new(),
+        active: data.active,
+    };
+    let mut caches = ReachedCaches::new(None, now);
+    let mut files = owedindex::OpenFiles::default();
+    for owe in &data.owes {
+        let Some(ts) = owe.ts_epoch else { continue };
+        let age_s = (now - ts as f64).max(0.0);
+        let past_reach = reach_s > 0 && age_s >= reach_s as f64;
+        // Skip non-review rows that can produce neither review_waits nor reach_overdue before reading disk.
+        if !owe.is_review_ask {
+            if !past_reach
+                || owe.closed_meld_outcome
+                || owe.frm.eq_ignore_ascii_case(ASK_CLOSE)
+                || (owe.declared_fyi_only && !sender_is_owner)
+            {
+                continue;
+            }
+            let any_unreached = owe.to.iter().any(|cf| {
+                let Some(shown) = keys.get(cf) else { return false };
+                !recipient_matches(cf, &owe.frm)
+                    && !reached_meta(store, &owe.room, owe.dev, owe.ino, owe.end, shown, &mut caches)
+            });
+            if !any_unreached {
+                continue;
+            }
+        }
+        let Ok(row) = owedindex::load_meta_row(store, &mut files, owe) else { continue };
+        let from = row.get("from").and_then(Value::as_str).unwrap_or("");
+        if !recipient_matches(from, sender) {
+            continue;
+        }
+        let review = is_review_ask(&row);
+        let mut reach: Option<bool> = None;
+        let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+        let mut room: Option<String> = None;
+        for (cf, shown) in recipients(&row, keys, false) {
+            if recipient_matches(&cf, from) || !owe.to.contains(&cf) {
+                continue;
+            }
+            if review {
+                let place = data.review_positions.get(&(owe.rid.clone(), cf.clone())).copied().unwrap_or(1);
+                let overdue = reroute_s > 0 && age_s >= reroute_s as f64;
+                let room_slug = room.get_or_insert_with(|| slug(&owe.room));
+                out.review_waits.push(json!({
+                    "id": owe.rid, "room": room_slug.as_str(), "from": from, "reviewer": shown,
+                    "state": if overdue { "review-overdue" } else { "review-waiting" }, "overdue": overdue,
+                    "age_s": age_s, "reroute_after_s": reroute_s,
+                    "remaining_s": if reroute_s > 0 { (reroute_s as f64 - age_s).max(0.0) } else { 0.0 },
+                    "queue_position": place, "text": text,
+                }));
+            }
+            if past_reach {
+                let eligible = *reach.get_or_insert_with(|| reach_eligible(settings, &row));
+                if eligible && !reached_meta(store, &owe.room, owe.dev, owe.ino, owe.end, &shown, &mut caches) {
+                    let room_slug = room.get_or_insert_with(|| slug(&owe.room));
+                    out.reach_overdue.push(json!({
+                        "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
+                        "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
+                    }));
                 }
             }
         }
@@ -784,15 +960,15 @@ fn read_with_roster(
         }
     }
     let names: BTreeSet<String> = keys.keys().cloned().collect();
-    let owes = match (sender, latched) {
-        (Some(s), None) => match canonical(s) {
-            Some(sender_canon) => owedindex::query_reach_for_sender(store, &sender_canon, &names, &mut faults),
-            None => return (Clocks::default(), rows),
-        },
-        _ => owedindex::query_batch(store, &[Query::To { names, only_from_fold: None }], &mut faults)
-            .pop()
-            .unwrap_or_default(),
-    };
+    if let (Some(s), None) = (sender, latched) {
+        let Some(sender_canon) = canonical(s) else { return (Clocks::default(), rows) };
+        let data = owedindex::query_reach_for_sender(store, &sender_canon, &names, &mut faults);
+        let out = compute_clocks_for_sender(store, settings, &rows, &keys, data, s, now);
+        return (out, rows);
+    }
+    let owes = owedindex::query_batch(store, &[Query::To { names, only_from_fold: None }], &mut faults)
+        .pop()
+        .unwrap_or_default();
     let out = compute_clocks(store, settings, &rows, &keys, owes, sender, latched, now);
     (out, rows)
 }
@@ -885,7 +1061,8 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
             item["seat"].as_str().unwrap_or(""), item["text"].as_str().unwrap_or(""),
         );
         let key = format!("{id}:{}", fold(seat));
-        if latch.contains_key(&key) {
+        // A seat on another computer has no pane here and fetches its rows itself; its silence is told (seatdots.rs).
+        if latch.contains_key(&key) || fleetd_seats::told::machine(&store.global_dir, seat).is_some() {
             continue;
         }
         if baseline {
@@ -928,7 +1105,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         let since = why.contains(fleetd_seats::host::BOX_UNKNOWN).then(|| latch.get(&rkey).and_then(|v| v["no_box_since"].as_f64()).unwrap_or(now));
         if !told && since.is_none_or(|since| now - since >= settings.int("chat.reach_no_box_s") as f64) {
             let at = seams.lead(seat).map(|l| format!("@{l} ")).unwrap_or_default();
-            let note = format!("{at}{REACH} row {id} in #{room} from {from} has not reached {seat} in {age}s (chat.reach_s) and its pane refused the wake: {why}. It is tried again each pass until it goes in; {seat} stays reachable with {how}");
+            let note = format!("{at}{REACH} row {id} in #{room} from {from} has not reached {seat} in {age}s (chat.reach_s) and its wake was refused: {why}. It is tried again each pass until it goes in; {seat} stays reachable with {how}");
             told = seams.post(&note, &format!("reach:{id}:{}", fold(seat))).unwrap_or(false);
             done.reached += usize::from(told);
         }
@@ -950,7 +1127,8 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
             continue;
         }
         // Row stamps are whole seconds, so the clock's start is read as one too.
-        if baseline || item["ts"].as_f64().is_none_or(|ts| ts < answer_since.floor()) || !woke.insert(fold(seat)) {
+        if baseline || item["ts"].as_f64().is_none_or(|ts| ts < answer_since.floor())
+            || fleetd_seats::told::machine(&store.global_dir, seat).is_some() || !woke.insert(fold(seat)) {
             continue;
         }
         let key = format!("{id}:{}", fold(seat));
@@ -1400,8 +1578,8 @@ mod tests {
         assert_eq!(scoped.review_waits[0]["id"], "r-alice-rev");
         assert_eq!(scoped.review_waits[0]["queue_position"], 5, "4 earlier peer review asks for bob precede alice");
         assert_eq!(scoped.reach_overdue.len(), 2);
-        // Only alice's 2 rows + the 4 peer review asks targeting bob should be read (6 total vs 24 fleet-wide).
-        assert_eq!(scoped_reads, 6, "scoped read must skip all non-review and unrelated-reviewer peer rows");
+        // Only alice's 2 rows should be read; peer review asks targeting bob are counted from OweSlot in RAM (2 total vs 24 fleet-wide).
+        assert_eq!(scoped_reads, 2, "scoped read must skip all peer rows and read only alice's own 2 rows");
     }
 
     #[test]
@@ -1676,5 +1854,93 @@ mod tests {
             used_rchar < 32 * 1024,
             "reach sweep read {used_rchar} B rchar (expected < 32 KiB after warm index + 1 append)"
         );
+    }
+
+    /// danger: stuck: query_reach_sweep reads row spans from disk for every unlatched FYI, closed-meld, and already-reached row in the 72h window on every fleetd-beacon-pass
+    #[test]
+    fn sweep_skips_already_reached_and_ineligible_row_span_reads_with_full_parity() {
+        struct TurnSeam {
+            now: f64,
+        }
+        impl crate::deafwake::Seams for TurnSeam {
+            fn type_wake(&self, _: &str, _: &str) -> TypeAs { TypeAs::Refused("no".into()) }
+            fn lead(&self, _: &str) -> Option<String> { None }
+            fn post(&self, _: &str, _: &str) -> Result<bool, String> { Ok(false) }
+            fn seat_turn(&self, seat: &str, _: &ChatStore, _: f64) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+                match seat {
+                    // dave is mid-turn (opened > ended): neither owed_act_no_turn nor free_now.
+                    "dave" => Some((Some(self.now - 5.0), Some(self.now - 10.0), Some(self.now - 20.0))),
+                    // bob is idle between turns (ended > opened, past busy_hook_s): free_now == true!
+                    "bob" => Some((Some(self.now - 300.0), Some(self.now - 400.0), Some(self.now - 200.0))),
+                    _ => None,
+                }
+            }
+        }
+        let (_scratch, store, _) = setup_store("sweep-reached");
+        let now = crate::readop::parse_ts_epoch("2026-12-10T12:00:00Z").unwrap() as f64;
+        std::fs::write(
+            _scratch.0.join("settings.json"),
+            json!({"chat.reach_s": 300, "chat.review_reroute_s": 600, "chat.reach_max_age_s": 259200, "beacons.a2a_redeliver_s": 300}).to_string(),
+        )
+        .unwrap();
+        let settings = Settings::new(&_scratch.0);
+        let pad = "z".repeat(512);
+        let mut ops = String::new();
+        // 80 recent unlatched FYI rows (ineligible without reading disk)
+        for i in 0..80 {
+            let ts = format!("2026-12-10T11:{:02}:{:02}Z", 30 + i / 60, i % 60);
+            ops.push_str(&json!({"id": format!("fyi-{i:04}"), "from": "alice", "ts": ts, "text": format!("@bob [FYI] status {i} {pad}")}).to_string());
+            ops.push('\n');
+        }
+        // 40 recent unlatched ASK_CLOSE rows (ineligible without reading disk)
+        for i in 0..40 {
+            let ts = format!("2026-12-10T11:35:{:02}Z", i);
+            ops.push_str(&json!({"id": format!("cls-{i:04}"), "from": ASK_CLOSE, "ts": ts, "text": format!("@carol ask closed {i} {pad}")}).to_string());
+            ops.push('\n');
+        }
+        // 80 recent unlatched rows already reached by mid-turn dave (cursor past EOF)
+        for i in 0..80 {
+            let ts = format!("2026-12-10T11:{:02}:{:02}Z", 40 + i / 60, i % 60);
+            ops.push_str(&json!({"id": format!("seen-{i:04}"), "from": "alice", "ts": ts, "text": format!("@dave [ACT] already seen {i} {pad}")}).to_string());
+            ops.push('\n');
+        }
+        // 1 actionable already-reached unanswered row for idle bob (must appear in unanswered)
+        ops.push_str(&json!({"id": "unans-bob-1", "from": "alice", "ts": "2026-12-10T11:45:00Z", "text": "@bob [ASK] please confirm deploy?"}).to_string());
+        ops.push('\n');
+        let seen_eof = ops.len() as u64;
+        // 1 actionable unreached row for eve (must appear in reach_overdue)
+        ops.push_str(&json!({"id": "due-eve-1", "from": "carol", "ts": "2026-12-10T11:46:00Z", "text": "@eve [ACT] unreached ask"}).to_string());
+        ops.push('\n');
+        let ops_path = store.room_path("ops");
+        std::fs::write(&ops_path, &ops).unwrap();
+        let meta = std::fs::metadata(&ops_path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        for seat in ["dave", "bob"] {
+            let cp = crate::cursor::cursor_path(&store, "ops", seat, None, false);
+            std::fs::create_dir_all(cp.parent().unwrap()).unwrap();
+            std::fs::write(&cp, json!({"dev": meta.dev(), "ino": meta.ino(), "off": seen_eof, "rid": "unans-bob-1"}).to_string()).unwrap();
+        }
+        let mut latch = Map::new();
+        latch.insert(ANSWER_SINCE.into(), json!({"at": now - 3600.0, "act": "began"}));
+        owedindex::warm_index(&store);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&ops_path).unwrap();
+        writeln!(f, "{}", json!({"id": "tail-2", "from": "dave", "ts": "2026-12-10T11:59:55Z", "text": "chatter"})).unwrap();
+        drop(f);
+
+        let seam = TurnSeam { now };
+        // Warm debug-only tree_text! OnceLock (shipped_fleet.json ~1.98 MB) so rchar measures sweep I/O only.
+        let _ = fleetd_seats::wake::waiters::shipped_arm_recipes();
+        let before_spans = span_reads();
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let (got, _) = read_with_roster(&store, &settings, None, Some(&latch), now, Some(&seam));
+        let used_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        let used_spans = span_reads() - before_spans;
+
+        assert_eq!(got.reach_overdue.len(), 1, "only due-eve-1 overdue: {:?}", got.reach_overdue);
+        assert_eq!(got.reach_overdue[0]["id"], "due-eve-1");
+        assert_eq!(got.unanswered.len(), 1, "only unans-bob-1 unanswered: {:?}", got.unanswered);
+        assert_eq!(got.unanswered[0]["id"], "unans-bob-1");
+        assert!(used_spans <= 4, "reach sweep read {used_spans} row spans (expected <= 4, not 202 FYI/closed/reached rows)");
+        assert!(used_rchar < 48 * 1024, "reach sweep read {used_rchar} B (expected < 48 KiB)");
     }
 }

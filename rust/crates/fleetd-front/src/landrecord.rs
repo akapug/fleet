@@ -36,7 +36,7 @@ pub fn land_reader() -> LandReader {
                 return Arc::new(LandDoc::unreadable());
             }
         }
-        let mut new = LandDoc { waits: logs.open().map(ToString::to_string).collect(), ..LandDoc::default() };
+        let mut new = LandDoc { waits: logs.open().chain(logs.held()).map(ToString::to_string).collect(), ..LandDoc::default() };
         for (project, l) in logs.landed() {
             new.seats.insert(l.branch.clone(), l.author.clone());
             let Some((tip, _)) = &l.asked else { continue };

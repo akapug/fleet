@@ -942,8 +942,9 @@ fn scan_file_with_meta(path: &Path, expected_pk_hex: &str) -> io::Result<Option<
     }
 }
 
-/// Closed rotated segments `<log>.<first>-<last>` in `dir`, oldest first (`notary.py::segments`).
-fn closed_segments(log_path: &Path) -> io::Result<Vec<PathBuf>> {
+/// Closed rotated segments `<log>.<first>-<last>` in `dir` with their parsed `(first, last, path)`,
+/// oldest first (`notary.py::segments`).
+pub fn closed_segments_with_ranges(log_path: &Path) -> io::Result<Vec<(i64, i64, PathBuf)>> {
     let Some(dir) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(Vec::new());
     };
@@ -965,7 +966,12 @@ fn closed_segments(log_path: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     segs.sort();
-    Ok(segs.into_iter().map(|(_, _, p)| p).collect())
+    Ok(segs)
+}
+
+/// Closed rotated segments `<log>.<first>-<last>` in `dir`, oldest first (`notary.py::segments`).
+fn closed_segments(log_path: &Path) -> io::Result<Vec<PathBuf>> {
+    Ok(closed_segments_with_ranges(log_path)?.into_iter().map(|(_, _, p)| p).collect())
 }
 
 fn append_row_bytes(buf: &mut Vec<u8>, row: &PyJson) {

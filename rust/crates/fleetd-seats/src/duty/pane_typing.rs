@@ -338,8 +338,22 @@ impl SeatsDuty {
             pages.iter().filter(|((global, _), page)| *global == self.global_dir && page.last - page.since + PASS_SLACK_S >= after_s)
                 .map(|((_, seat), page)| (seat.clone(), page.since, page.why.clone())).collect()
         };
-        due.into_iter().map(|(seat, since, why)| {
+        if due.is_empty() { return due; }
+        // An agent that is over has no page to answer. A program that did not read is not one that ended: it stays.
+        let programs = self.programs_now(&due.iter().map(|(seat, ..)| seat.clone()).collect::<Vec<_>>());
+        let over = |seat: &str| {
+            matches!(programs.get(seat), Some(Ok(word)) if word != crate::state::RUNNING)
+                || matches!(crate::record::archive_live(&self.global_dir, seat), Ok((Some(_), _)))
+                || matches!(crate::wake::read::rest_record(&self.global_dir, seat), crate::wake::Reader::Read(r)
+                    if !crate::wake::rest::over(&r, now) && r.rest.contains_key(crate::wake::rest::CLOSED))
+        };
+        due.into_iter().filter_map(|(seat, since, why)| {
+            if over(&seat) {
+                standing().remove(&(self.global_dir.clone(), seat));
+                return None;
+            }
             let record = self.register().get_map(&seat).ok().flatten().unwrap_or_default();
+            if crate::wake::rest::expert_ended(&record, now).is_some() { return None; }
             let host = resolve_host(self, record.get("pane_host").and_then(Value::as_str), "type");
             let handle = record.get("handle").and_then(Value::as_str).unwrap_or("");
             let screen = match host.and_then(|host| host.tail(handle, self.pane_tail_lines()).map_err(|e| e.to_string())) {
@@ -350,7 +364,7 @@ impl SeatsDuty {
                 Err(e) => format!("(its screen did not read: {e})"),
             };
             let said = format!("{why}. Fleet's own lines wait and go in by themselves once the input box is back. Answer the page: `fleet seat key {seat} up|down|enter`, `fleet seat type {seat} --text LINE`, or in the pane (`fleet seat where {seat}`). Its screen now:\n{screen}");
-            (seat, since, said)
+            Some((seat, since, said))
         }).collect()
     }
 }

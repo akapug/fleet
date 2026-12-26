@@ -56,6 +56,16 @@ pub struct DependencySpec {
     /// The words that make it print its version (`--version`); empty: it is never asked.
     #[serde(default)]
     pub version_args: Option<String>,
+    /// `command`: the installed version is what the command itself prints — a wrapper that execs the real program
+    /// for `--version`. Absent: the resolved `program` is asked.
+    #[serde(default)]
+    pub version_via: Option<String>,
+    /// The Electron `app.asar` (or anything inside its install) whose `package.json` names the installed version,
+    /// for a program that must not be run to ask: starting it has side effects. Read as package metadata, never run.
+    /// The word `running` instead reads the release of the program that runs — the board's own versionlag reader —
+    /// with the install `program` names only a second reading.
+    #[serde(default)]
+    pub version_asar: Option<String>,
     /// A word its version answer holds: another program of the same name is not this one.
     #[serde(default)]
     pub says: Option<String>,
@@ -73,12 +83,24 @@ pub struct DependencySpec {
     /// The words of the program's own check, run on the copy aside and again after the swap.
     #[serde(default, rename = "try")]
     pub try_args: Option<String>,
+    /// How to get the program where it is not installed; `fleet upgrades run NAME` says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub get: Option<String>,
     /// Why it stays at its version.
     #[serde(default)]
     pub pin: Option<String>,
     /// Whether a change of the first number may go in by itself.
     #[serde(default)]
     pub major: bool,
+    /// The address of the publisher's changelog the reading cuts between the standing and the new version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<String>,
+    /// The words that mark a changelog entry as one that touches us.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
+    /// The aside trial the row asks for (`claude`); a row without it is only read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<String>,
 }
 
 /// Summary returned by [`notify_overdue_old_daemons`].
@@ -88,13 +110,19 @@ pub struct NotifySummary {
     pub deduped: usize,
 }
 
+/// A dependency name is a file name under the engine's own folders: `[A-Za-z0-9._-]`, never starting with `.`. One rule for the
+/// parser, the engine's look and the aside trial (which deletes `trial/<name>`).
+pub fn valid_dep_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Parse `<name>=<json>` rows from `upgrades.dependencies`, skipping empty/malformed entries cleanly.
 pub fn parse_dependencies(words: &[String]) -> Vec<DependencySpec> {
     let mut out = Vec::new();
     for raw in words {
         let Some((name, body)) = raw.split_once('=') else { continue };
         let name = name.trim();
-        if name.is_empty() {
+        if !valid_dep_name(name) {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(body.trim()) else { continue };
@@ -134,14 +162,20 @@ pub fn parse_dependencies(words: &[String]) -> Vec<DependencySpec> {
             command: word("command"),
             program: word("program"),
             version_args: obj.get("version_args").and_then(Value::as_str).map(|v| v.trim().to_owned()),
+            version_via: word("version_via"),
+            version_asar: word("version_asar"),
             says: word("says"),
             asset: word("asset"),
             checksum: word("checksum"),
             member: word("member"),
             tag: word("tag"),
             try_args: word("try"),
+            get: word("get"),
             pin: word("pin"),
             major: obj.get("major").and_then(Value::as_bool).unwrap_or(false),
+            changes: word("changes"),
+            touches: touches_of(&obj),
+            trial: word("trial"),
         });
     }
     out
@@ -166,6 +200,26 @@ pub fn dependencies(settings: &Settings) -> Vec<DependencySpec> {
     parse_dependencies(&rows)
 }
 
+/// The row's `touches`: a list of words, or one string of words.
+fn touches_of(obj: &Value) -> Vec<String> {
+    match obj.get("touches") {
+        Some(Value::Array(words)) => words
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::String(words)) => words
+            .split([',', ' ', '\t'])
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Whether any agent's record is kept. A folder that does not list for another reason than absence counts as yes.
 fn has_agent(fleet_global: &Path) -> bool {
     match fs::read_dir(fleet_global.join("fleetd-front").join("seats")) {
@@ -174,7 +228,12 @@ fn has_agent(fleet_global: &Path) -> bool {
     }
 }
 
-/// Resolve a dependency's owner: `"lead"` resolves to `incidents.lead_seat` when configured.
+/// Who hears of a dependency no seat is named for: the keeper of the upgrades, else `incidents.lead_seat`.
+pub fn lead_seat(fleet_global: &Path, settings: &Settings) -> String {
+    fleetd_seats::realms::keeper_of(fleet_global, None, &[crate::upstream_watch::SENDER, fleetd_seats::here!()]).unwrap_or_else(|| settings.text(LEAD_SEAT_KEY))
+}
+
+/// Resolve a dependency's owner: `"lead"` resolves to [`lead_seat`] when there is one.
 pub fn resolve_owner(dep_owner: &str, lead_seat: &str) -> String {
     let trimmed = dep_owner.trim();
     if trimmed.is_empty() || trimmed == "lead" {
@@ -243,6 +302,28 @@ pub(crate) fn valid_npm_pkg(pkg: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'-' | b'_' | b'.'))
 }
 
+/// `npm:PKG@TAG` splits at the last `@` that is not the scope's own leading one: `@scope/pkg@stable` is package
+/// `@scope/pkg` on channel `stable`, `@scope/pkg` alone is package `@scope/pkg` on `latest`.
+pub(crate) fn split_npm(rest: &str) -> (&str, Option<&str>) {
+    match rest.rfind('@') {
+        Some(at) if at > 0 => (&rest[..at], Some(&rest[at + 1..])),
+        _ => (rest, None),
+    }
+}
+
+/// The channel an `npm:` source asks, `latest` when it names none; None for every other source.
+pub(crate) fn npm_channel(source: &str) -> Option<String> {
+    let (pkg, tag) = split_npm(source.trim().strip_prefix("npm:")?.trim());
+    valid_npm_pkg(pkg).then(|| tag.unwrap_or("latest").to_owned())
+}
+
+fn valid_npm_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 128
+        && !tag.contains("..")
+        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'~'))
+}
+
 /// The text of an https page, or the one word a `#/json/pointer` after its address names.
 pub(crate) fn word_at(at: &str, get: impl Fn(&str) -> Result<String, String>) -> Result<String, String> {
     let Some((url, pointer)) = at.split_once('#') else { return get(at) };
@@ -292,12 +373,17 @@ where
         let page = get(&format!("https://github.com/{owner}/{name}/releases/latest"));
         return page.ok().and_then(|p| tag_on_page(&p)).ok_or(refused);
     }
-    if let Some(pkg) = source.strip_prefix("npm:") {
-        let pkg = pkg.trim();
+    if let Some(rest) = source.strip_prefix("npm:") {
+        let (pkg, tag) = split_npm(rest.trim());
         if !valid_npm_pkg(pkg) {
             return Err(format!("{pkg} is no npm name"));
         }
-        let doc = json(&format!("https://registry.npmjs.org/{pkg}/latest"))?;
+        let tag = tag.unwrap_or("latest");
+        if !valid_npm_tag(tag) {
+            return Err(format!("{tag} is no npm channel"));
+        }
+        // A scoped name's `/` is `%2f` on the wire: registry.npmjs.org reads `@scope/pkg` as a path, not a package.
+        let doc = json(&format!("https://registry.npmjs.org/{}/{tag}", pkg.replace('/', "%2f")))?;
         return doc.get("version").and_then(Value::as_str).and_then(strip_version_prefix).ok_or_else(none);
     }
     if source.starts_with("https://") {
@@ -387,8 +473,70 @@ fn row_of(stage: &str, now_s: i64, outcome: &str, said: String) -> ReportRow {
     }
 }
 
-/// A release that a person installs.
-type Left<'d> = (&'d DependencySpec, String);
+/// A release that a person installs, with what its row's reading and trial found when the row has `changes`.
+type Left<'d> = (&'d DependencySpec, String, Option<crate::changes::ReleaseNote>);
+
+/// The one row a new version files. A row with a reading names the standing and the new version, the channel, the
+/// changelog entries that touch us (at most 12, the count of the rest), the trial's result and what happens next.
+fn release_text(owner: &str, dep: &DependencySpec, version: &str, note: Option<&crate::changes::ReleaseNote>) -> String {
+    let Some(note) = note else {
+        return format!(
+            "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
+            dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
+        );
+    };
+    let channel = note.channel.as_deref().map(|c| format!("channel {c}; ")).unwrap_or_default();
+    let mut text = format!("@{owner} UPGRADE {} {} → {} ({channel}cause: upgrade/{}/{version}).", dep.name, note.from, note.to, dep.name);
+    match note.reading.status.as_str() {
+        "read" => {
+            let (shown, rest) = crate::changes::shown(&note.reading.entries, 12);
+            if shown.is_empty() {
+                text.push_str("\nChangelog: read — no entry holds a touch word.");
+            } else {
+                text.push_str(&format!(
+                    "\nChangelog: {} entr{} touch the watch words{}:",
+                    note.reading.entries.len(),
+                    if note.reading.entries.len() == 1 { "y" } else { "ies" },
+                    if rest > 0 { format!(", {rest} more not shown") } else { String::new() }
+                ));
+                for entry in shown {
+                    let words = if entry.words.is_empty() { String::new() } else { format!(" [{}]", entry.words.join(", ")) };
+                    let said = crate::changes::inert(&entry.text.chars().take(240).collect::<String>());
+                    text.push_str(&format!("\n- {}{words}: {said}", entry.version));
+                }
+            }
+        }
+        _ => {
+            text.push_str(&format!("\nChangelog: not read — {}.", crate::changes::inert(note.reading.why.as_deref().unwrap_or("no reason given"))));
+        }
+    }
+    let trial = match note.trial.as_ref() {
+        Some(t) if t.result == "pass" => format!("passed: {}", crate::changes::inert(&t.why)),
+        Some(t) if t.result == "fail" => format!("failed: {}", crate::changes::inert(&t.why)),
+        Some(t) => format!("not tried: {}", crate::changes::inert(&t.why)),
+        None => "not tried: the row names no trial".to_owned(),
+    };
+    text.push_str(&format!("\nTrial: {trial}."));
+    if !note.next.is_empty() {
+        text.push_str(&format!("\nNext: {}.", crate::changes::inert(&note.next)));
+    }
+    text.push_str(&format!(
+        " Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
+        dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
+    ));
+    text
+}
+
+/// Whether this release's row stands filed, and the trial result that files it once more: it differs from the one the
+/// filed row said. -> (stands, the new result when this is that second filing).
+fn filed_as(prior: Option<&Value>, version: &str, note: Option<&crate::changes::ReleaseNote>) -> (bool, Option<String>) {
+    let Some(prior) = prior.filter(|p| p["version"].as_str() == Some(version)) else { return (false, None) };
+    let now = note.and_then(|n| n.trial.as_ref()).map(|t| t.result.as_str());
+    match (prior["trial"].as_str(), now) {
+        (Some(was), Some(now)) if was != now && prior["again"] != true => (false, Some(now.to_owned())),
+        _ => (true, None),
+    }
+}
 
 /// Ask for every row's newest release and give each installed program to the engine. -> the releases left to a person,
 /// and a line for each swap, failure and source that did not answer. A program that is not installed is asked nothing about.
@@ -437,7 +585,7 @@ fn engine_pass<'d>(
             }
             rows.push(row_of(&dep.name, now_s, "updated", format!("{}: recovery: {end:?}", dep.name)));
         }
-        let found = dep.command.as_ref().and_then(|_| find(dep));
+        let found = dep.command.as_ref().and_then(|_| find(dep, settings));
         if dep.command.is_some() && found.is_none() {
             continue;
         }
@@ -453,24 +601,47 @@ fn engine_pass<'d>(
             }
         };
         let Some(found) = found else {
-            left.push((dep, newest));
+            left.push((dep, newest, None));
             continue;
         };
         let Some(engine) = engine.as_mut() else {
             if found.have.as_ref().map_or(true, |have| newer(&newest, &have.version)) {
-                left.push((dep, newest));
+                left.push((dep, newest, None));
             }
             continue;
         };
         engine.unread(dep, None);
+        // A row with `changes` reads its changelog and tries its candidate aside before the engine decides; the
+        // reading is what the install gate stands on. The trial is the heavy half, so it waits while the pass is out of time.
+        let mut note = match found.have.as_ref().ok().filter(|have| newer(&newest, &have.version)) {
+            Some(have) => engine.note_release(dep, &have.version, &newest, begun.elapsed().as_secs() as i64 <= room_s),
+            None => None,
+        };
         if begun.elapsed().as_secs() as i64 > room_s {
             hold.get_or_insert("this pass is out of time");
         }
         let end = engine.look(dep, &found, &newest, None, hold);
         engine.say_failures(dep, Some(&end), poster);
         match end {
-            End::Tell(_) => left.push((dep, newest)),
-            End::Rest(_) => {}
+            End::Tell(why) => {
+                if let Some(note) = note.as_mut() {
+                    note.next = if dep.mode == "tell" {
+                        format!("a person installs it: fleet upgrades run {} {}", dep.name, newest)
+                    } else {
+                        format!("a person decides: {why}")
+                    };
+                }
+                left.push((dep, newest, note));
+            }
+            // A release the engine only waits on is still a new version: its one row says what it waits for.
+            End::Rest(why) => {
+                if let Some(note) = note.as_mut() {
+                    note.next = format!("fleet installs it itself at a later pass: {why}");
+                }
+                if note.is_some() {
+                    left.push((dep, newest, note));
+                }
+            }
             End::Swapped { from, to, how } => {
                 rows.push(row_of(&dep.name, now_s, "updated", format!("{}: {from} to {to}, installed, {how}", dep.name)));
             }
@@ -519,7 +690,7 @@ where
     let day = day_at(now_s);
     let settings = Settings::load(fleet_global);
     let deps: Vec<DependencySpec> = dependencies(&settings).into_iter().filter(|d| d.mode != "off").collect();
-    let lead_seat = settings.text(LEAD_SEAT_KEY);
+    let lead_seat = lead_seat(fleet_global, &settings);
     let lag_days = settings.int(LAG_DAYS_KEY).max(0) as u64;
 
     if !fleetd_infra::parts::watch_releases(Some(&settings.text(fleetd_infra::parts::RELEASE))) {
@@ -582,23 +753,18 @@ where
     let pre_filed = pre_state
         .get("filed_releases")
         .and_then(Value::as_object);
-    let needs_post = observed.iter().any(|(dep, version)| {
-        pre_filed
-            .and_then(|m| m.get(&dep.name))
-            .and_then(Value::as_object)
-            .and_then(|m| m.get("version").and_then(Value::as_str))
-            != Some(version.as_str())
-    });
+    let needs_post = observed.iter().any(|(dep, version, note)| !filed_as(pre_filed.and_then(|m| m.get(&dep.name)), version, note.as_ref()).0);
 
     if !observed.is_empty() && (dry_run || !needs_post) {
         let mut filed_releases = pre_filed.cloned().unwrap_or_default();
-        for (dep, version) in &observed {
-            let key = format!("upgrades:release:{}:{version}", dep.name);
-            let prior = filed_releases
-                .get(&dep.name)
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("version").and_then(Value::as_str));
-            if prior == Some(version.as_str()) {
+        for (dep, version, note) in &observed {
+            let (stands, again) = filed_as(filed_releases.get(&dep.name), version, note.as_ref());
+            let mut key = format!("upgrades:release:{}:{version}", dep.name);
+            if let Some(result) = &again {
+                key = format!("{key}:trial-{result}");
+            }
+            let tried = note.as_ref().and_then(|n| n.trial.as_ref()).map(|t| t.result.clone());
+            if stands {
                 let prior_row = filed_releases
                     .get(&dep.name)
                     .and_then(|m| m.get("row").and_then(Value::as_str))
@@ -618,11 +784,8 @@ where
                 continue;
             }
             let owner = resolve_owner(&dep.owner, &lead_seat);
-            let text = format!(
-                "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
-                dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
-            );
-            filed_releases.insert(dep.name.clone(), json!({"version": version}));
+            let text = release_text(&owner, dep, version, note.as_ref());
+            filed_releases.insert(dep.name.clone(), json!({"version": version, "trial": tried}));
             rows.push(ReportRow {
                 watch: Some("upgrades".into()),
                 day: Some(day.clone()),
@@ -698,13 +861,14 @@ where
             .unwrap_or_default();
         let mut changed = false;
 
-        for (dep, version) in &observed {
-            let key = format!("upgrades:release:{}:{version}", dep.name);
-            let prior = filed_releases
-                .get(&dep.name)
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("version").and_then(Value::as_str));
-            if prior == Some(version.as_str()) {
+        for (dep, version, note) in &observed {
+            let (stands, again) = filed_as(filed_releases.get(&dep.name), version, note.as_ref());
+            let mut key = format!("upgrades:release:{}:{version}", dep.name);
+            if let Some(result) = &again {
+                key = format!("{key}:trial-{result}");
+            }
+            let tried = note.as_ref().and_then(|n| n.trial.as_ref()).map(|t| t.result.clone());
+            if stands {
                 let prior_row = filed_releases
                     .get(&dep.name)
                     .and_then(|m| m.get("row").and_then(Value::as_str))
@@ -724,15 +888,12 @@ where
                 continue;
             }
             let owner = resolve_owner(&dep.owner, &lead_seat);
-            let text = format!(
-                "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
-                dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
-            );
+            let text = release_text(&owner, dep, version, note.as_ref());
             match poster(&text, &key) {
                 Ok(Some(row_id)) if !row_id.is_empty() => {
                     filed_releases.insert(
                         dep.name.clone(),
-                        json!({"version": version, "row": row_id, "owner": owner, "at": now_s, "key": key}),
+                        json!({"version": version, "row": row_id, "owner": owner, "at": now_s, "key": key, "trial": tried, "again": again.is_some()}),
                     );
                     changed = true;
                     rows.push(ReportRow {
@@ -987,6 +1148,31 @@ fn read_seat_pids(seats_dir: &Path) -> Vec<(String, u32)> {
 #[cfg(test)]
 mod live_register_tests {
     use super::*;
+
+    #[test]
+    fn an_npm_source_names_its_package_and_channel() {
+        assert_eq!(split_npm("@anthropic-ai/claude-code@stable"), ("@anthropic-ai/claude-code", Some("stable")));
+        assert_eq!(split_npm("@anthropic-ai/claude-code"), ("@anthropic-ai/claude-code", None));
+        assert_eq!(split_npm("tool"), ("tool", None));
+        assert_eq!(npm_channel("npm:@anthropic-ai/claude-code@stable"), Some("stable".to_owned()));
+        assert_eq!(npm_channel("npm:tool"), Some("latest".to_owned()));
+        assert_eq!(npm_channel("github:a/b"), None);
+        assert_eq!(npm_channel("npm:not a pkg!"), None);
+    }
+
+    #[test]
+    fn an_npm_channel_probe_asks_the_registry_for_the_tag_not_latest() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let get = |url: &str, _: i64, _: usize| {
+            asked.borrow_mut().push(url.to_owned());
+            Ok(if url.ends_with("/stable") { r#"{"version":"2.1.352"}"#.to_owned() } else { r#"{"version":"9.9.9"}"#.to_owned() })
+        };
+        assert_eq!(probe_release_source("npm:@scope/pkg@stable", 5, 4096, &get), Ok("2.1.352".to_owned()));
+        assert_eq!(asked.borrow().as_slice(), ["https://registry.npmjs.org/@scope%2fpkg/stable"]);
+        assert_eq!(probe_release_source("npm:tool", 5, 4096, &get), Ok("9.9.9".to_owned()));
+        assert_eq!(asked.borrow()[1], "https://registry.npmjs.org/tool/latest");
+        assert!(probe_release_source("npm:bad tag!", 5, 4096, &get).is_err());
+    }
 
     #[test]
     fn a_seat_pid_comes_from_the_live_register_and_no_frozen_record() {

@@ -283,6 +283,197 @@ pub fn declared_act(text: &str) -> bool {
     has_tag(&lead, "ACT") || text[lead.len()..].strip_prefix(FYI_LEAD).is_some_and(|tail| has_tag(&lead_tokens(tail), "ACT"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeadTag {
+    Act,
+    Fyi,
+}
+
+enum LeadItem {
+    Name(String),
+    Tag(LeadTag),
+}
+
+fn tag_kind(body: &str) -> Option<LeadTag> {
+    let bracketed = format!("[{body}]");
+    if has_tag(&bracketed, "ACT") {
+        Some(LeadTag::Act)
+    } else if has_tag(&bracketed, "FYI") {
+        Some(LeadTag::Fyi)
+    } else {
+        None
+    }
+}
+
+fn parse_lead_items(lead: &str, out: &mut Vec<LeadItem>) {
+    let t: Vec<char> = lead.chars().collect();
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == '@' {
+            let j = scan_while(&t, i + 1, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+            if j > i + 1 {
+                out.push(LeadItem::Name(t[i + 1..j].iter().collect()));
+            }
+            i = j.max(i + 1);
+        } else if t[i] == '[' {
+            if let Some(p) = t[i + 1..].iter().position(|&c| c == ']' || c == '\n') {
+                if t[i + 1 + p] == ']' {
+                    let body: String = t[i + 1..i + 1 + p].iter().collect();
+                    if let Some(k) = tag_kind(&body) {
+                        out.push(LeadItem::Tag(k));
+                    }
+                    i += p + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn lead_span(text: &str) -> String {
+    let t: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    loop {
+        let j = if t.get(i) == Some(&'@') {
+            let e = scan_while(&t, i + 1, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if e == i + 1 {
+                break;
+            }
+            e
+        } else if t.get(i) == Some(&'[') && t.get(i + 1).is_some_and(char::is_ascii_alphabetic) {
+            let e = scan_while(&t, i + 2, |c| c.is_ascii_alphanumeric() || py_space(c) || matches!(c, ';' | ':' | '.' | ',' | '/' | '-'));
+            if t.get(e) != Some(&']') {
+                break;
+            }
+            e + 1
+        } else if t[i..].starts_with(&FYI_LEAD.chars().collect::<Vec<_>>()[..]) || t.get(i) == Some(&'(') {
+            break;
+        } else {
+            // An ordinary word between lead items: carry on past it (and its spaces) to the next `@name`/`[TAG]`.
+            let e = scan_while(&t, i, |c| !py_space(c) && !matches!(c, ',' | ':' | '.' | ';'));
+            if e == i {
+                break;
+            }
+            e
+        };
+        i = scan_while(&t, j, |c| py_space(c) || matches!(c, ',' | ':'));
+        // A sentence end between lead items closes the lead: what follows is a new sentence, not the same lead.
+        if t.get(i) == Some(&'.') || t.get(i) == Some(&';') {
+            break;
+        }
+    }
+    t[..i].iter().collect()
+}
+
+pub fn lead_act_fyi(text: &str) -> (Vec<String>, Vec<String>) {
+    if text.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let lead = lead_span(text);
+    let mut items = Vec::new();
+    parse_lead_items(&lead, &mut items);
+    if let Some(tail) = text[lead.len()..].strip_prefix(FYI_LEAD) {
+        items.push(LeadItem::Tag(LeadTag::Fyi));
+        parse_lead_items(&lead_tokens(tail), &mut items);
+    }
+    let first_tag = items.iter().position(|it| matches!(it, LeadItem::Tag(_)));
+    let first_name = items.iter().position(|it| matches!(it, LeadItem::Name(_)));
+    let (Some(ft), Some(fn_)) = (first_tag, first_name) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (mut act, mut fyi) = (Vec::new(), Vec::new());
+    if ft < fn_ {
+        // Prefix order: `[ACT] @a [FYI] @b @c` or `[FYI] [ACT] @a`.
+        let mut active: Option<LeadTag> = None;
+        let mut saw_name_since_tag = true;
+        for item in items {
+            match item {
+                LeadItem::Tag(k) => {
+                    active = match (active, saw_name_since_tag, k) {
+                        (Some(LeadTag::Act), false, LeadTag::Fyi) => Some(LeadTag::Act),
+                        _ => Some(k),
+                    };
+                    saw_name_since_tag = false;
+                }
+                LeadItem::Name(n) => {
+                    saw_name_since_tag = true;
+                    match active {
+                        Some(LeadTag::Act) => act.push(n),
+                        Some(LeadTag::Fyi) => fyi.push(n),
+                        None => {}
+                    }
+                }
+            }
+        }
+    } else {
+        // Postfix order: `@a [ACT] @b @c [FYI]`, `@a [FYI] [ACT]`, or `@a [ACT] [FYI] @b`.
+        let mut pending: Vec<String> = Vec::new();
+        let mut last_fyi_len: usize = 0;
+        let mut last_tag: Option<LeadTag> = None;
+        for item in items {
+            match item {
+                LeadItem::Name(n) => {
+                    if last_tag == Some(LeadTag::Act) {
+                        last_tag = None;
+                    }
+                    last_fyi_len = 0;
+                    pending.push(n);
+                }
+                LeadItem::Tag(k) => {
+                    if !pending.is_empty() {
+                        match k {
+                            LeadTag::Act => {
+                                act.append(&mut pending);
+                                last_fyi_len = 0;
+                            }
+                            LeadTag::Fyi => {
+                                last_fyi_len = pending.len();
+                                fyi.append(&mut pending);
+                            }
+                        }
+                        last_tag = Some(k);
+                    } else if k == LeadTag::Act && last_fyi_len > 0 {
+                        let start = fyi.len().saturating_sub(last_fyi_len);
+                        act.extend(fyi.drain(start..));
+                        last_fyi_len = 0;
+                        last_tag = Some(k);
+                    }
+                }
+            }
+        }
+        // A trailing run with no tag beside it is prose, not an addressee of the last tag.
+        if !pending.is_empty() && last_tag == Some(LeadTag::Fyi) {
+            fyi.append(&mut pending);
+        }
+    }
+    (act, fyi)
+}
+
+/// Whether a lead token matches any name in `names` (same rule as `pending::names_seat`).
+pub fn lead_names_match(tokens: &[String], names: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        let trimmed = t.trim_end_matches('.');
+        names.iter().any(|n| {
+            crate::names::recipient_matches(trimmed, n)
+                || t.to_lowercase().starts_with(&format!("{}/", n.to_lowercase()))
+        })
+    })
+}
+
+pub fn declared_fyi_for(text: &str, names: &[String]) -> bool {
+    if declared_fyi(text) && !declared_act(text) {
+        return true;
+    }
+    if !declared_fyi(text) {
+        return false;
+    }
+    let (act, fyi) = lead_act_fyi(text);
+    !fyi.is_empty() && lead_names_match(&fyi, names) && !lead_names_match(&act, names)
+}
+
 /// `_mention_re(name).search(text)`: `@name` in any case (with a `/label` child suffix when the name has none), with no name
 /// character before the `@` (`[A-Za-z0-9._\`-]`) and none after (`[A-Za-z0-9_/\`-]`, or a `.` that goes on into one).
 pub fn mentions(text: &str, name: &str) -> bool {

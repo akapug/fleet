@@ -8,7 +8,7 @@ use super::val::{self, Value};
 use super::SettingsDuty;
 
 const OFF_CHOICES: [&str; 5] = ["off", "none", "disabled", "never", "no"];
-const CLASSES: [&str; 5] = ["deliberate", "site", "owner", "superseded", "forgotten"];
+const CLASSES: [&str; 6] = ["deliberate", "site", "owner", "superseded", "forgotten", "trial"];
 const FIELDS: [&str; 5] = ["off_because", "off_class", "flip_row", "until", "on_test"];
 const VALUE_FIELD: &str = "not_a_switch";
 const OWED: &str = "OWED";
@@ -17,10 +17,8 @@ const SWEEP_BY: &str = "2026-12-03";
 
 const UNTIL_GRANDFATHERED: &[(&str, &str)] = &[
     ("alive.statusline", "2026-12-15"),
-    ("away.ending_enforced", "2026-12-15"),
     ("away.ending_mode", "2026-12-15"),
     ("calibrate.apply", "2026-12-15"),
-    ("calibrate.door_rules_kinds", "2026-12-15"),
     ("disk.auto_apply", "2026-12-15"),
     ("door.rules", "2026-12-15"),
     ("experts.claude_bg_host", "2026-12-15"),
@@ -30,24 +28,16 @@ const UNTIL_GRANDFATHERED: &[(&str, &str)] = &[
     ("incidents.enabled", "2026-12-15"),
     ("inject.context_preserving_sources", "2026-12-15"),
     ("inject.enabled", "2026-12-15"),
-    ("inject.identity_fence_blocks", "2026-12-15"),
     ("launch.workspace_enabled", "2026-12-15"),
     ("notary.seats", "2026-12-15"),
     ("project:land.create_target", "2026-12-15"),
-    ("proxy.config_debug", "2026-12-15"),
-    ("proxy.config_remote_allow", "2026-12-15"),
-    ("proxy.disable_cooling", "2026-12-15"),
-    ("release.follow_enabled", "2026-12-15"),
     ("relevance.observe_fires", "2026-12-15"),
     ("seats.front_pilots", "2026-12-31"),
-    ("seats.sandbox_mode", "2026-12-15"),
     ("seats.wall_regex", "2026-12-15"),
     ("service:admit.allow_overcommit", "2026-12-15"),
     ("service:fab.learn_clamp_lists", "2026-12-15"),
     ("service:node.autosleep_enabled", "2026-12-15"),
     ("service:queue.supersede_running", "2026-12-15"),
-    ("subagent_cap.waiting_holds_lane", "2026-12-15"),
-    ("tools.foreground_auto_background", "2026-12-15"),
     ("trash.reap_apply", "2026-12-15"),
 ];
 
@@ -685,6 +675,30 @@ mod tests {
         assert!(
             delta < 256 * 1024,
             "evaluate_shipped over fresh 32 KiB settings.json must preload layers once (< 256 KiB, read {delta} B)"
+        );
+    }
+
+    // danger: false-green: falsy-default SettingSpec or shipped catalog keys without not_a_switch or an off record silently raise settings debt overdue
+    #[test]
+    fn shipped_catalogs_have_no_unrecorded_default_off_switches() {
+        let reading = evaluate_catalogs(
+            &[("fleet", Catalog::cached_fleet().as_ref()), ("fab", Catalog::cached_fab().as_ref())],
+            &|_, _| None,
+            1_798_156_800.0,
+            "shipped_fleet.json + shipped_fab.json",
+            "shipped",
+        )
+        .unwrap();
+        let unrecorded: Vec<String> = reading
+            .overdue
+            .into_iter()
+            .filter(|r| r.why == "no record")
+            .map(|r| format!("{} {}", r.product, r.key))
+            .collect();
+        assert!(
+            unrecorded.is_empty(),
+            "shipped catalogs (including settings_spec) have {} unrecorded falsy key(s): {unrecorded:?}",
+            unrecorded.len()
         );
     }
 }

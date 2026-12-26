@@ -217,13 +217,19 @@ impl Keys {
         if !(0.0..self.memo_s).contains(&(now - at)) {
             return None;
         }
-        Some(Memo { running: doc["running"].as_i64(), at, transcript: doc["subagents"]["transcript_path"].as_str().filter(|t| !t.is_empty()).map(str::to_owned) })
+        Some(Memo {
+            running: doc["alive"].as_i64().or_else(|| doc["running"].as_i64()),
+            effective: doc["effective"].as_i64(),
+            at,
+            transcript: doc["subagents"]["transcript_path"].as_str().filter(|t| !t.is_empty()).map(str::to_owned),
+        })
     }
 }
 
 /// One seat's fresh memo, as the readers check and the census payload read it.
 struct Memo {
     running: Option<i64>,
+    effective: Option<i64>,
     at: f64,
     transcript: Option<String>,
 }
@@ -259,7 +265,18 @@ fn render_with_hookless(
         .collect();
     let shells_why = got["shells_why"].as_str().map(str::to_owned);
     let shells = build_shells(got, shells_why);
+    let published = memo.as_ref().and_then(|m| m.running.map(|r| (r, m.effective)));
+    let use_published = got["why"].is_string()
+        && published.is_some()
+        && (hookless.is_some() || memo.as_ref().is_none_or(|m| m.transcript.is_none()));
     let (head, why) = match (got["why"].as_str(), hookless) {
+        (Some(_), _) if use_published => {
+            let (run, eff) = published.expect("checked above");
+            let file = memo_path(&keys.slots_dir, seat);
+            let source = file.file_name().and_then(|n| n.to_str()).unwrap_or("stopguard-slots");
+            let of = eff.map_or_else(String::new, |e| format!(" of {e}"));
+            (format!("lanes of {seat}: {run}{of} running, read from {source}"), Value::Null)
+        }
         (Some(_), Some(h)) => {
             let stale = if h.stale > 0 {
                 format!(", {} stale past the age bound", h.stale)
@@ -298,6 +315,7 @@ fn render_with_hookless(
         })
         .collect();
     let running_val = match (got["why"].as_str(), hookless) {
+        (Some(_), _) if use_published => json!(published.expect("checked above").0),
         (Some(_), Some(h)) => json!(h.running),
         _ => running(got, &rows, &shells),
     };
@@ -305,12 +323,17 @@ fn render_with_hookless(
         "seat": seat, "at": now, "deadline_min": deadline, "why": why,
         "rows": listed, "session_shells": lane_ledger::shells_json(&shells, now),
         "running": running_val,
-        "readers": readers(seat, got, &rows, &shells, memo, now),
+        "readers": readers(seat, got, running_val.as_i64(), memo, now),
     });
     if let (Some(h), Some(obj)) = (hookless, doc.as_object_mut()) {
+        let (run, sources) = if use_published {
+            (json!(published.expect("checked above").0), "stopguard-slots")
+        } else {
+            (json!(h.running), "dispatch")
+        };
         obj.insert(
             "hookless".into(),
-            json!({"running": h.running, "stale": h.stale, "sources": "dispatch", "why": h.why}),
+            json!({"running": run, "stale": h.stale, "sources": sources, "why": h.why}),
         );
     }
     (head, doc)
@@ -392,10 +415,10 @@ fn running(got: &Value, rows: &[crate::record::Row], shells: &SessionShells) -> 
     json!(lane_ledger::running_total(rows, Some(shells)))
 }
 
-fn readers(seat: &str, got: &Value, rows: &[crate::record::Row], shells: &SessionShells, memo: &Option<Memo>, now: f64) -> Value {
+fn readers(seat: &str, got: &Value, lanes_running: Option<i64>, memo: &Option<Memo>, now: f64) -> Value {
     let r = lane_ledger::readers(
         seat,
-        running(got, rows, shells).as_i64(),
+        lanes_running,
         got["live"]["live"].as_i64(),
         memo.as_ref().and_then(|m| m.running).zip(memo.as_ref().map(|m| m.at)),
         now,
@@ -667,4 +690,25 @@ fn hookless_seat_laneboard_renders_dispatch_counts_under_row_stale_factor() {
     assert!(!head4.contains("stale past the age bound"), "{head4}");
     assert_eq!(doc4["running"], json!(2));
     assert_eq!(doc4["hookless"]["stale"], json!(0));
+}
+
+#[test]
+fn devin_seat_laneboard_head_reads_published_stopguard_slots_count() {
+    let dir = std::env::temp_dir().join(format!("laneboard-devin-7-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (now, seat) = (1_800_003_000.0, "fleet-devin-demovb");
+    let doc = json!({"v": 1, "seat": seat, "at": now - 5.0, "alive": 7, "running": 7, "effective": 7, "subagents": {"session_id": "devin:live"}});
+    std::fs::write(memo_path(&dir, seat), doc.to_string()).unwrap();
+    let keys = Keys { slots_dir: dir.clone(), memo_s: 300.0, first_commit_min: 20.0 };
+    let memo = keys.memo(seat, now);
+    let _ = std::fs::remove_dir_all(&dir);
+    let got = json!({"why": "no live session"});
+    let h = HooklessReading { running: 0, stale: 21, why: None };
+    let (head, out) = render_with_hookless(seat, &got, &memo, now, &keys, Some(&h));
+    assert!(head.contains("7 of 7 running") && !head.contains("0 running") && !head.contains("21 stale"), "{head}");
+    assert_eq!((&out["running"], &out["why"], &out["readers"]["lanes"], &out["readers"]["memo"]), (&json!(7), &Value::Null, &json!(7), &json!(7)));
+    let hooked = Some(Memo { running: Some(3), effective: Some(4), at: now - 5.0, transcript: Some("/t.jsonl".into()) });
+    let (h_head, h_out) = render_with_hookless("fleet-demorb-claude", &got, &hooked, now, &keys, None);
+    assert!(h_head.contains("UNKNOWN") && h_out["running"].is_null(), "{h_head} {h_out}");
 }

@@ -7,7 +7,7 @@ use super::{held, Board, Engine};
 use crate::clocks::Clocks;
 use crate::kinds::{Answer, Check, Fault, Landed, Oid, Proof, TestId};
 use crate::log::Event;
-use crate::said::{fold_numbers, is_noise, truncate_chars, without_warnings, MAX_LINE_CHARS};
+use crate::said::{fold_numbers, is_noise, plain, truncate_chars, without_warnings, MAX_LINE_CHARS, Green};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -133,18 +133,21 @@ impl Engine<'_> {
         let mut logs: Vec<(usize, String)> = Vec::new();
         for proofs in by_job.into_values().chain(unnamed.into_iter().map(|p| vec![p])) {
             let Some(words) = proofs.first().and_then(|p| self.shop.words(p)) else { continue };
+            let words = plain(&words);
             // The commonest count is over the reds' own lines, not the job's other chatter: where the job's words can be
             // read per test, each red says the one line its notice would. Where they cannot, its lines are counted as they are.
             if crate::said::scoped(&words) {
+                let tests = proofs.iter().filter_map(|p| if let Check::Test(t) = &p.check { Some(t.clone()) } else { None }).collect();
+                let (green, none) = (self.green_words(&tests), Green::default());
                 let own: Vec<String> = proofs.iter().filter_map(|p| match &p.check {
-                    Check::Test(t) => crate::heads::red_says(&words, t),
+                    Check::Test(t) => crate::heads::red_says(&words, green.get(t).map_or(&none, |g| &**g), t),
                     _ => None,
                 }).collect();
                 if !own.is_empty() {
                     logs.push((proofs.len(), own.join("\n")));
                 }
             } else {
-                logs.push((proofs.len(), words));
+                logs.push((proofs.len(), words.into_owned()));
             }
         }
         logs

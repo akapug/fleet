@@ -94,6 +94,8 @@ struct State {
     events: Vec<(String, String, String)>,
     /// Why the last look's waiting notes were not written.
     notes: Option<String>,
+    /// Cheap per-part CPU/wall/read breakdown of the last tick (`Ctx::time_part`), largest CPU first.
+    parts: Option<String>,
 }
 
 pub(crate) struct LiveHooks<'a> {
@@ -207,6 +209,35 @@ pub(crate) fn host_btime() -> Option<f64> {
     fleetd_infra::proc::host_boot_epoch()
 }
 
+pub const ORCA_UNIT: &str = "fleet-seat-rebind-orca.service";
+const ORCA_START: &str = "orca_start";
+/// One `systemctl show` is a few tens of ms; past this the read is taken as not having answered.
+const ORCA_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One property out of a `systemctl show` block (`Key=value`), the last line winning as systemd prints it.
+fn prop(show: &str, key: &str) -> Option<String> {
+    let want = format!("{key}=");
+    show.lines().filter_map(|l| l.strip_prefix(&want)).next_back().map(|v| v.trim().to_owned())
+}
+
+/// This start of the Orca service, as systemd names it: the wall clock of its main process (`ExecMainStartTimestamp`).
+pub fn orca_service_start(show: impl FnOnce() -> Result<String, String>) -> Option<String> {
+    let out = show().ok()?;
+    let start = prop(&out, "ExecMainStartTimestamp")?;
+    (!start.is_empty()).then_some(start)
+}
+
+/// The live read of [`orca_service_start`]: one bounded `systemctl --user show` of [`ORCA_UNIT`].
+pub(crate) fn orca_service_start_live() -> Option<String> {
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["--user", "show", ORCA_UNIT, "-p", "ExecMainStartTimestamp"]).env("LC_ALL", "C");
+    orca_service_start(|| {
+        let done = fleetd_infra::child::bounded(&mut cmd, None, ORCA_SHOW_TIMEOUT).map_err(|e| e.to_string())?;
+        if !done.ok() { return Err(format!("systemctl show exited: {}", done.status.and_then(|s| s.code()).unwrap_or(-1))); }
+        Ok(done.out_text())
+    })
+}
+
 fn stamp(at: f64) -> String {
     crate::wake::rest::epoch_ts(at)
 }
@@ -257,6 +288,7 @@ pub fn live_of(census: &crate::census::Census) -> Live {
 /// finds it dead because it crashed, and its pass reads it Crashed only while the live set still expects it (neon HOLD
 /// 13-12 #2: the look ran during the settle and the pass skipped the very seats the crash named). Its entry stands as it
 /// was until the pass has acted; the carry bound still ends it.
+// writes: fleet's own
 pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live, complete: bool, held: &BTreeSet<String>, now: f64, s: &Settings) -> String {
     let path = state_dir(global).join(LIVE_DIR).join(format!("{boot}.json"));
     let (doc, first): (Map<String, Value>, bool) = match crate::wake::read::read_regular(&path) {
@@ -455,15 +487,24 @@ pub fn boot_ready(duty: &SeatsDuty, seat: &str) -> bool {
         if facts.program.as_word() == Some(crate::state::RUNNING) && facts.turn.as_word() == Some(crate::state::TURN_BETWEEN))
 }
 
-fn done_this_boot<'a>(record: &'a Map<String, Value>, boot: &str) -> Option<&'a str> {
+/// Whether this boot's pass has already run for THIS Orca start.
+fn done_this_boot<'a>(record: &'a Map<String, Value>, boot: &str, orca: Option<&str>) -> Option<&'a str> {
     if record.get("boot_id").and_then(Value::as_str) != Some(boot) { return None; }
+    // An in-flight multi-wave boot pass (e.g. a new Orca start begun by `seat supervise --boot --apply`) must be
+    // advanced by the resident (`orca = None`), never blocked by the earlier start's `done_at`.
+    if record.get(BOOT_PROGRESS).and_then(|p| p.get("boot")).and_then(Value::as_str) == Some(boot) {
+        return None;
+    }
+    if let Some(start) = orca {
+        if record.get(ORCA_START).and_then(Value::as_str) != Some(start) { return None; }
+    }
     record.get("done_at").and_then(Value::as_str)
 }
 
 /// `panes` answers whether the pane host is up; `ready_at` is when it first answered this boot.
-pub fn boot_due(global: &Path, boot: &str, now: f64, panes: impl FnOnce() -> Result<(), String>, ready_at: &mut Option<f64>, settle_s: f64) -> Result<Vec<String>, String> {
+pub fn boot_due(global: &Path, boot: &str, orca: Option<&str>, now: f64, panes: impl FnOnce() -> Result<(), String>, ready_at: &mut Option<f64>, settle_s: f64) -> Result<Vec<String>, String> {
     let record = read_record(global)?;
-    if let Some(at) = done_this_boot(&record, boot) {
+    if let Some(at) = done_this_boot(&record, boot, orca) {
         return Err(format!("ran this boot at {at}"));
     }
     if let Err(why) = panes() {
@@ -501,6 +542,9 @@ struct BootProgress {
     /// What this boot brings the seats back with; None until the first save.
     #[serde(default)]
     booted: Option<Booted>,
+    /// The Orca service start that initiated this in-flight boot pass, preserved when the resident finishes later waves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orca_start: Option<String>,
 }
 
 impl BootProgress {
@@ -517,7 +561,8 @@ impl BootProgress {
         Ok(Self { boot: boot.into(), ..Self::default() })
     }
 
-    fn save(&mut self, global: &Path, done: Option<f64>) -> Result<(), String> {
+    // writes: fleet's own
+    fn save(&mut self, global: &Path, done: Option<f64>, orca: Option<&str>) -> Result<(), String> {
         let release = fleetd_infra::proc::own_release();
         let booted = self.booted.get_or_insert_with(|| began(global, &self.boot));
         if done.is_some() {
@@ -531,10 +576,17 @@ impl BootProgress {
             record.remove(BOOT_PROGRESS);
             record.insert("boot_id".into(), json!(&self.boot));
             record.insert("done_at".into(), json!(stamp(at)));
+            match orca.or(self.orca_start.as_deref()) {
+                Some(start) => { record.insert(ORCA_START.into(), json!(start)); }
+                None => { record.remove(ORCA_START); }
+            }
             record.insert("boot".into(), json!(self.rows.values().collect::<Vec<_>>()));
             record.insert("boot_by".into(), json!(BOOT_BY));
             record.insert("booted".into(), json!(self.booted));
         } else {
+            if let Some(start) = orca {
+                self.orca_start = Some(start.to_owned());
+            }
             record.insert(BOOT_PROGRESS.into(), json!(self));
         }
         let res = crate::wake::write_atomic_json(&state_dir(global).join(RECORD), &Value::Object(record));
@@ -549,16 +601,16 @@ fn began(global: &Path, boot: &str) -> Booted {
 
 /// Keep what this boot began with at the waker's first look, before the pane host answers: a release that takes over while
 /// the pass waits for it is not the one the machine booted.
-fn mark_boot(global: &Path, boot: &str) -> Result<(), String> {
+fn mark_boot(global: &Path, boot: &str, orca: Option<&str>) -> Result<(), String> {
     let marked = |record: &Map<String, Value>| {
-        done_this_boot(record, boot).is_some() || record.get(BOOT_PROGRESS).and_then(|p| p.get("boot")).and_then(Value::as_str) == Some(boot)
+        done_this_boot(record, boot, orca).is_some() || record.get(BOOT_PROGRESS).and_then(|p| p.get("boot")).and_then(Value::as_str) == Some(boot)
     };
     if marked(read_record(global)?.as_ref()) {
         return Ok(());
     }
     let Some(_wave) = boot_lock(global)? else { return Ok(()) };
     let record = read_record(global)?;
-    if marked(&record) { Ok(()) } else { BootProgress::read(&record, boot)?.save(global, None) }
+    if marked(&record) { Ok(()) } else { BootProgress::read(&record, boot)?.save(global, None, orca) }
 }
 
 /// The one lock of whoever advances the boot return; None while another caller holds it.
@@ -600,7 +652,7 @@ fn note_failed_lead(duty: &SeatsDuty, register: &crate::record::Register, boot: 
 
 /// The resident and the Orca unit advance the same boot, never two concurrent start loops. Each call runs at most one
 /// bounded wave and returns; the next resident look proves it and takes the next wave without parking a front worker.
-pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[String], hooks: &mut impl PassHooks) -> Result<BootStep, String> {
+pub fn boot_acts(duty: &SeatsDuty, boot: &str, orca: Option<&str>, cfg: &PassConfig, members: &[String], hooks: &mut impl PassHooks) -> Result<BootStep, String> {
     let register = duty.register();
     let global = &register.global_dir();
     let Some(_wave) = boot_lock(global)? else {
@@ -608,10 +660,13 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[Stri
     };
     let settings = crate::bootproof::Watch::open();
     let record = read_record(global)?;
-    if let Some(at) = done_this_boot(&record, boot) {
+    if let Some(at) = done_this_boot(&record, boot, orca) {
         return Ok(BootStep { rows: Vec::new(), reading: format!("ran this boot at {at}") });
     }
     let mut progress = BootProgress::read(&record, boot)?;
+    if let Some(start) = orca {
+        progress.orca_start = Some(start.to_owned());
+    }
     progress.pending.extend(members.iter().filter(|s| !progress.rows.contains_key(*s)).cloned());
     let knobs = duty.boot_stagger_config();
     let active = duty.boot_auto() && !cfg.held;
@@ -670,7 +725,7 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[Stri
             progress.checking.insert(seat.clone(), BootProofSlot { since: cfg.now, attempts_before: Some(before) });
             progress.rows.insert(seat.clone(), PassRow { seat: seat.clone(), action: Action::Unproven, why: RESERVED.into() });
         }
-        progress.save(global, None)?;
+        progress.save(global, None, orca)?;
         let launched = duty.run_boot_pass(boot, BOOT_BY, cfg, &wave, &mut hooks);
         let rebind = cfg.reattach_orphans && launched.iter().any(|r| matches!(r.action, Action::Resumed | Action::Unproven));
         let tried = read_record(global).ok();
@@ -707,7 +762,7 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[Stri
     // hold, manual mode): an unspent plan would order a later reboot. A plan that does not read is said, and the boot
     // still finishes.
     let unspent = (done && !cfg.has_drain_manifest).then(|| crate::wake::boot::resolve_undrained_plan(global, boot, cfg.btime, cfg.now).err()).flatten();
-    progress.save(global, done.then_some(cfg.now))?;
+    progress.save(global, done.then_some(cfg.now), orca)?;
     let mut reading: String = if cfg.held {
         "automatic boot return held; no seats started".into()
     } else if !active {
@@ -767,22 +822,33 @@ impl Tick {
     fn follow_proxies(&self, now: f64) -> String {
         let reg = self.duty.register();
         let Ok(names) = reg.names() else { return "proxied seats did not read; no follow".to_owned() };
-        let names: Vec<String> = names.into_iter().collect();
+        let global = reg.global_dir();
+        let mut proxied: Vec<(String, Map<String, Value>)> = Vec::new();
+        let mut need_verdict: Vec<String> = Vec::new();
+        for seat in names {
+            let Ok(Some(rec)) = self.duty.cached_seat_record(&reg, &seat) else { continue };
+            if rec.get("harness").and_then(Value::as_str) != Some("claude-proxy") { continue; }
+            let mut rec = (*rec).clone();
+            rec.entry("seat".to_owned()).or_insert_with(|| json!(seat));
+            // External proxies skip before set_aside_of, and archived/unreadable-archive seats are always
+            // set aside by set_aside_of regardless of verdict: skip verdicts for them to avoid wasted /proc walks.
+            if !crate::proxy::external(&rec) && matches!(crate::record::archive_live(&global, &seat), Ok((None, None))) {
+                need_verdict.push(seat.clone());
+            }
+            proxied.push((seat, rec));
+        }
         let mut done = 0usize;
         let mut said: Vec<String> = Vec::new();
-        let verdicts = self.duty.verdicts(&names);
+        let verdicts = self.duty.verdicts(&need_verdict);
         let Ok(mut latch) = self.duty.proxy_follow_latch() else { return "proxy follow latch poisoned".to_owned() };
-        for seat in &names {
-            let Ok(Some(mut rec)) = reg.get_map(seat) else { continue };
-            if rec.get("harness").and_then(Value::as_str) != Some("claude-proxy") { continue; }
-            rec.entry("seat".to_owned()).or_insert_with(|| json!(seat));
+        for (seat, rec) in &proxied {
             const UNKNOWN_WORD: &str = "UNKNOWN";
             let v = match verdicts.get(seat) {
                 Some(Ok(state)) => Some((state.as_str(), None)),
                 Some(Err(why)) => Some((UNKNOWN_WORD, Some(why.as_str()))),
                 None => None,
             };
-            match latch.step(&rec, &reg.global_dir(), self.duty.proxy_ensure_ref(), v) {
+            match latch.step(rec, &global, self.duty.proxy_ensure_ref(), v) {
                 Ok((row, emitted)) => {
                     done += 1;
                     if emitted && said.len() < 8 { said.push(format!("{} {}", row.seat, row.action)); }
@@ -908,6 +974,7 @@ impl Tick {
         true
     }
 
+    // writes: fleet's own
     fn width_reading(&self, global: &Path, boot: &str, now: f64) -> String {
         let record = match read_record(global) {
             Ok(record) => record,
@@ -952,8 +1019,26 @@ impl Body for Tick {
         let came = self.look(ctx);
         // Last, with every wake out: what waits for the owner, said in the pane host's window.
         if self.settings.enabled {
-            let why = self.duty.waiting_notes().err();
+            let duty = Arc::clone(&self.duty);
+            let why = ctx.time_part("waiting_notes", || duty.waiting_notes().err());
             hold(&self.state).notes = why;
+            let mut ranked = ctx.parts().to_vec();
+            ranked.sort_by(|a, b| b.cpu_ms.total_cmp(&a.cpu_ms).then_with(|| a.name.cmp(&b.name)));
+            let line = ranked
+                .iter()
+                .map(|p| {
+                    let read = match p.read_bytes {
+                        Some(b) if b >= 1024 * 1024 => format!(" {:.1}MB", b as f64 / (1024.0 * 1024.0)),
+                        Some(b) if b >= 1024 => format!(" {:.0}KB", b as f64 / 1024.0),
+                        _ => String::new(),
+                    };
+                    format!("{} {:.1}ms({:.1}ms wall{read})", p.name, p.cpu_ms, p.wall_ms)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !line.is_empty() {
+                hold(&self.state).parts = Some(line);
+            }
         }
         came
     }
@@ -974,28 +1059,31 @@ impl Tick {
             return Outcome::Unchanged;
         }
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        if crate::fleet::soft_drain_due(&self.duty).is_some() {
+        let duty = Arc::clone(&self.duty);
+        if ctx.time_part("soft_drain", || crate::fleet::soft_drain_due(&duty).is_some()) {
             let (duty, state) = (Arc::clone(&self.duty), Arc::clone(&self.state));
             let spawned = std::thread::Builder::new().name("fleet-soft-drain".into()).spawn(move || {
-                if let Some(line) = crate::fleet::soft_drain_look(&duty) { hold(&state).relaunch = Some(line.chars().take(400).collect()); }
+                fleetd_infra::dutyio::fold("fleet-soft-drain", || {
+                    if let Some(line) = crate::fleet::soft_drain_look(&duty) { hold(&state).relaunch = Some(line.chars().take(400).collect()); }
+                });
             });
             if let Err(why) = spawned { hold(&self.state).relaunch = Some(format!("the soft drain did not start: {why}")); }
         }
-        let mut lost = self.duty.lost_relaunches_as_kernel();
-        lost.extend(self.duty.queued_relaunches_as_kernel());
+        let mut lost = ctx.time_part("lost_relaunches", || duty.lost_relaunches_as_kernel());
+        lost.extend(ctx.time_part("queued_relaunches", || duty.queued_relaunches_as_kernel()));
         // A NODE UNDER MAINTENANCE (crate::nodedrain): a node whose hold marker names a drain gen drained, and one whose
         // marker cleared returned (follow_hold); its drained seats' stops queued, and on a return its seats started tier by
         // tier and proven back. At rest it is one listdir of the marker directory and one of the drain records.
-        lost.extend(self.duty.node_drains_as_kernel());
+        lost.extend(ctx.time_part("node_drains", || duty.node_drains_as_kernel()));
         // A HOME THE LAST FLIP'S PASS MET IN THE MIDDLE OF A TURN (crate::duty::desk): judged once its seat is between turns.
-        lost.extend(self.duty.desks_again());
-        lost.extend(self.duty.desk_waits());
+        lost.extend(ctx.time_part("desks_again", || duty.desks_again()));
+        lost.extend(ctx.time_part("desk_waits", || duty.desk_waits()));
         if !lost.is_empty() { hold(&self.state).relaunch = Some(lost.join("; ").chars().take(400).collect()); }
         let boot = host_boot_id();
         let btime = host_btime();
         let global = self.duty.register().global_dir();
         if self.settings.rerender_follow {
-            let said = self.follow_proxies(now);
+            let said = ctx.time_part("follow_proxies", || self.follow_proxies(now));
             hold(&self.state).follow = Some(said);
         }
         // Drain any mass crash raised since the last look BEFORE the live-set look so seats raised right before a
@@ -1004,6 +1092,7 @@ impl Tick {
         let every = self.settings.live_set_every_s.max(1.0);
         if now >= *self.next_live.get_or_insert(now + every) {
             self.next_live = Some(now + every);
+            let live_mark = fleetd_bones::clock::Spent::start();
             let said = match &boot {
                 None => "this boot's id does not read; no live set written".to_owned(),
                 Some(b) => {
@@ -1012,7 +1101,7 @@ impl Tick {
                     // record's dead pid until it does: both are what its pass reads them Crashed by (neon HOLD 13-12 #2).
                     let mut held = self.crash.as_ref().map(|(_, seats)| seats.clone()).unwrap_or_default();
                     if let Ok(record) = read_record(&global) {
-                        if done_this_boot(&record, b).is_none() {
+                        if done_this_boot(&record, b, None).is_none() {
                             held.extend(pre_boot(&global, b).into_keys());
                             if let Ok(progress) = BootProgress::read(&record, b) {
                                 held.extend(progress.pending);
@@ -1025,10 +1114,13 @@ impl Tick {
                     format!("{}; {refreshed}", write_live_set(&global, b, btime, &live_of(&census), census.complete(), &held, now, &self.settings))
                 }
             };
+            ctx.note_part("live_set", &fleetd_bones::clock::Spent::finish(live_mark));
             hold(&self.state).live = Some(said);
         }
         // THE MASS CRASH seat-health raised, on this look (it runs whatever the once-a-boot gate says).
+        let crash_mark = fleetd_bones::clock::Spent::start();
         let crashed = self.mass_crash(ctx, now, boot.as_deref(), btime, &global);
+        ctx.note_part("mass_crash", &fleetd_bones::clock::Spent::finish(crash_mark));
         let quiet = lost.is_empty() && !crashed;
         // THE BOOT PASS, once per boot id: the gate reads the record first, so a pass that ran this boot costs one read.
         let Some(boot) = boot else {
@@ -1036,14 +1128,16 @@ impl Tick {
             hold(&self.state).width = Some("this boot's id does not read; no width report".into());
             return if quiet { Outcome::Unchanged } else { Outcome::Changed };
         };
+        let boot_mark = fleetd_bones::clock::Spent::start();
         let duty = Arc::clone(&self.duty);
-        let due = mark_boot(&global, &boot)
-            .and_then(|()| boot_due(&global, &boot, now, || duty.read_panes().map(|_| ()), &mut self.ready_at, self.settings.boot_settle_s));
+        let due = mark_boot(&global, &boot, None)
+            .and_then(|()| boot_due(&global, &boot, None, now, || duty.read_panes().map(|_| ()), &mut self.ready_at, self.settings.boot_settle_s));
         let members = match due {
             Ok(m) => m,
             Err(reading) => {
                 hold(&self.state).boot = Some(reading);
                 hold(&self.state).width = Some(self.width_reading(&global, &boot, now));
+                ctx.note_part("boot_pass", &fleetd_bones::clock::Spent::finish(boot_mark));
                 return if quiet { Outcome::Unchanged } else { Outcome::Changed };
             }
         };
@@ -1058,7 +1152,7 @@ impl Tick {
         let mut hooks = tick_hooks(&self.duty, &members)
             .reattaching(self.settings.reattach_orphans)
             .with_proxy_wait(self.settings.proxy_wait_s);
-        let BootStep { rows, reading } = match boot_acts(&self.duty, &boot, &cfg, &members, &mut hooks) {
+        let BootStep { rows, reading } = match boot_acts(&self.duty, &boot, None, &cfg, &members, &mut hooks) {
             Ok(step) => step,
             Err(why) => BootStep { rows: Vec::new(), reading: format!("the boot return could not advance ({why}); the next look tries again") },
         };
@@ -1077,6 +1171,8 @@ impl Tick {
         }
         if st.events.len() > 50 { let drop = st.events.len() - 50; st.events.drain(0..drop); }
         st.last_rows = rows;
+        drop(st);
+        ctx.note_part("boot_pass", &fleetd_bones::clock::Spent::finish(boot_mark));
         if emitted == 0 && quiet { Outcome::Unchanged } else { Outcome::Changed }
     }
 }
@@ -1098,6 +1194,7 @@ impl Body for Projection {
         if let Some(said) = &st.follow { lines.push(format!("  proxy follow {said}")); }
         if let Some(said) = &st.notes { lines.push(format!("  waiting notes {said}")); }
         if let Some(said) = &st.mass_crash { lines.push(format!("  mass crash {said}")); }
+        if let Some(said) = &st.parts { lines.push(format!("  parts {said}")); }
         let start = st.events.len().saturating_sub(10);
         for (by, seat, act) in &st.events[start..] {
             lines.push(format!("  event {by} {seat} {act}"));
@@ -1162,23 +1259,23 @@ mod carry_bound_tests {
         let mut harness = Harness::default();
         let mut cfg = PassConfig { btime: Some(50.0), now: 100.0, resume_tries_per_boot: 2, reattach_orphans: false, held: false, has_drain_manifest: false };
         let boot = "power-cut";
-        boot_acts(&duty, boot, &cfg, &members, &mut harness).unwrap();
+        boot_acts(&duty, boot, None, &cfg, &members, &mut harness).unwrap();
         assert_eq!(harness.starts, ["fast-z-lead", "fast-b"]);
         // A second caller with no candidate list still sees the first caller's persisted work and proof slots.
         cfg.now += 1.0;
-        boot_acts(&duty, boot, &cfg, &[], &mut harness).unwrap();
+        boot_acts(&duty, boot, None, &cfg, &[], &mut harness).unwrap();
         assert_eq!(harness.starts.len(), 2);
         harness.proven.insert("fast-z-lead".into());
-        boot_acts(&duty, boot, &cfg, &[], &mut harness).unwrap();
+        boot_acts(&duty, boot, None, &cfg, &[], &mut harness).unwrap();
         assert_eq!(harness.starts, ["fast-z-lead", "fast-b", "fast-c"]);
         harness.proven.insert("fast-b".into());
-        boot_acts(&duty, boot, &cfg, &[], &mut harness).unwrap();
+        boot_acts(&duty, boot, None, &cfg, &[], &mut harness).unwrap();
         harness.proven.insert("fast-c".into());
-        boot_acts(&duty, boot, &cfg, &[], &mut harness).unwrap();
+        boot_acts(&duty, boot, None, &cfg, &[], &mut harness).unwrap();
         assert_eq!(harness.starts, ["fast-z-lead", "fast-b", "fast-c", "fast-d"], "the longtail waits for the earlier tier even with a free slot");
         for _ in 0..3 {
             harness.proven.extend(harness.starts.iter().cloned());
-            boot_acts(&duty, boot, &cfg, &[], &mut harness).unwrap();
+            boot_acts(&duty, boot, None, &cfg, &[], &mut harness).unwrap();
         }
         assert_eq!(harness.starts, ["fast-z-lead", "fast-b", "fast-c", "fast-d", "a", "b", "c", "d"]);
         let done = read_record(&root).unwrap();
@@ -1190,7 +1287,7 @@ mod carry_bound_tests {
         for key in ["seats.seat_wake", "fleet_wake.resume_tries_per_boot", BOOT_MODE, "seats.node_return_batch"] {
             assert!(read.get(key).and_then(Value::as_str).is_some_and(|d| d.len() == 16), "the pass read {key}: {read:?}");
         }
-        boot_acts(&duty, boot, &cfg, &members, &mut harness).unwrap();
+        boot_acts(&duty, boot, None, &cfg, &members, &mut harness).unwrap();
         assert_eq!(harness.starts.len(), 8, "no second sweep of the same boot");
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1224,20 +1321,20 @@ mod carry_bound_tests {
         let mut cfg = PassConfig { btime: Some(50.0), now: 100.0, resume_tries_per_boot: 2, reattach_orphans: false, held: false, has_drain_manifest: false };
         let mut slow = Slow { proven: BTreeSet::new(), starts: 0 };
         // A second look inside the proof window: still coming up, so nothing is said.
-        boot_acts(&duty, "boot-one", &cfg, &members, &mut slow).unwrap();
+        boot_acts(&duty, "boot-one", None, &cfg, &members, &mut slow).unwrap();
         cfg.now += 1.0;
-        boot_acts(&duty, "boot-one", &cfg, &[], &mut slow).unwrap();
+        boot_acts(&duty, "boot-one", None, &cfg, &[], &mut slow).unwrap();
         assert!(told.lock().unwrap().is_empty(), "a fresh Unproven is not a failure: {:?}", told.lock().unwrap());
         // Past the proof window with no live process: the wait has ended, so the lead is said once.
         cfg.now += 60.0;
-        boot_acts(&duty, "boot-one", &cfg, &[], &mut slow).unwrap();
+        boot_acts(&duty, "boot-one", None, &cfg, &[], &mut slow).unwrap();
         let rows = told.lock().unwrap().clone();
         assert_eq!(rows.len(), 1, "one row for the lead whose proof ran out: {rows:?}");
         assert_eq!(rows[0].0, "fleet-main", "the row goes to the project's room, not a seat's inbox");
         assert!(rows[0].1.contains("the lead of this project") && rows[0].2 == "boot/lead-failed/boot-one/proj-lead", "{rows:?}");
         // The next boot says it again only if it happens again: a lead that proves there is not announced.
         slow.proven.insert("proj-lead".into());
-        boot_acts(&duty, "boot-two", &cfg, &members, &mut slow).unwrap();
+        boot_acts(&duty, "boot-two", None, &cfg, &members, &mut slow).unwrap();
         assert_eq!(told.lock().unwrap().len(), 1, "a lead that comes up on the next boot is not announced: {:?}", told.lock().unwrap());
         assert!(told.lock().unwrap().iter().all(|(to, _, _)| to == "fleet-main"), "a worker is never escalated");
         std::fs::remove_dir_all(&root).unwrap();
@@ -1269,17 +1366,17 @@ mod carry_bound_tests {
             .with_room_post(Arc::new(move |_: &str, _: &str, _: &str| { *sink.lock().unwrap() += 1; Ok(()) }));
         let mut cfg = PassConfig { btime: Some(50.0), now: 100.0, resume_tries_per_boot: 2, reattach_orphans: false, held: false, has_drain_manifest: false };
         let mut flaky = Flaky { fails_left: 1, starts: 0, up: false };
-        boot_acts(&duty, "boot-one", &cfg, &["proj-lead".to_owned()], &mut flaky).unwrap();
+        boot_acts(&duty, "boot-one", None, &cfg, &["proj-lead".to_owned()], &mut flaky).unwrap();
         assert_eq!((flaky.starts, *told.lock().unwrap()), (1, 0), "a passable failure is not announced");
         cfg.now += 1.0;
-        let step = boot_acts(&duty, "boot-one", &cfg, &[], &mut flaky).unwrap();
+        let step = boot_acts(&duty, "boot-one", None, &cfg, &[], &mut flaky).unwrap();
         assert_eq!((flaky.starts, flaky.up), (2, true), "the next look starts it again: {:?}", step.rows);
         assert_eq!(*told.lock().unwrap(), 0, "it started on the second look");
         // Every try fails: two starts, one row, and no look after that starts it again.
         let mut flaky = Flaky { fails_left: 9, starts: 0, up: false };
         for _ in 0..4 {
             cfg.now += 1.0;
-            boot_acts(&duty, "boot-two", &cfg, &["proj-lead".to_owned()], &mut flaky).unwrap();
+            boot_acts(&duty, "boot-two", None, &cfg, &["proj-lead".to_owned()], &mut flaky).unwrap();
         }
         assert_eq!((flaky.starts, *told.lock().unwrap()), (2, 1), "its tries are used up, and it is said once");
         std::fs::remove_dir_all(&root).unwrap();
@@ -1309,10 +1406,10 @@ mod carry_bound_tests {
             .with_room_post(Arc::new(move |_: &str, _: &str, _: &str| { *sink.lock().unwrap() += 1; Ok(()) }));
         let mut cfg = PassConfig { btime: Some(50.0), now: 100.0, resume_tries_per_boot: 2, reattach_orphans: false, held: false, has_drain_manifest: false };
         let mut up = ComesUp { proven: false };
-        boot_acts(&duty, "boot-one", &cfg, &["proj-lead".to_owned()], &mut up).unwrap();
+        boot_acts(&duty, "boot-one", None, &cfg, &["proj-lead".to_owned()], &mut up).unwrap();
         up.proven = true;
         cfg.now += 1.0;
-        boot_acts(&duty, "boot-one", &cfg, &[], &mut up).unwrap();
+        boot_acts(&duty, "boot-one", None, &cfg, &[], &mut up).unwrap();
         assert_eq!(*told.lock().unwrap(), 0, "a lead that comes up is never announced");
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1347,7 +1444,8 @@ mod carry_bound_tests {
             }).into(),
             rows: [slot("lost", RESERVED), slot("made", "start accepted; process not present yet"), slot("ambiguous", RESERVED)].into(),
             booted: None,
-        }.save(&root, None).unwrap();
+            orca_start: None,
+        }.save(&root, None, None).unwrap();
         let mut record = (*read_record(&root).unwrap()).clone();
         record.insert("tries".into(), json!({"boot": boot, "seats": {
             "lost": [{"at": stamp(80.0), "by": BOOT_BY}],
@@ -1358,14 +1456,14 @@ mod carry_bound_tests {
         let duty = SeatsDuty::new(&root, &root.join("fleetd-front"), None);
         let mut harness = Harness::default();
         let mut cfg = PassConfig { btime: Some(50.0), now: 110.0, resume_tries_per_boot: 2, reattach_orphans: false, held: false, has_drain_manifest: false };
-        boot_acts(&duty, boot, &cfg, &[], &mut harness).unwrap();
+        boot_acts(&duty, boot, None, &cfg, &[], &mut harness).unwrap();
         assert!(harness.0.is_empty(), "started inside its proof window: {:?}", harness.0);
         cfg.now = 131.0;
-        boot_acts(&duty, boot, &cfg, &[], &mut harness).unwrap();
+        boot_acts(&duty, boot, None, &cfg, &[], &mut harness).unwrap();
         assert_eq!(harness.0, ["lost"], "only the start nobody recorded is made again");
         for _ in 0..4 {
             cfg.now += 31.0;
-            boot_acts(&duty, boot, &cfg, &[], &mut harness).unwrap();
+            boot_acts(&duty, boot, None, &cfg, &[], &mut harness).unwrap();
         }
         assert_eq!(harness.0, ["lost"], "neither a recorded outcome nor a counted attempt is repeated");
         let saved = read_record(&root).unwrap();
@@ -1402,7 +1500,7 @@ mod carry_bound_tests {
             std::fs::write(&plan, json!({"v":1,"preset":"as-is","others":others,"seats":{},"saved_at":10.0,"used_at":null,"used_epoch":null,"used_boot":null}).to_string()).unwrap();
             let duty = SeatsDuty::new(&root, &root.join("fleetd-front"), None);
             let cfg = PassConfig { btime: Some(50.0), now: 100.0, resume_tries_per_boot: 2, reattach_orphans: false, held, has_drain_manifest: false };
-            boot_acts(&duty, "boot-one", &cfg, &["a".to_owned()], &mut Down).unwrap();
+            boot_acts(&duty, "boot-one", None, &cfg, &["a".to_owned()], &mut Down).unwrap();
             let read: Value = serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
             assert_eq!(read["used_boot"], "boot-one", "{case}: the finished boot return left the plan armed for a later reboot");
             let next = crate::wake::boot::resolve_undrained_plan(&root, "boot-two", Some(500.0), 600.0).unwrap();
@@ -1916,6 +2014,52 @@ mod proxy_follow_tests {
                 "gate {on}: the look must show its follow reading={want}; projection said {text:?}");
         }
     }
+
+    /// danger: stuck: follow_proxies calls duty.verdicts on all 190 seats (native, archived, external) before filtering to claude-proxy, burning ~820ms/call and ~20 MB/call on every 30s seat-wake tick
+    #[test]
+    fn follow_proxies_skips_verdicts_for_native_archived_and_external_proxy_seats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = estate("s-arch-proxy", &json!({"proxy.rerender_follow": true}).to_string());
+        crate::record::archive_mark(&root, "s-arch-proxy", "retired", "test", "owner", 1_700_000_000.0).unwrap();
+        write_record(&root, "s-native", "claude-native");
+        let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
+        let mut ext = serde_json::Map::new();
+        ext.insert("v".into(), json!(2));
+        ext.insert("seat".into(), json!("s-ext-proxy"));
+        ext.insert("harness".into(), json!("claude-proxy"));
+        ext.insert("proxy_external".into(), json!(true));
+        ext.insert("directory".into(), json!(root.join("seats/s-ext-proxy").to_string_lossy()));
+        crate::record::put_map(&reg, "s-ext-proxy", &mut ext).unwrap();
+
+        let walks = Arc::new(AtomicUsize::new(0));
+        let wc = Arc::clone(&walks);
+        let duty = Arc::new(SeatsDuty::new(&root, &root, None).with_runtime(
+            root.join("proc"),
+            Arc::new(move |_| {
+                wc.fetch_add(1, Ordering::SeqCst);
+                crate::census::Census::default()
+            }),
+            Arc::new(|| Ok(Vec::new())),
+        ));
+        let t = Tick {
+            duty: Arc::clone(&duty),
+            state: Arc::new(Mutex::new(State::default())),
+            settings: Settings::read(&Bones::start(&root).unwrap()),
+            watches: crate::panewake_watches::WatchQueue::new(),
+            next_live: None, ready_at: None, crash: None, crash_ready: None, crash_acted: None,
+        };
+        let said = t.follow_proxies(1_700_000_100.0);
+        assert!(said.starts_with("followed 2 proxied seat(s)"), "archived + external proxy seats still followed: {said:?}");
+        assert_eq!(walks.load(Ordering::SeqCst), 0, "native/archived/external seats must not trigger verdicts census walk");
+
+        // Adding one active non-archived non-external proxy seat runs verdicts once and sees GONE -> skip.
+        write_record(&root, "s-live-proxy", "claude-proxy");
+        let said2 = t.follow_proxies(1_700_000_130.0);
+        assert!(said2.starts_with("followed 3 proxied seat(s)"), "all 3 proxy seats followed: {said2:?}");
+        assert_eq!(walks.load(Ordering::SeqCst), 1, "active proxy seat must consult verdicts once");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 // FLEET_TEST_QUIET = this estate's looks run on the seat waker's own clock: a look's gate is due only a `seats.live_set_every_s` after the start, so a second look is waited for on that clock, never slept for.
@@ -2162,13 +2306,13 @@ mod start_reads_no_live_set_tests {
 
         let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
         let mut ready = None;
-        mark_boot(&root, boot).unwrap();
-        assert!(boot_due(&root, boot, 1_000.0, || Ok(()), &mut ready, 90.0).is_err());
+        mark_boot(&root, boot, None).unwrap();
+        assert!(boot_due(&root, boot, None, 1_000.0, || Ok(()), &mut ready, 90.0).is_err());
 
         let mark = fleetd_infra::proc::thread_read_mark();
         for _ in 0..10 {
-            mark_boot(&root, boot).unwrap();
-            let err = boot_due(&root, boot, 1_000.0, || Ok(()), &mut ready, 90.0).unwrap_err();
+            mark_boot(&root, boot, None).unwrap();
+            let err = boot_due(&root, boot, None, 1_000.0, || Ok(()), &mut ready, 90.0).unwrap_err();
             assert!(err.contains("ran this boot"), "{err}");
             let r = read_record(&root).unwrap();
             assert_eq!(r.get("width_boot").and_then(Value::as_str), Some(boot));
@@ -2181,7 +2325,7 @@ mod start_reads_no_live_set_tests {
 
         // Saving new boot progress invalidates the cache immediately.
         let mut prog = BootProgress { boot: "boot-next-72".into(), ..BootProgress::default() };
-        prog.save(&root, Some(2_000.0)).unwrap();
+        prog.save(&root, Some(2_000.0), None).unwrap();
         let after = read_record(&root).unwrap();
         assert_eq!(after.get("boot_id").and_then(Value::as_str), Some("boot-next-72"));
 

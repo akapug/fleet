@@ -5,6 +5,7 @@ use crate::pytext::{clip, epoch_ts, py_str, truthy};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -236,7 +237,8 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let Some(reader) = duty.seat_check_reader() else {
         return CliAnswer::refuse(1, "fleet seat check: no console roster reader is bound to this front's duty 2".into());
     };
-    let doc = reader(seat);
+    let mut doc = reader(seat);
+    add_place(duty, &mut [&mut doc]);
     let green = doc.get("green").and_then(Value::as_bool) == Some(true)
         && doc.get("state").and_then(Value::as_str) == Some("ok");
     if flags.contains("--json") {
@@ -251,7 +253,11 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     }
     let mut lines = Vec::new();
     let bad_n = doc.get("bad").and_then(Value::as_array).map_or(0, Vec::len);
-    lines.push(format!("{seat}: {}", if green {
+    // Where it runs and since when it sleeps, for one on another computer.
+    let row = &doc["row"];
+    let away: Vec<String> = [row["machine"].as_str().map(|m| format!("on {m}")), row["asleep"].as_str().map(str::to_owned)].into_iter().flatten().collect();
+    let seat_said = if away.is_empty() { seat.to_owned() } else { format!("{seat} ({})", away.join(", ")) };
+    lines.push(format!("{seat_said}: {}", if green {
         "green - every dot is ok".to_owned()
     } else {
         format!("NOT ready - {bad_n} dot(s) not green")
@@ -267,9 +273,7 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     if let Some(bad) = doc.get("bad").and_then(Value::as_array) {
         for b in bad {
             let at = |i: usize| b.get(i).and_then(Value::as_str).unwrap_or("");
-            let key = at(0);
-            let label = if matches!(key, "carry" | "can_work" | "code_mode" | "last_turn") { at(1) } else { "not green" };
-            lines.push(format!("  {key:<14} {:<7} {label}: {}", at(2), at(3)));
+            lines.push(format!("  {:<14} {:<7} not green: {}", at(0), at(2), at(3)));
         }
     }
     CliAnswer::out(if green { 0 } else { 1 }, lines)
@@ -336,7 +340,10 @@ fn check_all(duty: &SeatsDuty, as_json: bool) -> CliAnswer {
         }
     };
 
+    let mut docs = docs;
+    add_place(duty, &mut docs.iter_mut().map(|(_, doc)| doc).collect::<Vec<_>>());
     let mut live: Vec<(String, String, bool, Vec<Value>)> = Vec::new();
+    let mut moves: BTreeMap<String, String> = BTreeMap::new();
     for (asked, doc) in docs {
         if doc.get("state").and_then(Value::as_str) != Some("ok") {
             let name = asked
@@ -368,6 +375,8 @@ fn check_all(duty: &SeatsDuty, as_json: bool) -> CliAnswer {
         }
         let bad = doc.get("bad").and_then(Value::as_array).cloned().unwrap_or_default();
         let green = doc.get("green").and_then(Value::as_bool) == Some(true) && bad.is_empty();
+        let place = doc["dots"].as_array().into_iter().flatten().find(|d| d["key"] == "place");
+        if let Some(reading) = place.and_then(|d| d["reading"].as_str()) { moves.insert(seat.clone(), reading.to_owned()); }
         live.push((seat, state.to_owned(), green, bad));
     }
     live.sort_by(|a, b| a.0.cmp(&b.0));
@@ -382,7 +391,11 @@ fn check_all(duty: &SeatsDuty, as_json: bool) -> CliAnswer {
     if as_json {
         let seats: Vec<Value> = live
             .into_iter()
-            .map(|(seat, state, green, bad)| json!({"seat": seat, "state": state, "green": green, "bad": bad}))
+            .map(|(seat, state, green, bad)| {
+                let mut row = json!({"seat": seat, "state": state, "green": green, "bad": bad});
+                if let Some(place) = moves.get(&seat) { row["place"] = json!(place); }
+                row
+            })
             .collect();
         let unread_json: Vec<Value> = unread
             .into_iter()
@@ -408,8 +421,9 @@ fn check_all(duty: &SeatsDuty, as_json: bool) -> CliAnswer {
     let mut lines: Vec<String> = live
         .into_iter()
         .map(|(seat, _, green, bad)| {
+            let note = moves.get(&seat).map(|n| format!(" | place: {n}")).unwrap_or_default();
             if green {
-                format!("{seat:<24} green")
+                format!("{seat:<24} green{note}")
             } else {
                 let items: Vec<String> = bad
                     .iter()
@@ -423,12 +437,35 @@ fn check_all(duty: &SeatsDuty, as_json: bool) -> CliAnswer {
                         }
                     })
                     .collect();
-                format!("{seat:<24} {}", items.join(" | "))
+                format!("{seat:<24} {}{note}", items.join(" | "))
             }
         })
         .collect();
     lines.extend(unread.into_iter().map(|(seat, _, why)| format!("{seat} unread: {why}")));
     CliAnswer::out(rc, lines)
+}
+
+fn add_place(duty: &SeatsDuty, docs: &mut [&mut Value]) {
+    let mut listed: Option<Result<Vec<crate::host::Pane>, String>> = None;
+    for doc in docs.iter_mut() {
+        let at_work = doc["row"]["state"].as_str().is_some_and(|s| crate::seatdots::AT_WORK.contains(&s));
+        let Some(seat) = doc["seat"].as_str().map(str::to_owned) else { continue };
+        let Ok(Some(record)) = duty.register().get_map(&seat) else { continue };
+        let Some(handle) = crate::healthtick::orca_handle(&record).filter(|_| !super::observations::is_remote_node(&record)) else { continue };
+        let panes = listed.get_or_insert_with(|| super::resolve_host(duty, Some("orca"), "seat check").map_err(|e| e.to_string())
+            .and_then(|host| host.list(None).map_err(|e| e.to_string())));
+        let (color, reading) = match panes {
+            Err(why) => ("unknown", format!("where its pane stands is not known: Orca's pane list did not answer ({why})")),
+            Ok(panes) => {
+                let stands = panes.iter().find(|p| p.handle == handle && p.alive && !p.orphaned).and_then(|p| p.cwd.as_deref());
+                let Some((stands, belongs)) = stands.and_then(|s| Some((s, duty.pane_belongs_elsewhere(&seat, &record, s)?))) else { continue };
+                let (color, when) = if at_work { ("warn", "restart") } else { ("ok", "start") };
+                (color, format!("stands in {stands}, belongs in {belongs}; moves at its next {when}"))
+            }
+        };
+        let Some(doc) = doc.as_object_mut() else { continue };
+        if let Some(rows) = doc.entry("dots").or_insert_with(|| json!([])).as_array_mut() { rows.push(json!({"key": "place", "dot": color, "reading": reading})); }
+    }
 }
 
 /// `fleet seat land-rate`'s usage.
@@ -492,7 +529,20 @@ mod tests {
 
     /// `fleet seat check` went unanswered live: the roster reader is the console's, bound by the front.
     #[test]
+    // danger: reached-people: the owner found seats standing in another project's group, and no command named them.
     fn seat_check_refuses_unbound_and_answers_the_bound_roster_doc() {
+        struct OnePane;
+        impl crate::host::PaneHost for OnePane {
+            fn name(&self) -> &str { "orca" }
+            fn present(&self) -> bool { true }
+            fn list(&self, _: Option<f64>) -> Result<Vec<crate::host::Pane>, crate::host::HostError> {
+                Ok(vec![crate::host::Pane { handle: "term-a".into(), cwd: Some("/p/other".into()), alive: true, ..Default::default() }])
+            }
+            fn start(&self, _: &crate::host::Start) -> Result<String, crate::host::HostError> { Ok("p".into()) }
+            fn stop(&self, _: &str) -> Result<(), crate::host::HostError> { Ok(()) }
+            fn tail(&self, _: &str, _: usize) -> Result<String, crate::host::HostError> { Ok(String::new()) }
+            fn send(&self, _: &str, _: &str, _: bool) -> Result<(), crate::host::HostError> { Ok(()) }
+        }
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("g5-seatreads-check-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -533,6 +583,23 @@ mod tests {
         duty.bind_seat_check(Arc::new(move |_| green_doc.clone()));
         let got = check(&duty, &["seat-a".to_owned()]);
         assert_eq!((got.rc, got.lines[0].as_str()), (0, "seat-a: green - every dot is ok"), "{got:?}");
+
+        std::fs::write(root.join("settings.json"), r#"{"seats.pane_project_folders": ["p=/p/own"]}"#).unwrap();
+        let mut duty = SeatsDuty::new(&root, &root, None);
+        duty.host_fn = Some(Arc::new(|_| Ok(Box::new(OnePane) as Box<dyn crate::host::PaneHost>)));
+        let Value::Object(mut record) = json!({"seat": "seat-a", "project": "p", "handle": "term-a"}) else { unreachable!() };
+        crate::record::put_map(&duty.register(), "seat-a", &mut record).unwrap();
+        let at = |state: &str| json!({"state": "ok", "seat": "seat-a", "row": {"seat": "seat-a", "state": state}, "dots": [], "green": true, "bad": []});
+        let doc = Arc::new(std::sync::Mutex::new(at("Working")));
+        let read = doc.clone();
+        duty.bind_seat_check(Arc::new(move |_| read.lock().unwrap().clone()));
+        let got = check(&duty, &["seat-a".to_owned()]);
+        assert_eq!(got.rc, 0, "{got:?}");
+        assert!(got.lines.iter().any(|l| l.contains("place") && l.ends_with("stands in /p/other, belongs in /p/own; moves at its next restart")), "{got:?}");
+        *doc.lock().unwrap() = at("Paused");
+        let got = check(&duty, &["seat-a".to_owned()]);
+        assert_eq!(got.rc, 0, "{got:?}");
+        assert!(got.lines.iter().any(|l| l.ends_with("stands in /p/other, belongs in /p/own; moves at its next start")), "{got:?}");
 
         let unread = json!({"state": "unknown", "why": "no seat named ghost: a record, a roster row, a process or a pane would answer"});
         let duty = SeatsDuty::new(&root, &root, None);

@@ -207,12 +207,12 @@ mod tests {
     fn pages(root: &std::path::Path) -> Vec<(String, String)> {
         let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let log = Arc::clone(&told);
-        let doors = crate::burnreset::Doors {
+        let doors = crate::capexpiry::Doors {
             tell: Some(Arc::new(move |to: &str, text: &str, _: &str| {
                 log.lock().unwrap().push((to.into(), text.into()));
                 Ok(())
             })),
-            ..crate::burnreset::Doors::default()
+            ..crate::capexpiry::Doors::default()
         };
         for at in [NOW, NOW + 300.0] {
             crate::capexpiry::pass(root, at, &doors).expect("the pass");

@@ -15,7 +15,7 @@ Run two coding agents and you become the messenger. You copy context from one to
 - **Your words survive.** When Claude Code shortens a long conversation, Fleet puts back what you typed. One agent gains this too.
 - **You decide what only you can.** Questions for you wait on one page, with the answers to choose from.
 
-You need Linux x86-64 or an Apple silicon Mac, Git, and an agent program such as Claude Code with your own account. **Agents start with permission prompts off, and Fleet pushes a passing change to your remote's `main` without asking** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
+You need Linux x86-64 or an Apple silicon Mac, Git, and an agent program such as Claude Code with your own account. **Agents start with permission prompts off, and Fleet pushes a passing change to your remote's `main` without asking** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
 
 ## Quickstart
 
@@ -39,7 +39,7 @@ Wait for the line that starts with `fleetd: console`. The rest goes in terminal 
 fleet door
 ```
 
-**3. Add your project**, from its folder. Fleet finds its install and test commands and runs them once in a temporary copy of `main`, maybe on another machine you connected for tests. Then it asks before it changes any setting. The first line makes agents open in tmux.
+**3. Add your project**, from its folder. Fleet finds its install and test commands and runs them once in a temporary copy of `main`. Then it asks before it changes any setting. The first line makes agents open in tmux.
 
 ```sh
 fleet settings set seats.pane_host tmux --because "I use tmux"
@@ -73,12 +73,13 @@ Next: [install guide](docs/install.md), if the agent sits idle or you want other
 
 ## How a change gets in
 
-To *land* a change is to put it on `main`. An agent commits it and runs `fleet land enter`. Fleet merges the commit with the newest `main`, runs your test command on the result and pushes if it passes; without a test command no tests run. `fleet land undo NAME WHY` takes the change out again. When you add a project, Fleet lists files that deserve a second look, such as database migrations and code about money or logins. A change to them lands flagged on your Work page, where one press takes it out, and another maker's model reads it after (or set `land.dangers_mode` to `read_first` to make it wait). [More about landing](docs/landing.md).
+To *land* a change is to put it on `main`. An agent commits it and runs `fleet land enter`. Fleet merges the commit with the newest `main`, runs your test command on the result and pushes if it passes; without a test command no tests run. `fleet land undo NAME WHY` takes the change out again. When you add a project, Fleet lists files that deserve a second look, such as database migrations and code about money or logins. A change to them lands flagged on your Work page, where one press takes it out, and another maker's model reads it after (or set `land.dangers_mode` to `read_first` to make it wait). [More about landing](docs/landing.md). A public remote needs one allowance, once: `fleet settings set judge.outward_allowed --add OWNER/REPO --because "why"`. `fleet projects add` asks the same itself, and a refusal names the exact target.
 
 ## What else is different
 
 - **An agent outlives its session.** A seat keeps its name, messages and unfinished work when you restart it or give it another model.
 - **Models from different makers work as equals.** Claude, Gemini, GPT, Grok and a Qwen on your own graphics card share the rooms, the tasks and the way into `main`, and check each other's work. [Which agent runs best where](docs/which-agent-runs-best-where.md).
+- **Working skills included.** Thirty-eight skills for building, fixing, reviewing, melding, climbing a number ([/hillclimb](contrib/cultures/arc/skills/hillclimb/SKILL.md), [/inference-optimisation](contrib/cultures/arc/skills/inference-optimisation/SKILL.md)), and auditing ship in [contrib/cultures/arc/skills](contrib/cultures/README.md): run `(set -e; hub="$HOME/.fleet/_global/skills-hub"; src="${FLEET_ARTIFACT_ROOT:?}/live/contrib/cultures/arc/skills"; mkdir -p "$hub"; for d in "$src"/*; do test -f "$d/SKILL.md"; dst="$hub/${d##*/}"; [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$d" "$dst"; done)` to add missing skills at the next agent start. This keeps existing files, folders and links.
 
 <p align="center">
   <img src="docs/images/question.png" alt="The On you page: an agent's question with two answers" width="70%" />
@@ -104,11 +105,11 @@ To *land* a change is to put it on `main`. An agent commits it and runs `fleet l
 
 ## Status and limits
 
-This is version 0.1.7. [Releases](https://github.com/akapug/fleet/releases).
+This is version 0.1.8. [Releases](https://github.com/akapug/fleet/releases).
 
 - An agent can edit the very tests that judge its work. Only changes to test files [you name](docs/landing.md#set-it-up-once) land flagged on your Work page, or [wait for a reader first](docs/landing.md#land).
 - On a Mac there is no start at login, and test jobs run without memory limits or a sandbox. [What we ran there](docs/install.md#macos-notes).
-- Agents on one machine can't join a Fleet server on another yet.
+- An agent on another computer can join as a full member, and a test can run on a Mac through Fab. [What we saw of each, and what not](docs/what-we-tested.md#on-another-computer).
 - Without Orca, some quota numbers read `UNKNOWN`.
 
 ## Contributing and license

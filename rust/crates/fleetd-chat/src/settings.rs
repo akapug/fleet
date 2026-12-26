@@ -32,10 +32,15 @@ const HELD_ROOTS_MAX: usize = 256;
 #[derive(Clone, Debug)]
 pub struct Settings {
     file: PathBuf,
+    /// Optional per-call snapshot of parsed overrides taken by [`Settings::snapshot`] so a single
+    /// RPC or hook call reads `settings.json` at most once across dozens of key/row lookups even
+    /// inside the 2s racy window.
+    pinned: Option<Arc<Map<String, Value>>>,
 }
 
 type Held = Mutex<HashMap<PathBuf, (crate::statkey::Stamp, Arc<Map<String, Value>>)>>;
 /// Each state root's parsed overrides, cleared whole past HELD_ROOTS_MAX roots.
+/// Holds only valid settled files (or proven-absent files); corrupt or unreadable files are never cached.
 static HELD: OnceLock<Held> = OnceLock::new();
 
 /// The held settings overrides.
@@ -49,13 +54,31 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
 
 impl Settings {
     pub fn new(state_root: &Path) -> Self {
-        Self { file: state_root.join("settings.json") }
+        Self { file: state_root.join("settings.json"), pinned: None }
+    }
+
+    /// Take a consistent per-call snapshot of the effective overrides: one stat (0 B when settled)
+    /// or one read (when unsettled), reused across every key lookup on the returned `Settings`.
+    pub fn snapshot(&self) -> Self {
+        if self.pinned.is_some() {
+            return self.clone();
+        }
+        Self { file: self.file.clone(), pinned: Some(self.overrides()) }
     }
 
     /// The settings root's overrides, parsed once per change: kept while the file stands at the settled stamp it was
     /// read at (crate::statkey), so a lookup costs a stat, not a read of every product's keys. A change is read on the
     /// next lookup. An absent file is a reading kept the same way.
     fn overrides(&self) -> Arc<Map<String, Value>> {
+        self.try_overrides().unwrap_or_default()
+    }
+
+    /// Valid-only settled read of the settings root's overrides: returns `Err` when the file exists
+    /// but cannot be read as a JSON object (and never caches errors or symlinks).
+    fn try_overrides(&self) -> std::io::Result<Arc<Map<String, Value>>> {
+        if let Some(ref pinned) = self.pinned {
+            return Ok(Arc::clone(pinned));
+        }
         let held = HELD.get_or_init(|| Mutex::new(HashMap::new()));
         let file = self.file.parent().map(fleetd_infra::fs::effective_settings_root)
             .map_or_else(|| self.file.clone(), |d| d.join("settings.json"));
@@ -63,24 +86,22 @@ impl Settings {
         if let Some(stamp) = stamp {
             if let Some((at, map)) = held.lock().ok().as_ref().and_then(|h| h.get(&file)) {
                 if *at == stamp {
-                    return Arc::clone(map);
+                    return Ok(Arc::clone(map));
                 }
             }
         }
-        let map = Arc::new(
-            fleetd_infra::fs::read_regular(&file)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default(),
-        );
+        let map = match fleetd_infra::fs::read_regular(&file) {
+            Ok(bytes) => Arc::new(serde_json::from_slice::<Map<String, Value>>(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Arc::new(Map::new()),
+            Err(e) => return Err(e),
+        };
         if let (Some(stamp), Ok(mut held)) = (stamp, held.lock()) {
             if held.len() >= HELD_ROOTS_MAX && !held.contains_key(&file) {
                 held.clear();
             }
             held.insert(file, (stamp, Arc::clone(&map)));
         }
-        map
+        Ok(map)
     }
 
     /// The dir these settings stand in: `ChatStore::settings_root` when they are a store's own.
@@ -117,6 +138,12 @@ impl Settings {
     /// reader that uses it validates it and keeps its own default when it does not.
     pub fn foreign(&self, key: &str) -> Option<Value> { self.overrides().get(key).cloned() }
 
+    /// [`Self::foreign`] for a caller that deletes on the answer: `Err` when the file is there but cannot be read as a
+    /// settings object, which `foreign` reads as no override. Shares the valid-only settled cache with [`Self::overrides`].
+    pub fn try_foreign(&self, key: &str) -> std::io::Result<Option<Value>> {
+        Ok(self.try_overrides()?.get(key).cloned())
+    }
+
     /// The rows of `seats.role_traits`, which the seats duty resolves (fleetd-seats `role_trait_rows`): what each role does.
     pub fn role_traits(&self) -> Vec<String> {
         fleetd_seats::duty::role_trait_rows(fleetd_infra::fs::effective_settings_root(self.root()))
@@ -127,6 +154,22 @@ impl Settings {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default()
+    }
+
+    /// Typed read through a shared `SettingSpec` (takes ONLY `&'static SettingSpec`, never a raw key string).
+    pub fn spec_bool(&self, spec: &'static fleetd_infra::settings_spec::SettingSpec) -> bool {
+        let ov = self.overrides();
+        fleetd_infra::settings_spec::SpecReader::from_map(&ov, crate::readop::now_epoch() as f64).bool(spec)
+    }
+
+    pub fn spec_int(&self, spec: &'static fleetd_infra::settings_spec::SettingSpec) -> i64 {
+        let ov = self.overrides();
+        fleetd_infra::settings_spec::SpecReader::from_map(&ov, crate::readop::now_epoch() as f64).int(spec)
+    }
+
+    pub fn spec_words(&self, spec: &'static fleetd_infra::settings_spec::SettingSpec) -> Vec<String> {
+        let ov = self.overrides();
+        fleetd_infra::settings_spec::SpecReader::from_map(&ov, crate::readop::now_epoch() as f64).words(spec)
     }
 }
 

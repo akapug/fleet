@@ -724,12 +724,12 @@ impl OwnerAuthority for OwnerDoor {
 
     fn mint_device_cookie(&self, binding: &str) -> Option<String> {
         let token = self.sessions.mint_bound(token_urlsafe().ok()?, binding).ok()?;
-        Some(session_cookie(&token, self.settings.device_ttl_s))
+        Some(device_cookie(&token, self.settings.device_ttl_s))
     }
 
     fn renew_device_cookie(&self, token: &str, binding: &str) -> Option<String> {
         self.sessions.renew_bound(token, binding).ok()?
-            .then(|| session_cookie(token, self.settings.device_ttl_s))
+            .then(|| device_cookie(token, self.settings.device_ttl_s))
     }
 
     fn valid_owner_session(&self, token: &str) -> bool {
@@ -781,6 +781,11 @@ fn prune_expired(table: &mut VecDeque<(String, Instant)>) {
 /// `_session_cookie`: `fleet_owner=<token>; HttpOnly; SameSite=Strict; Path=/; Max-Age=<ttl>`.
 fn session_cookie(token: &str, max_age_s: u64) -> String {
     format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_s}")
+}
+
+/// A device's own cookie comes along when something else than the console opens it.
+fn device_cookie(token: &str, max_age_s: u64) -> String {
+    session_cookie(token, max_age_s).replace("SameSite=Strict", "SameSite=Lax")
 }
 
 /// `_local_next`: a path on this door, never another host, scheme or header line.

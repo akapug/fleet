@@ -124,9 +124,11 @@ func TestAColdUnboundFabCallBindsWithNoPython(t *testing.T) {
 		!strings.Contains(stderr, "UNKNOWN: no enrolled fabd client root could read") {
 		t.Errorf("an unheld job: exit %d %q %q", code, out, stderr)
 	}
-	// A call outside any registered checkout binds no workflow verb: it says why, and runs no client.
-	if out, stderr, code := run(outside, "book", "list"); code != 2 || out != "" || !strings.Contains(stderr, "is no registered project's checkout") {
+	if out, stderr, code := run(outside, "book", "list"); code != 0 || !strings.Contains(out, "client root="+box) || strings.Contains(stderr, "Python") {
 		t.Errorf("an unregistered book: exit %d %q %q", code, out, stderr)
+	}
+	if out, stderr, code := run(outside, "gc", "host-a"); code != 2 || !strings.Contains(stderr, "is no registered project's checkout") {
+		t.Errorf("an unregistered gc: exit %d %q %q", code, out, stderr)
 	}
 }
 

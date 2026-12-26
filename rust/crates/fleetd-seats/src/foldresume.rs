@@ -228,7 +228,7 @@ pub fn project_store(home: &str) -> String {
 
 /// Every copy of one session's transcript under a config home, `projects/<project>/<session>.jsonl`, links included
 /// (transcripts.py `transcript_paths`: a glob, whose `*` skips dot folders).
-fn transcript_paths(home: &str, session: &str) -> Vec<String> {
+pub(crate) fn transcript_paths(home: &str, session: &str) -> Vec<String> {
     let projects = join(home, "projects");
     let Ok(entries) = std::fs::read_dir(&projects) else { return Vec::new() };
     let name = format!("{session}.jsonl");
@@ -697,6 +697,9 @@ fn bind_target(verbs: &dyn Verbs, seat: &str, recovery: bool, destination: Optio
         return Err(Error::refused("the live process, session and config home do not bind"));
     }
     let home = realpath(home);
+    if let Err(why) = fleetd_infra::transcript::restore(&home, session) {
+        return Err(Error::refused(format!("the packed transcript of session {session} could not be put back ({why}); no fold was bound")));
+    }
     let turn = verbs.hook_turn(session, &home);
     let (project, source) = session_transcript(&home, session, Some(cwd), false)?;
     if realpath(&project) != project || !is_dir(&project) {

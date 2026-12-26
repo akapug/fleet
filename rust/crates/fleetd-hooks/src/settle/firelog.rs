@@ -34,7 +34,9 @@ pub(crate) struct Turn<'a> {
     pub budget: &'a [String],
     pub cap: &'a [String],
     pub cooled: &'a [String],
+    pub static_quieted: &'a [String],
     pub in_context: usize,
+    pub bytes: usize,
 }
 
 static PENDING: Mutex<Vec<(String, Pending)>> = Mutex::new(Vec::new());
@@ -107,6 +109,7 @@ pub(crate) fn record(env: &Env<'_>, turn: Turn<'_>) {
         ("session", PyJson::opt(session)),
         ("arrival", PyJson::str(turn.arrival)),
         ("fired", PyJson::Array(turn.fired.iter().map(|s| PyJson::str(s)).collect())),
+        ("bytes", PyJson::int(turn.bytes as i64)),
     ]);
     if let Some(attempt) = turn.attempt.filter(|a| !a.is_empty()) {
         out.set("attempt", PyJson::str(attempt));
@@ -114,7 +117,12 @@ pub(crate) fn record(env: &Env<'_>, turn: Turn<'_>) {
     let cap = setting(env, "inject.fire_log_names", 8) as usize;
     let mut withheld = Vec::new();
     let mut counts = Vec::new();
-    for (why, ids) in [("budget", turn.budget), ("cap", turn.cap), ("cooled", turn.cooled)] {
+    for (why, ids) in [
+        ("budget", turn.budget),
+        ("cap", turn.cap),
+        ("cooled", turn.cooled),
+        ("static", turn.static_quieted),
+    ] {
         if !ids.is_empty() {
             withheld.push((why.to_string(), PyJson::Array(ids.iter().take(cap).map(|s| PyJson::str(s)).collect())));
             counts.push((why.to_string(), PyJson::int(ids.len() as i64)));

@@ -13,11 +13,13 @@ use super::shared::{
 };
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Usage text for `fleet land`.
-const USAGE: &str = "usage: %s enter [--request N] [--because REASON]\n       %s undo NAME WHY\n       %s read SHA [WORDS | --no WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nPuts committed work on main (`enter`), takes a landing out (`undo`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
+const USAGE: &str = "usage: %s enter [--request N] [--because REASON]\n       %s undo NAME WHY\n       %s giveup LANE WHY\n       %s read SHA [WORDS | --no WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nPuts committed work on main (`enter`), takes a landing out (`undo`), gives up a refused lane (`giveup`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
 
 /// Flags that only belonged to the removed plain `fleet land [--apply]` command.
 const OLD_PLAIN_FLAGS: [&str; 6] = ["--apply", "--repo", "--fix", "--via-fabd", "--json", "--past-jam"];
@@ -87,7 +89,55 @@ const LANDPROJ_FLAGS: [&str; 5] = ["--tick", "--force", "--status", "--json", "-
 const LANDPROJ_NO_TIMER: &str = "fleet landproj --install-timer: fleetd's kernel folds every land on its own clock (land.meter.every_s); there is no projection timer to install";
 const LANDPROJ_TIMER_WORDS: &str = "none: fleetd's kernel runs the land meter each land.meter.every_s";
 
-/// One custody refusal as the CLI says it.
+fn auth_denied() -> Refusal { Refusal::with("AUTH_DENIED", "the request's identity or actor/project/repository scope is not authorized; use your own already-authorized session for that scope, or ask its administrator") }
+
+/// Resolve the attested pair against the front's operator bindings, never against cwd, seat or request fields: None when
+/// the caller names no pair or the front binds none to it (an unbound caller), Err when the binding does not read.
+fn caller_root(caller: &Value, resolve: Option<&RepoBinding>) -> Result<Option<PathBuf>, Refusal> {
+    let id = |key| caller.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    match (resolve, id("project_id"), id("repo_id")) {
+        (Some(resolve), Some(project), Some(repo)) => resolve(project, repo),
+        _ => Ok(None),
+    }
+}
+
+/// Verify the exact path handed to the lander, including `--repo`. A matching remote, object store alternates,
+/// or a pathname below the bound checkout does not make another checkout part of this repository.
+fn bound_lane(root: &Path, where_: &Path) -> Result<PathBuf, Refusal> {
+    use std::os::unix::ffi::OsStrExt;
+    let unavailable = || Refusal::with("land_custody_state", "ValueError: UNKNOWN: canonical land checkout unavailable");
+    let lane = std::fs::canonicalize(where_).map_err(|_| auth_denied())?;
+    let root = std::fs::canonicalize(root).map_err(|_| unavailable())?;
+    let top = super::shared::checkout_root(&lane).ok_or_else(auth_denied)?;
+    let scoped = super::shared::common_gitdir(&root)
+        .and_then(|dir| std::fs::canonicalize(dir).ok()).filter(|dir| dir.is_dir()).ok_or_else(unavailable)?;
+    // Ask bounded Git, with repository selection scrubbed, how it will discover this untrusted worktree.
+    let (rc, out, _) = super::git::run_bytes(
+        &lane, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"],
+        Duration::from_secs(10), &[], None,
+    );
+    let prefix = [top.as_os_str().as_bytes(), b"\n", scoped.as_os_str().as_bytes(), b"\n"].concat();
+    let admin = out.strip_prefix(prefix.as_slice()).and_then(|p| p.strip_suffix(b"\n"))
+        .map(|p| Path::new(OsStr::from_bytes(p))).filter(|p| p.is_absolute());
+    if rc != 0 || !admin.is_some_and(|dir| top == root || scoped == top.join(".git") || registered_worktree(&top, &scoped, dir)) {
+        return Err(auth_denied());
+    }
+    Ok(lane)
+}
+
+/// A forwarded `.git` pointer is not a linked worktree unless Git's own registration points back.
+fn registered_worktree(top: &Path, common: &Path, admin: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if admin.parent() != Some(common.join("worktrees").as_path()) { return false; }
+    // A Git pointer needs at most a pathname plus its line terminator, not an unbounded read.
+    let Ok((link, _)) = fleetd_infra::fs::read_no_follow(&admin.join("gitdir"), 8192, false) else { return false };
+    let Some(link) = link.strip_suffix(b"\n") else { return false };
+    let dot = admin.join(OsStr::from_bytes(link));
+    dot.file_name().is_some_and(|name| name == ".git")
+        && dot.parent().and_then(|p| std::fs::canonicalize(p).ok()).as_deref() == Some(top)
+}
+
+/// One lane refusal as the CLI says it.
 fn refused(reason: &str, detail: &str) -> CliAnswer {
     CliAnswer { lines: Vec::new(), notes: vec![format!("fleet land: {reason}: {detail}")], rc: 1 }
 }
@@ -610,7 +660,7 @@ impl LandDuty {
     /// Asks right.rs as this caller, over this front's project list and settings.
     pub(super) fn rights<T>(&self, call: &Call<'_>, caller: &Value, ask: impl FnOnce(&fleetd_land::right::Caller, &fleetd_land::right::Facts) -> T) -> T {
         use fleetd_land::right;
-        let own = super::custody::caller_root(caller, self.repo_binding.as_deref()).ok().flatten();
+        let own = caller_root(caller, self.repo_binding.as_deref()).ok().flatten();
         // A key issued for one repository (identity.scope.issue) stays in it; the estate's own pair has no such name.
         let issued = call.caller_text("project_id").is_none_or(|id| id.starts_with("fleetd-scope-v1:"));
         // With several projects no one checkout is the key's own; a team that names the seat lets it into each of them.
@@ -637,7 +687,7 @@ impl LandDuty {
         if fleetd_infra::argv::asks_help(rest) {
             return Ok(CliAnswer::out(0, vec![meter::USAGE.into()]));
         }
-        let root = super::custody::caller_root(caller, self.repo_binding.as_deref());
+        let root = caller_root(caller, self.repo_binding.as_deref());
         let unbound = matches!(root, Ok(None));
         let cwd = match call.request.get("cwd").and_then(Value::as_str) {
             Some(c) if Path::new(c).is_absolute() => PathBuf::from(c),
@@ -645,8 +695,8 @@ impl LandDuty {
             _ => return Err(Refusal::with("invalid_request", "fleet land needs the caller's absolute working directory (cwd)")),
         };
         let check_lane = |where_: PathBuf| match &root {
-            Ok(Some(root)) => super::custody::bound_lane(root, &where_)
-                .map(|(lane, _)| BoundLane { lane })
+            Ok(Some(root)) => bound_lane(root, &where_)
+                .map(|lane| BoundLane { lane })
                 .map_err(|r| refused(r.reason, &r.detail.unwrap_or_default())),
             Ok(None) => Err(refused("land_custody_state", UNBOUND)),
             Err(r) => Err(refused(r.reason, r.detail.as_deref().unwrap_or_default())),
@@ -665,7 +715,7 @@ impl Duty for LandDuty {
     }
 
     fn ops(&self) -> &[&'static str] {
-        &["land.admission-check", "land.admit", "land.prepare", "land.settle"]
+        &[]
     }
 
     fn verbs(&self) -> &[&'static str] {
@@ -700,15 +750,7 @@ impl Duty for LandDuty {
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let Some(caller) = call.caller else { return Err(Refusal::new("authentication_required")) };
         if call.op != WORDS_OP {
-            return super::custody::dispatch(
-                &self.fleet_home,
-                &self.fab_home,
-                call.op,
-                call.request,
-                caller,
-                self.repo_binding.as_deref(),
-                call.roster,
-            );
+            return Err(Refusal::new("unsupported_operation"));
         }
         let words = call.words();
         match words.first().map(String::as_str) {
@@ -724,6 +766,8 @@ impl Duty for LandDuty {
                     Some("yes") => return Ok(self.next_yes(&words[2..], call, caller)),
                     Some("unread") => return Ok(self.next_unread(&words[2..], call, caller).to_value()),
                     Some("undo") => return Ok(self.next_undo(&words[2..], call, caller).to_value()),
+                    Some("giveup") => return Ok(self.next_giveup(&words[2..], call, caller).to_value()),
+                    Some("try") => return Ok(self.next_try(&words[2..], call, caller).to_value()),
                     Some("heads") => return Ok(self.next_heads(&words[2..], call).to_value()),
                     _ => {}
                 }
@@ -744,10 +788,10 @@ impl Duty for LandDuty {
                     _ => return Err(Refusal::with("invalid_request", "fleet land needs the caller's absolute working directory (cwd)")),
                 };
                 let seat = caller.get("name").and_then(Value::as_str);
-                let root = super::custody::caller_root(caller, self.repo_binding.as_deref());
+                let root = caller_root(caller, self.repo_binding.as_deref());
                 let check_lane = |where_: PathBuf| match &root {
-                    Ok(Some(root)) => super::custody::bound_lane(root, &where_)
-                        .map(|(lane, _)| BoundLane { lane })
+                    Ok(Some(root)) => bound_lane(root, &where_)
+                        .map(|lane| BoundLane { lane })
                         .map_err(|r| refused(r.reason, &r.detail.unwrap_or_default())),
                     Ok(None) => Err(refused("land_custody_state", UNBOUND)),
                     Err(r) => Err(refused(r.reason, r.detail.as_deref().unwrap_or_default())),

@@ -50,7 +50,8 @@ The reviewer runs `fleet chat meld join <room>`, reads the commit, then runs the
 - Post to a room: `fleet chat post --room <room> 'text'`. Write to one seat: `fleet chat dm <seat> 'text'`.
 - Start a message with `[ACT]` when you need an answer. It stays open until the other seat replies. `fleet chat pending` lists yours.
 - Use single quotes or standard input for chat text. Inside double quotes your shell runs backticks and expands `$`, which can leak secrets into chat.
-- Need a choice from a person? `fleet decide file <title>`, with the context and one line `* LABEL :: WHAT IT MEANS` for each option on standard input. Need something only a person has? A card enters his page only with four answers: `--do "<the one thing to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if he does nothing>"`. Without all four it is refused with an example.
+- Need a choice from a person? `fleet decide file "<what to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`, with the context and one line `* LABEL :: WHAT IT MEANS` for each option on standard input. Without all three flags it is refused with an example.
+- Need something only a person has, such as a password? `fleet asks add "<text>" --needs "<what only they can supply>" --do "<the one thing to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`.
 - A person's console session is theirs. No agent opens or uses one, on any machine.
 
 ## Your context

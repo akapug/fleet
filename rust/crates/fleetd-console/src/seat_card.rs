@@ -26,8 +26,12 @@ pub(crate) enum SettingsRead { NoHome, Missing(PathBuf), Ready(PathBuf, Map<Stri
 fn safe_seat_name(seat: &str) -> bool { valid_name(seat) && !seat.contains("..") }
 
 fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-    match read_cached_bounded_bytes(path, max_bytes) {
-        Ok(arc) => Ok(Some(arc.to_vec())),
+    said(path, max_bytes, read_cached_bounded_bytes(path, max_bytes).map(|arc| arc.to_vec()))
+}
+
+fn said(path: &Path, max_bytes: usize, read: Result<Vec<u8>, ReadError>) -> Result<Option<Vec<u8>>, String> {
+    match read {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(ReadError::NotFound) => Ok(None),
         Err(ReadError::TooLarge) => Err(format!("{} exceeds {max_bytes} byte bound", path.display())),
         Err(ReadError::Io(e)) if e.contains("not a regular file") => {
@@ -38,7 +42,16 @@ fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>
 }
 
 fn read_json_object(path: &Path, max_bytes: usize) -> Result<Option<Map<String, Value>>, String> {
-    let Some(bytes) = read_regular_bounded(path, max_bytes)? else { return Ok(None) };
+    json_object(path, read_regular_bounded(path, max_bytes)?)
+}
+
+/// [`read_json_doc`] whose bytes nobody keeps: for a caller that keeps the few words it needs.
+pub(crate) fn read_json_unheld(path: &Path, max_bytes: usize) -> Result<Option<Map<String, Value>>, String> {
+    json_object(path, said(path, max_bytes, crate::backing::read_bounded_unheld(path, max_bytes))?)
+}
+
+fn json_object(path: &Path, bytes: Option<Vec<u8>>) -> Result<Option<Map<String, Value>>, String> {
+    let Some(bytes) = bytes else { return Ok(None) };
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(Some(map)),
         Ok(_) => Err(format!("{} is not a JSON object", path.display())),
@@ -73,23 +86,32 @@ pub(crate) fn badge(color: &str, detail: impl Into<String>) -> Value {
 }
 
 /// A yellow badge that states a fact nobody is to act on (a name waiting for the owner's word, a program with no hooks):
-/// the dots pass (fleetd_seats::seatdots) neither remedies nor pages it.
+/// the Agents page keeps it out of "Not all right", so nothing watches it.
 pub(crate) fn badge_standing(detail: impl Into<String>) -> Value {
     json!({"color": "yellow", "detail": detail.into(), "standing": true})
 }
 
-/// Every seat's state and dots off the seats page, as the dots pass reads them (fleetd_seats::seatdots): the page's own
-/// evaluator, so the pass and the page never answer differently.
+/// A part this seat's program does not have: no sign, nothing asked, and said as "not in this program".
+pub(crate) fn badge_absent(detail: impl Into<String>) -> Value {
+    json!({"color": "yellow", "detail": detail.into(), "standing": true, "absent": true})
+}
+
 pub fn dots_of(page: &crate::backing::PageData) -> Result<Vec<fleetd_seats::seatdots::SeatDots>, String> {
-    let Some(records) = page.facts.get("records").and_then(Value::as_array).filter(|_| page.state == "ok") else {
+    if page.state != "ok" || page.facts.get("records").and_then(Value::as_array).is_none() {
         let why = page.sources.iter().find_map(|s| s.why.as_deref()).filter(|w| !w.is_empty()).unwrap_or("no records");
         return Err(format!("the seat cards did not read: {why}"));
-    };
-    Ok(records.iter().filter_map(|row| Some(fleetd_seats::seatdots::SeatDots {
-        seat: row.get("seat")?.as_str()?.to_owned(),
-        state: row.get("state")?.as_str()?.to_owned(),
-        dots: row.get("traits")?.as_object()?.clone(),
-    })).collect())
+    }
+    Ok(crate::pages_people_trace::signs(page).into_iter().map(|(seat, state, faults, unread)| {
+        let mut dots = Map::new();
+        for f in faults {
+            let said = if f.why.is_empty() { f.words } else { format!("{}: {}", f.words, f.why) };
+            dots.insert(f.key.to_owned(), badge(if f.tone == "bad" { "red" } else { "yellow" }, said));
+        }
+        for (key, why) in unread {
+            dots.entry(key).or_insert_with(|| badge("unknown", why));
+        }
+        fleetd_seats::seatdots::SeatDots { seat, state, dots }
+    }).collect())
 }
 
 pub(crate) fn non_empty_len(val: Option<&Value>) -> Option<usize> {
@@ -565,7 +587,7 @@ mod tests {
             "detail must start with needs a sign-in: {}", tr["cred_home"]
         );
 
-        // Render the Agents board across Now, All agents, and Setup tabs.
+        // The Agents page says it in the row, whichever address of the three former tabs leads to it.
         let mut row = rec.clone();
         row.insert("traits".into(), tr);
         row.insert("dots".into(), json!({"health": {"verdict": "firing", "reading": "api since 00:20: needs a sign-in: Error: Please sign in to view account usage."}}));
@@ -579,10 +601,10 @@ mod tests {
             let mut q = Map::new();
             q.insert("tab".into(), json!(tab));
             let html = crate::pages_people_trace::draw("seats", &page, None, &q);
-            assert!(html.contains("needs a sign-in"), "tab={tab} must show 'needs a sign-in': {html}");
-            if tab == "setup" {
-                assert!(html.contains(r#"data-trait="cred_home" data-color="red""#), "setup tab must render red cred_home dot: {html}");
-            }
+            assert!(html.contains(r#"<span class="wr"><span class="bad">needs to sign in</span>"#), "tab={tab}: red, in its row: {html}");
+            q.insert("seat".into(), page.facts["records"][0]["seat"].clone());
+            let html = crate::pages_people_trace::draw("seats", &page, None, &q);
+            assert!(html.contains("Sign its account in, under Capacity, Accounts."), "tab={tab}: and what to do: {html}");
         }
 
         // 2. Recorded pane refusal in `.state/agy-sign-in.json` also turns dot red when agy-usage.json is absent.
@@ -610,23 +632,23 @@ mod tests {
         let (base_ts, session) = (1_798_152_900.0, "sess-agy-1");
         let (counters, autoswitch) = (fleetd_seats::gather::counters_path(&root, session), root.join(".state/autoswitch.json"));
         let read = |started_at: f64, cfg: &Path, sess: Option<&str>| {
-            let mut m = json!({"seat": "fleet-demobc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
+            let mut m = json!({"seat": "fleet-demodc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
             if let Some(s) = sess { m["session"] = json!(s); }
-            traits("fleet-demobc", "fleet-demobc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
+            traits("fleet-demodc", "fleet-demodc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
         };
         let ended = base_ts + 200.0;
         let waiting = badge_standing("no turn yet on this login");
         put(&counters, &json!({"turn-ended-at": ended}).to_string());
-        put(&autoswitch, &json!({"agy": {"fleet-demobc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demodc": {"at": base_ts + 50.0}}}).to_string());
         // Finished turn newer than both started_at and autoswitch.json agy.<seat>.at -> green "worked at <time>".
         assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), json!({"color": "green", "detail": format!("worked at {}", fleetd_infra::time::epoch_ts_f64(ended))}));
         // Account switched at or after last turn -> badge_standing (not green).
         for at in [ended, ended + 10.0] {
-            put(&autoswitch, &json!({"agy": {"fleet-demobc": {"at": at}}}).to_string());
+            put(&autoswitch, &json!({"agy": {"fleet-demodc": {"at": at}}}).to_string());
             assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), waiting);
         }
         // Restarted since last turn or no session known -> badge_standing.
-        put(&autoswitch, &json!({"agy": {"fleet-demobc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demodc": {"at": base_ts + 50.0}}}).to_string());
         assert_eq!(read(ended + 5.0, &cred_dir, Some(session)), waiting);
         assert_eq!(read(base_ts + 100.0, &cred_dir, None), waiting);
         // Missing cred_home stays red even when a turn finished.
@@ -634,8 +656,8 @@ mod tests {
         // Non-agy harness stays unchanged.
         let claude_dir = root.join("claude-home");
         put(&claude_dir.join("settings.json"), "{}");
-        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demoqb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
-        assert_eq!(traits("fleet-demoqb-claude", "fleet-demoqb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
+        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demorb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
+        assert_eq!(traits("fleet-demorb-claude", "fleet-demorb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
         let _ = fs::remove_dir_all(&root);
     }
 }

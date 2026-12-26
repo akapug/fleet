@@ -211,6 +211,41 @@ pub fn read_checked(store: &ChatStore, room: &str) -> Arc<Checked> {
     read_checked_path(store, &store.room_path(room))
 }
 
+/// Strictly read a room without inserting into or evicting `chat.rows.hold`: reuses an already-held
+/// exact snapshot if present (0 reads), else streams line-at-a-time unheld. Used by `MELD_ROOM_CACHE`
+/// so multi-MiB standing meld transcripts do not thrash hot non-meld rooms out of `chat.rows.hold`.
+pub(crate) fn read_checked_unheld(store: &ChatStore, room: &str) -> Arc<Checked> {
+    use std::os::unix::fs::MetadataExt;
+    let unreadable = || Arc::new(Checked { fault: Some("unreadable".into()), ..Default::default() });
+    let path = store.room_path(room);
+    let (file, meta) = match open_room_read(&path) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Arc::default(),
+        Err(_) => return unreadable(),
+    };
+    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+    let slot = hold().lock().unwrap_or_else(|e| e.into_inner()).rooms.get(&path).map(|e| Arc::clone(&e.0));
+    if let Some(slot) = slot {
+        let held = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = held.as_ref() {
+            if (h.dev, h.ino) == (dev, ino)
+                && h.len == size
+                && probe(&file, h.len).as_ref() == Some(&h.probe)
+            {
+                return Arc::clone(&h.rows);
+            }
+        }
+    }
+    let mut got = Checked::default();
+    let (mut seen, mut tail) = (Seen::default(), Vec::new());
+    if stream_onto(&file, 0, size, &mut got, &mut seen, &mut tail).is_none() {
+        return unreadable();
+    }
+    parse_onto(&mut got, &mut seen, &tail, size - tail.len() as u64);
+    got.identity = Some((dev, ino, size));
+    Arc::new(got)
+}
+
 /// Open a room log without following symlinks and require a regular file; `Ok(None)` only on `NotFound`.
 fn open_room_read(path: &std::path::Path) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
     let mut opts = std::fs::OpenOptions::new();

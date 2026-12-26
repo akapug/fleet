@@ -15,7 +15,7 @@
 //!
 //! `Repo` comes from the project's settings. An answer that Git did not give is `Unknown`: never clean, never a conflict.
 
-use crate::enter::squash;
+use crate::enter::{history, squash};
 use crate::kinds::{Fault, Oid, Place};
 use crate::seams::Road;
 use fleetd_infra::child;
@@ -25,7 +25,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 
 mod join;
 mod line;
+mod memory;
+pub(crate) use memory::Asked;
 pub use join::{Join, Json};
 pub use line::Passing;
 pub(crate) use line::Sent;
@@ -173,7 +175,7 @@ pub trait Before: Send + Sync {
         String::new()
     }
     /// Called when it begins to wait for this one.
-    fn behind(&self, _who: &str) {}
+    fn behind(&self, _who: &str, _take_out: bool) {}
     /// The longest that this change may have the road.
     fn road_ms(&self) -> u64 {
         0
@@ -222,7 +224,7 @@ pub enum Called {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Went {
     /// On main, after so many lost swaps and so long behind the turns of others.
-    In { merged: Merged, lost: u32, behind_ms: u64 },
+    In { merged: Merged, lost: u32, behind: Behind },
     Conflict(Clashes),
     AlreadyIn,
     Red(String),
@@ -275,9 +277,15 @@ pub struct Merger {
     pub limit: Duration,
     /// Clock of its own for asking where main stands (`ls-remote`, normally under a second), retried once on timeout.
     pub head_limit: Duration,
+    /// The startup ask of the merge-tree has this long for its first word: a git that answers `--stdin` a line at a
+    /// time answers a merge of a commit with itself well inside it; one that answers only at the end of its input never does.
+    pub merge_probe: Duration,
     git: Mutex<Option<Open>>,
     look: Mutex<Option<Look>>,
+    history: Mutex<memory::History>,
     temp: AtomicU64,
+    /// Whether `git merge-tree --stdin` was found to answer only when its input ends: then each merge is a process of its own.
+    merge_eof: AtomicBool,
     lines: line::Lines,
     turns: Mutex<Turns>,
     gone: Condvar,
@@ -288,6 +296,15 @@ pub struct Merger {
     noting: Mutex<()>,
     #[cfg(test)]
     pub(crate) squashed_calls: AtomicUsize,
+    /// How often a git was started and waited for.
+    #[cfg(test)]
+    pub(crate) started: AtomicUsize,
+    /// How often `head()` queried the remote or trunk ref.
+    #[cfg(test)]
+    pub(crate) head_calls: AtomicUsize,
+    /// A stand-in git, in tests only.
+    #[cfg(test)]
+    pub(crate) git_bin: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -353,6 +370,16 @@ const AUTHORS: u64 = u64::MAX / 2;
 /// A place among the turns, until this is dropped.
 struct Turn<'a>(&'a Merger, u64);
 
+/// What a change stood behind others, on its way in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Behind {
+    pub ms: u64,
+    /// Of `ms`, after the pass that stood: it is in the time since that pass too, and counts once.
+    pub after_pass_ms: u64,
+    /// Of `ms`, behind a take-out.
+    pub take_out_ms: u64,
+}
+
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut turns = held(&self.0.turns);
@@ -388,32 +415,44 @@ struct Look {
 
 struct Talk {
     child: Child,
-    say: ChildStdin,
+    say: Option<ChildStdin>,
     hear: Receiver<Vec<u8>>,
     limit: Duration,
 }
 
 impl Talk {
     /// `end` closes each piece of an answer.
-    fn open(mut cmd: Command, end: u8, limit: Duration) -> Said<Self> {
+    fn open(mut cmd: Command, end: u8, limit: Duration, name: &'static str) -> Said<Self> {
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("git does not start: {e}"))?;
         let (Some(say), Some(out)) = (child.stdin.take(), child.stdout.take()) else { return Err("git started without its pipes".into()) };
         let (tell, hear) = channel();
-        std::thread::spawn(move || {
-            let mut out = BufReader::new(out);
-            loop {
-                let mut got = Vec::new();
-                // An end in the middle of a piece, like any end, closes the channel.
-                if out.read_until(end, &mut got).is_err() || got.pop() != Some(end) || tell.send(got).is_err() {
-                    return;
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let mut out = BufReader::new(out);
+                loop {
+                    let done = fleetd_infra::dutyio::fold(name, || {
+                        let mut got = Vec::new();
+                        // An end in the middle of a piece, like any end, closes the channel.
+                        out.read_until(end, &mut got).is_err() || got.pop() != Some(end) || tell.send(got).is_err()
+                    });
+                    if done {
+                        return;
+                    }
                 }
-            }
-        });
-        Ok(Self { child, say, hear, limit })
+            })
+            .expect("spawn the git pipe reader");
+        Ok(Self { child, say: Some(say), hear, limit })
     }
 
     fn ask(&mut self, line: &str) -> Said<()> {
-        self.say.write_all(line.as_bytes()).and_then(|()| self.say.flush()).map_err(|e| format!("git stopped listening: {e}"))
+        let say = self.say.as_mut().ok_or("git's input is closed")?;
+        say.write_all(line.as_bytes()).and_then(|()| say.flush()).map_err(|e| format!("git stopped listening: {e}"))
+    }
+
+    /// End of input: a `merge-tree --stdin` that answers only then (`git` before it read a line at a time) answers now.
+    fn close_input(&mut self) {
+        self.say = None;
     }
 
     fn next(&mut self) -> Said<Vec<u8>> {
@@ -460,9 +499,12 @@ impl Merger {
             repo,
             limit: Duration::from_secs(120),
             head_limit: Duration::from_secs(20),
+            merge_probe: Duration::from_secs(5),
             git: Mutex::new(None),
             look: Mutex::new(None),
+            history: Mutex::default(),
             temp: AtomicU64::new(0),
+            merge_eof: AtomicBool::new(false),
             lines: line::Lines::default(),
             turns: Mutex::default(),
             gone: Condvar::new(),
@@ -471,6 +513,12 @@ impl Merger {
             noting: Mutex::default(),
             #[cfg(test)]
             squashed_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            started: AtomicUsize::new(0),
+            #[cfg(test)]
+            head_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            git_bin: None,
         }
     }
 
@@ -484,7 +532,7 @@ impl Merger {
             Merge::Clean(m) => m,
             other => return Ok(ended(other)),
         };
-        let (mut lost, mut behind_ms) = (0, 0);
+        let (mut lost, mut behind) = (0, Behind::default());
         let first = before.first();
         // One that passes on one tree alone loses with every landing beside it, so it has the road after the first.
         let keeps = match self.road_after {
@@ -499,7 +547,7 @@ impl Merger {
         // The merges of it that were looked at, and whether this one brings what none of them had.
         let (mut looked, mut fresh) = (Vec::new(), false);
         if !first && self.road_after > 0 && again >= keeps {
-            if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, passed, &mut behind_ms)? {
+            if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, passed, &mut behind)? {
                 return Ok(end);
             }
         }
@@ -520,15 +568,23 @@ impl Merger {
                     chained = Some(mine);
                 }
                 let end = if chained.is_some() || first { before.pass(&merged) } else { before.pass_with_others(&merged) };
+                // A new pass: what was waited before it is not in the time since it.
+                if matches!(end, Pass::Yes) {
+                    behind.after_pass_ms = 0;
+                }
                 if chained.is_some() && !matches!(end, Pass::Unknown(_)) {
-                    behind_ms += self.wait_under(under.as_ref().unwrap_or(&merged.place.parent), before);
+                    let ms = self.wait_under(under.as_ref().unwrap_or(&merged.place.parent), before);
+                    behind.ms += ms;
+                    if matches!(end, Pass::Yes) {
+                        behind.after_pass_ms += ms;
+                    }
                 }
                 match end {
                     Pass::Yes => {
                         passed = true;
                         (looked, fresh) = (vec![merged.place.clone()], false);
                     }
-                    Pass::In(merged) => return Ok(Went::In { merged: *merged, lost, behind_ms }),
+                    Pass::In(merged) => return Ok(Went::In { merged: *merged, lost, behind }),
                     Pass::Again => {
                         merged = match self.merge(&self.head()?, take) {
                             Merge::Clean(m) => m,
@@ -578,7 +634,8 @@ impl Merger {
                 // A push of ours that was split moved nothing: it is no lost swap.
                 let mut split = false;
                 loop {
-                    let (head, on_its_way) = self.end_of(&mut line, &merged.place.parent)?;
+                    let (guard, head, on_its_way) = self.end_of(line, &me)?;
+                    line = guard;
                     if let Some(load) = on_its_way.as_ref().filter(|_| line.full() || before.call().is_some()) {
                         line = self.settled(line, &me, load).0;
                         continue;
@@ -625,7 +682,7 @@ impl Merger {
                     if let Some(call) = before.call() {
                         let (guard, called) = self.called(line, || call.call(&merged));
                         match called? {
-                            Called::In(merged) => return Ok(Went::In { merged, lost, behind_ms }),
+                            Called::In(merged) => return Ok(Went::In { merged, lost, behind }),
                             Called::Again => (line, split) = (guard, false),
                             Called::Red => return Ok(Went::Red(String::new())),
                         }
@@ -633,7 +690,7 @@ impl Merger {
                     }
                     let (guard, sent) = self.stand(line, &me, &merged.place.commit);
                     match sent {
-                        Sent::In => return Ok(Went::In { merged, lost, behind_ms }),
+                        Sent::In => return Ok(Went::In { merged, lost, behind }),
                         Sent::Again | Sent::Split => (line, split) = (guard, sent == Sent::Split),
                         Sent::Refused(why) => return Ok(Went::Refused(why)),
                         Sent::Unknown(why) => return Ok(Went::Unknown(why)),
@@ -653,7 +710,7 @@ impl Merger {
                     continue;
                 }
             }
-            if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, passed, &mut behind_ms)? {
+            if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, passed, &mut behind)? {
                 return Ok(end);
             }
         }
@@ -664,7 +721,9 @@ impl Merger {
     /// go now is put there. `waits` is called before they wait for a take-out or a road. None: main did not take them like
     /// this, and each goes alone.
     pub(crate) fn join_all(&self, all: &[(&Take, &Merged, &dyn Before)], gone: &mut Vec<Gone>, waits: &dyn Fn()) -> Said<Option<Vec<Stood>>> {
-        let Some(&(_, first, _)) = all.first() else { return Ok(Some(Vec::new())) };
+        if all.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let blocked = |merged: &Merged, before: &dyn Before| self.before_me(u64::MAX, merged, before).is_some();
         let mut lost = 0;
         // For each the merges of it that were looked at, and None when that look did not end well.
@@ -673,11 +732,11 @@ impl Merger {
             for &(_, was, before) in all {
                 if blocked(was, before) {
                     waits();
-                    self.wait_behind(u64::MAX, was, before);
+                    let _ = self.wait_behind(u64::MAX, was, before);
                 }
             }
-            let (me, mut line) = self.comes();
-            let (mut below, on_its_way) = self.end_of(&mut line, &first.place.parent)?;
+            let (me, line) = self.comes();
+            let (line, mut below, on_its_way) = self.end_of(line, &me)?;
             if let Some(load) = on_its_way.as_ref().filter(|_| line.full()) {
                 drop(self.settled(line, &me, load));
                 continue;
@@ -695,7 +754,7 @@ impl Merger {
                     }
                     let on_one = missing.iter().try_fold(false, |found, gone| {
                         let apart = !gone.whole && was.paths.is_disjoint(&gone.paths) && before.apart(was, &gone.paths);
-                        Ok::<_, String>(found || !apart || self.git(&["rev-list", "--max-count=1", gone.tip.as_str(), &format!("^{}", take.tip)])?.is_empty())
+                        Ok::<_, String>(found || !apart || history::holds(self, &take.tip, &gone.tip)?)
                     })?;
                     let next = match &looked[n] {
                         _ if on_one => Err(Stood::OnOne),
@@ -720,7 +779,7 @@ impl Merger {
                         Ok((next, _)) if blocked(&next, before) => {
                             drop((line, me));
                             waits();
-                            self.wait_behind(u64::MAX, &next, before);
+                            let _ = self.wait_behind(u64::MAX, &next, before);
                             continue 'again;
                         }
                         Ok((next, new)) => {
@@ -792,7 +851,7 @@ impl Merger {
 
     /// Before its next check, or before main when it has passed: behind those who came first, and with the road when it is checked
     /// again. Some: it does not fit on main any more.
-    fn line_up<'t>(&'t self, take: &Take, before: &dyn Before, turn: &mut Option<Turn<'t>>, merged: &mut Merged, passed: bool, behind_ms: &mut u64) -> Said<Option<Went>> {
+    fn line_up<'t>(&'t self, take: &Take, before: &dyn Before, turn: &mut Option<Turn<'t>>, merged: &mut Merged, passed: bool, behind: &mut Behind) -> Said<Option<Went>> {
         let from = Instant::now();
         let mine = turn.get_or_insert_with(|| self.take_turn(&merged.paths, false, before)).1;
         let road = !passed && !before.first() && self.road_after > 0;
@@ -802,18 +861,23 @@ impl Merger {
                 return Ok(None);
             }
         }
-        self.wait_behind(mine, merged, before);
+        behind.take_out_ms += self.wait_behind(mine, merged, before);
         if road {
             self.take_road(mine, before);
             // Those that are checked together began before it was in the chain, and go in first.
             drop(self.on_the_way());
             // Whoever stood in the line before that goes in first; nobody comes to it any more.
-            let (me, mut line) = self.comes();
-            if let (_, Some(load)) = self.end_of(&mut line, &merged.place.parent)? {
+            let (me, line) = self.comes();
+            let (line, _, on_its_way) = self.end_of(line, &me)?;
+            if let Some(load) = on_its_way {
                 drop(self.settled(line, &me, &load));
             }
         }
-        *behind_ms += u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+        behind.ms += ms;
+        if passed {
+            behind.after_pass_ms += ms;
+        }
         if !passed {
             let head = self.head()?;
             if head != merged.place.parent {
@@ -856,18 +920,25 @@ impl Merger {
         others.into_iter().find(|t| before.stands_back(merged, &t.paths)).map(|t| t.id)
     }
 
-    fn wait_behind(&self, mine: u64, merged: &Merged, before: &dyn Before) {
+    /// How long of it was behind a take-out.
+    fn wait_behind(&self, mine: u64, merged: &Merged, before: &dyn Before) -> u64 {
+        let mut take_out_ms = 0;
         while let Some(other) = self.before_me(mine, merged, before) {
             let turns = held(&self.turns);
             if let Some(who) = turns.all.iter().find(|t| t.id == other).map(|t| &t.who) {
-                before.behind(who);
+                before.behind(who, other < AUTHORS);
             }
+            let from = Instant::now();
             if let Some(left) = turns.road.as_ref().filter(|r| r.id == other).map(Holder::left) {
                 drop(self.gone.wait_timeout_while(turns, left, |t| t.road.as_ref().is_some_and(|r| r.id == other)));
             } else {
                 drop(self.gone.wait_while(turns, |t| t.all.iter().any(|t| t.id == other && !t.chained)));
             }
+            if other < AUTHORS {
+                take_out_ms += u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+            }
         }
+        take_out_ms
     }
 
     /// The turns, with a road whose time is over given back. Every look at them comes through here, so its holder need not do it.
@@ -919,7 +990,7 @@ impl Merger {
         loop {
             let mut turns = self.turns_now();
             let Some((id, who)) = turns.chain().find(|t| t.commit.as_ref() == Some(commit)).map(|t| (t.id, t.who.clone())) else { break };
-            before.behind(&who);
+            before.behind(&who, false);
             let left = most.saturating_sub(from.elapsed());
             if left.is_zero() {
                 turns.all.retain(|t| t.id != id);
@@ -933,7 +1004,7 @@ impl Merger {
     }
 
     fn is_in(&self, commit: &Oid) -> Said<bool> {
-        Ok(self.git(&["rev-list", "--max-count=1", commit.as_str(), &format!("^{}", self.head()?)])?.is_empty())
+        history::holds(self, &self.head()?, commit)
     }
 
     /// Waits until the road is this change's, the first of the chain.
@@ -964,30 +1035,38 @@ impl Merger {
         Ok(self.known(id.as_str())?.is_some_and(|(_, what)| what == "commit"))
     }
 
-    /// Ends the processes that stay open, so that the next question starts them again.
+    /// Ends the processes that stay open and drops what was remembered, so that the next question starts them again.
     pub(crate) fn forget(&self) {
         *held(&self.git) = None;
         *held(&self.look) = None;
+        held(&self.history).forget();
     }
 
     /// Main as it is now.
     pub fn head(&self) -> Said<Oid> {
+        #[cfg(test)]
+        self.head_calls.fetch_add(1, Ordering::SeqCst);
+        let seq = self.next_head_seq();
         let trunk = format!("refs/heads/{}", self.repo.trunk);
-        let Some(remote) = &self.repo.remote else {
-            return oid(&self.git(&["rev-parse", "--verify", &trunk])?);
+        let head = match &self.repo.remote {
+            None => oid(&self.git(&["rev-parse", "--verify", &trunk])?)?,
+            Some(remote) => {
+                let limit = self.head_limit.min(self.limit);
+                let ask = || self.run_within(self.command(&["ls-remote", "--exit-code", remote, &trunk]), None, limit);
+                let out = match ask() {
+                    Ok(out) => out,
+                    Err(RunErr::TimedOut(_)) => ask().map_err(RunErr::into_msg)?,
+                    Err(err) => return Err(err.into_msg()),
+                };
+                let line = String::from_utf8_lossy(&out).trim().to_string();
+                let head = oid(line.split_whitespace().next().unwrap_or_default())?;
+                if self.known(&format!("{head}^{{commit}}"))?.is_none() {
+                    self.git(&["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, &trunk])?;
+                }
+                head
+            }
         };
-        let limit = self.head_limit.min(self.limit);
-        let ask = || self.run_within(self.command(&["ls-remote", "--exit-code", remote, &trunk]), None, limit);
-        let out = match ask() {
-            Ok(out) => out,
-            Err(RunErr::TimedOut(_)) => ask().map_err(RunErr::into_msg)?,
-            Err(err) => return Err(err.into_msg()),
-        };
-        let line = String::from_utf8_lossy(&out).trim().to_string();
-        let head = oid(line.split_whitespace().next().unwrap_or_default())?;
-        if self.known(&format!("{head}^{{commit}}"))?.is_none() {
-            self.git(&["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, &trunk])?;
-        }
+        self.observe_main(seq, &head);
         Ok(head)
     }
 
@@ -1413,6 +1492,15 @@ impl Merger {
         })
     }
 
+    /// What `name` leads to, `None` where nothing is there. An error is a read that failed, never an empty file.
+    pub(crate) fn contents_or_none(&self, name: &str) -> Said<Option<Vec<u8>>> {
+        // `info` says "missing" where the contents answer fails its size line; the batch protocol takes no newline.
+        if !name.contains('\n') && self.known(name)?.is_none() {
+            return Ok(None);
+        }
+        self.contents(name).map(Some)
+    }
+
     /// Asks the open process. It is started again, once, when it ended or main has other `.gitattributes`.
     fn raw(&self, head: &Oid, take: &Take) -> Said<Raw> {
         let mut held = held(&self.git);
@@ -1438,19 +1526,50 @@ impl Merger {
         if attributes.is_none() && !self.git(&["ls-tree", head.as_str(), ".gitattributes"])?.is_empty() {
             return Err(format!("the .gitattributes of {head} do not read"));
         }
+        let over = take.over.as_ref().map(|o| format!("{o} -- ")).unwrap_or_default();
+        let line = format!("{over}{head} {}\n", take.tip);
+        // A git whose merge-tree answers `--stdin` only when its input ends gets a process per merge.
+        if self.merge_eof.load(Ordering::SeqCst) {
+            return self.raw_each(head, &line);
+        }
         let mut open = match held.take().filter(|open| open.attributes == attributes) {
             Some(open) => open,
             None => {
                 let mut merge = self.command(&[]);
                 merge.arg(format!("--attr-source={head}")).args(["merge-tree", "--write-tree", "--stdin", "--no-messages", "-z"]);
-                Open { merge: Talk::open(merge, 0, self.limit)?, attributes }
+                let mut talk = Talk::open(merge, 0, self.merge_probe, "land-merge-tree-read")?;
+                // Asked once, briefly: a git that answers a line at a time answers a merge of a commit with itself;
+                // one that waits for its input to end does not, and every merge then gets a process of its own.
+                talk.ask(&format!("{head} {head}\n"))?;
+                match talk.next() {
+                    Ok(first) => {
+                        read_merge_from(&mut talk, first)?;
+                        talk.limit = self.limit;
+                        Open { merge: talk, attributes }
+                    }
+                    Err(_) => {
+                        eprintln!("git merge-tree --stdin answers only when its input ends: one merge-tree per merge");
+                        self.merge_eof.store(true, Ordering::SeqCst);
+                        return self.raw_each(head, &line);
+                    }
+                }
             }
         };
-        let over = take.over.as_ref().map(|o| format!("{o} -- ")).unwrap_or_default();
-        open.merge.ask(&format!("{over}{head} {}\n", take.tip))?;
+        open.merge.ask(&line)?;
         let raw = read_merge(&mut open.merge)?;
         **held = Some(open);
         Ok(raw)
+    }
+
+    /// The merge of `line` on a merge-tree process of its own, its input ended: for a git whose `--stdin` answers only
+    /// then. Slower than the one that stays open, and it answers the same.
+    fn raw_each(&self, head: &Oid, line: &str) -> Said<Raw> {
+        let mut merge = self.command(&[]);
+        merge.arg(format!("--attr-source={head}")).args(["merge-tree", "--write-tree", "--stdin", "--no-messages", "-z"]);
+        let mut talk = Talk::open(merge, 0, self.limit, "land-merge-tree-read")?;
+        talk.ask(line)?;
+        talk.close_input();
+        read_merge(&mut talk)
     }
 
     /// Asks the processes that read the store. After an error they are started again, once.
@@ -1460,10 +1579,10 @@ impl Merger {
             let mut look = match held.take() {
                 Some(look) => look,
                 None => {
-                    let open = |args: &[&str]| Talk::open(self.command(args), b'\n', self.limit);
+                    let open = |args: &[&str], name: &'static str| Talk::open(self.command(args), b'\n', self.limit, name);
                     Look {
-                        objects: open(&["cat-file", "--batch-command=%(objectname) %(objecttype) %(objectsize)"])?,
-                        trees: open(&["-c", "core.quotePath=true", "diff-tree", "--stdin", "-r", "--name-only", "--no-renames"])?,
+                        objects: open(&["cat-file", "--batch-command=%(objectname) %(objecttype) %(objectsize)"], "land-cat-file-read")?,
+                        trees: open(&["-c", "core.quotePath=true", "diff-tree", "--stdin", "-r", "--name-only", "--no-renames"], "land-diff-tree-read")?,
                     }
                 }
             };
@@ -1571,14 +1690,20 @@ impl Merger {
     }
 
     /// In: this commit is main now. Again: main is another one. Split: main is as it was and does not take this. What Git
-    /// said decides nothing: main itself is read.
-    fn swap(&self, old: &Oid, new: &Oid) -> Said<(Sent, String)> {
+    /// said decides nothing: main itself is read, and the observed remote head is returned so callers need not poll it again.
+    fn swap(&self, old: &Oid, new: &Oid) -> Said<(Sent, String, Option<Oid>)> {
         let trunk = format!("refs/heads/{}", self.repo.trunk);
-        let (new, old) = (new.as_str(), old.as_str());
+        // A push under a lease is a forced one: what does not descend from main would take commits out of it.
+        if !history::holds(self, new, old)? {
+            let why = format!("nothing was pushed: {new} does not descend from {old}, and no push takes a commit out of main");
+            eprintln!("{why}");
+            return Ok((Sent::Again, why, Some(self.head()?)));
+        }
+        let (new_str, old) = (new.as_str(), old.as_str());
         let said = match &self.repo.remote {
-            None => self.git(&["update-ref", &trunk, new, old]).map(drop),
+            None => self.git(&["update-ref", &trunk, new_str, old]).map(drop),
             Some(remote) => {
-                let mut push = self.command(&["push", "--quiet", &format!("--force-with-lease={trunk}:{old}"), remote, &format!("{new}:{trunk}")]);
+                let mut push = self.command(&["push", "--quiet", &format!("--force-with-lease={trunk}:{old}"), remote, &format!("{new_str}:{trunk}")]);
                 if let Some(guard) = self.guard()? {
                     push.current_dir(self.ready_for_hooks(old)?);
                     push.env_remove("GIT_CONFIG_PARAMETERS").env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "core.hooksPath").env("GIT_CONFIG_VALUE_0", guard);
@@ -1586,22 +1711,27 @@ impl Merger {
                 self.run(push, None).map(drop)
             }
         };
-        let Err(why) = said else { return Ok((Sent::In, String::new())) };
-        let now = self.head().map_err(|e| format!("{new} may be main or not: {why}; {e}"))?;
+        let Err(why) = said else { return Ok((Sent::In, String::new(), Some(new.clone()))) };
+        let now = self.head().map_err(|e| format!("{new_str} may be main or not: {why}; {e}"))?;
         if now.as_str() == old {
-            return Ok((Sent::Split, format!("main did not take the change: {why}")));
+            return Ok((Sent::Split, format!("main did not take the change: {why}"), Some(now)));
         }
         // The word of a swap that went through can be lost, and others may already stand on it.
-        let mut asked = self.command(&["merge-base", "--is-ancestor", new, now.as_str()]);
+        let mut asked = self.command(&["merge-base", "--is-ancestor", new_str, now.as_str()]);
         match child::bounded(&mut asked, None, self.limit).ok().and_then(|b| b.code()) {
-            Some(0) => Ok((Sent::In, why)),
-            Some(1) => Ok((Sent::Again, why)),
-            _ => Err(format!("{new} may be main or not: {why}")),
+            Some(0) => Ok((Sent::In, why, Some(now))),
+            Some(1) => Ok((Sent::Again, why, Some(now))),
+            _ => Err(format!("{new_str} may be main or not: {why}")),
         }
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new("git");
+        // A stand-in git, in tests only.
+        #[cfg(test)]
+        let program = self.git_bin.as_deref().unwrap_or_else(|| Path::new("git"));
+        #[cfg(not(test))]
+        let program = "git";
+        let mut cmd = Command::new(program);
         for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_NO_REPLACE_OBJECTS"] {
             cmd.env_remove(name);
         }
@@ -1630,6 +1760,8 @@ impl Merger {
 
     fn run_within(&self, mut cmd: Command, input: Option<&[u8]>, limit: Duration) -> Result<Vec<u8>, RunErr> {
         let what = command_label(&cmd);
+        #[cfg(test)]
+        self.started.fetch_add(1, Ordering::SeqCst);
         let out = child::bounded(&mut cmd, input, limit).map_err(|e| RunErr::Other(format!("{what} does not start: {e}")))?;
         match out.status {
             Some(status) if status.success() => Ok(out.out),
@@ -1726,7 +1858,13 @@ fn object(objects: &mut Talk, name: &str) -> Said<Option<(String, String)>> {
 
 /// One answer: "1" clean or "0" conflict, the tree, one entry per side of an unmerged path, an empty field.
 fn read_merge(merge: &mut Talk) -> Said<Raw> {
-    let clean = match merge.next()?.as_slice() {
+    let first = merge.next()?;
+    read_merge_from(merge, first)
+}
+
+/// The same, its first word already read: the probe of the merge-tree reads that word on its own short deadline.
+fn read_merge_from(merge: &mut Talk, first: Vec<u8>) -> Said<Raw> {
+    let clean = match first.as_slice() {
         b"1" => true,
         b"0" => false,
         other => return Err(format!("merge-tree said {:?}", String::from_utf8_lossy(other))),
@@ -1895,5 +2033,200 @@ mod tests {
         assert!(!err.contains("top-secret-token") && !err.contains("example.invalid") && !err.contains(secret_msg), "timeout leaked args: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct PassHook<F: Fn() + Send + Sync>(F);
+    impl<F: Fn() + Send + Sync> Before for PassHook<F> {
+        fn pass(&self, _: &Merged) -> Pass {
+            (self.0)();
+            Pass::Yes
+        }
+        fn apart(&self, _: &Merged, _: &BTreeSet<String>) -> bool {
+            true
+        }
+    }
+
+    fn git_in(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").current_dir(cwd).env("GIT_CONFIG_GLOBAL", "/dev/null").args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn program(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A remote, a checkout that makes changes, the engine's store and its guard, on real repositories.
+    struct Stage {
+        dir: PathBuf,
+        bare: PathBuf,
+        work: PathBuf,
+        store: PathBuf,
+        start: Oid,
+        merger: Merger,
+    }
+
+    impl Stage {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("fleetd-land-line-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (bare, work, store, hooks) = (dir.join("remote.git"), dir.join("work"), dir.join("store.git"), dir.join("hooks"));
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::create_dir_all(&hooks).unwrap();
+            program(&hooks.join("pre-push"), "#!/bin/sh\nexit 0\n");
+            git_in(&dir, &["init", "--bare", "-q", "-b", "main", bare.to_str().unwrap()]);
+            git_in(&work, &["init", "-q", "-b", "main"]);
+            git_in(&work, &["config", "user.name", "t"]);
+            git_in(&work, &["config", "user.email", "t@example.invalid"]);
+            std::fs::write(work.join("base.txt"), "0\n").unwrap();
+            git_in(&work, &["add", "base.txt"]);
+            git_in(&work, &["commit", "-q", "-m", "init"]);
+            git_in(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+            let start = oid(&git_in(&work, &["rev-parse", "HEAD"])).unwrap();
+            git_in(&dir, &["clone", "--bare", "-q", bare.to_str().unwrap(), store.to_str().unwrap()]);
+            let merger = Merger::new(Repo { store: store.clone(), remote: Some("origin".into()), trunk: "main".into(), joins: BTreeMap::new(), name: "t".into(), email: "t@example.invalid".into(), swaps: 5, guard: Some(hooks) });
+            Stage { dir, bare, work, store, start, merger }
+        }
+
+        fn change(&self, from: &Oid, file: &str) -> Take {
+            let work = &self.work;
+            git_in(work, &["fetch", "-q", self.bare.to_str().unwrap(), "main"]);
+            git_in(work, &["checkout", "-q", "--detach", from.as_str()]);
+            std::fs::write(work.join(file), file).unwrap();
+            git_in(work, &["add", file]);
+            git_in(work, &["commit", "-q", "-m", file]);
+            git_in(work, &["push", "-q", self.store.to_str().unwrap(), "HEAD:refs/heads/tips/last", "--force"]);
+            Take { tip: oid(&git_in(work, &["rev-parse", "HEAD"])).unwrap(), over: None, joins_history: true, message: format!("merge {file}") }
+        }
+    }
+
+    /// danger: stuck: holding Mutex<Line> across remote ls-remote or polling ls-remote on every moved main stalls the push pipeline
+    #[test]
+    fn end_of_reuses_known_main_preserves_swap_head_drops_lock_on_remote_poll_and_handles_rewind() {
+        let at = Stage::new("head");
+        let Stage { dir, bare, work, store, start, merger } = &at;
+        let (run, start) = (git_in, start.clone());
+        let change = |from: &Oid, file: &str| at.change(from, file);
+
+        // 1. Moved main known in line.main: end_of reuses it without calling head().
+        let (other, mine) = (change(&start, "other.txt"), change(&start, "mine.txt"));
+        let mark = AtomicUsize::new(0);
+        let hook1 = PassHook(|| {
+            assert!(matches!(merger.enter(&other, &NoCheck), Went::In { .. }));
+            mark.store(merger.head_calls.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        let Went::In { merged: m1, lost: 1, .. } = merger.enter(&mine, &hook1) else { panic!("mine did not land") };
+        assert_eq!(merger.head_calls.load(Ordering::SeqCst) - mark.load(Ordering::SeqCst), 0, "end_of polled remote head despite known advanced main");
+
+        // 2. External push causing Sent::Again: swap's head() observation is reused by end_of (1 head call, not 2).
+        let (ext, mine2) = (change(&m1.place.commit, "ext.txt"), change(&m1.place.commit, "mine2.txt"));
+        let hook2 = PassHook(|| {
+            run(work, &["push", "-q", bare.to_str().unwrap(), &format!("{}:refs/heads/main", ext.tip)]);
+            mark.store(merger.head_calls.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        assert!(matches!(merger.enter(&mine2, &hook2), Went::In { lost: 1, .. }));
+        assert_eq!(merger.head_calls.load(Ordering::SeqCst) - mark.load(Ordering::SeqCst), 1, "end_of made a second ls-remote after swap Sent::Again");
+
+        // 3. When end_of must poll remote head (line.main cleared), Mutex<Line> is dropped across the poll.
+        let (c3, c4) = (change(&start, "three.txt"), change(&start, "four.txt"));
+        let (entered, release, count_file, script) = (dir.join("entered"), dir.join("release"), dir.join("count"), dir.join("upload-pack.sh"));
+        std::fs::write(&script, format!("#!/bin/sh\nn=0\n[ -f '{0}' ] && n=$(cat '{0}')\nn=$((n + 1))\nprintf '%s' \"$n\" > '{0}'\nif [ \"$n\" -eq 2 ]; then : > '{1}'; while [ ! -f '{2}' ]; do sleep 0.02; done; fi\nexec git-upload-pack \"$@\"\n", count_file.display(), entered.display(), release.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(store, &["config", "remote.origin.uploadpack", script.to_str().unwrap()]);
+        let hook3 = PassHook(|| held(&merger.lines.line).main = None);
+        let went = std::thread::scope(|s| {
+            let t = s.spawn(|| merger.enter(&c3, &hook3));
+            crate::testwait::until("end_of entered remote head poll", || entered.exists());
+            let lock_free = merger.lines.line.try_lock().is_ok();
+            std::fs::write(&release, b"go").unwrap();
+            let went = t.join().unwrap();
+            assert!(lock_free, "end_of held Mutex<Line> across self.head()");
+            went
+        });
+        assert!(matches!(went, Went::In { .. }), "{went:?}");
+
+        // 4. Rewound remote diverging from line.main (both before enter and mid-pass) refreshes and lands cleanly without ping-pong.
+        run(bare, &["update-ref", "refs/heads/main", start.as_str()]);
+        let Went::In { merged: m4, .. } = merger.enter(&c4, &NoCheck) else { panic!("rewind enter failed") };
+        assert_eq!(m4.place.parent, start);
+        assert_eq!(run(bare, &["rev-parse", "refs/heads/main"]), m4.place.commit.as_str());
+        let c5 = change(&start, "five.txt");
+        let rewound = AtomicUsize::new(0);
+        let hook5 = PassHook(|| {
+            if rewound.fetch_add(1, Ordering::SeqCst) == 0 {
+                run(bare, &["update-ref", "refs/heads/main", start.as_str()]);
+            }
+        });
+        let Went::In { merged: m5, .. } = merger.enter(&c5, &hook5) else { panic!("mid-pass rewind enter failed") };
+        assert_eq!(m5.place.parent, start);
+        assert_eq!(run(bare, &["rev-parse", "refs/heads/main"]), m5.place.commit.as_str());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// danger: lost-data: a push that went in but answered with an error, with a foreign commit already on top of it, made the next push of the line a forced one that took that commit out of main
+    #[test]
+    fn a_lost_push_word_with_a_foreign_commit_on_top_keeps_that_commit_and_every_change_in_main() {
+        let mut at = Stage::new("foreign");
+        (at.merger.repo.guard, at.merger.repo.remote) = (None, Some(at.bare.to_str().unwrap().into()));
+        let Stage { dir, bare, start, merger, .. } = &at;
+        let (first, second) = (at.change(start, "first.txt"), at.change(start, "second.txt"));
+
+        // The remote takes the first push, waits for the second change to stand in the line, gets a foreign commit on top and dies before its answer.
+        let (pushing, release, lost, foreign) = (dir.join("pushing"), dir.join("release"), dir.join("lost"), dir.join("foreign"));
+        program(&bare.join("hooks/reference-transaction"), &format!(
+            "#!/bin/sh\ncat >/dev/null\n[ \"$1\" = committed ] && [ ! -f '{lost}' ] || exit 0\n: > '{lost}'\n: > '{pushing}'\nn=0\nwhile [ ! -f '{release}' ] && [ $n -lt 1500 ]; do sleep 0.02; n=$((n + 1)); done\nunset GIT_QUARANTINE_PATH\nf=$(GIT_AUTHOR_NAME=f GIT_AUTHOR_EMAIL=f@example.invalid GIT_COMMITTER_NAME=f GIT_COMMITTER_EMAIL=f@example.invalid git --git-dir '{bare}' commit-tree 'refs/heads/main^{{tree}}' -p refs/heads/main -m foreign) || exit 0\ngit --git-dir '{bare}' update-ref refs/heads/main $f\nprintf '%s' $f > '{foreign}'\nkill -9 $PPID\n",
+            lost = lost.display(), pushing = pushing.display(), release = release.display(), bare = bare.display(), foreign = foreign.display(),
+        ));
+        git_in(bare, &["config", "core.hooksPath", bare.join("hooks").to_str().unwrap()]);
+        let last = || held(&merger.lines.line).last.as_ref().map(|(commit, _)| commit.clone());
+        let (one, two) = std::thread::scope(|s| {
+            let one = s.spawn(|| merger.enter(&first, &NoCheck));
+            crate::testwait::until("the first push began", || pushing.exists());
+            let going = last();
+            let two = s.spawn(|| merger.enter(&second, &NoCheck));
+            crate::testwait::until("the second change stands on the first", || last() != going);
+            std::fs::write(&release, b"go").unwrap();
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert!(matches!(one, Went::In { .. }), "{one:?}");
+        assert!(matches!(two, Went::In { .. }), "{two:?}");
+        let foreign = std::fs::read_to_string(&foreign).unwrap();
+        let in_main = |commit: &str| Command::new("git").arg("--git-dir").arg(bare).args(["merge-base", "--is-ancestor", commit, "refs/heads/main"]).status().unwrap().success();
+        assert!(in_main(&foreign), "the foreign commit {foreign} is out of main");
+        assert!(in_main(first.tip.as_str()) && in_main(second.tip.as_str()), "a change is out of main");
+
+        // No push of ours takes a commit out of main, whoever asks for it.
+        let main = merger.head().unwrap();
+        assert_eq!(merger.push_whole(&main, &first.tip), Sent::Again);
+        assert_eq!(merger.head().unwrap(), main);
+        let local = Merger::new(Repo { store: bare.clone(), remote: None, trunk: "main".into(), joins: BTreeMap::new(), name: "t".into(), email: "t@example.invalid".into(), swaps: 5, guard: None });
+        assert_eq!(local.push_whole(&main, start), Sent::Again);
+        assert_eq!(local.head().unwrap(), main);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A git whose `merge-tree --stdin` answers only when its input ends, as before it read a line at a time: the first
+    /// merge is asked once, briefly, said in one line, and answered by a process of its own; the next ones never wait on it.
+    #[test]
+    fn a_merge_tree_that_answers_only_at_the_end_of_its_input_gets_one_process_per_merge() {
+        let mut at = Stage::new("merge-eof");
+        let log = at.dir.join("merge-tree-stdin");
+        let bin = at.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        program(&bin.join("git"), &format!(
+            "#!/bin/sh\nmt=; sd=\nfor a in \"$@\"; do [ \"$a\" = merge-tree ] && mt=1; [ \"$a\" = --stdin ] && sd=1; done\nif [ -n \"$mt\" ] && [ -n \"$sd\" ]; then\n  echo merge-tree-stdin >> '{}'\n  f=$(mktemp)\n  cat > \"$f\"\n  git \"$@\" < \"$f\"\n  s=$?\n  rm -f \"$f\"\n  exit $s\nfi\nexec git \"$@\"\n",
+            log.display()
+        ));
+        at.merger.git_bin = Some(bin.join("git"));
+        at.merger.merge_probe = Duration::from_millis(300);
+        for file in ["one.txt", "two.txt"] {
+            let take = at.change(&at.start, file);
+            assert!(matches!(at.merger.merge(&at.start, &take), Merge::Clean(_)), "{file} did not merge");
+        }
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().count(), 3, "one probe and one process per merge, got: {calls:?}");
+        assert!(at.merger.merge_eof.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&at.dir);
     }
 }

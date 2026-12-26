@@ -17,6 +17,7 @@ pub const BY_FAMILY: &str = "subagent_cap.by_family";
 pub const SCOPED_CAP: &str = "settings.scoped_set";
 pub const SCOPED_KEYS: &[&str] = &[BY_FAMILY];
 pub const MEMBER_POLICY: &str = "seats.project_member_scoped_settings";
+pub const KEEPER_AREAS: &str = "settings.area_keeper_areas";
 
 /// Result of looking up one setting key for scoped authorization.
 #[derive(Clone, Debug, PartialEq)]
@@ -365,13 +366,224 @@ fn words_refused_err(key: &str, seat: &str, refused: &[String]) -> String {
     format!("{key} names {}, which is not this seat ({seat}) and not on its roster, or is a pool or family word that caps other seats too; {SCOPED_CAP} may write only its own seat's word and its roster seats' words", refused.join(", "))
 }
 
+/// Realm lookup bound by the front from `fleetd_seats::realms`: answers `true` iff `seat` is the
+/// unambiguous, non-archived keeper of settings `area` (e.g. `"console"`).
+pub type AreaKeeper = std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// Area prefixes that are ALWAYS refused for area-keeper writes under `settings.scoped_set`:
+/// rights/identity, guards/enforcement/doors, accounts/credentials/trust/proxies, money/billing/caps,
+/// and owner-only/seat/host controls.
+const EXCLUDED_AREA_PREFIXES: &[(&str, &str)] = &[
+    // Rights / identity / roles / grants / auth / store / settings
+    ("identity", "rights"),
+    ("roles", "rights"),
+    ("grants", "rights"),
+    ("rights", "rights"),
+    ("auth", "rights"),
+    ("custody", "rights"),
+    ("notary", "rights"),
+    ("chat_signing", "rights"),
+    ("units", "rights"),
+    ("store", "rights"),
+    ("settings", "rights"),
+    ("override", "rights"),
+    // Guards / enforcement / rules / doors / land / delete fences
+    ("judge", "guard"),
+    ("land", "guard"),
+    ("landproj", "guard"),
+    ("rules", "guard"),
+    ("guard", "guard"),
+    ("guards", "guard"),
+    ("door", "guard"),
+    ("doors", "guard"),
+    ("spawn_door", "guard"),
+    ("stop_guard", "guard"),
+    ("stopguard", "guard"),
+    ("tierguard", "guard"),
+    ("hub_load_guard", "guard"),
+    ("post_guard", "guard"),
+    ("argv_guard", "guard"),
+    ("legacy_fence", "guard"),
+    ("deletefence", "guard"),
+    ("delete", "guard"),
+    ("edit_check", "guard"),
+    ("quote_check", "guard"),
+    ("constitution", "guard"),
+    ("shared_checkout", "guard"),
+    ("shared_ff", "guard"),
+    ("ship", "guard"),
+    // Accounts / credentials / secrets / trust / proxies
+    ("account", "account"),
+    ("accounts", "account"),
+    ("autoswitch", "account"),
+    ("proxy", "account"),
+    ("proxydrift", "account"),
+    ("proxywatch", "account"),
+    ("proxyusage", "account"),
+    ("proxyanswers", "account"),
+    ("proxyaddr", "account"),
+    ("proxy429", "account"),
+    ("tool_secrets", "account"),
+    ("secrets", "account"),
+    ("credentials", "account"),
+    ("cred", "account"),
+    ("trust", "account"),
+    ("agentmint", "account"),
+    ("codexhomes", "account"),
+    ("usageread", "account"),
+    ("usagestated", "account"),
+    ("vendorread", "account"),
+    // Money / billing / cost / spend / budget / capacity / caps
+    ("apicredit", "money"),
+    ("moneyread", "money"),
+    ("agentcost", "money"),
+    ("tokencost", "money"),
+    ("contextcost", "money"),
+    ("hub_cost", "money"),
+    ("billing", "money"),
+    ("money", "money"),
+    ("cost", "money"),
+    ("spend", "money"),
+    ("budget", "money"),
+    ("budgets", "money"),
+    ("codexbudget", "money"),
+    ("brief_budget", "money"),
+    ("spawn_budget", "money"),
+    ("capacity", "money"),
+    ("capacity_pool", "money"),
+    ("subagent_cap", "money"),
+    ("quota", "money"),
+    ("tmp_quota", "money"),
+    ("offpeak", "money"),
+    ("burn", "money"),
+    ("burnflags", "money"),
+    ("evenpace", "money"),
+    ("planpace", "money"),
+    ("codexpace", "money"),
+    ("claudepace", "money"),
+    ("paceloop", "money"),
+    ("pacefold", "money"),
+    ("pace", "money"),
+    ("poolfold", "money"),
+    // Owner-only / seats / host-control / release
+    ("owner", "rights"),
+    ("owner_web", "rights"),
+    ("owner_asks", "rights"),
+    ("owner_directives", "rights"),
+    ("web", "rights"),
+    ("fleet_reboot", "rights"),
+    ("fleet_drain", "rights"),
+    ("deploy", "rights"),
+    ("upgrades", "rights"),
+    ("seats", "rights"),
+    ("seat", "rights"),
+    ("seatconfig", "rights"),
+    ("seathooks", "rights"),
+    ("seat_tools", "rights"),
+    ("spawn", "rights"),
+    ("launch", "rights"),
+];
+
+/// Defense-in-depth token exclusions inside an otherwise admissible area's key suffix (`rest`).
+const EXCLUDED_KEY_TOKENS: &[(&str, &str)] = &[
+    // Rights / auth / owner
+    ("grant", "rights"), ("grants", "rights"), ("role", "rights"), ("roles", "rights"),
+    ("rights", "rights"), ("right", "rights"), ("cap", "rights"), ("caps", "rights"),
+    ("capability", "rights"), ("capabilities", "rights"), ("auth", "rights"), ("authn", "rights"),
+    ("authz", "rights"), ("login", "account"), ("logins", "account"), ("owner", "rights"),
+    ("admin", "rights"), ("sudo", "rights"), ("permit", "rights"), ("permission", "rights"),
+    ("permissions", "rights"), ("promote", "rights"), ("allowlist", "guard"), ("denylist", "guard"),
+    ("allow", "guard"), ("deny", "guard"), ("exempt", "guard"), ("exemption", "guard"),
+    ("exemptions", "guard"), ("bypass", "guard"), ("override", "guard"), ("overrides", "guard"),
+    // Guards / enforcement
+    ("guard", "guard"), ("guards", "guard"), ("refuse", "guard"), ("refusal", "guard"),
+    ("enforce", "guard"), ("fence", "guard"), ("veto", "guard"), ("block", "guard"),
+    ("protected", "guard"), ("protect", "guard"),
+    // Accounts / credentials / secrets / trust / TLS / bind / exec
+    ("account", "account"), ("accounts", "account"), ("cred", "account"), ("creds", "account"),
+    ("credential", "account"), ("credentials", "account"), ("secret", "account"), ("secrets", "account"),
+    ("vault", "account"), ("password", "account"), ("passwd", "account"), ("cookie", "account"),
+    ("cookies", "account"), ("oauth", "account"), ("signin", "account"), ("key", "account"),
+    ("keys", "account"), ("cert", "account"), ("certs", "account"), ("tls", "account"),
+    ("ssl", "account"), ("trust", "account"), ("trusted", "account"), ("bind", "guard"),
+    ("port", "guard"), ("ports", "guard"), ("tailnet", "guard"), ("lan", "guard"),
+    ("exe", "guard"), ("bin", "guard"), ("cmd", "guard"), ("argv", "guard"),
+    // Money / billing
+    ("money", "money"), ("billing", "money"), ("bill", "money"), ("cost", "money"),
+    ("costs", "money"), ("spend", "money"), ("budget", "money"), ("budgets", "money"),
+    ("usd", "money"), ("dollar", "money"), ("dollars", "money"), ("price", "money"),
+    ("pricing", "money"), ("credit", "money"), ("credits", "money"), ("payg", "money"),
+    ("payment", "money"), ("charge", "money"),
+];
+
+/// Fail-closed check whether canonical fleet key `canon` (with catalog `entry`) may EVER be
+/// written by an area keeper under `settings.scoped_set`. Returns `Some((category, detail))` when
+/// refused (rights, guard, account/credential/trust, money, or owner-only), or `None` when the
+/// key is eligible for area-keeper ownership verification.
+pub(super) fn area_key_refusal(canon: &str, entry: &Value) -> Option<(&'static str, String)> {
+    if SCOPED_KEYS.contains(&canon) {
+        return Some(("rights", format!("{canon} uses the roster word scope, not area-keeper scope")));
+    }
+    let Some((area, rest)) = canon.split_once('.') else {
+        return Some(("rights", format!("{canon} has no area prefix")));
+    };
+    if let Some(auth) = entry.get("authority") {
+        if let Some(req) = auth.get("write").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Some(("rights", format!("catalog authority requires {req}")));
+        }
+        if let Some(act) = auth.get("act").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Some(("rights", format!("catalog authority reserves act for {act}")));
+        }
+    }
+    let area_low = area.to_ascii_lowercase();
+    if let Some((_, cat)) = EXCLUDED_AREA_PREFIXES.iter().find(|(p, _)| *p == area_low) {
+        return Some((*cat, format!("area prefix '{area}' is excluded from area-keeper writes")));
+    }
+    let rest_low = rest.to_ascii_lowercase();
+    for phrase in ["write_routes", "off_seats", "seat_words"] {
+        if rest_low.contains(phrase) {
+            return Some(("guard", format!("key segment '{phrase}' is excluded from area-keeper writes")));
+        }
+    }
+    let parts: Vec<&str> = rest_low
+        .split(['.', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (i, part) in parts.iter().enumerate() {
+        if let Some((_, cat)) = EXCLUDED_KEY_TOKENS.iter().find(|(t, _)| t == part) {
+            return Some((*cat, format!("key token '{part}' is excluded from area-keeper writes")));
+        }
+        if matches!(*part, "token" | "tokens") {
+            let prev = i.checked_sub(1).and_then(|idx| parts.get(idx)).copied().unwrap_or("");
+            if !matches!(prev, "max" | "prompt" | "output" | "completion" | "input" | "context") {
+                return Some(("account", format!("key token '{part}' is excluded from area-keeper writes")));
+            }
+        }
+    }
+    None
+}
+
 /// Scope for a caller holding `settings.scoped_set` (without `settings.set`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Scope {
     pub seat: String,
     pub allowed_names: BTreeSet<String>,
     pub fleet_allowed: bool,
     pub projects: BTreeSet<String>,
+    keeper_areas: BTreeSet<String>,
+    area_keeper: Option<AreaKeeper>,
+}
+
+impl std::fmt::Debug for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scope")
+            .field("seat", &self.seat)
+            .field("allowed_names", &self.allowed_names)
+            .field("fleet_allowed", &self.fleet_allowed)
+            .field("projects", &self.projects)
+            .field("area_keeper", &self.area_keeper.is_some())
+            .finish()
+    }
 }
 
 impl Scope {
@@ -409,16 +621,53 @@ impl Scope {
         } else {
             BTreeSet::new()
         };
-        Self { seat: seat.to_string(), allowed_names: allowed, fleet_allowed, projects }
+        let open = lookup(KEEPER_AREAS);
+        let words = open.unqualified().and_then(val::as_list).unwrap_or(&[]);
+        let keeper_areas = words.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        Self { seat: seat.to_string(), allowed_names: allowed, fleet_allowed, projects, keeper_areas, area_keeper: None }
+    }
+
+    pub(super) fn with_area_keeper(mut self, area_keeper: Option<AreaKeeper>) -> Self {
+        if !self.seat.is_empty() {
+            self.area_keeper = area_keeper;
+        }
+        self
     }
 
     pub fn empty(seat: &str) -> Self {
-        Self { seat: seat.to_string(), allowed_names: BTreeSet::new(), fleet_allowed: false, projects: BTreeSet::new() }
+        Self { seat: seat.to_string(), allowed_names: BTreeSet::new(), fleet_allowed: false, projects: BTreeSet::new(), keeper_areas: BTreeSet::new(), area_keeper: None }
     }
 
     pub fn admits_name(&self, name: &str) -> bool { self.fleet_allowed && self.allowed_names.contains(&py_casefold(name)) }
 
     pub fn admits_fab_project(&self, project: &str) -> bool { self.projects.contains(project) }
+
+    /// Whether this enrolled seat unambiguously keeps the area of canonical fleet key `canon`, and
+    /// `canon` passes the fail-closed exclusion gate. Returns `Ok(area)` on admission.
+    pub(super) fn check_area_key(&self, product: &str, project: Option<&str>, canon: &str, entry: &Value) -> Result<String, String> {
+        if product != "fleet" || project.is_some() || self.seat.is_empty() {
+            return Err(outside_scope_err(canon));
+        }
+        if let Some((category, detail)) = area_key_refusal(canon, entry) {
+            return Err(format!(
+                "{canon} is a fleet-wide {category} key ({detail}): {SCOPED_CAP} may not write {category} keys"
+            ));
+        }
+        let area = canon.split('.').next().unwrap_or("");
+        if !self.keeper_areas.contains(area) {
+            return Err(format!("{canon}: the area {area} is not open to its keeper ({KEEPER_AREAS}); a holder of settings.set opens it: fleet settings set {KEEPER_AREAS} --add {area} --because WHY"));
+        }
+        let kept = self.area_keeper.as_ref().is_some_and(|check| check(&self.seat, area));
+        if kept {
+            Ok(area.to_string())
+        } else {
+            Err(format!(
+                "{canon} is a fleet-wide settings key outside {}'s kept area: {SCOPED_CAP} may write only keys of an area this seat keeps, or {}",
+                self.seat,
+                SCOPED_KEYS.join(", ")
+            ))
+        }
+    }
 
     fn check_fleet_key(&self, product: &str, project: Option<&str>, key: &str) -> Result<(), String> {
         if product != "fleet" || project.is_some() || !self.fleet_allowed { return Err(outside_scope_err(key)); }
@@ -442,6 +691,19 @@ impl Scope {
         if refused.is_empty() { Ok(()) } else { Err(words_refused_err(key, &self.seat, &refused)) }
     }
 
+    pub(super) fn preflight_entry(
+        &self,
+        target: (&str, Option<&str>, &str, &Value, bool),
+        requested: &Value,
+        drop_name: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let (product, project, key, entry, is_project_scoped) = target;
+        if product == "fleet" && project.is_none() && !SCOPED_KEYS.contains(&key) && drop_name.is_none() {
+            return self.check_area_key(product, project, key, entry).map(Some);
+        }
+        self.preflight(product, project, key, is_project_scoped, requested, drop_name).map(|()| None)
+    }
+
     /// Lock-held write merge for `fleet` (`subagent_cap.by_family`) and `fab` project-scoped keys.
     pub fn merge_write_for(&self, product: &str, project: Option<&str>, key: &str, is_project_scoped: bool, standing: &Value, requested: &Value) -> Result<Value, String> {
         if product == "fab" {
@@ -453,6 +715,68 @@ impl Scope {
         merge(val::as_list(standing).unwrap_or(&[]), req_items, &self.allowed_names)
             .map(Value::Array)
             .map_err(|refused| words_refused_err(key, &self.seat, &refused))
+    }
+
+    pub(super) fn merge_write_entry(
+        &self,
+        target: (&str, Option<&str>, &str, &Value, bool),
+        standing: &Value,
+        requested: &Value,
+    ) -> Result<(Value, Option<String>), String> {
+        let (product, project, key, entry, is_project_scoped) = target;
+        if product == "fleet" && project.is_none() && !SCOPED_KEYS.contains(&key) {
+            let area = self.check_area_key(product, project, key, entry)?;
+            return Ok((requested.clone(), Some(area)));
+        }
+        self.merge_write_for(product, project, key, is_project_scoped, standing, requested)
+            .map(|v| (v, None))
+    }
+
+    /// Revert gate for `settings.scoped_set`: `--all`, `subagent_cap.by_family`, non-catalogued
+    /// (dead/retired) keys, foreign/host-scoped `fab` keys, and non-kept or excluded fleet keys are
+    /// refused fail-closed. Admits reverting project-scoped `fab` keys for authored projects (the same
+    /// scope `set` allows) and single kept-area fleet keys (returning `key -> area` for area ledger
+    /// attribution).
+    pub(super) fn check_revert<'a>(
+        &self,
+        product: &str,
+        project: Option<&str>,
+        all: bool,
+        keys: &[String],
+        entry_of: impl Fn(&str) -> Option<(&'a str, &'a Value)>,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        if all {
+            return Err(format!(
+                "{SCOPED_CAP} may not revert --all: name a key of an area this seat keeps"
+            ));
+        }
+        if keys.is_empty() {
+            return Err(format!(
+                "{SCOPED_CAP} revert needs a key of an area this seat keeps"
+            ));
+        }
+        let proj_flag = project.map(|p| format!(" --project {p}")).unwrap_or_default();
+        let mut areas = std::collections::HashMap::with_capacity(keys.len());
+        for k in keys {
+            if SCOPED_KEYS.contains(&k.as_str()) {
+                return Err(format!(
+                    "{SCOPED_CAP} may not revert a whole key: a revert drops every word it holds, including seats outside this lead's roster; set the words it may write instead, or drop one seat with `fleet settings set {k} --drop NAME --because TEXT`"
+                ));
+            }
+            let Some((canon, entry)) = entry_of(k) else {
+                return Err(format!(
+                    "{k} is not a catalogued area key writable under {SCOPED_CAP}: ending a retired or uncatalogued override requires settings.revert (`{product} settings revert {k}{proj_flag} --because TEXT`)"
+                ));
+            };
+            if product == "fab" {
+                let is_project_scoped = entry.get("scope").and_then(Value::as_str) == Some(catalog::PROJECT_SCOPE);
+                self.check_fab(project, canon, is_project_scoped)?;
+                continue;
+            }
+            let area = self.check_area_key(product, project, canon, entry)?;
+            areas.insert(k.clone(), area);
+        }
+        Ok(areas)
     }
 
     /// Lock-held targeted `--drop NAME` for a scoped caller.
@@ -608,5 +932,49 @@ mod tests {
         assert!(roster_seats.contains("peer-b"));
         assert_eq!(*share_min_calls.borrow(), 1, "write_scope must fold teams once instead of 3x");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // danger: refusal: area_key_refusal must fail closed on every rights, guard, account, credential, trust, money, and authority-gated key.
+    #[test]
+    fn area_key_refusal_blocks_sensitive_categories_and_admits_area_tuning() {
+        let plain = Value::Object(vec![]);
+        let with_write_auth = Value::Object(vec![(
+            "authority".to_string(),
+            Value::Object(vec![("write".to_string(), Value::Str("identity.add".into()))]),
+        )]);
+        let with_owner_act = Value::Object(vec![(
+            "authority".to_string(),
+            Value::Object(vec![("act".to_string(), Value::Str("owner".into()))]),
+        )]);
+        let with_steers_nothing = Value::Object(vec![(
+            "authority".to_string(),
+            Value::Object(vec![("steers_nothing".to_string(), Value::Str("display only".into()))]),
+        )]);
+
+        assert!(area_key_refusal("console.voice_kokoro_url", &plain).is_none());
+        assert!(area_key_refusal("console.voice_front_max_tokens", &plain).is_none());
+        assert!(area_key_refusal("console.lands_shown", &with_steers_nothing).is_none());
+
+        for (key, entry, want_cat) in [
+            ("console.fabd_client_root", &with_write_auth, "rights"),
+            ("console.host_name", &with_owner_act, "rights"),
+            ("seats.role_grants", &plain, "rights"),
+            ("identity.something", &plain, "rights"),
+            ("judge.rungs", &plain, "guard"),
+            ("land.bnw_lease", &plain, "guard"),
+            ("console.write_routes", &plain, "guard"),
+            ("autoswitch.account_copy_auto_send", &plain, "account"),
+            ("accounts.unused_retired_days", &plain, "account"),
+            ("console.tls_key", &plain, "account"),
+            ("console.bearer_token", &plain, "account"),
+            ("console.auth_token", &plain, "rights"),
+            ("apicredit.budget", &plain, "money"),
+            ("subagent_cap.default", &plain, "money"),
+            (BY_FAMILY, &plain, "rights"),
+            ("dotless", &plain, "rights"),
+        ] {
+            let got = area_key_refusal(key, entry);
+            assert_eq!(got.as_ref().map(|(c, _)| *c), Some(want_cat), "key={key}: {got:?}");
+        }
     }
 }

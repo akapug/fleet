@@ -4,10 +4,11 @@ const say = (text, bad) => {
     out = document.createElement("p");
     out.id = "said";
     out.setAttribute("role", "status");
+    out.className = "press-said";
     document.querySelector(".sheet")?.prepend(out);
   }
   out.textContent = text;
-  out.className = bad ? "bad" : "";
+  out.classList.toggle("bad", !!bad);
 };
 const ASK = {
   resume: ["Resume", "Starting…", "It starts again where it left off. A rest it is on ends."],
@@ -51,29 +52,11 @@ function ask(b) {
   no.onclick = () => { f.remove(); b.focus(); };
   out.setAttribute("role", "status");
   f.append(go, no, out);
-  (b.closest(".nr,.ph") || b.closest(".ag-act")).after(f);
+  (b.closest(".ph") || b.closest(".ag-act")).after(f);
   (f.querySelector("input") || go).focus();
-}
-// A yellow or red dot opens its row at its reason and what to do, read off the agent's own page.
-async function dot(b) {
-  const row = b.closest("details"), at = [...b.parentNode.children].indexOf(b);
-  let why = row.querySelector(".why");
-  if (!why) {
-    why = document.createElement("p");
-    why.className = "why";
-    why.setAttribute("role", "status");
-    row.lastElementChild.prepend(why);
-  }
-  row.open = true;
-  why.textContent = "…";
-  const page = await fetch("/seats?seat=" + encodeURIComponent(row.dataset.seat)).then(r => r.ok ? r.text() : "").catch(() => "");
-  const line = new DOMParser().parseFromString(page, "text/html").querySelector('[data-dot="' + at + '"]');
-  if (line) why.replaceChildren(...line.childNodes);
-  else why.textContent = page ? "It reads right now." : "Its reason could not be read. Press again.";
 }
 let busy = false;
 export async function open(b) {
-  if (!b.dataset.act) return b.matches(".y,.r") && dot(b);
   if (busy) return;
   if (b.dataset.act !== "dm") return ask(b);
   const form = b.form, text = form.elements.text.value.trim();

@@ -335,3 +335,25 @@ fn what_the_keep_read_back_is_not_served_before_its_replay() {
     again.refresh();
     assert_eq!(rooms(&again).1, Some(2));
 }
+
+/// danger: false-green: MapIndex's rooms fold must use the same room-name rules as fleetd-chat
+/// (allowing underscores and double hyphens, excluding dm-* lanes) so /map and Home agree on room count.
+#[test]
+fn finding_11c_map_rooms_matches_chat_slug_and_excludes_dm() {
+    let estate = Estate::new("rooms-slug");
+    fs::write(estate.root.join("chat/team_sync.jsonl"), Estate::row("r1", "hello underscore")).unwrap();
+    fs::write(estate.root.join("chat/a--b.jsonl"), Estate::row("r2", "hello double dash")).unwrap();
+    fs::write(estate.root.join("chat/dm-alpha.jsonl"), Estate::row("r3", "private lane")).unwrap();
+    let index = estate.index();
+    index.warm();
+    let res = index.regions(None);
+    let room_names: Vec<&str> = res
+        .regions
+        .iter()
+        .filter(|r| r.source == "rooms")
+        .map(|r| r.name.as_str())
+        .collect();
+    assert!(room_names.contains(&"team_sync"), "underscore room must be indexed: {room_names:?}");
+    assert!(room_names.contains(&"a--b"), "double-hyphen room must be indexed: {room_names:?}");
+    assert!(!room_names.contains(&"dm-alpha"), "dm-* file must not be counted as a room: {room_names:?}");
+}

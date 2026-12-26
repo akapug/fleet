@@ -210,6 +210,8 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
         "pane host usage reader rests: no seat here stands in Orca (seats.pane_host)".into()
     };
     let held_out = orcaread::held_out(longtail_rec.as_ref(), call.now);
+    let status_dir = crate::statusreading::dir(call.state_root, &s);
+    let status_line = crate::statusreading::shadow(&crate::statusreading::load(&status_dir), longtail_rec.as_ref(), &s, call.now);
     // The planner's own reading (reading::modes_at: the board's pools, the fresh seats and the modes ledger's holds), never
     // a second judgement here with no ledger: that one restamped its `since` at every call and, with no hold, could say
     // SIP with 0 lanes while the resident held MIDDLE with 1.
@@ -227,7 +229,7 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
             "provider_meters": provider_meters, "provider_meters_why": meters_why,
             "api_credit": credit.json(),
             "longtail": longtail, "longtail_reader": longtail_reader, "longtail_why": longtail_why,
-            "held_out_logins": held_out, "family_modes": modes_doc, "family_modes_why": family_modes_why,
+            "held_out_logins": held_out, "claude_status_line": status_line, "family_modes": modes_doc, "family_modes_why": family_modes_why,
             "offboarded": offboarded.iter().map(crate::offboard::Dropped::to_json).collect::<Vec<_>>(), "accounts_seen": accounts_seen,
         });
         return CliAnswer::out(0, vec![String::from_utf8_lossy(&fleetd_infra::json::encode(&doc).unwrap_or_default()).into()]);
@@ -261,6 +263,7 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
         }
     }
     out.extend(held_out.iter().map(|h| held_out_line(h, call.now)));
+    out.extend(status_line);
     let families: BTreeSet<String> = pools.iter().filter(|p| p.scope.as_deref().is_none_or(|sc| sc == "shared"))
         .map(|p| crate::modes::family_word(p.provider.as_deref().unwrap_or(&p.family), &s)).collect();
     out.extend(longtail_lines(&s, &longtail, longtail_why.as_deref(), &longtail_reader, &families, call.now));

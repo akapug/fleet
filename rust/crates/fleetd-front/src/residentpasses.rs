@@ -82,6 +82,28 @@ const CV_PAUSED: &str = "the cv listing is off (bones.cv.every_s = 0)";
 /// How often a listing switched off by `bones.cv.every_s` 0 looks at the setting again.
 const CV_PAUSED_LOOK_S: f64 = 300.0;
 
+/// How often `timer:kernel:source:computer-use` looks: a changed word or program shows within this, at no program start.
+const COMPUTER_USE_LOOK: Duration = Duration::from_secs(15);
+
+/// `timer:kernel:source:computer-use`: asks the program `computer.use` names "can" (`fleetd_infra::computer_use`) and keeps
+/// the answer for the Switches page, which never starts a program itself. `none`, the shipped word, asks nothing.
+pub struct ComputerUseSource {
+    global: PathBuf,
+    setting: Setting,
+}
+
+impl Body for ComputerUseSource {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        use fleetd_infra::computer_use::{look, CAN_LIMIT, KEY};
+        let word = self.setting.text(KEY).unwrap_or_default();
+        if let Some(say) = look(&self.global, &word, std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0)), CAN_LIMIT) {
+            eprintln!("fleetd: {say}");
+        }
+        ctx.wake_in(COMPUTER_USE_LOOK);
+        Outcome::Unchanged
+    }
+}
+
 /// One tick's read, or why the listing is off. `run` starts the named program; whether there is a cv here is
 /// [`fleetd_seats::sessions::with_cv`]'s to say.
 fn cv_listing(every: f64, exe: &str, run: impl FnOnce(&str) -> Result<Vec<Value>, String>) -> Result<Result<Vec<Value>, String>, &'static str> {
@@ -247,10 +269,33 @@ impl fleetd_seats::seatevents::Seams for SeatEventsSeams {
         matches!(fleetd_seats::record::archive_read(&self.roots.global, seat), Ok(Some(rec)) if rec.get("ended").is_none_or(Value::is_null))
     }
     fn leads(&self, _seat: &str, record: &Map<String, Value>) -> Vec<String> {
-        self.roots.seats.lead_candidates(record, &|key| self.setting.found(key))
+        let mut order = self.roots.seats.lead_candidates(record, &|key| self.setting.found(key));
+        if let Some(keeper) = fleetd_seats::realms::keeper_of(&self.roots.global, None, &[fleetd_seats::seatevents::SENDER, "rust/crates/fleetd-seats/src/seatevents.rs"]) {
+            if !order.iter().any(|l| l.eq_ignore_ascii_case(&keeper)) {
+                let own = self.roots.seats.lead_candidates(&Map::new(), &|key| (key == "seats.integrator_seat").then(|| self.setting.found(key)).flatten());
+                let fleets = own.first().and_then(|own| order.iter().position(|l| l.eq_ignore_ascii_case(own)));
+                order.insert(fleets.unwrap_or(order.len()), keeper);
+            }
+        }
+        order
     }
     fn post(&self, room: &str, text: &str, key: &str) -> Result<bool, String> {
         machine_post(&self.roots, fleetd_seats::seatevents::SENDER, room, text, key)
+    }
+    /// The ask behind a seat's down reading, through the one reader of the relaunch queue: [`promised`] says whether a
+    /// restart still stands for it, [`phrase`] renders the ask in the queue's own words (who asked, when, what it waits
+    /// on). A take-back leaves it `None`, so the seat's own death is still told as a crash.
+    fn restart_asked(&self, seat: &str) -> Option<String> {
+        let records = self.roots.state_root.join("seats");
+        fleetd_seats::relaunchqueue::promised(&records, seat).then(|| fleetd_seats::relaunchqueue::read(&records, seat))
+            .flatten().map(|q| fleetd_seats::relaunchqueue::phrase(&q))
+    }
+    /// The ask behind a seat's down reading when a restart WAS ASKED FOR but never came back: its promise elapsed
+    /// (`TAKEN_BACK` set) and the seat is still down, through the one reader of the relaunch queue ([`not_back`]).
+    /// `None` when no restart stands, or when its promise still stands (then [`restart_asked`] answers it).
+    fn restart_not_back(&self, seat: &str) -> Option<String> {
+        let records = self.roots.state_root.join("seats");
+        fleetd_seats::relaunchqueue::not_back(&records, seat)
     }
     fn push(&self, body: &str, title: &str, reference: &str) -> Option<Result<bool, String>> {
         Some(Ok((self.roots.push)(body, title, reference)))
@@ -311,6 +356,10 @@ struct DeafWakeSeams<'a> {
 
 impl fleetd_chat::deafwake::Seams for DeafWakeSeams<'_> {
     fn type_wake(&self, seat: &str, text: &str) -> fleetd_seats::duty::TypeAs {
+        // A seat that reads its messages itself on another computer has no pane here: the door's refusal says so.
+        if self.roots.seats.guest_sessions(seat) == Some(0) {
+            return self.roots.seats.guest_start(seat);
+        }
         fleetd_seats::duty::seat_type_as(&self.roots.seats, seat, fleetd_chat::deafwake::SENDER, text)
     }
     fn arm(&self, seat: &str) -> String {
@@ -493,6 +542,19 @@ fn run_beacon_pass_once(
     // Duty 9's reach and review-wait clocks act on the same pass, through the same seams (fleetd-chat reach.rs).
     match parts.time("reach", || chat.sweep_reach(fleetd_bones::clock::now_utc().as_unix_f64(), reach_seams)) {
         Ok(s) => moved |= s.acted(),
+        Err(why) => failed = failed.or(Some(why)),
+    }
+    match parts.time("repeat-ask", || chat.sweep_repeat_ask(fleetd_bones::clock::now_utc().as_unix_f64())) {
+        Ok(s) => {
+            moved |= s.asked > 0;
+            // Where no keeper is awake, the alarm may open the expert experts.alarm_open names for it (fleetd-seats
+            // expertwake.rs); off by default.
+            for a in s.alarms {
+                if let Some(line) = fleetd_seats::duty::open_for_alarm(&roots.seats, &a.asks, &a.to, &a.text, fleetd_bones::clock::now_utc().as_unix_f64()) {
+                    eprintln!("{line}");
+                }
+            }
+        }
         Err(why) => failed = failed.or(Some(why)),
     }
     // The pass's cost by part (fleetd-chat beaconpass.rs Parts): measured on this worker thread's CPU clock, written
@@ -841,7 +903,8 @@ pub(crate) fn mount_incidents_pass(
             )
         };
         let post_lead = |fallback_room: &str| {
-            let lead = alert_setting.text("incidents.lead_seat").unwrap_or_default();
+            let lead = fleetd_seats::realms::keeper_of(&alert_global, None, &[fleetd_housekeeping::incidents::code_of(&ev.incident)])
+                .or_else(|| alert_setting.text("incidents.lead_seat")).unwrap_or_default();
             let (room, text) = if !lead.trim().is_empty() {
                 let seat = lead.trim();
                 (fleetd_chat::store::dm_room(seat), fleetd_chat::store::address_dm_text(seat, &ev.text))
@@ -1215,6 +1278,12 @@ pub fn mount_chat_flush(bones: &fleetd_bones::Bones, global: &Path, chat: Arc<fl
 /// Mount the attended beacon pass over duty 9's own census (`chat`, built after the duty 2 passes).
 pub fn mount_beacon_pass(bones: &fleetd_bones::Bones, roots: &Roots, chat: Arc<fleetd_chat::ChatDuty>, setting: &Setting, reroute: Option<ReviewDoor>) -> Result<(), String> {
     let every = setting.num("beacons.pass_every_s").unwrap_or(300.0).max(60.0);
+    // The dots pass (fleetd-seats seatdots.rs) asks this keeper for one seat at once, through the pass's own pane side.
+    let (asked, how, keeper) = (roots.clone(), setting.clone(), Arc::clone(&chat));
+    roots.seats.bind_keeper(Arc::new(move |seat: &str| {
+        let side = BeaconPaneSeams { roots: &asked, setting: &how, chat: Some(&keeper) };
+        keeper.beacon_rearm_one(seat, &side).unwrap_or_else(|| (true, "duty 9 serves no beacon census on this front".into()))
+    }));
     bones
         .mount("timer:pass:beacon-pass", Mount {
             inputs: Vec::new(),
@@ -1531,6 +1600,15 @@ pub fn mount(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting) -> R
         })
         .map_err(|e| format!("duty 2 cv: {e}"))?;
     bones
+        .mount("timer:kernel:source:computer-use", Mount {
+            inputs: Vec::new(),
+            due_in: Some(COMPUTER_USE_LOOK),
+            at_start: true,
+            doc: "asks the program computer.use names what it can do".into(),
+            body: Box::new(ComputerUseSource { global: global.to_path_buf(), setting: setting.clone() }),
+        })
+        .map_err(|e| format!("duty 2 computer-use: {e}"))?;
+    bones
         .project("sessions", 2, Mount {
             inputs: Vec::new(),
             due_in: None,
@@ -1659,6 +1737,11 @@ mod tests {
         let got = pass(&setting, vec![dead("dead-1"), dead("dead-2")], 1600.0);
         assert!(matches!(&got, Outcome::Failed(why) if why.contains("owed") && why.contains("dead-2@")), "{got:?}");
         assert_eq!(crashed_rows().len(), 1, "an owed incident is never addressed to the dead: {:?}", crashed_rows());
+        // Whoever keeps the seats is told before fleet's lead.
+        std::fs::create_dir_all(global.join("fleetd-front/seats")).unwrap();
+        std::fs::write(global.join("fleetd-front/seats/seat-keeper.json"), serde_json::json!({"v": 2, "seat": "seat-keeper", "area": "rust/crates/fleetd-seats/ | seats"}).to_string()).unwrap();
+        pass(&setting, vec![dead("dead-3")], 1900.0);
+        assert!(crashed_rows()[1].contains("@seat-keeper SEAT CRASHED: dead-3"), "{:?}", crashed_rows());
         let _ = std::fs::remove_dir_all(&global);
     }
 
@@ -1708,6 +1791,77 @@ mod tests {
         assert!(rows[0].contains("@new-lead SEAT CRASHED: w "), "the live stand-in, never the rested lead: {rows:?}");
         assert_eq!(pass(1300.0), Outcome::Unchanged);
         assert_eq!(crashed_rows().len(), 1, "one row per episode");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    // danger: reached-people: a resting fleet lead's stand-in must not outrank the seats keeper, nor duplicate it.
+    #[test]
+    fn seat_events_puts_keeper_before_rested_fleet_lead_stand_in_and_dedups() {
+        use fleetd_seats::seatevents::Seams as _;
+        let global = scratch("seat-events-keeper-stand-in");
+        let state_root = global.join("fleetd-front");
+        let chat_dir = state_root.join("chat");
+        let store = fleetd_chat::store::ChatStore::new(&chat_dir, &state_root);
+        store.ensure_dirs().unwrap();
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        std::fs::write(
+            state_root.join("seats/seat-keeper.json"),
+            serde_json::json!({"v": 2, "seat": "seat-keeper", "area": "rust/crates/fleetd-seats/ | seats"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            chat_dir.join(".roster.json"),
+            serde_json::json!({"standin-lead": {}, "seat-keeper": {}, "other-lead": {}}).to_string(),
+        )
+        .unwrap();
+        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-lead");
+        std::fs::create_dir_all(rest.parent().unwrap()).unwrap();
+        std::fs::write(
+            &rest,
+            serde_json::json!({"v": 1, "seat": "fleet-lead", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
+        )
+        .unwrap();
+        let home = global.to_string_lossy().into_owned();
+        std::fs::write(global.join("registry.json"), serde_json::json!({"projects": {"other": {"path": home}}}).to_string()).unwrap();
+        std::fs::write(
+            global.join("registry-authored.json"),
+            serde_json::json!({"projects": {"other": {"path": home,
+                "team": {"v": 1, "members": [{"seat": "other-lead", "family": "anthropic", "role": "lead"}]}}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"seats.integrator_seat": "fleet-lead", "alive.notifications": false}).to_string(),
+        )
+        .unwrap();
+        let roots = Roots {
+            global: global.clone(),
+            state_root: state_root.clone(),
+            chat_dir: chat_dir.clone(),
+            seats: Arc::new(fleetd_seats::SeatsDuty::new(&global, &state_root, Some(chat_dir.clone()))),
+            push: owner_push_door(&global),
+        };
+        let setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global)));
+        let seams = SeatEventsSeams { roots: roots.clone(), setting, reads: Vec::new(), progress: Value::Null };
+
+        // Fleet seat: keeper must precede fleet-lead's live stand-in.
+        let fleet_rec = serde_json::json!({"project": "noteam"}).as_object().cloned().unwrap();
+        assert_eq!(seams.leads("dead-fleet", &fleet_rec), vec!["seat-keeper", "standin-lead"]);
+
+        // Other project's seat: its own lead stays first, then seats keeper, then fleet-lead's stand-in.
+        let other_rec = serde_json::json!({"project": "other", "room": "other"}).as_object().cloned().unwrap();
+        assert_eq!(seams.leads("dead-other", &other_rec), vec!["other-lead", "seat-keeper", "standin-lead"]);
+
+        // When keeper is already in order (integrator is seat-keeper), do not duplicate it.
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"seats.integrator_seat": "seat-keeper", "alive.notifications": false}).to_string(),
+        )
+        .unwrap();
+        let setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global)));
+        let seams = SeatEventsSeams { roots, setting, reads: Vec::new(), progress: Value::Null };
+        assert_eq!(seams.leads("dead-fleet", &fleet_rec), vec!["seat-keeper"]);
+
         let _ = std::fs::remove_dir_all(&global);
     }
 

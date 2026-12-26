@@ -719,11 +719,22 @@ pub struct Command {
     pub host: Option<String>,
     pub wrapped: Vec<String>,
     pub stdin_body: Option<(String, bool)>,
+    pub(super) stdin_body_line: Option<usize>,
     pub piped_from: Option<usize>,
     pub cwds: Option<Vec<Option<String>>>,
     /// Where more than one of `cwds` is left: the folder it runs in when every cd before it ran, then every other folder a
     /// cd before it names. Empty when that is not one folder.
     pub cwd_reached: Vec<String>,
+    /// Disk directories that must exist for `cwd_reached` to hold (hosted-rule `shell.parse`; empty when `cwd_reached` itself is checked).
+    /// Populated when a `cd` targeted a `mktemp -d` folder whose parent must exist on disk before the script runs.
+    pub cwd_need: Vec<String>,
+    /// The `cd` target spelling (e.g. `"$d"`) that made `cwds` empty/unknown (hosted-rule `shell.parse`).
+    pub cwd_unknown_cd: Option<String>,
+    /// True when `cwd_unknown_cd` came from a `cd` without `&&` or `set -e` so a failed `cd` may leave the command in the
+    /// starting folder (hosted-rule `shell.parse`).
+    pub cwd_unknown_may_stay: bool,
+    /// Internal: whether descriptor 1 was redirected on this command.
+    pub(super) stdout_redirected: bool,
 }
 
 impl Command {
@@ -745,9 +756,14 @@ impl Command {
             host,
             wrapped: Vec::new(),
             stdin_body: None,
+            stdin_body_line: None,
             piped_from: None,
             cwds: None,
             cwd_reached: Vec::new(),
+            cwd_need: Vec::new(),
+            cwd_unknown_cd: None,
+            cwd_unknown_may_stay: false,
+            stdout_redirected: false,
         }
     }
 
@@ -922,6 +938,7 @@ impl LoopBody {
 pub struct Read {
     pub commands: Vec<Command>,
     pub unread: Option<String>,
+    pub unread_line: Option<usize>,
     pub scripts: Vec<(String, String)>,
     pub bound: BTreeMap<String, String>,
     pub assigned: Vec<Word>,
@@ -943,6 +960,8 @@ pub struct Read {
     pub(super) cd_physical: bool,
     /// Every folder a cd read so far names; None once one cannot be said.
     pub(super) cds: Option<Vec<String>>,
+    /// Map from a `mktemp -d` resolved template path to the parent directory that must exist on disk for `mktemp` to succeed.
+    pub(super) cd_needs: BTreeMap<String, String>,
     pub(super) floor: usize,
     pub(super) cap: usize,
 }
@@ -1179,12 +1198,12 @@ impl Read {
         Ok(Value::Object(map))
     }
 
+    /// Like [`Read::to_json_within`], plus the hosted-rule `loop_bodies`, `unread_line`, `cwd_need`, `cwd_unknown_cd`,
+    /// and `cwd_unknown_may_stay` fields consumed by `shell.parse`.
+    /// Kept separate from `to_json_within` so shellread JSON parity remains byte/field exact.
     pub fn to_json_with_loops_within(&self, max_bytes: usize) -> Result<Value, OverCap> {
         let mut val = self.to_json_within(max_bytes)?;
-        let bodies = self.loops_json(&val, max_bytes)?;
-        if let Value::Object(ref mut map) = val {
-            map.insert("loop_bodies".into(), Value::Array(bodies));
-        }
+        self.attach_hosted_fields(&mut val, max_bytes)?;
         Ok(val)
     }
 
@@ -1193,11 +1212,33 @@ impl Read {
         // A reading the parser could not finish cannot prove where a literal flows: nothing narrows.
         let data = self.unread.is_none().then_some(data_bytes);
         let mut val = self.read_json(max_bytes, false, data)?;
-        let bodies = self.loops_json(&val, max_bytes)?;
+        self.attach_hosted_fields(&mut val, max_bytes)?;
+        Ok(val)
+    }
+
+    fn attach_hosted_fields(&self, val: &mut Value, max_bytes: usize) -> Result<(), OverCap> {
+        if let Some(arr) = val.get_mut("commands").and_then(Value::as_array_mut) {
+            for (cmd, json_cmd) in self.commands.iter().zip(arr.iter_mut()) {
+                let Some(obj) = json_cmd.as_object_mut() else { continue };
+                if !cmd.cwd_need.is_empty() && cmd.cwds.as_ref().is_some_and(|cwds| cwds.len() > 1) {
+                    obj.insert("cwd_need".into(), Value::from(cmd.cwd_need.clone()));
+                }
+                if let Some(ref cd) = cmd.cwd_unknown_cd {
+                    obj.insert("cwd_unknown_cd".into(), Value::String(cd.clone()));
+                }
+                if cmd.cwd_unknown_may_stay {
+                    obj.insert("cwd_unknown_may_stay".into(), Value::Bool(true));
+                }
+            }
+        }
+        let bodies = self.loops_json(val, max_bytes)?;
         if let Value::Object(ref mut map) = val {
             map.insert("loop_bodies".into(), Value::Array(bodies));
+            if let Some(line) = self.unread_line {
+                map.insert("unread_line".into(), Value::Number(line.into()));
+            }
         }
-        Ok(val)
+        Ok(())
     }
 
     /// The `loop_bodies` values that fit `max_bytes` beside `val`, or the [`OverCap`] the first one past it gives.

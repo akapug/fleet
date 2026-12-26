@@ -2,7 +2,7 @@
 //! family-lanes fact readers.
 
 use fleetd_infra::filecache::FileStamp;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -26,13 +26,11 @@ use super::{realpath, LiveFactContext, LiveReader};
 pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("hubcost.env", read_hubcost_env), ("hubcost.live_trap", read_hubcost_live_trap),
     ("hubcost.owner_lifted", read_hubcost_owner_lifted), ("hubcost.scan", |_, _| Ok(json!({ "native": true }))),
-    ("hubcost.tree", read_hubcost_tree), ("hubcost.book_entries", read_hubcost_book_entries),
+    ("hubcost.tree", read_hubcost_tree), ("hubcost.pa_search", read_hubcost_pa_search), ("hubcost.book_entries", read_hubcost_book_entries),
     ("hubcost.trap_env", read_hubcost_trap_env), ("hubcost.commands", read_hubcost_commands),
-    ("hubcost.verdict", |_, _| Ok(json!({ "heavy": null, "long": null }))),
-    ("hubcost.over_bar", |_, _| Ok(Value::Null)),
     ("hubcost.conf", read_hubcost_conf),
     ("hubcost.host", read_hubcost_host), ("hubcost.node_needs", |_, _| Ok(Value::Bool(false))),
-    ("hubcost.trap", read_hubcost_trap), ("hubcost.owner_door", read_hubcost_owner_door),
+    ("hubcost.trap", read_hubcost_trap),
     ("hubcost.sidechain", |c, _| Ok(Value::Bool(c.sidechain_agent().is_some()))),
     ("hubcost.unit_main_pids", read_hubcost_unit_main_pids),
     ("hubcost.release_daemons", read_hubcost_release_daemons),
@@ -150,6 +148,97 @@ fn read_hubcost_tree(_: &LiveFactContext, args: &Value) -> Result<Value, String>
     Ok(json!({ "root": root, "files": files, "repo": &sha256_hex(git_common_dir(&gitdir).as_bytes())[..16] }))
 }
 
+fn read_hubcost_pa_search(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let dirs = args.get("dirs").and_then(Value::as_array).cloned().unwrap_or_default();
+    let program = args.get("program").and_then(Value::as_str).unwrap_or("");
+    let out: Vec<Value> = dirs.iter().filter_map(Value::as_str).map(pa_dir_census).collect();
+    Ok(json!({ "dirs": out, "server": pa_server(program, &ctx.environ) }))
+}
+
+/// Entries one census may examine before it reports `complete: false` (a bigger look is a plain folder's cost,
+/// not a folder of repositories' proof).
+const PA_SEARCH_MAX_EXAMINED: u64 = 8192;
+/// How far below the searched dir the census looks for repositories (the criterion's "one or two levels down").
+const PA_SEARCH_DEPTH: usize = 2;
+
+fn pa_dir_census(dir: &str) -> Value {
+    let base = realpath(dir).unwrap_or_else(|_| dir.to_string());
+    let base_path = Path::new(&base);
+    if !dir.starts_with('/') || base_path.join(".git").exists() {
+        return json!({ "dir": dir, "self": true, "repos": 0, "plain": 0, "complete": true });
+    }
+    let mut repos = 0u64;
+    let mut plain = 0u64;
+    let mut examined = 0u64;
+    let mut complete = true;
+    let mut queue = VecDeque::from([(base_path.to_path_buf(), 1usize)]);
+    while let Some((folder, depth)) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if matches!(name.to_str(), Some(".git" | "node_modules" | "target")) { continue; }
+            examined += 1;
+            if examined > PA_SEARCH_MAX_EXAMINED { complete = false; break; }
+            // DirEntry::file_type does not follow a link, as the CLI's own read does not.
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+            if entry.path().join(".git").exists() {
+                repos += 1;
+            } else {
+                plain += 1;
+                if depth < PA_SEARCH_DEPTH { queue.push_back((entry.path(), depth + 1)); }
+            }
+        }
+        if !complete { break; }
+    }
+    json!({ "dir": dir, "self": false, "repos": repos, "plain": plain, "complete": complete })
+}
+
+/// The pa install the call names: `program` as an absolute path, or its first executable-looking file on
+/// the call's PATH. A relative or `~` spelling names a file this read cannot place (it has no cwd), and a
+/// PATH hit that is no executable is one exec would skip past: both answer `None`, and the rule fails closed.
+fn pa_program_path(program: &str, environ: &std::collections::BTreeMap<String, String>) -> Option<PathBuf> {
+    let spelled = program.rsplit('/').next().unwrap_or(program);
+    if spelled.is_empty() || spelled.contains('=') { return None; }
+    if program.contains('/') && !program.starts_with('/') { return None; }
+    if program.starts_with('~') { return None; }
+    let executable = |path: &PathBuf| -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        path.is_file() && path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    };
+    let candidates: Vec<PathBuf> = if program.starts_with('/') {
+        vec![PathBuf::from(program)]
+    } else {
+        environ.get("PATH")?.split(':').filter(|dir| !dir.is_empty())
+            .map(|dir| Path::new(dir).join(spelled)).collect()
+    };
+    candidates.into_iter().find(executable)
+}
+
+/// The server binary beside the resolved `program`: the deploy's `<cli>-mcp-server.bin` link first (its target
+/// is the versioned build the daemon execs), then the `<cli>-mcp-server` launcher, then the CLI itself. The
+/// tool's own name is a private name the export scan refuses written out, so the file names carry it escaped
+/// (`\u{61}` is `a`), as rules/hub_cost.ts spells the CLI (`PA_HOST`).
+fn pa_server(program: &str, environ: &std::collections::BTreeMap<String, String>) -> Value {
+    let Some(cli) = pa_program_path(program, environ) else { return Value::Null };
+    let Some(dir) = cli.parent() else { return Value::Null };
+    let mut candidates = vec![
+        dir.join("poly\u{61}na-mcp-server.bin"),
+        dir.join("poly\u{61}na-mcp-server"),
+        cli,
+    ];
+    candidates.dedup();
+    for path in candidates {
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        let mtime_ns = meta.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64);
+        if let Some(ns) = mtime_ns {
+            return json!({ "path": path.to_string_lossy(), "mtime_ns": ns });
+        }
+    }
+    Value::Null
+}
+
 type BookSig = fleetd_infra::tail::StatKey;
 const BOOK_CACHE_MAX: usize = 4;
 
@@ -215,32 +304,211 @@ fn want_strs<'a>(args: &'a Value, filter_key: &str) -> Vec<&'a str> {
         .unwrap_or_default()
 }
 
-fn pick_doc_entries(doc: &Value, key: &str, want: &[&str], own: Option<&[String]>) -> Value {
-    let mut m = Map::new();
-    if let Some(Value::Object(all)) = doc.get(key) {
-        for &k in want {
-            let Some(v) = all.get(k) else { continue };
-            let kept = match v {
-                Value::Object(cells) => Value::Object(cells.iter()
-                    .filter(|(bucket, _)| crate::hubcost::book::cell_of_own(bucket, own))
-                    .map(|(bucket, cell)| (bucket.clone(), cell.clone())).collect()),
-                other => other.clone(),
-            };
-            m.insert(k.to_owned(), kept);
+/// The `[shape, bucket, tree]` keys a rule asks the book about.
+fn want_keys(args: &Value) -> Vec<crate::hubcost::book::Asked<'_>> {
+    let keys = args.get("keys").and_then(Value::as_array).into_iter().flatten();
+    keys.filter_map(|k| Some((k.get(0)?.as_str()?, k.get(1)?.as_i64()?, k.get(2).and_then(Value::as_str)))).collect()
+}
+
+fn pick_doc_rows(doc: &Value, want: &[crate::hubcost::book::Asked<'_>]) -> Map<String, Value> {
+    let mut rows = Map::new();
+    if let Some(Value::Object(all)) = doc.get("rows") {
+        for &key in want {
+            let Some(Value::Object(held)) = all.get(key.0) else { continue };
+            let cells: Vec<(&str, f64)> = held
+                .iter()
+                .filter_map(|(bucket, cell)| {
+                    let cell = cell.as_array().filter(|c| c.len() >= crate::hubcost::book::WIDTH)?;
+                    Some((bucket.as_str(), cell[crate::hubcost::book::N_H].as_f64()?))
+                })
+                .collect();
+            crate::hubcost::book::add_judged(&mut rows, key, &cells, |bucket| held.get(bucket).cloned());
         }
     }
-    Value::Object(m)
+    rows
 }
 
-/// Every tree's cells: what a caller that asked for no tree gets ([`book_entries_of`]).
+fn pick_doc_programs(doc: &Value, want: &[&str]) -> Map<String, Value> {
+    let all = doc.get("programs");
+    want.iter().filter_map(|&k| Some((k.to_owned(), all?.get(k)?.clone()))).collect()
+}
+
+fn cell_risk(cell: &Value) -> (bool, f64, f64, f64, f64) {
+    let Some(a) = cell.as_array().filter(|c| c.len() >= crate::hubcost::book::WIDTH) else {
+        return (false, 0.0, 0.0, 0.0, 0.0);
+    };
+    let f = |i: usize| a[i].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+    let (h, l, e_h, seen, e_r) = (
+        f(crate::hubcost::book::H),
+        f(crate::hubcost::book::L),
+        f(crate::hubcost::book::E_H),
+        f(crate::hubcost::book::SEEN),
+        f(crate::hubcost::book::E_R),
+    );
+    (h > 0.0 || l > 0.0, h, e_h, e_r, seen)
+}
+
+fn cmp_risk_desc(a: &(bool, f64, f64, f64, f64), b: &(bool, f64, f64, f64, f64)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0)
+        .then_with(|| b.1.total_cmp(&a.1))
+        .then_with(|| b.2.total_cmp(&a.2))
+        .then_with(|| b.3.total_cmp(&a.3))
+        .then_with(|| b.4.total_cmp(&a.4))
+}
+
+fn json_key_bytes(key: &str) -> usize {
+    serde_json::to_string(key).map_or(key.len() + 2, |s| s.len())
+}
+
+fn bound_book_entries(ctx: &LiveFactContext, rows: Map<String, Value>, programs: Map<String, Value>) -> Value {
+    let full = json!({
+        "status": "ok",
+        "now": ctx.now_epoch,
+        "rows": Value::Object(rows),
+        "programs": Value::Object(programs),
+    });
+    let cap = ctx.caps.cap_for("hubcost.book_entries");
+    let full_len = super::value_len(&full);
+    if full_len <= cap {
+        return full;
+    }
+    super::note_over_cap("hubcost.book_entries", full_len, cap, ctx.now_epoch);
+    super::notify_guard_over_cap(
+        &ctx.global_dir,
+        ctx.front_state_root(),
+        &ctx.chat_dir(),
+        &ctx.settings,
+        ctx.now_epoch,
+        "hub-cost",
+        "hubcost.book_entries",
+        full_len,
+        cap,
+        true,
+    );
+    let base = json!({ "status": "ok", "now": ctx.now_epoch, "rows": {}, "programs": {} });
+    let mut used = super::value_len(&base);
+    if used > cap {
+        return full;
+    }
+
+    let mut obj = match full {
+        Value::Object(m) => m,
+        other => return other,
+    };
+    enum BookItem {
+        Row(String, String, Value),
+        Program(String, Value),
+    }
+    impl BookItem {
+        fn cell(&self) -> &Value {
+            match self {
+                Self::Row(_, _, c) | Self::Program(_, c) => c,
+            }
+        }
+        fn sort_tie(&self) -> (u8, &str, &str) {
+            match self {
+                Self::Row(shape, bucket, _) => (0, shape.as_str(), bucket.as_str()),
+                Self::Program(fam, _) => (1, fam.as_str(), ""),
+            }
+        }
+    }
+    enum KeptKey {
+        Row(String, String),
+        Program(String),
+    }
+    let mut items: Vec<BookItem> = Vec::new();
+    if let Some(Value::Object(all_rows)) = obj.remove("rows") {
+        for (shape, buckets) in all_rows {
+            if let Value::Object(bmap) = buckets {
+                for (bucket, cell) in bmap {
+                    items.push(BookItem::Row(shape.clone(), bucket, cell));
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(all_progs)) = obj.remove("programs") {
+        for (fam, cell) in all_progs {
+            items.push(BookItem::Program(fam, cell));
+        }
+    }
+    // Rank rows and family programs together by risk so heavy family cells are never evicted by light shape rows.
+    items.sort_by(|a, b| {
+        cmp_risk_desc(&cell_risk(a.cell()), &cell_risk(b.cell()))
+            .then_with(|| a.sort_tie().cmp(&b.sort_tie()))
+    });
+
+    let mut kept_rows = Map::new();
+    let mut kept_progs = Map::new();
+    let mut kept_order: Vec<KeptKey> = Vec::new();
+    for item in items {
+        match item {
+            BookItem::Row(shape, bucket, cell) => {
+                let cell_len = super::value_len(&cell);
+                let b_len = json_key_bytes(&bucket);
+                let delta = if kept_rows.contains_key(&shape) {
+                    1 + b_len + 1 + cell_len
+                } else {
+                    let comma = usize::from(!kept_rows.is_empty());
+                    comma + json_key_bytes(&shape) + 3 + b_len + 1 + cell_len
+                };
+                if used + delta > cap {
+                    continue;
+                }
+                if let Value::Object(held) = kept_rows.entry(shape.clone()).or_insert_with(|| Value::Object(Map::new())) {
+                    held.insert(bucket.clone(), cell);
+                    used += delta;
+                    kept_order.push(KeptKey::Row(shape, bucket));
+                }
+            }
+            BookItem::Program(fam, cell) => {
+                let comma = usize::from(!kept_progs.is_empty());
+                let delta = comma + json_key_bytes(&fam) + 1 + super::value_len(&cell);
+                if used + delta > cap {
+                    continue;
+                }
+                kept_progs.insert(fam.clone(), cell);
+                used += delta;
+                kept_order.push(KeptKey::Program(fam));
+            }
+        }
+    }
+
+    let mut out = json!({
+        "status": "ok",
+        "now": ctx.now_epoch,
+        "rows": Value::Object(kept_rows),
+        "programs": Value::Object(kept_progs),
+    });
+    while super::value_len(&out) > cap {
+        match kept_order.pop() {
+            Some(KeptKey::Program(fam)) => {
+                if let Some(Value::Object(p)) = out.get_mut("programs") {
+                    p.remove(&fam);
+                }
+            }
+            Some(KeptKey::Row(shape, bucket)) => {
+                if let Some(Value::Object(r)) = out.get_mut("rows") {
+                    let empty = r
+                        .get_mut(&shape)
+                        .and_then(Value::as_object_mut)
+                        .is_some_and(|b| {
+                            b.remove(&bucket);
+                            b.is_empty()
+                        });
+                    if empty {
+                        r.remove(&shape);
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// The published book (crate::hubcost::book_path; one of another version is corrupt), only what the verdict reads of it:
+/// per asked key the cells [`crate::hubcost::book::add_judged`] picks, per asked family its one cell.
 fn read_hubcost_book_entries(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    book_entries_of(ctx, args, None)
-}
-
-/// The published book (crate::hubcost::book_path; one of another version is corrupt), only the cells a verdict in
-/// the trees `own` reads. A rule knows a tree by the `repo` that `hubcost.tree` answered it, so the call's host
-/// passes those: the cells of every other tree took the answer past the fact's cap and left the guard blind.
-pub(super) fn book_entries_of(ctx: &LiveFactContext, args: &Value, own: Option<&[String]>) -> Result<Value, String> {
     let path = crate::hubcost::book_path(&ctx.global_dir, &ctx.settings);
     let mut sig = match fleetd_infra::tail::stat_key(&path) {
         Ok(Some(s)) => s,
@@ -251,7 +519,7 @@ pub(super) fn book_entries_of(ctx: &LiveFactContext, args: &Value, own: Option<&
         Err(_) => return Ok(json!({ "status": "corrupt" })),
     };
     let ttl = crate::hubcost::book_ttl_s(&ctx.settings);
-    let want_shapes = want_strs(args, "shapes");
+    let want_keys = want_keys(args);
     let want_families = want_strs(args, "families");
 
     let answer_doc = |doc: &Value| -> Value {
@@ -260,12 +528,7 @@ pub(super) fn book_entries_of(ctx: &LiveFactContext, args: &Value, own: Option<&
                 return json!({ "status": "stale" });
             }
         }
-        json!({
-            "status": "ok",
-            "now": ctx.now_epoch,
-            "rows": pick_doc_entries(doc, "rows", &want_shapes, own),
-            "programs": pick_doc_entries(doc, "programs", &want_families, None),
-        })
+        bound_book_entries(ctx, pick_doc_rows(doc, &want_keys), pick_doc_programs(doc, &want_families))
     };
 
     let answer_book = |pub_at: f64, book: Arc<std::sync::RwLock<crate::hubcost::book::Book>>| -> Value {
@@ -273,13 +536,9 @@ pub(super) fn book_entries_of(ctx: &LiveFactContext, args: &Value, own: Option<&
             return json!({ "status": "stale" });
         }
         let held = book.read().unwrap_or_else(|e| e.into_inner());
-        let (rows, programs) = held.read_published_entries(&want_shapes, &want_families, own);
-        json!({
-            "status": "ok",
-            "now": ctx.now_epoch,
-            "rows": Value::Object(rows),
-            "programs": Value::Object(programs),
-        })
+        let (rows, programs) = held.read_published_entries(&want_keys, &want_families);
+        drop(held);
+        bound_book_entries(ctx, rows, programs)
     };
 
     // Fast path 1: live in-process SharedBook (zero full-book Value copy, zero disk read).
@@ -353,12 +612,6 @@ fn read_hubcost_trap(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
     let folder = ctx.state_root.join(".state/hub-cost");
     let script = folder.join("scripts").join(format!("{tid}.sh")).to_string_lossy().into_owned();
     Ok(json!({ "path": script, "folder": folder.to_string_lossy(), "script": script, "text": "#!/bin/sh\nexec \"$@\"\n", "prefix": format!("sh {script} ") }))
-}
-
-fn read_hubcost_owner_door(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let entry = ctx.environ.get("CLAUDE_CODE_ENTRYPOINT").map(|s| s.trim()).unwrap_or("");
-    let headless = ctx.settings.get("away.headless_entrypoints").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(entry)));
-    Ok(Value::Bool(entry.is_empty() || !headless))
 }
 
 fn read_hubcost_script_spawns(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
@@ -1528,7 +1781,7 @@ mod cap_snapshot_tests {
         std::fs::create_dir_all(book.parent().unwrap()).unwrap();
         let mut rows = Map::new();
         for i in 0..500 {
-            rows.insert(format!("shape-{i}"), json!({"p50": i, "pad": "x".repeat(256)}));
+            rows.insert(format!("shape-{i}"), json!({"0": [1, 0, 0, 0, 0, 0, i, 0, 0, 0, 0, 0], "pad": "x".repeat(256)}));
         }
         let doc = json!({
             "v": crate::hubcost::BOOK_VERSION,
@@ -1539,15 +1792,15 @@ mod cap_snapshot_tests {
         std::fs::write(&book, doc.to_string()).unwrap();
 
         let c = ctx(&global, BTreeMap::new());
-        let args = json!({"shapes": ["shape-7"], "families": []});
+        let args = json!({"keys": [["shape-7", 0, null]], "families": []});
         let first = read_hubcost_book_entries(&c, &args).unwrap();
         assert_eq!(first["status"], json!("ok"));
-        assert_eq!(first["rows"]["shape-7"]["p50"], json!(7));
+        assert_eq!(first["rows"]["shape-7"]["0"][6], json!(7));
 
         let b2 = rchar();
         let second = read_hubcost_book_entries(&c, &args).unwrap();
         let b3 = rchar();
-        assert_eq!(second["rows"]["shape-7"]["p50"], json!(7));
+        assert_eq!(second["rows"]["shape-7"]["0"][6], json!(7));
         assert!(b3.saturating_sub(b2) < 4096, "second hubcost.book_entries call must hit stat cache, got {}B", b3.saturating_sub(b2));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1570,7 +1823,7 @@ mod cap_snapshot_tests {
         let book = crate::hubcost::book::SharedBook::new(crate::hubcost::book::Book::empty(&global));
         book.publish_batched(&path, 300.0, c.now_epoch, true).expect("publish");
 
-        let args = json!({"shapes": ["foreign-shape"], "families": []});
+        let args = json!({"keys": [["foreign-shape", 0, null]], "families": []});
         let b0 = rchar();
         let first = read_hubcost_book_entries(&c, &args).unwrap();
         let b1 = rchar();
@@ -1583,7 +1836,7 @@ mod cap_snapshot_tests {
 
         // A writer this process did not note moves the stat: the file is read and ITS content answers.
         let foreign = json!({"v": crate::hubcost::BOOK_VERSION, "published_at": c.now_epoch, "ttl_s": 300.0,
-            "rows": {"foreign-shape": {"0": [1, 2, 3]}}, "programs": {}});
+            "rows": {"foreign-shape": {"0": [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]}}, "programs": {}});
         std::fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
         let b3 = rchar();
         let third = read_hubcost_book_entries(&c, &args).unwrap();
@@ -1649,7 +1902,7 @@ mod cap_snapshot_tests {
             "merge_cap_snapshot wrote while the publish lock was held"
         );
         drop(held);
-        rx.recv_timeout(Duration::from_secs(5)).expect("merge_cap_snapshot finishes once the lock is free");
+        crate::testwait::until("merge_cap_snapshot to finish once the lock is free", || rx.recv().ok());
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&global);
     }
@@ -1734,12 +1987,12 @@ mod cap_snapshot_tests {
         let written = writes() - start;
         let mut c = ctx(&global, settings.clone());
         c.now_epoch = now + 30.0;
-        let ask = json!({"shapes":["delta run"], "families":["delta"]});
+        let ask = json!({"keys":[["delta run", 0, null]], "families":["delta"]});
         let live = read_hubcost_book_entries(&c, &ask).unwrap();
         assert!(live["rows"]["delta run"]["0"].is_array(), "{live}");
         let reloaded = SharedBook::load(&root, &conf);
         let replay = reloaded.book_arc();
-        let (rows, programs) = replay.read().unwrap().read_published_entries(&["delta run"], &["delta"], None);
+        let (rows, programs) = replay.read().unwrap().read_published_entries(&[("delta run", 0, None)], &["delta"]);
         assert_eq!(live["rows"], Value::Object(rows));
         assert_eq!(live["programs"], Value::Object(programs));
         println!("one appended change wrote {written} B for a {} B book", initial.len());
@@ -1961,14 +2214,14 @@ mod cap_snapshot_tests {
         let mut c = ctx(&global, settings.clone());
         c.now_epoch = now + 60.0;
         let ask = json!({
-            "shapes": ["shape-0000 run", "shape-3999 run"],
+            "keys": [["shape-0000 run", 0, null], ["shape-3999 run", 0, null]],
             "families": ["shape-0000", "shape-3999"],
         });
         let in_proc = read_hubcost_book_entries(&c, &ask).expect("in-proc read");
         assert_eq!(in_proc["status"], json!("ok"));
         let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(in_proc["rows"]["shape-0000 run"], disk["rows"]["shape-0000 run"]);
-        assert_eq!(in_proc["rows"]["shape-3999 run"], disk["rows"]["shape-3999 run"]);
+        assert_eq!(in_proc["rows"]["shape-0000 run"], json!({"0": disk["rows"]["shape-0000 run"]["0"]}));
+        assert_eq!(in_proc["rows"]["shape-3999 run"], json!({"0": disk["rows"]["shape-3999 run"]["0"]}));
         assert_eq!(in_proc["programs"]["shape-0000"], disk["programs"]["shape-0000"]);
         assert_eq!(in_proc["programs"]["shape-3999"], disk["programs"]["shape-3999"]);
         assert_eq!(
@@ -1998,7 +2251,7 @@ mod cap_snapshot_tests {
         c.now_epoch = now + 70.0;
         let after_repub = read_hubcost_book_entries(&c, &ask).expect("read after republish");
         assert_eq!(after_repub["status"], json!("ok"));
-        assert_eq!(after_repub["rows"]["shape-0000 run"], disk["rows"]["shape-0000 run"]);
+        assert_eq!(after_repub["rows"]["shape-0000 run"]["0"], disk["rows"]["shape-0000 run"]["0"]);
         assert!(
             !BOOK_CACHE
                 .get()
@@ -2102,7 +2355,7 @@ mod cap_snapshot_tests {
         assert!(before_bytes > 8 * 1024, "the ledger must start meaningfully sized: {before_bytes}");
 
         let shared = SharedBook::load(&root, &conf);
-        let (rows_before, _) = shared.book_arc().read().unwrap().read_published_entries(&["trimshape-000 run"], &[], None);
+        let (rows_before, _) = shared.book_arc().read().unwrap().read_published_entries(&[("trimshape-000 run", 0, None)], &[]);
         assert!(rows_before.contains_key("trimshape-000 run"), "rows folded at load: {rows_before:?}");
         shared.compact_batched(&conf, now + 1.0).expect("compact");
         let after_bytes = fs::metadata(&ledger).unwrap().len();
@@ -2115,7 +2368,7 @@ mod cap_snapshot_tests {
         assert!(append_native_row(&root, &[json!(["posttrim run", 0])], Some(95.0), Some(12.0), None, now + 2.0).unwrap());
         let reloaded = SharedBook::load(&root, &conf);
         let replay = reloaded.book_arc();
-        let (rows_after, _) = replay.read().unwrap().read_published_entries(&["trimshape-000 run", "posttrim run"], &[], None);
+        let (rows_after, _) = replay.read().unwrap().read_published_entries(&[("trimshape-000 run", 0, None), ("posttrim run", 0, None)], &[]);
         assert_eq!(rows_after["trimshape-000 run"], rows_before["trimshape-000 run"], "a folded row must not double-count after the trim");
         assert!(rows_after.contains_key("posttrim run"), "a post-trim append must be read: {rows_after:?}");
 

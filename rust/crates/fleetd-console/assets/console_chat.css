@@ -5,7 +5,7 @@ main[data-page=chat] p{max-width:none}
 .chat{flex:1;min-width:0;display:grid;grid-template:minmax(0,1fr)/var(--railw,minmax(14rem,22rem)) 6px minmax(0,1fr);background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .raildrag{cursor:col-resize;touch-action:none;border-left:1px solid var(--line)}.raildrag:hover{background:var(--soft)}
 .list,.room{display:flex;flex-direction:column;min-width:0;min-height:0}.list{padding:10px 8px}.room{position:relative}
-.list .find input{max-width:none;width:100%}.list .tabs{margin:0 0 8px;border-bottom:1px solid var(--line2)}.list .tabs .pill{display:inline-flex;gap:3px;padding:6px 4px;font-size:var(--t-xs)}.list .tabs{gap:0;justify-content:space-between}.list .tabs small{font-size:inherit}.tabs b{color:var(--bad)}.list .find{margin:0 0 8px}.list .stats{padding:8px 9px 0}
+.list h1{margin:0 0 4px;font-size:var(--t-md)}.list .find input{max-width:none;width:100%}.list .tabs{margin:0 0 8px;border-bottom:1px solid var(--line2)}.list .tabs .pill{display:inline-flex;gap:3px;padding:6px 4px;font-size:var(--t-xs)}.list .tabs{gap:0;justify-content:space-between}.list .tabs small{font-size:inherit}.tabs b{color:var(--bad)}.list .find{margin:0 0 8px}.list .stats{padding:8px 9px 0}
 .items,#rows{flex:1;min-height:0;overflow-y:auto}
 .items a{display:block;padding:7px 9px;border-radius:8px}.items a:hover{background:var(--hover)}.items a.on{background:var(--soft)}
 .items details{margin:8px 0}.items summary{padding:4px 9px;font-size:var(--t-sm);color:var(--mut)}
@@ -65,5 +65,5 @@ form.post textarea{flex:1;min-width:0;min-height:2.6rem;max-height:40dvh;field-s
  main[data-page=chat]{padding:0}#rows{padding:8px}#rows article{padding:7px 10px}main[data-page=chat]>:is(.me,.sub){margin:8px 16px}.chat{display:flex;border:0;border-radius:0}.list,.room{flex:1}
  .raildrag,.list.has-room,.room.empty{display:none}.back{display:inline}
  /* Below 16 px a phone zooms the page when the box is tapped. */
- form.post textarea{font-size:16px}.ac div{padding:10px}.room .react,.room .rx-pill{min-width:32px;min-height:28px}
+ form.post textarea{font-size:16px}.ac div{padding:10px}.room .react,.room .rx-pill{min-width:32px;min-height:32px}.room h2 a{min-height:32px;align-content:center}
 }

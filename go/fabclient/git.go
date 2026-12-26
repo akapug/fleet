@@ -224,6 +224,20 @@ func snapshotAt(repo string, at head, how ...Sending) (tip, tree string, err err
 	if err := RefuseFleetHome(at.top); err != nil {
 		return "", "", err
 	}
+	if out, err := git(repo, true, nil, "status", "--porcelain", "--untracked-files=normal"); err == nil && out == "" {
+		fmt.Fprintln(os.Stderr, "fab: clean checkout: HEAD "+shortSHA(at.commit)+" goes by itself, nothing written")
+		return at.commit, at.tree, nil
+	}
+	tip, tree, err = snapshotDirty(repo, at, how...)
+	if err != nil && !takesObjects(repo) {
+		return "", "", fmt.Errorf("fab: this repository is read only here: name a commit, --ref SHA (%v)", err)
+	}
+	return tip, tree, err
+}
+
+// snapshotDirty is the old snapshotAt: the index as it stands, every untracked file git does not ignore, and a commit
+// of the result when that tree is not HEAD's.
+func snapshotDirty(repo string, at head, how ...Sending) (tip, tree string, err error) {
 	headSHA, gitdir := at.commit, at.gitdir
 	scratch, err := os.MkdirTemp("", "fabc-")
 	if err != nil {
@@ -274,6 +288,23 @@ func snapshotAt(repo string, at head, how ...Sending) (tip, tree string, err err
 		return "", "", err
 	}
 	return tip, tree, nil
+}
+
+// takesObjects says whether git can still write an object into this repository, so a snapshot that failed here is a
+// read-only checkout's, not a bug's: a new file in the objects folder is what asks, for an object git holds already
+// would not be written, and a linked work tree has its objects in the common folder.
+func takesObjects(repo string) bool {
+	objects, err := git(repo, false, nil, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return false
+	}
+	probe, err := os.CreateTemp(objects, "tmp_obj_fab_")
+	if err != nil {
+		return false
+	}
+	probe.Close()
+	os.Remove(probe.Name())
+	return true
 }
 
 // stampOf is the author and committer of rev, as the environment commit-tree reads, so a commit made from rev's

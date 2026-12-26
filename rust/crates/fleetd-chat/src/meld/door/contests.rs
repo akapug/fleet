@@ -174,7 +174,12 @@ fn aggregates(contests: &[Contest], family: Option<&str>, topic: Option<&str>) -
 impl Door<'_> {
     /// `_one_epoch`: one converge epoch's typed rounds.
     fn one_epoch(&self, room: &str, epoch: i64, seed: &str, held: &Room, family: Option<&str>) -> Contest {
-        let parties: Vec<String> = conveners(seed).pop().into_iter().chain(invited(seed)).filter(|p| !p.is_empty()).collect();
+        let mut parties: Vec<String> = conveners(seed).pop().into_iter().chain(invited(seed)).filter(|p| !p.is_empty()).collect();
+        for said in held.said().filter(|s| s.epoch == Some(epoch) && s.ready == Some(epoch) && s.marker.is_none()) {
+            if !has(&parties, &said.from) {
+                parties.push(said.from.clone());
+            }
+        }
         let mut participants: Facts = converge::participants(seed).into_iter().map(|p| (cf(&p.seat), (p.seat, p.family, p.model))).collect();
         let mut by_round: BTreeMap<String, Vec<RoundEntry>> = BTreeMap::new();
         let mut metadata: BTreeMap<String, Facts> = BTreeMap::new();

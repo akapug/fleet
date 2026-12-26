@@ -83,6 +83,9 @@ pub struct Lands {
     /// Oldest first.
     pub back: Vec<Back>,
     open: BTreeMap<String, (ChangeId, Oid, u64)>,
+    /// By branch: the commit refused only until another family reads it.
+    #[serde(default)]
+    held: BTreeMap<String, Oid>,
     #[serde(default)]
     families: BTreeMap<ChangeId, String>,
     #[serde(default)]
@@ -110,13 +113,20 @@ impl Lands {
     pub(crate) fn take(&mut self, row: Entry) {
         let (at_ms, event) = (row.at_ms, row.event.clone());
         let asked = event.answers().and_then(|id| self.answered(id));
+        // Asked again or answered, it waits for no reader any more; a refusal below may say that it does.
+        if let Some(id) = event.answers().or(if let Event::Asked(c) = &event { Some(&c.id) } else { None }) {
+            self.held.remove(branch_of(id));
+        }
         match event {
             Event::Asked(c) if c.through.is_none() => {
                 self.families.insert(c.id.clone(), c.author_family);
                 self.open.insert(branch_of(&c.id).to_owned(), (c.id, c.tip, c.asked_at_ms));
             }
-            Event::Refused { change, author, .. } => {
+            Event::Refused { change, author, why } => {
                 let tip = asked.map(|(tip, _)| tip);
+                if let (crate::kinds::Refusal::ReadFirst(_), Some(tip)) = (&why, &tip) {
+                    self.held.insert(branch_of(&change).to_owned(), tip.clone());
+                }
                 self.back.push(Back { branch: branch_of(&change).to_owned(), author: seat_of(&author).to_owned(), tip, at_ms });
             }
             Event::Landed(l) if l.undoes.is_none() => {
@@ -247,6 +257,11 @@ impl Lands {
         self.open.values().map(|(_, tip, _)| tip)
     }
 
+    /// The commits that wait for their reader.
+    pub fn held(&self) -> impl Iterator<Item = &Oid> {
+        self.held.values()
+    }
+
     /// The branches that were handed in and have no answer, and since when.
     pub fn waits(&self) -> impl Iterator<Item = (&str, u64)> {
         self.open.iter().map(|(branch, (_, _, at))| (branch.as_str(), *at))
@@ -338,6 +353,10 @@ impl Every {
 
     pub fn open(&self) -> impl Iterator<Item = &Oid> {
         self.0.values().flat_map(Lands::open)
+    }
+
+    pub fn held(&self) -> impl Iterator<Item = &Oid> {
+        self.0.values().flat_map(Lands::held)
     }
 
     /// The projects and what each log says.
@@ -453,25 +472,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir2);
     }
 
+    fn oid(c: char) -> Oid {
+        Oid::try_from(c.to_string().repeat(40)).unwrap()
+    }
+
+    fn land_rows(id: &str, author_fam: &str, tip: &Oid, merge: &Oid, at: u64) -> Vec<Entry> {
+        let asked = json!({"id": id, "project": "toy", "author": "alice", "author_family": author_fam,
+            "tip": tip.as_str(), "base": "0".repeat(39) + "1", "asked_at_ms": at});
+        let landed = json!({"change": id, "author": "alice",
+            "place": {"commit": merge.as_str(), "tree": "d".repeat(40), "parent": "0".repeat(39) + "1"},
+            "touched": {"paths": ["checks/a.go"], "parts": [], "dangers": ["guard"]},
+            "chosen": [], "asked_at_ms": at, "waited": [], "unread": true});
+        vec![
+            serde_json::from_value(json!({"seq": 1, "at_ms": at, "event": {"asked": asked}})).unwrap(),
+            serde_json::from_value(json!({"seq": 2, "at_ms": at + 10, "event": {"landed": landed}})).unwrap(),
+        ]
+    }
+
     /// danger: lost-data: clean_read_at_ms must ignore same-family reads, clear on any finding,
     /// require two families when author_family is unknown, and preserve pre-landing reads.
     #[test]
     fn clean_reads_findings_and_family_rules_track_clean_read_at_ms() {
-        let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
         let mut lands = Lands::default();
-        let land_rows = |id: &str, author_fam: &str, tip: &Oid, merge: &Oid, at: u64| -> Vec<Entry> {
-            let asked = json!({"id": id, "project": "toy", "author": "alice", "author_family": author_fam,
-                "tip": tip.as_str(), "base": "0".repeat(39) + "1", "asked_at_ms": at});
-            let landed = json!({"change": id, "author": "alice",
-                "place": {"commit": merge.as_str(), "tree": "d".repeat(40), "parent": "0".repeat(39) + "1"},
-                "touched": {"paths": ["checks/a.go"], "parts": [], "dangers": ["guard"]},
-                "chosen": [], "asked_at_ms": at, "waited": [], "unread": true});
-            vec![
-                serde_json::from_value(json!({"seq": 1, "at_ms": at, "event": {"asked": asked}})).unwrap(),
-                serde_json::from_value(json!({"seq": 2, "at_ms": at + 10, "event": {"landed": landed}})).unwrap(),
-            ]
-        };
-
         // 1. Same-family read does not set clean_read_at_ms; cross-family read does.
         let (t1, m1) = (oid('1'), oid('a'));
         lands.add(land_rows("lane/one", "claude", &t1, &m1, 1_000));
@@ -515,20 +537,7 @@ mod tests {
     /// and pre-landing, clearing `clean_read_at_ms` and blocking later clean reads from restoring it.
     #[test]
     fn read_no_beat_counts_as_finding_on_tip_landed_commit_and_pre_landing() {
-        let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
         let mut lands = Lands::default();
-        let land_rows = |id: &str, author_fam: &str, tip: &Oid, merge: &Oid, at: u64| -> Vec<Entry> {
-            let asked = json!({"id": id, "project": "toy", "author": "alice", "author_family": author_fam,
-                "tip": tip.as_str(), "base": "0".repeat(39) + "1", "asked_at_ms": at});
-            let landed = json!({"change": id, "author": "alice",
-                "place": {"commit": merge.as_str(), "tree": "d".repeat(40), "parent": "0".repeat(39) + "1"},
-                "touched": {"paths": ["checks/a.go"], "parts": [], "dangers": ["guard"]},
-                "chosen": [], "asked_at_ms": at, "waited": [], "unread": true});
-            vec![
-                serde_json::from_value(json!({"seq": 1, "at_ms": at, "event": {"asked": asked}})).unwrap(),
-                serde_json::from_value(json!({"seq": 2, "at_ms": at + 10, "event": {"landed": landed}})).unwrap(),
-            ]
-        };
         let no_beat = |seq: u64, at: u64, tip: &Oid, by: &str, family: &str, why: &str| {
             let no = crate::words::No { tip: tip.clone(), by: by.into(), family: family.into(), why: why.into() };
             Entry::new(seq, at, Event::Beat { part: "enter".into(), round: 0, did: crate::words::say_no(&no), ended: None })
@@ -570,5 +579,27 @@ mod tests {
         assert!(lands.landed[3].finding_by.is_empty());
         lands.take(Entry::new(10, 32_000, Event::Read { tip: m4, by: "codex".into(), family: "gpt".into() }));
         assert_eq!(lands.landed[3].clean_read_at_ms, Some(32_000));
+    }
+
+    #[test]
+    fn a_commit_held_for_its_reader_is_kept_until_the_next_ask() {
+        let (tip, merge) = (oid('7'), oid('8'));
+        let rows = land_rows("lane/held", "claude", &tip, &merge, 1_000);
+        let Event::Asked(c) = rows[0].event.clone() else { panic!("the first row is the ask") };
+        let no = |why| Entry::new(2, 2_000, Event::Refused { change: c.id.clone(), author: "ann".into(), why });
+        let first = || no(crate::kinds::Refusal::ReadFirst(BTreeSet::from([Danger::Asked])));
+        let mut lands = Lands::default();
+        lands.add(vec![rows[0].clone()]);
+        lands.take(first());
+        assert_eq!((lands.open().count(), lands.held().collect::<Vec<_>>()), (0, vec![&tip]));
+        lands.take(rows[0].clone());
+        assert_eq!(lands.held().count(), 0, "asked again it is open");
+        lands.take(first());
+        rows.into_iter().skip(1).for_each(|row| lands.take(row));
+        assert_eq!(lands.held().count(), 0, "it is on main");
+        // What the front of program 22 has kept knows no held commits.
+        let mut old = serde_json::to_value(&lands).unwrap();
+        old.as_object_mut().unwrap().remove("held").expect("a field of its own");
+        assert_eq!(serde_json::from_value::<Lands>(old).unwrap().held().count(), 0);
     }
 }

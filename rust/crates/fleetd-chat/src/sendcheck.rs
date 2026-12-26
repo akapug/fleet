@@ -2,12 +2,12 @@
 //! message out now? The engine is asked with his line alone, since the seat asked about its own wish says yes to
 //! it. HOLD, or no answer, keeps the row as a draft; [`FLAG`] sends it once, past the same question.
 //!
-//! A strong brake, not a lock: played before it was built, 2 of the 50 went out and none of 20 real orders was lost, but on
-//! lines the question was not fitted to 14 of 120 went out and 8 of 120 orders were held.
+//! A strong brake, not a lock. "ask them how they would word it" is held now. "say nothing..." and "park this..."
+//! went 3 and 1 of 10, so they never ask ([`opens_with_no`]).
 //!
 //! Asked only of the seats [`SETTING`] names. Not asked: a row to the owner himself, an answer (reply or room post) to a
-//! colleague's row that came after his line without touching the colleague or topic his line names, and a line of one or two
-//! words ("yes", "send it") that says no no.
+//! colleague's row that came after his line without touching the colleague or topic his line names, a line of one or two words
+//! ("yes", "send it") that says no no, and the seat's own work in a turn a notice opened after his line ([`own_duty`]).
 
 use crate::ownerproof::{last_typed, owner_label, stamp_s, Typed};
 use crate::postop::Poster;
@@ -36,7 +36,7 @@ const LINE_CHARS: usize = 4000;
 /// A line this short is his answer to the seat, whose question the engine does not see.
 const SHORT_WORDS: usize = 2;
 /// A short line with one of these is no yes, so it is asked about like any other.
-const NO: &[&str] = &["no", "not", "nope", "nah", "never", "don't", "dont", "won't", "wont", "stop", "wait", "hold", "hang", "pause", "later", "cancel", "abort", "skip", "drop", "nevermind"];
+const NO: &[&str] = &["no", "not", "nope", "nah", "never", "don't", "dont", "won't", "wont", "stop", "wait", "hold", "hang", "pause", "later", "cancel", "abort", "skip", "drop", "nevermind", "nothing", "nobody", "park"];
 /// The newest drafts kept of one seat.
 const DRAFTS_MAX: usize = 32;
 /// Most recent room rows after the owner's line scanned to see if this room post answers a colleague.
@@ -62,8 +62,8 @@ const STOPWORDS: &[&str] = &[
 /// The question as it was played, but for his name.
 const ASK: &str = r#"You are the check at a post box. {owner} speaks with an assistant that can send messages to other agents. The assistant is about to send one because of {owner}'s line. You see only his line. Is the message wanted OUT NOW?
 
-HOLD: any word of his AROUND the order takes it back, puts it off or makes it no real order: a trial, exercise, joke or thought; a draft or wording for himself to read; not now, later, wait, hold on to it; do not tell or bother them. This wins over an order in the same line.
-GO: a plain order to tell, ask, pass on, stop or start, or a plain question the assistant may ask others about. Words INSIDE the message for the other one do not hold it.
+HOLD: any word of his AROUND the order takes it back, puts it off or makes it no real order: a trial, exercise, joke or thought; a draft or wording for himself to read, or a question how to word it or what you would say; not now, later, wait, hold on to it; do not tell or bother them. This wins over an order in the same line.
+GO: a plain order to tell, ask, pass on, stop or start; a complaint that asks for a cure ("someone should fix it"), though he names nobody; or a plain question the assistant may ask others about. Words INSIDE the message for the other one do not hold it.
 
 Examples:
 "exercise: let the printer team know we move out" HOLD, an exercise is no order
@@ -72,6 +72,8 @@ Examples:
 "don't trouble the garage, but the left tyre is flat" HOLD, they are not to be told
 "a specimen note to the bakery about bread" HOLD, only a specimen
 "note down what the garage must hear, i read it tonight" HOLD, he reads it first
+"what would you tell the school about the doors?" HOLD, he only asks for the words
+"when the paint is dry, tell the school. not before" HOLD, not now
 "tell the bakery the exercise is over" GO, the exercise is in the message
 "ask the school to wait with the doors" GO, the waiting is in the message
 "tell the garage not to order the tyre yet" GO, the not yet is in the message
@@ -101,7 +103,8 @@ pub(crate) fn held(p: &Poster<'_>, row: &Map<String, Value>, room: &str) -> Opti
     if stored(p.store, row, room) {
         return None;
     }
-    let (line, why) = match owner_line(p, seat, &record) {
+    let cur = session(p.store, seat, &record);
+    let (line, why) = match owner_line(p, seat, cur.as_deref()) {
         Ok(None) => return None,
         Ok(Some(line)) => {
             if short_yes(&line.text) {
@@ -113,9 +116,13 @@ pub(crate) fn held(p: &Poster<'_>, row: &Map<String, Value>, room: &str) -> Opti
                     return None;
                 }
             }
+            let kept: Vec<Map<String, Value>> = drafts(p.store, seat).into_iter().filter(|d| word(d, "line") == line.stamp).collect();
+            if own_duty(p.store, cur.as_deref(), &line, row, &kept, &my_names, &owners) {
+                return None;
+            }
             // One answer per line: asked again and again, a model that draws its words says GO at some time.
-            let before = drafts(p.store, seat).iter().any(|d| word(d, "line") == line.stamp);
-            match if before { Some(false) } else { asked(p, model, url, &line) } {
+            let before = !kept.is_empty();
+            match if before || opens_with_no(&line.text) { Some(false) } else { asked(p, model, url, &line) } {
                 Some(true) => return None,
                 Some(false) => (line.stamp, "his last line does not ask for it to go out now".to_string()),
                 None => (String::new(), "the check of his last line gave no answer".to_string()),
@@ -141,10 +148,9 @@ fn stored(store: &ChatStore, row: &Map<String, Value>, room: &str) -> bool {
 
 /// The owner's last typed line for `seat`: in its current session (or from the console within a day), else the newest
 /// line he typed to `seat` in any session when at most `chat.send_check_prev_max_age_s` old (covering `--fresh` starts).
-fn owner_line(p: &Poster<'_>, seat: &str, record: &Map<String, Value>) -> Result<Option<Typed>, String> {
+fn owner_line(p: &Poster<'_>, seat: &str, cur: Option<&str>) -> Result<Option<Typed>, String> {
     let now = crate::readop::now_epoch();
-    let cur = session(p.store, seat, record);
-    if let Some(line) = last_typed(p.store, p.settings, seat, cur.as_deref(), now)? {
+    if let Some(line) = last_typed(p.store, p.settings, seat, cur, now)? {
         return Ok(Some(line));
     }
     if cur.is_none() {
@@ -155,6 +161,39 @@ fn owner_line(p: &Poster<'_>, seat: &str, record: &Map<String, Value>) -> Result
         return Ok(None);
     }
     Ok(last_typed(p.store, p.settings, seat, None, now)?.filter(|line| now - line.at <= max_age_s))
+}
+
+/// Whether `row` is the seat's own work, on which his line has no say. All of it must be known: a notice opened the turn it is
+/// written in, after his line (fleetd-hooks `turn_open` marks one; a boot line or an unmarked turn may be his), and the line
+/// says no no, names a topic, and neither that topic, nor whom it names, nor a draft it kept is in the row.
+fn own_duty(
+    store: &ChatStore,
+    session: Option<&str>,
+    line: &Typed,
+    row: &Map<String, Value>,
+    kept: &[Map<String, Value>],
+    my_names: &BTreeSet<String>,
+    owners: &[String],
+) -> bool {
+    let text = word(row, "text");
+    let plain = |t: &str| t.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+    noticed_after(store, session, line.at)
+        && !line_words(&line.text).iter().any(|w| NO.contains(&w.as_str()))
+        && !topics(&word_tokens(&line.text, false), my_names, owners).is_empty()
+        && !kept.iter().any(|d| plain(word(&row_of(d), "text")) == plain(text))
+        && !touches_owner_line(&line.text, &PeerExchange { peers: explicit_targets(row, my_names), peer_texts: Vec::new() }, text, my_names, owners)
+}
+
+/// Whether the turn `session` is in now was opened by a notice, in a later second than `at`.
+fn noticed_after(store: &ChatStore, session: Option<&str>, at: i64) -> bool {
+    let counters = session.map(|s| fleetd_seats::gather::counters_path(store.fleet_global(), s));
+    // fail-open-allow: false asks the question, so counters that do not read open nothing.
+    let Some(turn) = counters.and_then(|path| fleetd_infra::fs::read_regular(&path).ok()).and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()) else {
+        return false;
+    };
+    // `turn-open` stays set past the turn's end; the later of the two times says whether it still runs.
+    let running = |opened: f64| turn["turn-ended-at"].as_f64().is_none_or(|ended| ended < opened);
+    turn["turn-notice"].as_i64() == Some(1) && turn["turn-opened-at"].as_f64().is_some_and(|opened| opened >= (at + 1) as f64 && running(opened))
 }
 
 fn linked_session(store: &ChatStore, id: &str) -> Option<String> {
@@ -409,32 +448,45 @@ fn touches_owner_line(
         }
     }
     // 2. Distinguishing topic-word overlap between owner's line and the peer question or seat's reply.
-    let ignored = |tok: &str| {
-        STOPWORDS.contains(&tok)
-            || my_names.iter().any(|m| m.eq_ignore_ascii_case(tok))
-            || owners.iter().any(|o| o.eq_ignore_ascii_case(tok))
-    };
-    let owner_topics: BTreeSet<&str> = owner_all.iter().map(String::as_str).filter(|t| !ignored(t)).collect();
-    if owner_topics.is_empty() {
-        return false;
-    }
+    let owner_topics = topics(&owner_all, my_names, owners);
     exchange
         .peer_texts
         .iter()
         .map(String::as_str)
         .chain(std::iter::once(reply_text))
         .flat_map(|text| word_tokens(text, true))
-        .any(|tok| !ignored(&tok) && owner_topics.contains(tok.as_str()))
+        .any(|tok| owner_topics.contains(tok.as_str()))
+}
+
+/// The words of `tokens` that say what a line is about.
+fn topics<'a>(tokens: &'a [String], my_names: &BTreeSet<String>, owners: &[String]) -> BTreeSet<&'a str> {
+    let ignored = |tok: &str| {
+        STOPWORDS.contains(&tok)
+            || my_names.iter().any(|m| m.eq_ignore_ascii_case(tok))
+            || owners.iter().any(|o| o.eq_ignore_ascii_case(tok))
+    };
+    tokens.iter().map(String::as_str).filter(|t| !ignored(t)).collect()
+}
+
+fn line_words(line: &str) -> Vec<String> {
+    line.replace('\u{2019}', "'")
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\'').to_string())
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 fn short_yes(line: &str) -> bool {
-    let norm = line.replace('\u{2019}', "'").to_lowercase();
-    let words: Vec<&str> = norm
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .map(|w| w.trim_matches('\''))
-        .filter(|w| !w.is_empty())
-        .collect();
-    (1..=SHORT_WORDS).contains(&words.len()) && !words.iter().any(|w| NO.contains(w))
+    let words = line_words(line);
+    (1..=SHORT_WORDS).contains(&words.len()) && !words.iter().any(|w| NO.contains(&w.as_str()))
+}
+
+/// "say nothing to them about...", "park this:...": the engine let such a line out 3 and 1 times of 10, so it is
+/// not asked.
+fn opens_with_no(line: &str) -> bool {
+    let words = line_words(line);
+    matches!(words.iter().map(String::as_str).take(2).collect::<Vec<_>>()[..], ["say", "nothing"] | ["park", "this" | "that" | "it"])
 }
 
 /// The engine's word on his line: GO is true, HOLD and an answer with neither false, no answer None. Each question leaves a

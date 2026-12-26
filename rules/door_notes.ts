@@ -756,7 +756,8 @@ export function judge(facts: Facts, host: Host): Verdict {
           moment: route + " (" + label + ")",
         }) as DoorSensorAdmit;
         if (admitted.status === "not_moved") {
-          return { kind: "cannot_decide", why: "not_moved:" + admitted.reason };
+          const detail = typeof admitted.detail === "string" && admitted.detail !== "" ? ":" + admitted.detail : "";
+          return { kind: "cannot_decide", why: "not_moved:" + admitted.reason + detail };
         }
         // `sensorgate._log`'s row, written after the answer (trusted and staged both), as `caller.after(spend)` writes it.
         if (admitted.row) effects.push({ op: "sensorgate_log", args: { row: admitted.row } });

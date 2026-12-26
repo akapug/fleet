@@ -121,6 +121,24 @@ impl Plan {
     }
 }
 
+fn far_dates(items: &Value, s: &Settings, now: f64) -> Value {
+    let words: Vec<String> = s.get("tasks.due_max_h").as_array().into_iter().flatten()
+        .filter_map(Value::as_str).map(str::to_owned).collect();
+    let limits = fleetd_tasks::resident::rowclock::parse_hours(&words);
+    let limit = |row: &Value| {
+        let priority = row.get("priority").and_then(Value::as_str)?.trim().to_ascii_uppercase();
+        limits.get(&priority).copied()
+    };
+    let mut out: Vec<Value> = items.as_array().into_iter().flatten().filter(|r| {
+        !matches!(r.get("state").and_then(Value::as_str), Some("closed" | "abandoned"))
+            && r.get("waits_for").and_then(Value::as_str).is_none_or(|w| w.trim().is_empty())
+            && limit(r).is_some_and(|max| r.get("due").and_then(Value::as_f64).is_some_and(|due| due - now > max))
+    }).map(|r| json!({"id": r.get("id"), "priority": r.get("priority"), "due": r.get("due"), "owner": r.get("owner")
+    })).collect();
+    out.sort_by(|a, b| a["due"].as_f64().unwrap_or_default().total_cmp(&b["due"].as_f64().unwrap_or_default()));
+    json!({"state": "OK", "why": null, "items": out})
+}
+
 pub fn read(root: &Path, sources: &Sources, s: &Settings, project: Option<&str>, now: f64) -> Map<String, Value> {
     let mut doc = pull(sources, project);
     // One read of the free lanes and one of the register serve the pool section and the picks, so both say one instant.
@@ -148,6 +166,7 @@ pub fn read(root: &Path, sources: &Sources, s: &Settings, project: Option<&str>,
     ] {
         doc.insert(key.into(), value);
     }
+    doc.insert("far_dates".into(), far_dates(doc.get("items").unwrap_or(&Value::Null), s, now));
     doc
 }
 
@@ -425,11 +444,31 @@ fn pick_lines(picks: &Value) -> Vec<String> {
     out
 }
 
+fn far_date_lines(far: &Value) -> Vec<String> {
+    if far["state"] != "OK" {
+        return vec![format!("Far dates with no reason: UNKNOWN: {}", say(far.get("why")))];
+    }
+    let items = far["items"].as_array().cloned().unwrap_or_default();
+    let mut out = vec![format!(
+        "Far dates with no reason: {} (a --due past its priority's tasks.due_max_h and no --waits-for on the row; none is the goal):",
+        items.len()
+    )];
+    for r in &items {
+        let at = r["due"].as_f64().map_or("?".to_owned(), fleetd_infra::time::epoch_ts_f64);
+        out.push(format!("  {} {} due {}", say(r.get("id")), say(r.get("priority")), at));
+    }
+    if items.is_empty() {
+        out.pop();
+    }
+    out
+}
+
 pub fn lines(doc: &Map<String, Value>) -> Vec<String> {
     let section = |k: &str| doc.get(k).cloned().unwrap_or_else(|| json!({"state": "UNKNOWN", "why": "not read"}));
     let planner = section("planner");
     let mut out = vec![format!("Planner (main's read-out): {}: {}", say(planner.get("state")), say(planner.get("why")))];
     out.extend(pick_lines(&section("picks")));
+    out.extend(far_date_lines(&section("far_dates")));
     out.extend(pool_lines(&section("headroom")));
     let asks = section("big_asks");
     let asks_why = asks.get("why").filter(|w| truthy(w)).map_or(String::new(), |w| format!(": {}", cut(&say(Some(w)), 240)));

@@ -57,6 +57,12 @@ sha256_cmd=""
 target_sha256=""
 have() { command -v "$1" >/dev/null 2>&1; }
 have git || missing="$missing git"
+# Said, never required: `fleet land` merges with `git --attr-source`, which Git 2.41 added. The rest runs on an older one.
+git_found=$(git --version 2>/dev/null | sed -n 's/^git version \([0-9][0-9]*\.[0-9][0-9.]*\).*/\1/p')
+git_minor=${git_found#*.}
+if [ -n "$git_found" ] && { [ "${git_found%%.*}" -lt 2 ] || { [ "${git_found%%.*}" -eq 2 ] && [ "${git_minor%%.*}" -lt 41 ]; }; }; then
+    printf 'install: found Git %s; landing a lane (fleet land) needs Git 2.41 or newer. The rest of Fleet is not held back by this.\n' "$git_found" >&2
+fi
 have ssh-keygen || missing="$missing ssh-keygen(OpenSSH client)"   # Fab signs each request with it
 if [ "$is_prebuilt" = 1 ]; then
     case "$os $arch" in
@@ -199,10 +205,14 @@ elif [ "$already" = 0 ] && [ "$is_prebuilt" = 1 ]; then
     else
         from="${FLEET_INSTALL_URL:-$prebuilt_url}/$prebuilt_file"
         printf 'install: downloading %s\n' "$from"
-        curl -fL --retry 3 --progress-bar -o "$fetched/$prebuilt_file" "$from" || {
-            [ "$?" != 23 ] || die "no room for the download in $fetched (is the disk full?)"
+        # --retry does not begin again a download that broke off (curl 16, 18, 55, 56, 92); an older curl has no word for it.
+        left=2
+        until curl -fL --retry 3 --progress-bar -o "$fetched/$prebuilt_file" "$from"; do
+            why=$?
+            case $why in 16|18|55|56|92) [ "$left" = 0 ] || { left=$((left - 1)); printf 'install: the download broke off; beginning it again\n' >&2; continue; } ;; esac
+            [ "$why" != 23 ] || die "no room for the download in $fetched (is the disk full?)"
             die 'the download failed, for the reason curl gives above'
-        }
+        done
     fi
     actual_sha256=$(sha256_file "$fetched/$prebuilt_file" 2>/dev/null) || actual_sha256=''
     if [ -z "$actual_sha256" ] || [ "$actual_sha256" != "$target_sha256" ]; then

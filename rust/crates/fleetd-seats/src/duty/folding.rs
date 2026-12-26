@@ -146,7 +146,12 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         .unwrap_or_default();
     // What the seat measured as its best rides every fold (crate::best), as it rides every compaction.
     let best = crate::best::carried(&duty.global_dir, &duty.state_root, seat, settings_map.get(crate::best::SETTING));
-    let rows_block = [best, rows_block].into_iter().filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n");
+    // What the seat settled with the owner rides every fold (crate::settled), as it rides every compaction.
+    let settled = crate::settled::carried(&duty.global_dir, &duty.state_root, seat, settings_map.get(crate::settled::SETTING));
+    // So does its keeper's REALM TURNINGS page, named in its record (crate::turnings): a fold starts from it.
+    let user_home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let turnings = crate::turnings::carried_from(&record, settings_map.get(crate::fold::JOURNAL_DIRS_SETTING), &user_home);
+    let rows_block = [best, settled, turnings, rows_block].into_iter().filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n");
     let carried = match (carried, rows_block.is_empty()) {
         (Some(seed), false) => Some(format!("{seed}\n\n{rows_block}")),
         (None, false) => Some(rows_block),

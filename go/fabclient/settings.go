@@ -25,6 +25,7 @@ var doorSettings = map[string]string{
 	"master_unit_s":              "client.ssh_master_unit_s",
 	"wait_carrier_s":             "client.wait_carrier_s",
 	"follow_patience_s":          "client.follow_patience_s",
+	"job_silent_min":             "client.job_silent_min",
 	"follow_reconnect_window_ms": "client.follow_reconnect_window_ms",
 	"follow_reconnect_lead_ms":   "client.follow_reconnect_lead_ms",
 	"follow_reconnect_cap_ms":    "client.follow_reconnect_cap_ms",

@@ -96,13 +96,23 @@ pub(crate) fn task_tokens(message: &str) -> Vec<String> {
     out
 }
 
-/// Whether a commit message is git's own revert: a line opening "This reverts commit", under a subject that is not itself
-/// the undoing of a revert (`Reapply "..."`, `Revert "Revert ...`), which puts the work back.
+/// Whether a commit message is a real revert (git's own `Revert "..."` or the landing door's `take out`),
+/// never a bring-back (`Reapply "..."`, `Revert "Revert ..."`, or a squashed/landed change that carries
+/// `This reverts commit` only to undo an earlier take-out).
 fn is_revert(message: &str) -> bool {
     let subject = message.lines().next().unwrap_or_default();
-    !subject.starts_with("Reapply ")
-        && !subject.starts_with("Revert \"Revert ")
-        && message.lines().any(|l| l.starts_with("This reverts commit "))
+    if subject.starts_with("Reapply ") || subject.starts_with("Revert \"Revert ") {
+        return false;
+    }
+    if let Some(row) = message.lines().rev().find_map(|l| l.strip_prefix("Land-Record: ")) {
+        if let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(row) {
+            return rec.get("undoes").is_some_and(|v| !v.is_null());
+        }
+    }
+    let revert_subject = subject.starts_with("Revert ")
+        || subject.starts_with("take out ")
+        || subject.starts_with("take out:");
+    revert_subject && message.lines().any(|l| l.starts_with("This reverts commit "))
 }
 
 impl Meter {
@@ -848,7 +858,8 @@ impl Meter {
                     value_said(got.get("current").and_then(Value::as_f64), unit),
                 ),
                 "note": note_lines.join("\n"),
-                "priority": conf.fix_priority, "project": conf.fix_project, "owner": conf.seat,
+                "priority": conf.fix_priority, "project": conf.fix_project,
+                "owner": fleetd_tasks::keeper_of(&self.fleet_home.join("_global"), None, &["rust/crates/fleetd-release"]).unwrap_or_else(|| conf.seat.clone()),
                 "due": format!("{}h", conf.fix_due_h),
             })
         });

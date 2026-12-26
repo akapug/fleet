@@ -75,6 +75,26 @@ func TestChatFilteredDetectsPipedPeerAndIgnoresUnpiped(t *testing.T) {
 		t.Fatalf("self-held pipe reported filtered: %q", got)
 	}
 
+	// A process of this session that has ended and is not yet collected filters nothing, though its fd folder is refused.
+	ended := exec.Command(os.Args[0], "-test.run=^TestChatFilteredHoldPipeHelper$")
+	ended.Env = append(os.Environ(), "FLEET_CHATFILTERED_HOLD_PIPE=exit")
+	goneR, goneW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer goneR.Close()
+	ended.ExtraFiles = []*os.File{goneW}
+	if err := ended.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = goneW.Close()
+	_, _ = io.ReadAll(goneR) // its files close after its memory is given up
+	got := chatFiltered()
+	_ = ended.Wait()
+	if got != "" {
+		t.Fatalf("an ended process reported as a filter: %q", got)
+	}
+
 	// 2. A pipe whose read end is held by a peer process in the same session IS detected.
 	rPeer, wPeer, err := os.Pipe()
 	if err != nil {
@@ -104,7 +124,7 @@ func TestChatFilteredDetectsPipedPeerAndIgnoresUnpiped(t *testing.T) {
 	_, _ = io.ReadAll(readyR)
 
 	os.Stdout = wPeer
-	got := chatFiltered()
+	got = chatFiltered()
 	_ = wPeer.Close()
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("helper wait: %v", err)

@@ -517,9 +517,10 @@ pub trait PaneHost {
         self.stop_in_place(&pane.handle, within_s)
     }
 
-    /// Close the dead tabs a seat left beside its live pane `used` (its lasting key): whole tabs with no process, titled
-    /// exactly as one of `titles`. What was done, in words; empty when nothing was. A host without such tabs does nothing.
-    fn close_dead_tabs(&self, _titles: &[String], _used: &str) -> String {
+    /// Close the dead tabs a seat left beside its pane `used` (its lasting key): whole tabs with no process, titled
+    /// exactly as one of `titles`. `used` is its live pane, or with `ended` the dead one a closed seat was last in, which
+    /// closes too. What was done, in words; empty when nothing was. A host without such tabs does nothing.
+    fn close_dead_tabs(&self, _titles: &[String], _used: &str, _ended: bool) -> String {
         String::new()
     }
 
@@ -967,7 +968,7 @@ impl PaneHost for Typing {
     fn stop_owned(&self, pane: &Pane, within_s: f64, owns: &dyn Fn(i32, i32) -> bool) -> Result<Stopped, HostError> {
         self.inner.stop_owned(pane, within_s, owns)
     }
-    fn close_dead_tabs(&self, titles: &[String], used: &str) -> String { self.inner.close_dead_tabs(titles, used) }
+    fn close_dead_tabs(&self, titles: &[String], used: &str, ended: bool) -> String { self.inner.close_dead_tabs(titles, used, ended) }
     fn fit_pane(&self, handle: &str) -> String { self.inner.fit_pane(handle) }
     fn draft(&self, handle: &str) -> Option<Draft> { self.inner.draft(handle) }
     fn parked(&self, handle: &str) -> Option<bool> { self.inner.parked(handle) }
@@ -3105,7 +3106,7 @@ pub mod orca {
             let pane_key = listed.or_else(|| samepane::made_key(&made));
             // Back in its old tab only when Orca names that very pane.
             let said = start.had.as_ref().filter(|had| in_place && pane_key.as_deref() == Some(had.key.as_str()))
-                .map(|had| format!("it came back in its old tab{}", self.close_left_behind(&had.titles, &had.key)));
+                .map(|had| format!("it came back in its old tab{}", self.close_left_behind(&had.titles, &had.key, false)));
             let moved = if in_place { None } else { pane_key.as_deref().and_then(|used| self.close_moved_from(start, used)) };
             let said: Vec<String> = [said, self.not_in_its_group(start), moved, fitted].into_iter().flatten().collect();
             let said = (!said.is_empty()).then(|| said.join("; "));
@@ -3162,8 +3163,8 @@ pub mod orca {
             self.stopped_in_place(handle, within_s).or_else(|why| self.stop(handle).map(|()| Stopped::Closed(why)))
         }
 
-        fn close_dead_tabs(&self, titles: &[String], used: &str) -> String {
-            self.close_left_behind(titles, used)
+        fn close_dead_tabs(&self, titles: &[String], used: &str, ended: bool) -> String {
+            self.close_left_behind(titles, used, ended)
         }
 
         fn tab_groups(&self, pane_key: &str) -> Result<Option<TabGroups>, HostError> {
@@ -4172,16 +4173,30 @@ pub mod orca {
     }
 
     /// Whether a rendered screen whose box [`screen_draft`] did not find shows agy at work: its last row is agy's
-    /// status bar (the hint, a run of blanks, ` · ` words) and either the hint is `esc to cancel`, or it is
-    /// `? for shortcuts` with helpers running and no box rule near the bar. Claude Code's footer under its ruled box
-    /// and a page's own `esc to cancel` are neither.
+    /// status bar (the hint, a run of blanks, ` · ` words) and either the hint is `esc to cancel` with agy's own
+    /// work standing over it and no box rule over the bar, or it is `? for shortcuts` with helpers running (the
+    /// bar's own `subagent` word) and no box rule near the bar. Claude Code's footer under its ruled box and a
+    /// page's own `esc to cancel` are neither.
+    ///
+    /// [`DraftState::Busy`] is read as nobody being told ([`gate_send`] holds the line, `duty::observations::
+    /// unread_box` calls the box readable), so a hint alone proves nothing: a pane that stopped drawing keeps its
+    /// last frame, and the bar would read as work forever. `esc to cancel` is agy's hint DURING a run and its
+    /// text stands on every page, so that arm asks [`agy_working`] of the rows over the bar.
     fn agy_at_work(shown: &serde_json::Value) -> bool {
         let Some(tail) = shown.get("terminal").and_then(|t| t.get("tail")).and_then(|v| v.as_array()) else { return false };
         let rows: Vec<String> = tail.iter().filter_map(|l| l.as_str()).map(|l| crate::health::strip_ansi(l).trim().to_owned()).filter(|l| !l.is_empty()).collect();
         let Some((bar, above)) = rows.split_last() else { return false };
         let words = |hint: &str| bar.strip_prefix(hint).filter(|rest| rest.starts_with("   ") && rest.contains(" \u{b7} "));
-        words("esc to cancel").is_some()
-            || words("? for shortcuts").is_some_and(|rest| rest.contains("subagent") && !above.iter().rev().take(6).any(|row| ruled(row)))
+        let no_rule = || !above.iter().rev().take(6).any(|row| ruled(row));
+        (words("esc to cancel").is_some() && no_rule() && above.iter().any(|row| agy_working(row)))
+            || words("? for shortcuts").is_some_and(|rest| rest.contains("subagent") && no_rule())
+    }
+
+    /// Whether `row` is agy's own working line, by the reader `agy_signin` already ships for it
+    /// (`crate::agy_signin::working_line`): a spinner glyph, a `running...` / `thinking...` / `working...` line,
+    /// or a working footer. A rule, a box row or a page's prose is none.
+    fn agy_working(row: &str) -> bool {
+        crate::agy_signin::working_line(row)
     }
 
     fn agy_ended(shown: &serde_json::Value) -> bool {
@@ -5362,6 +5377,92 @@ pub mod headless {
         log: std::path::PathBuf,
     }
 
+    #[derive(Clone)]
+    struct ParsedPane {
+        handle: String,
+        title: Option<String>,
+        cwd: Option<String>,
+        pid: Option<i64>,
+        start: Option<i64>,
+        log: Option<String>,
+    }
+
+    const PANE_CACHE_MAX: usize = 4096;
+
+    #[derive(Default)]
+    struct PaneCache {
+        tick: u64,
+        entries: std::collections::HashMap<std::path::PathBuf, (fleetd_infra::filecache::FileStamp, ParsedPane, u64)>,
+    }
+
+    static HEADLESS_PANE_CACHE: std::sync::OnceLock<std::sync::Mutex<PaneCache>> = std::sync::OnceLock::new();
+
+    #[cfg(test)]
+    std::thread_local! {
+        pub(crate) static PANE_JSON_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn pane_cache() -> &'static std::sync::Mutex<PaneCache> {
+        HEADLESS_PANE_CACHE.get_or_init(|| {
+            fleetd_infra::heap::register(|| {
+                let r = fleetd_infra::heap::Reading::new(
+                    "seats.host.headless_panes",
+                    "host.rs:HEADLESS_PANE_CACHE",
+                    "stamp-keyed immutable headless pane record cache",
+                )
+                .bound(PANE_CACHE_MAX);
+                Some(vec![r.read(pane_cache(), |r, c| r.entries(c.entries.len()))])
+            });
+            std::sync::Mutex::new(PaneCache::default())
+        })
+    }
+
+    fn read_pane_cached(path: &std::path::Path) -> Option<ParsedPane> {
+        let stamp = fleetd_infra::filecache::FileStamp::of_file(path)?;
+        let settled = stamp.settled();
+        if settled {
+            if let Ok(mut guard) = pane_cache().lock() {
+                if guard.entries.get(path).is_some_and(|(s, _, _)| *s == stamp) {
+                    guard.tick = guard.tick.wrapping_add(1);
+                    let tick = guard.tick;
+                    if let Some(entry) = guard.entries.get_mut(path) {
+                        entry.2 = tick;
+                        return Some(entry.1.clone());
+                    }
+                }
+            }
+        }
+        let bytes = fleetd_infra::filecache::read_bounded(path, 1 << 20).ok()?;
+        #[cfg(test)]
+        PANE_JSON_DECODES.with(|c| c.set(c.get() + 1));
+        let record = fleetd_infra::json::decode::<serde_json::Value>(&bytes).ok()?;
+        let parsed = ParsedPane {
+            handle: record.get("handle").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
+            title: record.get("title").and_then(|v| v.as_str()).map(str::to_owned),
+            cwd: record.get("cwd").and_then(|v| v.as_str()).map(str::to_owned),
+            pid: record.get("pid").and_then(|v| v.as_i64()),
+            start: record.get("start").and_then(|v| v.as_i64()),
+            log: record.get("log").and_then(|v| v.as_str()).map(str::to_owned),
+        };
+        if settled && fleetd_infra::filecache::FileStamp::of_file(path) == Some(stamp) {
+            if let Ok(mut guard) = pane_cache().lock() {
+                if !guard.entries.contains_key(path) && guard.entries.len() >= PANE_CACHE_MAX {
+                    if let Some(oldest) = guard.entries.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone()) {
+                        guard.entries.remove(&oldest);
+                    }
+                }
+                guard.tick = guard.tick.wrapping_add(1);
+                let tick = guard.tick;
+                guard.entries.insert(path.to_path_buf(), (stamp, parsed.clone(), tick));
+            }
+        }
+        Some(parsed)
+    }
+
+    fn safe_handle_filename(handle: &str) -> bool {
+        !handle.is_empty() && handle != "." && handle != ".." && !handle.contains(['/', '\\', '\0'])
+    }
+
     /// Default timeout for transient service launcher calls when `seats.host_timeout_s` is absent.
     const UNIT_TIMEOUT_DEFAULT_S: f64 = 15.0;
 
@@ -5442,21 +5543,20 @@ pub mod headless {
             settings: &dyn Settings,
             env: impl Fn(&str) -> Option<String>,
         ) -> Result<Self, HostError> {
-            let root = settings
-                .text("seats.headless_state_root")
-                .or_else(|_| settings.text("seats.state_root"))
-                .or_else(|_| {
-                    env("FLEETD_STATE_ROOT").ok_or_else(|| {
-                        HostError::refused(
-                            "the headless host keeps its panes under a state root, and this caller has none",
-                        )
-                    })
+            let non_empty = |key: &str| {
+                settings
+                    .text(key)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            };
+            let root = non_empty("seats.headless_state_root")
+                .or_else(|| non_empty("seats.state_root"))
+                .or_else(|| env("FLEETD_STATE_ROOT").filter(|s| !s.trim().is_empty()))
+                .ok_or_else(|| {
+                    HostError::refused(
+                        "the headless host keeps its panes under a state root, and this caller has none",
+                    )
                 })?;
-            if root.trim().is_empty() {
-                return Err(HostError::refused(
-                    "the headless host keeps its panes under a state root, and this caller has none",
-                ));
-            }
             let unit_timeout_s = settings
                 .number("seats.host_timeout_s")
                 .ok()
@@ -5612,6 +5712,20 @@ pub mod headless {
         }
 
         fn record(&self, handle: &str) -> Result<Record, HostError> {
+            let bad = || HostError::unreadable(format!("headless pane record {handle} is unreadable"));
+            let to_record = |parsed: ParsedPane| -> Result<Record, HostError> {
+                let pid = parsed.pid.ok_or_else(bad)?;
+                let log = parsed.log.ok_or_else(bad)?;
+                Ok(Record { pid, start: parsed.start, log: std::path::PathBuf::from(log) })
+            };
+            if safe_handle_filename(handle) {
+                let direct = self.panes.join(format!("{handle}.json"));
+                if let Some(parsed) = read_pane_cached(&direct) {
+                    if parsed.handle == handle {
+                        return to_record(parsed);
+                    }
+                }
+            }
             let names = match std::fs::read_dir(&self.panes) {
                 Ok(entries) => entries,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -5628,26 +5742,38 @@ pub mod headless {
                 if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
-                let Ok(bytes) = fleetd_infra::fs::read_regular(&entry.path()) else { continue };
-                let Ok(value) = fleetd_infra::json::decode::<serde_json::Value>(&bytes) else { continue };
-                if value.get("handle").and_then(serde_json::Value::as_str) != Some(handle) {
+                let Some(parsed) = read_pane_cached(&entry.path()) else { continue };
+                if parsed.handle != handle {
                     continue;
                 }
-                let bad = || {
-                    HostError::unreadable(format!("headless pane record {handle} is unreadable"))
-                };
-                let pid = value.get("pid").and_then(serde_json::Value::as_i64).ok_or_else(bad)?;
-                let log = value.get("log").and_then(serde_json::Value::as_str).ok_or_else(bad)?;
-                // `start` is absent when the record stored null; `stop` requires positive recorded
-                // start-time identity and refuses to signal when `start` is `None`.
-                return Ok(Record {
-                    pid,
-                    start: value.get("start").and_then(serde_json::Value::as_i64),
-                    log: std::path::PathBuf::from(log),
-                });
+                return to_record(parsed);
             }
             Err(HostError::not_found(format!("no pane {handle}")))
         }
+
+        /// Whether `handle` is alive in this headless pane host without scanning sibling pane records.
+        pub fn pane_alive(&self, handle: &str) -> Result<bool, HostError> {
+            match self.record(handle) {
+                Ok(rec) => match rec.start {
+                    Some(start) => Ok(self
+                        .starttime(rec.pid)
+                        .map_err(|why| {
+                            HostError::unreadable(format!(
+                                "headless pane {handle}: {why}, so whether it is alive is UNKNOWN"
+                            ))
+                        })?
+                        == Some(start)),
+                    None => Ok(false),
+                },
+                Err(HostError::NotFound(_)) => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    /// Single-handle liveness lookup against the headless host configured by `settings`.
+    pub fn pane_alive(settings: &dyn Settings, handle: &str) -> Result<bool, HostError> {
+        Headless::new(settings)?.pane_alive(handle)
     }
 
     impl PaneHost for Headless {
@@ -5676,32 +5802,27 @@ pub mod headless {
                 if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
-                let bytes = match fleetd_infra::filecache::read_bounded(&entry.path(), 1 << 20) {
-                    Ok(bytes) => bytes,
-                    Err(_) => continue, // fail-open-allow: a row that would not read is skipped from the display list only
-                };
-                let Ok(record) = fleetd_infra::json::decode::<serde_json::Value>(&bytes) else {
-                    continue;
-                };
-                let handle = record.get("handle").and_then(|v| v.as_str()).unwrap_or_default();
-                let pid = record.get("pid").and_then(|v| v.as_i64());
-                let start = record.get("start").and_then(|v| v.as_i64());
+                // fail-open-allow: a row that would not read is skipped from the display list only
+                let Some(parsed) = read_pane_cached(&entry.path()) else { continue };
+                let handle = parsed.handle;
+                let pid = parsed.pid;
+                let start = parsed.start;
                 let alive = match (pid, start) {
                     (Some(pid), Some(start)) => self.starttime(pid).map_err(|why| HostError::unreadable(format!("headless pane {handle}: {why}, so whether it is alive is UNKNOWN")))? == Some(start),
                     _ => false,
                 };
-                let at = record
-                    .get("log")
-                    .and_then(|v| v.as_str())
+                let at = parsed
+                    .log
+                    .as_deref()
                     .and_then(|log| std::fs::metadata(log).ok())
                     .and_then(|meta| meta.modified().ok())
                     .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|at| at.as_secs_f64());
                 let quiet = at.map(|at| now - at).filter(|age| *age >= 0.0);
                 rows.push(Pane {
-                    handle: handle.to_owned(),
-                    title: record.get("title").and_then(|v| v.as_str()).map(str::to_owned),
-                    cwd: record.get("cwd").and_then(|v| v.as_str()).map(str::to_owned),
+                    handle,
+                    title: parsed.title,
+                    cwd: parsed.cwd,
                     alive,
                     leader: alive.then_some(pid).flatten(),
                     last_output_s: quiet,
@@ -6064,7 +6185,7 @@ mod typing_tests {
 
     #[test]
     fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
-        assert_eq!(headless::headless_slice("fleet-demobc"), "agents-fleet_demobc.slice");
+        assert_eq!(headless::headless_slice("fleet-demodc"), "agents-fleet_demodc.slice");
         assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
         assert_eq!(headless::headless_slice(""), "agents.slice");
         assert_eq!(headless::headless_slice("---"), "agents.slice");
@@ -6072,7 +6193,7 @@ mod typing_tests {
             "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
         ));
         assert!(!headless::running_in_resident_service(
-            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demobc.slice/fleet-headless-pane_1.service\n"
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demodc.slice/fleet-headless-pane_1.service\n"
         ));
         assert!(!headless::running_in_resident_service(
             "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
@@ -6145,10 +6266,10 @@ mod typing_tests {
             let start = Start {
                 cwd: dir.to_string_lossy().into_owned(),
                 place: None,
-                title: "fleet-demobc helper task/24093".into(),
+                title: "fleet-demodc helper task/24093".into(),
                 line: "echo isolated-ok; sleep 30".into(),
                 folder: None,
-                seat: "fleet-demobc".into(),
+                seat: "fleet-demodc".into(),
                 had: None,
             };
             let handle = host.start(&start).unwrap();
@@ -6156,7 +6277,7 @@ mod typing_tests {
             assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
             let line = calls.lines().next().unwrap();
             assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
-            assert!(line.contains("--slice=agents-fleet_demobc.slice"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demodc.slice"), "{line}");
             assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
             assert!(line.contains("-p Type=exec"), "{line}");
             assert!(line.contains("-p StandardInput=null"), "{line}");
@@ -6836,5 +6957,71 @@ mod typing_tests {
         fn draft(&self, _: &str) -> Option<Draft> { self.0.draft("") }
         fn send(&self, _: &str, keys: &str, enter: bool) -> Result<(), HostError> { self.0.send("", keys, enter) }
         fn take_back(&self, handle: &str, keys: &str) -> Result<(), HostError> { self.0.take_back(handle, keys) }
+    }
+
+    /// danger: stuck: Headless::list and headless_helper_alive previously scanned and JSON-decoded every
+    /// historical pane record on every call (~473 files x 40 calls/tick in lane-fill-nudge); settled pane
+    /// records must serve from a stamp-keyed cache and single-handle liveness checks must not scan the dir.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_list_caches_settled_pane_records_and_helper_alive_avoids_dir_scan() {
+        use crate::lifecycle::{RealStat, StatRead, StatSource};
+        let root = std::env::temp_dir().join(format!("headless-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("fleetd-front");
+        let panes = state.join("panes");
+        std::fs::create_dir_all(&panes).unwrap();
+        let self_pid = i64::from(std::process::id());
+        let StatRead::Read(birth) = RealStat::at(std::path::Path::new("/proc")).stat(self_pid) else {
+            panic!("could not stat self pid");
+        };
+        let self_start = i64::try_from(birth.starttime).unwrap();
+        let write_pane = |handle: &str, pid: i64, start: i64, title: &str| {
+            let log = panes.join(format!("{handle}.log"));
+            std::fs::write(&log, b"").unwrap();
+            let rec = serde_json::json!({"handle": handle, "title": title, "cwd": "/tmp/room", "pid": pid, "start": start, "log": log.to_string_lossy()});
+            std::fs::write(panes.join(format!("{handle}.json")), rec.to_string()).unwrap();
+        };
+        let pad = "x".repeat(320);
+        for i in 0..200usize {
+            write_pane(&format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demohc-qwen-2 helper task/{} {pad}", 10000 + i));
+        }
+        write_pane("pane_live_0", self_pid, self_start, "fleet-demohc-qwen-2 helper task/20000");
+        write_pane("pane_live_1", self_pid, self_start, "fleet-demohc-qwen-2 helper task/20001");
+
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
+        let host = headless::Headless::new_with_env(&Shipped(state.clone()), |k| {
+            (k == "FLEETD_STATE_ROOT").then(|| state.to_string_lossy().into_owned())
+        }).unwrap();
+        assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 2);
+
+        let d0 = headless::PANE_JSON_DECODES.with(|c| c.get());
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..20 {
+            assert_eq!(host.list(None).unwrap().len(), 202);
+        }
+        let list_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        let list_decodes = headless::PANE_JSON_DECODES.with(|c| c.get()).saturating_sub(d0);
+        assert!(list_rchar < 256 * 1024, "20 warm Headless::list() read {list_rchar} B (expected < 256 KiB)");
+        assert_eq!(list_decodes, 0, "20 warm Headless::list() over settled panes must perform 0 JSON decodes (got {list_decodes})");
+
+        let duty = crate::duty::SeatsDuty::new(&root, &state, None);
+        let d1 = headless::PANE_JSON_DECODES.with(|c| c.get());
+        let r1 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..20 {
+            assert!(crate::duty::headless_helper_alive(&duty, "pane_live_0"));
+            assert!(!crate::duty::headless_helper_alive(&duty, "pane_dead_0005"));
+            assert!(!crate::duty::headless_helper_alive(&duty, "pane_missing"));
+        }
+        let alive_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r1);
+        let alive_decodes = headless::PANE_JSON_DECODES.with(|c| c.get()).saturating_sub(d1);
+        assert!(alive_rchar < 128 * 1024, "60 headless_helper_alive() read {alive_rchar} B (expected < 128 KiB)");
+        assert_eq!(alive_decodes, 0, "60 warm headless_helper_alive() calls must perform 0 JSON decodes (got {alive_decodes})");
+
+        drop(_settled);
+        write_pane("pane_live_new", self_pid, self_start, "fleet-demohc-qwen-2 helper task/20099");
+        assert!(crate::duty::headless_helper_alive(&duty, "pane_live_new"));
+        assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 3);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

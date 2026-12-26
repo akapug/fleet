@@ -280,7 +280,6 @@ mod hardening_w3_tests {
     use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
 
     struct Scratch(PathBuf);
 
@@ -311,7 +310,8 @@ mod hardening_w3_tests {
             let _ = tx.send(tail.read(1024).map_err(|e| e.kind()));
         });
         let got = rx
-            .recv_timeout(Duration::from_secs(2))
+            // The event is the answer arriving; `crate::testwait::patience` is that one limit, never a guess at 2 s.
+            .recv_timeout(crate::testwait::patience())
             .expect("Tail::read must not block on a FIFO");
         let _ = handle.join();
         assert_eq!(got, Err(io::ErrorKind::InvalidInput));

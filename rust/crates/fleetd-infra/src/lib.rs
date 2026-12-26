@@ -21,6 +21,7 @@ pub mod claimsbook;
 #[cfg(unix)]
 pub mod codex_pool_policy;
 pub mod codexreset;
+pub mod computer_use;
 pub mod crypto;
 pub mod cv;
 pub mod device_map;
@@ -44,6 +45,7 @@ pub mod guardhooks;
 pub mod hand_start;
 #[cfg(unix)]
 pub mod heap;
+pub mod helperplaces;
 pub mod http;
 pub mod install_kind;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -68,11 +70,16 @@ mod teeth;
 #[path = "../tests/support/file_open.rs"]
 #[doc(hidden)]
 pub mod test_file_open;
+#[cfg(all(feature = "test-support", unix))]
+#[path = "../tests/support/mtime.rs"]
+#[doc(hidden)]
+pub mod test_mtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod managed_process;
 pub mod mask;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod netlink;
+pub mod oncall;
 #[cfg(unix)]
 pub mod nofile;
 #[cfg(unix)]
@@ -101,6 +108,7 @@ pub mod role_traits;
 pub mod seat_name;
 pub mod session_gate;
 pub mod settings_keyed;
+pub mod settings_spec;
 pub mod settings_until;
 pub mod seatfamily;
 pub mod shell;

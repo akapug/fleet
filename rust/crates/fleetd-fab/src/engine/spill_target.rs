@@ -14,7 +14,7 @@ pub const DEFAULT_SPILL_WARM_WAIT_S: u64 = 300;
 /// policy, or a live config.set). Off, it builds cold in its room.
 pub const SPILL_IDLE_WARM: &str = "placement.spill_idle_warm";
 /// placement.spill_idle_warm as fabd ships it.
-pub const DEFAULT_SPILL_IDLE_WARM: bool = false;
+pub const DEFAULT_SPILL_IDLE_WARM: bool = true;
 /// Whether a spilled job whose arm takes no slot of the hot store counts as holding none (JobEngine::next_slots; fabd.json
 /// policy, or a live config.set). Ships off: it counts as one not read yet for as long as it runs.
 pub const SPILL_FREES_SLOT: &str = "placement.spill_frees_slot";
@@ -114,6 +114,18 @@ impl SpillTarget {
                 "its Cargo target: a warm slot of its repo on the overflow volume, leased or made up to job.target_slots_max (no slot of its repo it can grow in place on the hot store); {}",
                 wait(wait_s)),
         }
+    }
+}
+
+impl super::JobEngine {
+    /// What each idle warm slot of `job`'s repo on `host`'s hot store holds, as its probe read them, least first; None
+    /// when it read none beside its free space.
+    pub(super) fn idle_folders(snap: &crate::store::StoreSnapshot, job: &crate::store::JobRecord, host: &str) -> Option<Vec<u64>> {
+        let super::CargoTarget::Warm { repo_key, .. } = super::CargoTarget::for_job(job) else { return None };
+        let idle = crate::probe::SlotNow::of(snap.nodes.get(host)?)?.idle?;
+        let mut held: Vec<u64> = idle.iter().filter(|(name, &b)| b > 0 && name.strip_prefix(repo_key.as_str()).is_some_and(|n| n.starts_with('.'))).map(|(_, &b)| b).collect();
+        held.sort_unstable();
+        Some(held)
     }
 }
 

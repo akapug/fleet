@@ -538,7 +538,7 @@ fn history_cache() -> &'static Mutex<Vec<CachedHistory>> {
 /// The history's rows, the rolled `.1` before the live file, each whole JSON line that is an object; and why a file did
 /// not read, when one did not. Backed by a racy-clean stat-keyed parsed cache over streaming `Lines` reads so steady-state
 /// polls read zero disk bytes while cold or changed files over 32 MiB still stream unbounded.
-fn history_rows(state_dir: &Path) -> (Arc<Vec<Map<String, Value>>>, Option<String>) {
+pub(crate) fn history_rows(state_dir: &Path) -> (Arc<Vec<Map<String, Value>>>, Option<String>) {
     let live = ledger_path(state_dir);
     let paths = [sibling(&live, ".1"), live];
     let mut pre_stamps: HistoryKey = [None, None];
@@ -657,6 +657,11 @@ fn latest(state_dir: &Path, seat: &str, history: &Checkins) -> Option<Report> {
         }
     }
     own
+}
+
+/// The word and the time of a seat's last check-in.
+pub(crate) fn last_checkin(state_dir: &Path, seat: &str) -> Option<(String, f64)> {
+    latest(state_dir, seat, &checkins(&history_rows(state_dir).0)).map(|r| { let at = r.at_f64(); (r.word, at) })
 }
 
 /// The capacity board's mood clause for each seat, over one read of the history: its newest reading's time ([`latest`]),

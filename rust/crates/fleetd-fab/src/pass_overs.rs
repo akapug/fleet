@@ -8,7 +8,7 @@
 //! its record (`WAITED_ON_KEY`), brought up to date each time one of them grew by as much and as it starts: a job cancelled while it
 //! waits keeps them, and a fabd that starts takes them back (`Table::take_back`), so no release forgets a wait.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -29,6 +29,20 @@ pub const WAITED_ON_KEY: &str = "waited_on";
 const WAITED_ON_MAX: usize = 12;
 /// The rule key of a wait while some node read free what the job needed, on no host: the minutes placement itself cost.
 pub const BESIDE_ROOM: &str = "beside_room";
+/// The rules that count a node's disk: their rows keep the figures of the last pass (`DiskThen`).
+pub const DISK_RULES: &[&str] = &["disk_blocked", "land_disk_reserve"];
+/// What a node's disk was judged by when it refused a job, in bytes (engine.rs build_disk_refusal): what the job needs, what the disk
+/// had free, what the jobs there were charged beside it, and what those were read to have written. So a wait can be judged after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskThen { pub need: u64, pub free: u64, pub charged: u64, pub written: u64 }
+
+impl DiskThen {
+    pub fn of(refusal: &Value) -> Self {
+        let [need, free, charged, written] = ["need_bytes", "free_bytes", "claimed_unpaid_bytes", "claimed_written_bytes"].map(|k| refusal[k].as_u64().unwrap_or(0));
+        Self { need, free, charged, written }
+    }
+}
+
 /// The refusals that say a node cannot run the job at all, so that free cores there are no room for it.
 pub const NO_NODE_RULES: &[&str] = &["node_requirement_unmet", "node_held", "node_unreachable"];
 /// The seconds of a record's `WAITED_ON_KEY` it waited beside room.
@@ -68,9 +82,13 @@ pub struct PassOver {
     /// The cores the rule left it short on that host at its last pass (0 when the rule is not a core count).
     pub cores_short: u32,
     pub first_ms: u64, pub last_ms: u64, pub passes: u64,
+    /// The disk as it was at the last pass, for a refusal by `DISK_RULES`.
+    #[serde(skip_serializing_if = "Option::is_none")] pub disk: Option<DiskThen>,
 }
 
 type Key = (String, String, Option<String>);
+/// What one rule and host cost a job: ms, passes, and the disk at the last of them.
+type Waited = (u64, u64, Option<DiskThen>);
 
 #[derive(Debug, Default)]
 pub struct Table {
@@ -85,7 +103,7 @@ pub struct Table {
 impl Table {
     /// Record one pass's refusal of `job` by `rule` on `host` at `now_ms`: how long that stretch was before it, and is now, ms.
     #[allow(clippy::too_many_arguments)]
-    pub fn note(&mut self, policy: Policy, now_ms: u64, job: &str, project: &str, rule: &str, host: Option<&str>, cores_short: u32) -> (u64, u64) {
+    pub fn note(&mut self, policy: Policy, now_ms: u64, job: &str, project: &str, rule: &str, host: Option<&str>, cores_short: u32, disk: Option<DiskThen>) -> (u64, u64) {
         if policy.rows_max == 0 { self.rows.clear(); self.newest.clear(); return (0, 0); }
         // Expired rows go first, so a refusal after a wait longer than placement.pass_over_keep_s opens a row of its own
         // rather than extending one the table no longer keeps.
@@ -96,9 +114,9 @@ impl Table {
             .filter(|at| self.rows.get(at).is_some_and(|r| now_ms >= r.last_ms && now_ms - r.last_ms <= policy.gap_ms.min(policy.keep_ms)))
             .and_then(|at| self.rows.remove(&at))
         {
-            Some(mut row) => { was = row.last_ms - row.first_ms; row.last_ms = now_ms; row.passes += 1; row.cores_short = cores_short; row }
+            Some(mut row) => { was = row.last_ms - row.first_ms; row.last_ms = now_ms; row.passes += 1; row.cores_short = cores_short; row.disk = disk; row }
             None => PassOver { job: job.to_owned(), project: project.to_owned(), rule: rule.to_owned(), host: host.map(str::to_owned),
-                cores_short, first_ms: now_ms, last_ms: now_ms, passes: 1 },
+                cores_short, first_ms: now_ms, last_ms: now_ms, passes: 1, disk },
         };
         let stretch = (was, row.last_ms - row.first_ms);
         let seq = self.next_seq;
@@ -145,25 +163,29 @@ impl Table {
             let host = w["host"].as_str().map(str::to_owned);
             self.newest.insert((job.to_owned(), rule.to_owned(), host.clone()), self.next_seq);
             self.rows.insert(self.next_seq, PassOver { job: job.to_owned(), project: project.to_owned(), rule: rule.to_owned(), host, cores_short: 0,
-                first_ms: now_ms.saturating_sub(w["wait_s"].as_u64().unwrap_or(0).saturating_mul(1000)), last_ms: now_ms, passes: w["passes"].as_u64().unwrap_or(1) });
+                first_ms: now_ms.saturating_sub(w["wait_s"].as_u64().unwrap_or(0).saturating_mul(1000)), last_ms: now_ms, passes: w["passes"].as_u64().unwrap_or(1),
+                disk: DiskThen::deserialize(&w["disk"]).ok() });
             self.next_seq += 1;
         }
     }
 
     /// What `job` waited on (`WAITED_ON_KEY`), or None when no refusal of it is kept. One entry a rule and host.
     pub fn waited_on(&self, job: &str) -> Option<Value> {
-        let mut by: BTreeMap<(&str, Option<&str>), (u64, u64)> = BTreeMap::new();
+        let mut by: BTreeMap<(&str, Option<&str>), Waited> = BTreeMap::new();
         for r in self.rows.values().filter(|r| r.job == job) {
             let e = by.entry((r.rule.as_str(), r.host.as_deref())).or_default();
             e.0 += r.last_ms.saturating_sub(r.first_ms);
             e.1 += r.passes;
+            e.2 = r.disk.or(e.2);
         }
         let mut rows: Vec<_> = by.into_iter().collect();
-        rows.sort_by_key(|(_, (ms, _))| std::cmp::Reverse(*ms));
+        rows.sort_by_key(|(_, (ms, ..))| std::cmp::Reverse(*ms));
         let beside = rows.iter().position(|((rule, _), _)| *rule == BESIDE_ROOM).map(|at| rows.remove(at));
-        (!rows.is_empty()).then(|| rows.into_iter().take(WAITED_ON_MAX).chain(beside).map(|((rule, host), (ms, passes))| json!({
-            "rule": rule, "host": host, "wait_s": ms / 1000, "passes": passes,
-        })).collect())
+        (!rows.is_empty()).then(|| rows.into_iter().take(WAITED_ON_MAX).chain(beside).map(|((rule, host), (ms, passes, disk))| {
+            let mut row = json!({ "rule": rule, "host": host, "wait_s": ms / 1000, "passes": passes });
+            if let Some(d) = disk { row["disk"] = json!(d); }
+            row
+        }).collect())
     }
 
     /// The rows whose last pass is at or after `since_ms` that `readable` lets the caller see, oldest first, and each
@@ -198,6 +220,8 @@ pub fn rule_key(reason: &str, disk: bool, held: bool, booked: bool, cores_short:
         ("is under the floor", "speed_floor"), (crate::engine::KEPT_FOR_PIN, "strict_pin"), ("shadow withdrawal", "shadow_withdrawal"),
         ("higher class was left behind", "research_hold"), ("is in game mode", "game_reserve"),
     ];
+    // A hold carries its holder's own words, which may hold any phrase below.
+    if reason.starts_with("node_held:") { return "node_held".to_owned(); }
     // A sentence's phrase first: a host or seat named before it (`build_01 fab want ...`) is no rule.
     if let Some((_, key)) = PHRASES.iter().find(|(p, _)| reason.contains(p)) { return (*key).to_owned(); }
     let lead: String = reason.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -236,7 +260,7 @@ mod tests {
     fn refreshed_rows_obey_the_current_cap_and_cannot_revive_expired_waits() {
         let mut t = Table::default();
         let mut p = Policy { rows_max: 3, keep_ms: 1000, gap_ms: 5000 };
-        let note = |t: &mut Table, p, at, j| t.note(p, at, j, "project", "land_reserve", None, 1);
+        let note = |t: &mut Table, p, at, j| t.note(p, at, j, "project", "land_reserve", None, 1, None);
         note(&mut t, p, 100, "a");
         note(&mut t, p, 200, "b");
         note(&mut t, p, 900, "a");
@@ -258,7 +282,7 @@ mod tests {
     fn an_expired_row_behind_a_refreshed_front_is_evicted_before_the_active_row() {
         let mut t = Table::default();
         let p = Policy { rows_max: 2, keep_ms: 1000, gap_ms: 5000 };
-        let note = |t: &mut Table, at, j| t.note(p, at, j, "project", "land_reserve", None, 1);
+        let note = |t: &mut Table, at, j| t.note(p, at, j, "project", "land_reserve", None, 1, None);
         note(&mut t, 100, "a");
         note(&mut t, 200, "b");
         note(&mut t, 900, "a");
@@ -275,28 +299,36 @@ mod tests {
     fn repeats_extend_a_row_a_gap_opens_one_and_the_table_stays_bounded() {
         let p = Policy { rows_max: 3, keep_ms: 3_600_000, gap_ms: 120_000 };
         let mut t = Table::default();
-        t.note(p, 1_000, "j1", "prj", "insufficient_cores", Some("node-a"), 4);
-        t.note(p, 61_000, "j1", "prj", "insufficient_cores", Some("node-a"), 2);
-        t.note(p, 61_000, "j1", "prj", "node_held", Some("node-b"), 0);
+        t.note(p, 1_000, "j1", "prj", "insufficient_cores", Some("node-a"), 4, None);
+        t.note(p, 61_000, "j1", "prj", "insufficient_cores", Some("node-a"), 2, None);
+        t.note(p, 61_000, "j1", "prj", "node_held", Some("node-b"), 0, None);
+        let then = DiskThen { need: 20, free: 90, charged: 70, written: 3 };
+        let mut kept = Table::default();
+        kept.note(p, 61_000, "j0", "prj", "disk_blocked", Some("node-b"), 0, Some(then));
+        let waits = kept.waited_on("j0").unwrap();
+        assert_eq!(waits[0]["disk"], json!(then), "what the disk was judged by stays with the wait: {waits}");
+        let mut again = Table::default();
+        again.take_back(62_000, "j0", "prj", &waits);
+        assert_eq!(again.waited_on("j0").unwrap()[0]["disk"], json!(then), "across a restart");
         let doc = t.read(0, |_| true);
         assert_eq!(doc["rows"].as_array().unwrap().len(), 2, "{doc}");
         assert_eq!(doc["rows"][0]["passes"], json!(2));
         assert_eq!(doc["rows"][0]["cores_short"], json!(2));
         assert_eq!(doc["by_rule"]["insufficient_cores"]["minutes"], json!(1.0));
-        t.note(p, 400_000, "j1", "prj", "insufficient_cores", Some("node-a"), 4);
+        t.note(p, 400_000, "j1", "prj", "insufficient_cores", Some("node-a"), 4, None);
         assert_eq!(t.read(0, |_| true)["rows"].as_array().unwrap().len(), 3, "a gap past placement.pass_over_gap_s opens a row");
-        t.note(p, 400_000, "j2", "prj", "other", None, 0);
+        t.note(p, 400_000, "j2", "prj", "other", None, 0, None);
         let doc = t.read(0, |_| true);
         assert_eq!(doc["rows"].as_array().unwrap().len(), 3, "rows_max holds");
         assert_eq!(doc["rows"][0]["rule"], json!("node_held"), "oldest out first: {doc}");
-        t.note(p, 401_000, "j1", "prj", "insufficient_cores", Some("node-a"), 1);
+        t.note(p, 401_000, "j1", "prj", "insufficient_cores", Some("node-a"), 1, None);
         assert_eq!(t.read(0, |_| true)["rows"].as_array().unwrap().len(), 3, "the open row still extends after a pop");
         assert!(t.read(0, |r| r.job == "j2")["rows"].as_array().unwrap().len() == 1);
         // A lowered cap takes effect on the next pass, even one that only extends a row.
-        t.note(p, 402_000, "j3", "prj", "other", None, 0);
-        t.note(Policy { rows_max: 1, ..p }, 403_000, "j1", "prj", "insufficient_cores", Some("node-a"), 1);
+        t.note(p, 402_000, "j3", "prj", "other", None, 0, None);
+        t.note(Policy { rows_max: 1, ..p }, 403_000, "j1", "prj", "insufficient_cores", Some("node-a"), 1, None);
         assert_eq!(t.read(0, |_| true)["rows"].as_array().unwrap().len(), 1, "rows_max read live on an extension");
-        t.note(Policy { rows_max: 0, ..p }, 402_000, "j1", "prj", "x_y", None, 0);
+        t.note(Policy { rows_max: 0, ..p }, 402_000, "j1", "prj", "x_y", None, 0, None);
         assert!(t.read(0, |_| true)["rows"].as_array().unwrap().is_empty(), "rows_max 0 is off");
     }
 }

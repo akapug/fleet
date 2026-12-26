@@ -3,28 +3,46 @@
 //! An engine's log is 200 MB and grows by the minute, and this answers inside a hook: a log is read whole once, and from
 //! then on only what was written since. Kept is who answered what on which commit, and which commits a job was asked on.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use fleetd_infra::heap::Reading;
 use fleetd_land::kinds::{Answer, Check, Proof};
 use fleetd_land::log::Tail;
 
-/// One test on one commit, the last answer's time. None: red and green there.
+/// One test on one commit, the second of the last answer. None: red and green there.
+/// 12 bytes each so bounded per-test history stays compact.
 #[derive(Clone, Copy)]
 struct Row {
-    part: u32,
     sha: u32,
-    at_ms: u64,
+    at_s: u32,
+    part: u16,
     green: Option<bool>,
 }
+const SPARE: usize = 8;
+/// How many landing logs are kept warm in memory at once.
+const MAX_LOGS: usize = 8;
+/// Hard per-log memory budget (8 MiB; live steady state is ~3–6 MiB after stratified compaction).
+const MAX_LOG_BYTES: usize = 8 << 20;
+/// Retention window: 14 days covers both `FLAKE_WINDOW_S` (7d) and `ORDERED = 12000` commits on main (~13.7d).
+const RETENTION_S: u32 = 14 * 86_400;
+/// Newest exact green runs preserved per `(test, part)` for commit-level base matches.
+const RECENT_GREEN_PER_TEST: usize = 16;
+/// Time bucket width for older green anchors within `RETENTION_S` (1 anchor per 6h).
+const GREEN_BUCKET_S: u32 = 6 * 3600;
+/// Inline compaction trigger per test so even a single hot test never accumulates unbounded green rows.
+const COMPACT_TEST_AT: usize = 80;
+/// Periodic whole-index compaction cadence during cold log loads.
+const COMPACT_EVERY: usize = 32_768;
+/// Cap on `jobs` entries kept per log (newest jobs by last proof timestamp).
+const MAX_JOBS_PER_LOG: usize = 16_384;
 
-/// Names by number: a commit stands in thousands of rows.
+/// Names by number: a commit stands in thousands of rows. Uses one `Arc<str>` shared by `ids` and `all`.
 #[derive(Default)]
 struct Names {
-    ids: HashMap<Box<str>, u32>,
-    all: Vec<Box<str>>,
+    ids: HashMap<Arc<str>, u32>,
+    all: Vec<Arc<str>>,
 }
 
 impl Names {
@@ -33,13 +51,21 @@ impl Names {
             return *id;
         }
         let id = u32::try_from(self.all.len()).unwrap_or(u32::MAX);
-        self.all.push(name.into());
-        self.ids.insert(name.into(), id);
+        let shared: Arc<str> = Arc::from(name);
+        self.all.push(Arc::clone(&shared));
+        self.ids.insert(shared, id);
         id
     }
 
     fn of(&self, id: u32) -> &str {
         self.all.get(id as usize).map_or("", |name| name)
+    }
+
+    fn bytes(&self) -> usize {
+        let strings: usize = self.all.iter().map(|s| s.len() + 2 * std::mem::size_of::<usize>()).sum();
+        let vec_b = self.all.capacity() * std::mem::size_of::<Arc<str>>();
+        let map_b = self.ids.capacity() * (std::mem::size_of::<(Arc<str>, u32)>() + 1);
+        strings + vec_b + map_b
     }
 }
 
@@ -48,15 +74,74 @@ pub(super) struct Index {
     parts: Names,
     shas: Names,
     tests: HashMap<Box<str>, Vec<Row>>,
-    jobs: HashMap<Box<str>, Vec<u32>>,
+    /// `job -> (last_at_s, shas)` so old jobs prune alongside old rows.
+    jobs: HashMap<Box<str>, (u32, Vec<u32>)>,
+    /// Newest failed proof's job id for `(test, part, sha)`, kept only for non-green rows.
+    red_jobs: HashMap<(Box<str>, u16, u32), Box<str>>,
+    max_at_s: u32,
+    pending_inserts: usize,
+}
+
+fn compact_test_rows(rows: &mut Vec<Row>, cutoff: u32, recent_green: usize, bucket_s: u32) {
+    rows.retain(|r| r.at_s >= cutoff);
+    let green_count = rows.iter().filter(|r| r.green == Some(true)).count();
+    if green_count <= recent_green {
+        return;
+    }
+    let mut kept: Vec<Row> = Vec::with_capacity(rows.len().min(recent_green + 64));
+    let mut greens: Vec<Row> = Vec::with_capacity(green_count);
+    for &r in rows.iter() {
+        if r.green == Some(true) {
+            greens.push(r);
+        } else {
+            kept.push(r);
+        }
+    }
+    // Sort greens by (part, at_s desc, sha desc) so each part keeps its newest `recent_green` verbatim
+    // plus at most one green anchor per `bucket_s` window for older bases.
+    greens.sort_unstable_by(|a, b| a.part.cmp(&b.part).then_with(|| b.at_s.cmp(&a.at_s)).then_with(|| b.sha.cmp(&a.sha)));
+    let mut cur_part = u16::MAX;
+    let mut part_kept = 0usize;
+    let mut last_bucket = u32::MAX;
+    for r in greens {
+        if r.part != cur_part {
+            cur_part = r.part;
+            part_kept = 0;
+            last_bucket = u32::MAX;
+        }
+        if part_kept < recent_green {
+            kept.push(r);
+            part_kept += 1;
+        } else if let Some(b) = r.at_s.checked_div(bucket_s) {
+            if b != last_bucket {
+                last_bucket = b;
+                kept.push(r);
+            }
+        }
+    }
+    *rows = kept;
+    if rows.capacity() > rows.len().saturating_mul(2).max(SPARE) {
+        rows.shrink_to_fit();
+    }
 }
 
 impl Index {
     fn take(&mut self, proof: &Proof) {
+        let at_s = u32::try_from(proof.ended_ms / 1000).unwrap_or(u32::MAX);
+        if at_s > self.max_at_s {
+            self.max_at_s = at_s;
+        }
+        let cutoff = self.max_at_s.saturating_sub(RETENTION_S);
+        if at_s < cutoff {
+            return;
+        }
         let sha = self.shas.id(proof.place.commit.as_str());
-        let of = self.jobs.entry(proof.job.as_str().into()).or_default();
-        if !of.contains(&sha) {
-            of.push(sha);
+        let job_entry = self.jobs.entry(proof.job.as_str().into()).or_insert_with(|| (at_s, Vec::new()));
+        if at_s > job_entry.0 {
+            job_entry.0 = at_s;
+        }
+        if !job_entry.1.contains(&sha) {
+            job_entry.1.push(sha);
         }
         let Check::Test(id) = &proof.check else { return };
         let green = match proof.answer {
@@ -65,23 +150,147 @@ impl Index {
             Answer::NotAnswered(_) => return,
         };
         let [part, _, name]: [String; 3] = id.clone().into();
-        let row = Row { part: self.parts.id(&part), sha, at_ms: proof.ended_ms, green: Some(green) };
-        let rows = self.tests.entry(name.into()).or_default();
+        let part = u16::try_from(self.parts.id(&part)).unwrap_or(u16::MAX);
+        let row = Row { part, sha, at_s, green: Some(green) };
+        let test_name: Box<str> = name.into();
+        if !green && !proof.job.is_empty() {
+            self.red_jobs.insert((test_name.clone(), part, sha), proof.job.as_str().into());
+        }
+        let rows = self.tests.entry(test_name).or_default();
         match rows.iter_mut().find(|r| (r.part, r.sha) == (row.part, row.sha)) {
             Some(r) => *r = Row { green: r.green.filter(|g| *g == green), ..row },
-            None => rows.push(row),
+            None => {
+                if rows.len() == rows.capacity() {
+                    rows.reserve_exact(SPARE);
+                }
+                rows.push(row);
+                if rows.len() >= COMPACT_TEST_AT {
+                    compact_test_rows(rows, cutoff, RECENT_GREEN_PER_TEST, GREEN_BUCKET_S);
+                }
+            }
+        }
+        self.pending_inserts += 1;
+        if self.pending_inserts >= COMPACT_EVERY {
+            self.compact();
         }
     }
 
+    fn compact(&mut self) {
+        self.pending_inserts = 0;
+        let cutoff = self.max_at_s.saturating_sub(RETENTION_S);
+        self.compact_with(cutoff, RECENT_GREEN_PER_TEST, GREEN_BUCKET_S, MAX_JOBS_PER_LOG);
+        if self.bytes() > MAX_LOG_BYTES {
+            self.compact_with(cutoff, 4, 86_400, 4_096);
+        }
+        if self.bytes() > MAX_LOG_BYTES {
+            let short_cutoff = self.max_at_s.saturating_sub(7 * 86_400);
+            self.compact_with(short_cutoff, 2, 0, 2_048);
+        }
+    }
+
+    fn compact_with(&mut self, cutoff: u32, recent_green: usize, bucket_s: u32, max_jobs: usize) {
+        for rows in self.tests.values_mut() {
+            compact_test_rows(rows, cutoff, recent_green, bucket_s);
+        }
+        self.tests.retain(|_, v| !v.is_empty());
+        self.red_jobs.retain(|(test, part, sha), _| {
+            self.tests.get(test).is_some_and(|rows| rows.iter().any(|r| r.part == *part && r.sha == *sha && r.green != Some(true)))
+        });
+        self.jobs.retain(|_, (at, _)| *at >= cutoff);
+        if self.jobs.len() > max_jobs {
+            let mut ages: Vec<u32> = self.jobs.values().map(|(at, _)| *at).collect();
+            let keep_idx = ages.len().saturating_sub(max_jobs);
+            let (_, nth, _) = ages.select_nth_unstable(keep_idx);
+            let min_keep = *nth;
+            self.jobs.retain(|_, (at, _)| *at >= min_keep);
+            if self.jobs.len() > max_jobs {
+                let excess = self.jobs.len() - max_jobs;
+                let drop_keys: Vec<Box<str>> = self
+                    .jobs
+                    .iter()
+                    .filter(|(_, (at, _))| *at == min_keep)
+                    .take(excess)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in drop_keys {
+                    self.jobs.remove(&k);
+                }
+            }
+        }
+        self.gc_shas();
+    }
+
+    fn gc_shas(&mut self) {
+        if self.shas.all.len() < 128 {
+            return;
+        }
+        let mut live: HashSet<u32> = HashSet::new();
+        for rows in self.tests.values() {
+            for r in rows {
+                live.insert(r.sha);
+            }
+        }
+        for (_, shas) in self.jobs.values() {
+            for &s in shas {
+                live.insert(s);
+            }
+        }
+        if live.len().saturating_mul(4) >= self.shas.all.len().saturating_mul(3) {
+            return;
+        }
+        let mut fresh = Names::default();
+        let mut remap = vec![u32::MAX; self.shas.all.len()];
+        for (old_id, name) in self.shas.all.iter().enumerate() {
+            if live.contains(&(old_id as u32)) {
+                remap[old_id] = fresh.id(name);
+            }
+        }
+        for rows in self.tests.values_mut() {
+            for r in rows.iter_mut() {
+                if let Some(&new_id) = remap.get(r.sha as usize) {
+                    r.sha = new_id;
+                }
+            }
+        }
+        for (_, shas) in self.jobs.values_mut() {
+            for s in shas.iter_mut() {
+                if let Some(&new_id) = remap.get(*s as usize) {
+                    *s = new_id;
+                }
+            }
+        }
+        let mut fresh_red_jobs = HashMap::with_capacity(self.red_jobs.len());
+        for ((test, part, sha), job) in std::mem::take(&mut self.red_jobs) {
+            if let Some(&new_id) = remap.get(sha as usize).filter(|&&id| id != u32::MAX) {
+                fresh_red_jobs.insert((test, part, new_id), job);
+            }
+        }
+        self.red_jobs = fresh_red_jobs;
+        self.shas = fresh;
+    }
+
     /// The answers of a test's name by part of the workspace: the part, the commit, when, and what.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn of<'a>(&'a self, test: &str) -> impl Iterator<Item = (&'a str, &'a str, f64, Option<bool>)> {
         let rows = self.tests.get(test).into_iter().flatten();
-        rows.map(|r| (self.parts.of(r.part), self.shas.of(r.sha), r.at_ms as f64 / 1000.0, r.green))
+        rows.map(|r| (self.parts.of(r.part.into()), self.shas.of(r.sha), f64::from(r.at_s), r.green))
+    }
+
+    /// The answers of a test's name with the newest failed proof's job id when red.
+    pub(super) fn of_with_job<'a>(&'a self, test: &str) -> impl Iterator<Item = (&'a str, &'a str, f64, Option<bool>, Option<&'a str>)> {
+        let rows = self.tests.get(test).into_iter().flatten();
+        let key_test = self.tests.get_key_value(test).map(|(k, _)| k);
+        rows.map(move |r| {
+            let job = (r.green != Some(true))
+                .then(|| key_test.and_then(|k| self.red_jobs.get(&(k.clone(), r.part, r.sha)).map(Box::as_ref)))
+                .flatten();
+            (self.parts.of(r.part.into()), self.shas.of(r.sha), f64::from(r.at_s), r.green, job)
+        })
     }
 
     /// The commits a job was asked on.
     pub(super) fn asked_in<'a>(&'a self, job: &str) -> impl Iterator<Item = &'a str> {
-        self.jobs.get(job).into_iter().flatten().map(|sha| self.shas.of(*sha))
+        self.jobs.get(job).into_iter().flat_map(|(_, shas)| shas.iter()).map(|sha| self.shas.of(*sha))
     }
 
     fn rows(&self) -> usize {
@@ -89,18 +298,51 @@ impl Index {
     }
 
     fn bytes(&self) -> usize {
-        let names = [&self.parts, &self.shas].into_iter().flat_map(|n| &n.all).map(|n| 2 * n.len() + 48).sum::<usize>();
-        let keys = self.tests.keys().chain(self.jobs.keys()).map(|k| k.len() + 48).sum::<usize>();
-        names + keys + self.rows() * std::mem::size_of::<Row>() + self.jobs.values().map(|v| 4 * v.len()).sum::<usize>()
+        let names = self.parts.bytes() + self.shas.bytes();
+        let tests_map = self.tests.capacity() * (std::mem::size_of::<(Box<str>, Vec<Row>)>() + 1);
+        let tests_keys: usize = self.tests.keys().map(|k| k.len()).sum();
+        let tests_vecs: usize = self.tests.values().map(|v| v.capacity() * std::mem::size_of::<Row>()).sum();
+        let jobs_map = self.jobs.capacity() * (std::mem::size_of::<(Box<str>, (u32, Vec<u32>))>() + 1);
+        let jobs_keys: usize = self.jobs.keys().map(|k| k.len()).sum();
+        let jobs_vecs: usize = self.jobs.values().map(|(_, v)| v.capacity() * std::mem::size_of::<u32>()).sum();
+        let red_jobs_map = self.red_jobs.capacity() * (std::mem::size_of::<((Box<str>, u16, u32), Box<str>)>() + 1);
+        let red_jobs_strings: usize = self.red_jobs.iter().map(|((t, _, _), j)| t.len() + j.len()).sum();
+        names + tests_map + tests_keys + tests_vecs + jobs_map + jobs_keys + jobs_vecs + red_jobs_map + red_jobs_strings
     }
 }
 
-static LOGS: Mutex<BTreeMap<PathBuf, (Tail, Index)>> = Mutex::new(BTreeMap::new());
+#[derive(Default)]
+struct Logs {
+    tick: u64,
+    entries: BTreeMap<PathBuf, (u64, Tail, Index)>,
+}
+
+impl Logs {
+    fn evict_over_cap(&mut self, protect: &Path) {
+        while self.entries.len() > MAX_LOGS {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| k.as_path() != protect)
+                .min_by_key(|(_, (t, _, _))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+static LOGS: Mutex<Logs> = Mutex::new(Logs { tick: 0, entries: BTreeMap::new() });
 
 /// What `ask` finds in this log. None: it does not read, so nothing is said of it and it is read whole the next time.
 pub(super) fn with<T>(log: &Path, ask: impl FnOnce(&Index) -> T) -> Option<T> {
     let mut logs = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
-    let (tail, index) = logs.entry(log.to_owned()).or_default();
+    logs.tick = logs.tick.wrapping_add(1);
+    let tick = logs.tick;
+    let (entry_tick, tail, index) = logs.entries.entry(log.to_owned()).or_default();
+    *entry_tick = tick;
     // Another file under the name voids what was held, and that is known only after its first row.
     let mut new = Vec::new();
     let whole = index.jobs.is_empty();
@@ -111,17 +353,88 @@ pub(super) fn with<T>(log: &Path, ask: impl FnOnce(&Index) -> T) -> Option<T> {
                 *index = Index::default();
             }
             new.iter().for_each(|proof| index.take(proof));
-            Some(ask(index))
+            if whole || !new.is_empty() || index.bytes() > MAX_LOG_BYTES {
+                index.compact();
+            }
+            let out = ask(index);
+            logs.evict_over_cap(log);
+            Some(out)
         }
         // fail-open-allow: an unread log has no row, and no row is no sentence
         Err(_) => {
-            logs.remove(log);
+            logs.entries.remove(log);
             None
         }
     }
 }
 
 pub(super) fn census() -> Reading {
-    Reading::new("hooks.pa_hint.heard", "pa_hint/heard.rs:LOGS", "one row for each test and commit of the landing logs")
-        .read(&LOGS, |r, logs| r.entries(logs.values().map(|(_, i)| i.rows()).sum()).bytes(logs.values().map(|(_, i)| i.bytes() as u64).sum()))
+    Reading::new("hooks.pa_hint.heard", "pa_hint/heard.rs:LOGS", "MAX_LOGS / MAX_LOG_BYTES")
+        .bound(MAX_LOGS)
+        .bound_bytes((MAX_LOGS * MAX_LOG_BYTES) as u64)
+        .read(&LOGS, |r, logs| {
+            r.entries(logs.entries.values().map(|(_, _, i)| i.rows()).sum())
+                .bytes(logs.entries.values().map(|(_, _, i)| i.bytes() as u64).sum())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetd_land::kinds::TestId;
+
+    fn proof(sha: &str, job: &str, test: &str, answer: Answer, at_s: u64) -> Proof {
+        let oid: fleetd_land::kinds::Oid = serde_json::from_value(serde_json::Value::String(sha.into())).unwrap();
+        let tid = TestId::try_from(["fleetd-hooks".into(), "lib".into(), test.into()]).unwrap();
+        Proof {
+            check: Check::Test(tid),
+            place: fleetd_land::kinds::Place { commit: oid.clone(), tree: oid.clone(), parent: oid },
+            answer,
+            inputs: None,
+            runner: "test".into(),
+            job: job.into(),
+            started_ms: at_s * 1000,
+            ended_ms: at_s * 1000,
+            core_ms: 10,
+        }
+    }
+
+    // danger: release: prevents unbounded hooks.pa_hint.heard growth past the box_fleetd_mb release gate
+    #[test]
+    fn heard_index_bounds_green_history_drops_stale_keeps_reds_and_flakes_and_declares_census_bounds() {
+        let now_s: u64 = 1_800_000_000;
+        let mut idx = Index::default();
+        // 20 days of green runs (every 30 min = 960 commits), plus 1 red & 1 flaky within 7 days.
+        for i in 0..960u64 {
+            let sha = format!("{:040x}", i + 1);
+            let job = format!("job_{i:024x}");
+            let at_s = now_s - (959 - i) * 1800;
+            idx.take(&proof(&sha, &job, "hot_test", Answer::Passed, at_s));
+        }
+        let red_sha = format!("{:040x}", 10_001);
+        let flake_sha = format!("{:040x}", 10_002);
+        idx.take(&proof(&red_sha, "job_red00000000000000000001", "hot_test", Answer::Failed, now_s - 3600));
+        idx.take(&proof(&flake_sha, "job_flk00000000000000000001", "hot_test", Answer::Passed, now_s - 7200));
+        idx.take(&proof(&flake_sha, "job_flk00000000000000000002", "hot_test", Answer::Failed, now_s - 7100));
+
+        // Red and flaky rows within 7d must survive intact; newest green must survive; total rows bounded.
+        let rows: Vec<_> = idx.of("hot_test").collect();
+        assert!(rows.iter().any(|(_, s, _, g)| *s == red_sha && *g == Some(false)), "red row lost");
+        assert!(rows.iter().any(|(_, s, _, g)| *s == flake_sha && g.is_none()), "flaky row lost");
+        let newest_green = format!("{:040x}", 960);
+        assert!(rows.iter().any(|(_, s, _, g)| *s == newest_green && *g == Some(true)), "newest green lost");
+        assert!(
+            rows.len() <= 96,
+            "heard index must compact old/redundant green rows (got {} rows for 1 test)",
+            rows.len()
+        );
+        // Stale (>14d old) commit must be pruned.
+        let stale_sha = format!("{:040x}", 1);
+        assert!(
+            !rows.iter().any(|(_, s, _, _)| *s == stale_sha),
+            "20-day-old green row must be pruned beyond retention window"
+        );
+        let reading = census();
+        assert!(reading.bound.is_some() && reading.bound_bytes.is_some(), "heard census must declare bounds: {reading:?}");
+    }
 }

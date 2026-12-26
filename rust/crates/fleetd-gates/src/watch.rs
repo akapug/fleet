@@ -22,7 +22,7 @@ use fleetd_bones::{Bones, Mounter};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFERRED_LAND: &str = "timer:kernel:deferred:land";
 pub const SOURCE: &str = "timer:kernel:source:trunk";
@@ -415,7 +415,6 @@ pub fn measured(land: &Held, binds: &Binds) -> fleetd_bones::land_passes::Measur
             present_ref: release.map_or_else(|| w.trunk_ref.clone(), str::to_owned),
             repo: w.repo,
             trunk_ref: w.trunk_ref,
-            land_ledger: w.state.join("landfast/lands.jsonl"),
             git: Arc::new(move |args: &[&str]| {
                 let ran = crate::land::git::run(&repo, args, timeout, &[]);
                 Ok(fleetd_bones::land_passes::GitAnswer { code: ran.code, out: ran.out, err: ran.err })
@@ -457,6 +456,17 @@ fn valid_full_ref(reference: &str) -> bool {
     }
 }
 
+fn ref_sha(repo: &Path, common: Option<&Path>, full_ref: &str, timeout: Duration) -> Option<String> {
+    if let Some(dir) = common {
+        if let Some(sha) = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(dir, full_ref) {
+            return Some(sha);
+        }
+    }
+    let spec = format!("{full_ref}^{{commit}}");
+    let r = crate::land::git::run(repo, &["rev-parse", "--verify", "-q", "--end-of-options", &spec], timeout, &[]);
+    r.ok().then(|| r.out.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
 /// Bring a `refs/remotes/<remote>/<branch>` ref up to date, with no repo upkeep.
 pub fn git_fetch(repo: &Path, trunk_ref: &str, timeout_s: u64) -> Result<(), String> {
     if !valid_full_ref(trunk_ref) {
@@ -468,18 +478,55 @@ pub fn git_fetch(repo: &Path, trunk_ref: &str, timeout_s: u64) -> Result<(), Str
     let Some((remote, branch)) = rest.split_once('/') else {
         return Err(format!("invalid trunk_ref: {trunk_ref:?}"));
     };
+    let deadline = Instant::now() + Duration::from_secs(timeout_s.max(1));
+    let left = || deadline.saturating_duration_since(Instant::now());
     // A checkout that names no such remote has nothing to fetch: the pass does nothing, and says so once. A remote that
     // is named and does not answer stays a failure below.
-    let named = crate::land::git::run(repo, &["remote"], Duration::from_secs(timeout_s.max(1)), &[]);
+    let named = crate::land::git::run(repo, &["remote"], left().max(Duration::from_secs(1)), &[]);
     if named.ok() && !named.out.lines().any(|line| line.trim() == remote) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| eprintln!("fleetd: trunk-fetch is off: {} has no remote {remote:?}", repo.display()));
         return Ok(());
     }
+    let common = fleetd_infra::revlist_cache::gitdirs_no_spawn(repo).map(|(_, c)| c).or_else(|| {
+        let r = crate::land::git::run(
+            repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            left().min(Duration::from_secs(10)).max(Duration::from_secs(1)),
+            &[],
+        );
+        r.ok().then(|| PathBuf::from(r.out.trim())).filter(|p| !p.as_os_str().is_empty())
+    });
+    let _turn = match common.as_deref() {
+        Some(dir) => Some(
+            fleetd_infra::fs::LockGuard::exclusive_until(
+                &dir.join("fleet-trunk-fetch.lock"),
+                deadline,
+                Duration::from_millis(100),
+            )
+            .map_err(|e| format!("git fetch: another fetch did not end: {e}"))?,
+        ),
+        None => None,
+    };
+    let read_timeout = Duration::from_secs(10);
+    let before = ref_sha(repo, common.as_deref(), trunk_ref, read_timeout);
     let spec = format!("+refs/heads/{branch}:{trunk_ref}");
     let args = ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--end-of-options", remote, &spec];
-    let r = crate::land::git::run(repo, &args, Duration::from_secs(timeout_s.max(1)), &[]);
-    if r.ok() { Ok(()) } else { Err(format!("git fetch: {}", r.said(200))) }
+    fleetd_infra::trunk::past_other_fetches(
+        || {
+            let rem = left();
+            if rem.is_zero() {
+                return Err("git fetch: no time was left for the fetch".to_owned());
+            }
+            let r = crate::land::git::run(repo, &args, rem, &[]);
+            if r.ok() { Ok(()) } else { Err(format!("git fetch: {}", r.said(200))) }
+        },
+        || {
+            let after = ref_sha(repo, common.as_deref(), trunk_ref, read_timeout);
+            after.is_some() && after != before
+        },
+        Some(deadline),
+    )
 }
 
 #[cfg(test)]
@@ -616,5 +663,17 @@ mod security_tests {
             assert!(got.is_err(), "git_fetch must reject invalid ref {bad:?}, got {got:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_fetch_counts_concurrent_ref_advance_as_ok() {
+        let dir = std::env::temp_dir().join(format!("fleetd-gates-watch-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, new) = fleetd_infra::trunk::beaten_clone(&dir);
+        let got = git_fetch(&home, "refs/remotes/origin/main", 30);
+        let now_ref = run_git(&["-C", home.to_str().unwrap(), "rev-parse", "refs/remotes/origin/main"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, Ok(()), "concurrent fetch advancing refs/remotes/origin/main must count as Ok");
+        assert_eq!(now_ref, new);
     }
 }

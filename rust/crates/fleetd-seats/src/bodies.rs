@@ -322,6 +322,7 @@ impl PassCensus {
 pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<crate::reservepark::CreditGates>) -> Result<(), String> {
     crate::reservepark::mount(bones, Arc::clone(&duty), seams.clone(), gates).map_err(|e| format!("duty 2 reserve-park: {e}"))?;
     crate::restlive::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-affects: {e}"))?;
+    crate::restweekly::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 rest-weekly: {e}"))?;
     crate::seatmem::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-memory: {e}"))?;
     crate::harnessver::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-harness: {e}"))?;
     crate::orcaroll::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 orca-roll: {e}"))?;

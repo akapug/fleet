@@ -1,4 +1,5 @@
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
@@ -11,6 +12,7 @@ pub const TAG: &str = "[fab shared-history]";
 const RELEASE_MARKER: &str = "FAB_RELEASE_PUBLISH";
 const CATCH_UP_TIMEOUT_S: u64 = 60;
 const CATCH_UP_FLAG: &str = "--catch-up-timeout=";
+const WRITE_PROBE_FLAG: &str = "--write-push-probe=";
 pub const ACCEPT_ROOTS_KEY: &str = "fab.sharedHistory.acceptRoots";
 const OWNER_DOOR: &str = "a history the destination does not share is published only through the owner's door, the release publish: python3 scripts/release/release.py <version> --publish";
 const NO_URL: &str = "git did not pass this push's URL (a hand-run, or a wrapper older than v2)";
@@ -279,6 +281,7 @@ struct Destination {
     branch: Option<String>,
     tip: Option<String>,
     advertised: Vec<String>,
+    ref_lines: Vec<(String, String)>,
     why: Option<String>,
 }
 
@@ -289,7 +292,7 @@ fn branch_name(r: &str) -> Option<String> {
 }
 
 fn destination(repo: &Repo, name: &str, url: Option<&str>, config: Option<&Config>, argv: Option<&[String]>) -> Destination {
-    let d = |state, advertised, why: Option<String>| Destination { state, branch: None, tip: None, advertised, why };
+    let d = |state, advertised, why: Option<String>| Destination { state, branch: None, tip: None, advertised, ref_lines: Vec::new(), why };
     if let Some(why) = proof_failure(repo, config, name, url, argv) {
         return d(State::Unproven, Vec::new(), Some(why));
     }
@@ -312,7 +315,7 @@ fn destination(repo: &Repo, name: &str, url: Option<&str>, config: Option<&Confi
     if rc != 0 {
         return d(State::Unreadable, Vec::new(), Some(ls_remote_failure(rc, &err)));
     }
-    let (mut branch, mut tip, mut advertised) = (None, None, Vec::new());
+    let (mut branch, mut tip, mut advertised, mut ref_lines) = (None, None, Vec::new(), Vec::new());
     for ln in out.lines() {
         let (left, r) = ln.split_once('\t').unwrap_or((ln, ""));
         if !r.is_empty() && left.starts_with("ref: ") {
@@ -325,6 +328,7 @@ fn destination(repo: &Repo, name: &str, url: Option<&str>, config: Option<&Confi
             return d(State::Unreadable, Vec::new(), Some("ls-remote returned no parseable refs".into()));
         }
         advertised.push(left.to_owned());
+        ref_lines.push((left.to_owned(), r.to_owned()));
         if r == "HEAD" {
             tip = Some(left.to_owned());
         }
@@ -335,7 +339,7 @@ fn destination(repo: &Repo, name: &str, url: Option<&str>, config: Option<&Confi
     if tip.is_none() {
         return d(State::Unreadable, advertised, Some("it advertises no default branch".into()));
     }
-    Destination { state: State::Read, branch, tip, advertised, why: None }
+    Destination { state: State::Read, branch, tip, advertised, ref_lines, why: None }
 }
 
 fn batch_check(repo: &Repo, feed: &str) -> Result<String, String> {
@@ -347,21 +351,24 @@ fn batch_check(repo: &Repo, feed: &str) -> Result<String, String> {
 }
 
 fn held_commits(repo: &Repo, shas: &[String]) -> Result<Vec<String>, String> {
-    let mut want: Vec<&String> = Vec::new();
+    let mut want_set: HashSet<&str> = HashSet::with_capacity(shas.len());
+    let mut want: Vec<&str> = Vec::with_capacity(shas.len());
     for s in shas {
-        if !want.contains(&s) {
-            want.push(s);
+        if want_set.insert(s.as_str()) {
+            want.push(s.as_str());
         }
     }
     if want.is_empty() {
         return Ok(Vec::new());
     }
     let feed: String = want.iter().map(|s| format!("{s}\n")).collect();
+    let mut have_set: HashSet<String> = HashSet::new();
     let mut have = Vec::new();
     for ln in batch_check(repo, &feed)?.lines() {
-        let f: Vec<&str> = ln.split_whitespace().collect();
-        if f.len() == 2 && f[1] == "commit" && want.iter().any(|w| *w == f[0]) && !have.iter().any(|h: &String| h == f[0]) {
-            have.push(f[0].to_owned());
+        if let Some((sha, "commit")) = ln.split_once(' ') {
+            if want_set.contains(sha) && have_set.insert(sha.to_owned()) {
+                have.push(sha.to_owned());
+            }
         }
     }
     Ok(have)
@@ -473,14 +480,20 @@ fn trailer_refusal(label: &str, evidence: Result<Option<String>, String>, visibi
     Some(format!("{TRAILERS} REFUSED: outgoing commit {} carries a Fleet-* line; {label} {why}", short(&sha)))
 }
 
-fn guard_trailers(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], held: &[String], mut verdict: (bool, Vec<String>)) -> (bool, Vec<String>) {
+fn guard_trailers(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], held: &[String], mut verdict: (bool, Vec<String>), private_seen: &mut bool) -> (bool, Vec<String>) {
     if verdict.0 || tips.is_empty() {
         return verdict;
     }
     if url.and_then(|u| super::provenance::local_path(u, &repo.root)).and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p.is_dir()) {
         return verdict;
     }
-    if let Some(line) = trailer_refusal(label, outgoing_fleet_line(repo, tips, held), || hostpath::visibility_in(repo, url)) {
+    if let Some(line) = trailer_refusal(label, outgoing_fleet_line(repo, tips, held), || {
+        let (state, why) = hostpath::visibility_in(repo, url);
+        if state == "PRIVATE" {
+            *private_seen = true;
+        }
+        (state, why)
+    }) {
         verdict.0 = true;
         verdict.1.push(line);
     }
@@ -527,16 +540,21 @@ fn catch_up(repo: &Repo, url: &str, tip: &str, timeout: u64) -> Result<Option<St
     Ok(None)
 }
 
+/// Destination visibility via the shared hostpath proof (public cache veto, then live `gh` / exact-slug REST fallback).
 fn destination_visibility(repo: &Repo, url: Option<&str>) -> (&'static str, String, String) {
-    let (state, why) = hostpath::visibility_in(repo, url);
-    let source = if state != "UNKNOWN" {
-        "source LIVE"
-    } else if why == hostpath::SSH_UNPROVEN {
-        "source NONE; destination identity unproven"
-    } else if url.and_then(hostpath::github_slug).is_some() {
-        "source LIVE failed; cache unavailable"
-    } else {
-        "source NONE; destination identity unproven"
+    let (state, why, origin) = hostpath::visibility_in_source(repo, url);
+    let source = match origin {
+        hostpath::VisibilitySource::Cache => "source CACHE",
+        hostpath::VisibilitySource::Live => "source LIVE",
+        hostpath::VisibilitySource::None => {
+            if why == hostpath::SSH_UNPROVEN {
+                "source NONE; destination identity unproven"
+            } else if url.and_then(hostpath::github_slug).is_some() {
+                "source LIVE failed"
+            } else {
+                "source NONE; destination identity unproven"
+            }
+        }
     };
     (state, why, format!("visibility {state} ({source})"))
 }
@@ -546,11 +564,12 @@ fn publishes(repo: &Repo, offenders: &[String], evidence: &[String], label: &str
         offenders.iter().map(|t| short(t)).collect::<Vec<_>>().join(", ")))
 }
 
-fn judge_empty(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], bare: &[String]) -> Result<(bool, Vec<String>), String> {
+fn judge_empty(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], bare: &[String], private_seen: &mut bool) -> Result<(bool, Vec<String>), String> {
     let (visibility, unknown, evidence) = destination_visibility(repo, url);
     let provenance = format!("{TAG} {label}: {evidence}");
     let new = format!("{TAG} {label} has no branch yet (a brand-new repository), ");
     if visibility == "PRIVATE" {
+        *private_seen = true;
         return Ok((false, vec![provenance, format!("{new}and it is private: passed")]));
     }
     if unknown == hostpath::NOT_GITHUB {
@@ -580,7 +599,7 @@ fn declared_roots(repo: &Repo) -> Result<Vec<String>, String> {
     Ok(out.lines().map(str::trim).filter(|v| is_sha(v)).map(str::to_owned).collect())
 }
 
-fn declared_door(repo: &Repo, url: Option<&str>, label: &str, roots: &[String]) -> Result<(bool, Vec<String>, Vec<String>), String> {
+fn declared_door(repo: &Repo, url: Option<&str>, label: &str, roots: &[String], private_seen: &mut bool) -> Result<(bool, Vec<String>, Vec<String>), String> {
     let declared = declared_roots(repo)?;
     let missing: Vec<String> = roots.iter().filter(|r| !declared.contains(r)).cloned().collect();
     if !missing.is_empty() || roots.is_empty() {
@@ -594,12 +613,13 @@ fn declared_door(repo: &Repo, url: Option<&str>, label: &str, roots: &[String]) 
         let extra = if unknown.is_empty() { String::new() } else { format!(" ({unknown})") };
         return Ok((false, vec![format!("{TAG}   every new root is declared, but {label} is not measured private: {evidence}{extra}")], Vec::new()));
     }
+    *private_seen = true;
     Ok((true, vec![format!("{TAG} {label}: {evidence}"), format!("{TAG} {label}: {} new root commit(s) joined to its default branch through a merge, each declared in {ACCEPT_ROOTS_KEY} ({}), and it is private: passed",
         roots.len(), roots.iter().map(|r| short(r)).collect::<Vec<_>>().join(", "))], Vec::new()))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn judge_default(repo: &Repo, label: &str, branch: Option<&str>, tip: &str, tips: &[String], held: &[String], mut out: Vec<String>, url: Option<&str>) -> Result<(bool, Vec<String>), String> {
+fn judge_default(repo: &Repo, label: &str, branch: Option<&str>, tip: &str, tips: &[String], held: &[String], mut out: Vec<String>, url: Option<&str>, private_seen: &mut bool) -> Result<(bool, Vec<String>), String> {
     let default = format!("the default branch {} of {label}", branch.unwrap_or("HEAD"));
     let seen = format!("(tip {})", short(tip));
     let roots = new_roots(repo, tips, held)?;
@@ -633,7 +653,7 @@ fn judge_default(repo: &Repo, label: &str, branch: Option<&str>, tip: &str, tips
         };
         (format!("this push shares no history with {default} {seen}"), detail, Vec::new(), Vec::new())
     } else {
-        let (admitted, door, missing) = declared_door(repo, url, label, &roots)?;
+        let (admitted, door, missing) = declared_door(repo, url, label, &roots, private_seen)?;
         if admitted {
             out.extend(door);
             return Ok((false, out));
@@ -651,7 +671,33 @@ fn judge_default(repo: &Repo, label: &str, branch: Option<&str>, tip: &str, tips
     Ok((true, out))
 }
 
-pub fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], catch_up_s: u64, argv: Option<&[String]>) -> Result<(bool, Vec<String>), String> {
+fn write_push_probe(path: &str, url: Option<&str>, dest: &Destination, private_seen: bool) {
+    if path.is_empty() || !matches!(dest.state, State::Read | State::Empty) {
+        return;
+    }
+    let Some(url) = url.filter(|u| !u.is_empty() && !u.contains(['\r', '\n'])) else {
+        return;
+    };
+    let mut body = String::with_capacity(url.len() + 64 + dest.ref_lines.len() * 80);
+    body.push_str(hostpath::PUSH_PROBE_HEADER);
+    body.push_str(url);
+    body.push('\n');
+    if private_seen {
+        body.push_str(hostpath::PUSH_PROBE_PRIVATE);
+        body.push('\n');
+    }
+    for (sha, refname) in &dest.ref_lines {
+        if !refname.contains(['\r', '\n']) {
+            body.push_str(sha);
+            body.push('\t');
+            body.push_str(refname);
+            body.push('\n');
+        }
+    }
+    let _ = std::fs::write(path, body); // fail-open-allow: downstream rungs fall back to live ls-remote if probe is absent
+}
+
+fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], catch_up_s: u64, argv: Option<&[String]>, probe_path: &str) -> Result<(bool, Vec<String>), String> {
     let repo = &repo.original_objects();
     let (mut out, mut tips, mut bare) = (Vec::new(), Vec::<String>::new(), Vec::<String>::new());
     let mut seen = Vec::new();
@@ -674,19 +720,25 @@ pub fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String],
     let config = remote_config(repo);
     let label = remote_label(config.as_ref(), name);
     let dest = destination(repo, name, url, config.as_ref(), argv);
+    let mut private_seen = false;
     if release {
         // The owner's publication door exempts ancestry only; it never exempts private message content.
         let proven_url = url.filter(|_| dest.state != State::Unproven);
         let held = held_commits(repo, &dest.advertised)?;
-        let (refused, mut lines) = guard_trailers(repo, proven_url, &label, &tips, &held, (false, out));
+        let (refused, mut lines) = guard_trailers(repo, proven_url, &label, &tips, &held, (false, out), &mut private_seen);
         if !refused {
             lines.push(format!("{TAG} the release publish of {}: passed", short(&marker)));
+            write_push_probe(probe_path, proven_url, &dest, private_seen);
         }
         return Ok((refused, lines));
     }
     if dest.state == State::Empty {
-        let verdict = judge_empty(repo, url, &label, &tips, &bare)?;
-        return Ok(guard_trailers(repo, url, &label, &tips, &[], verdict));
+        let verdict = judge_empty(repo, url, &label, &tips, &bare, &mut private_seen)?;
+        let res = guard_trailers(repo, url, &label, &tips, &[], verdict, &mut private_seen);
+        if !res.0 {
+            write_push_probe(probe_path, url, &dest, private_seen);
+        }
+        return Ok(res);
     }
     let leak: Vec<&String> = bare.iter().filter(|s| !dest.advertised.contains(s)).collect();
     if !leak.is_empty() {
@@ -697,6 +749,7 @@ pub fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String],
     }
     out.extend(bare.iter().map(|s| format!("{TAG} {} carries no commit: {label} already holds it", short(s))));
     if tips.is_empty() {
+        write_push_probe(probe_path, url, &dest, private_seen);
         return Ok((false, out));
     }
     if dest.state == State::Unproven {
@@ -728,8 +781,12 @@ pub fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String],
         }
     }
     if dest.state == State::Read && held.contains(&tip) {
-        let verdict = judge_default(repo, &label, dest.branch.as_deref(), &tip, &tips, &held, out, url)?;
-        return Ok(guard_trailers(repo, url, &label, &tips, &held, verdict));
+        let verdict = judge_default(repo, &label, dest.branch.as_deref(), &tip, &tips, &held, out, url, &mut private_seen)?;
+        let res = guard_trailers(repo, url, &label, &tips, &held, verdict, &mut private_seen);
+        if !res.0 {
+            write_push_probe(probe_path, url, &dest, private_seen);
+        }
+        return Ok(res);
     }
     let (why, lead) = if dest.state == State::Read {
         (format!("its tip is not in this repo, and {}", caught.as_deref().unwrap_or("None")),
@@ -767,12 +824,20 @@ pub fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String],
 pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Write, argv: &dyn Fn() -> Option<Vec<String>>) -> i32 {
     let mut args = args.to_vec();
     let mut catch_up_s = Some(CATCH_UP_TIMEOUT_S);
-    if let Some(v) = args.first().and_then(|a| a.strip_prefix(CATCH_UP_FLAG)) {
-        catch_up_s = (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse().ok()).flatten();
-        args.remove(0);
+    let mut probe_path = String::new();
+    loop {
+        if let Some(v) = args.first().and_then(|a| a.strip_prefix(CATCH_UP_FLAG)) {
+            catch_up_s = (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse().ok()).flatten();
+            args.remove(0);
+        } else if let Some(v) = args.first().and_then(|a| a.strip_prefix(WRITE_PROBE_FLAG)) {
+            probe_path = v.to_owned();
+            args.remove(0);
+        } else {
+            break;
+        }
     }
     let Some(catch_up_s) = catch_up_s.filter(|_| args.len() <= 2) else {
-        let _ = writeln!(err, "usage: fleetd commit-guard shared-history [{CATCH_UP_FLAG}SECONDS] [remote [url]]  (run by the fab pre-push guard; stdin = git pre-push ref lines)");
+        let _ = writeln!(err, "usage: fleetd commit-guard shared-history [{CATCH_UP_FLAG}SECONDS] [{WRITE_PROBE_FLAG}PATH] [remote [url]]  (run by the fab pre-push guard; stdin = git pre-push ref lines)");
         return 2;
     };
     let mut raw = String::new();
@@ -792,7 +857,7 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
         return 0;
     }
     let found = argv();
-    match judge_push(repo, args.first().map_or("", String::as_str), args.get(1).map(String::as_str), &pushes, catch_up_s, found.as_deref()) {
+    match judge_push(repo, args.first().map_or("", String::as_str), args.get(1).map(String::as_str), &pushes, catch_up_s, found.as_deref(), &probe_path) {
         Ok((refused, lines)) => {
             for l in lines {
                 let _ = writeln!(err, "{l}");

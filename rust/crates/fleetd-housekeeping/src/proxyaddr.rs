@@ -78,19 +78,11 @@ pub(crate) fn words(s: &Setting, key: &str) -> Vec<String> {
     s(key).as_array().map(|a| a.iter().filter_map(Value::as_str).filter(|w| !w.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
 }
 
-/// The shipped defaults of every `proxyaddr.*` and `proxyanswers.*` key (settings/proxy-address.json) with `over` on top: the
+/// The shipped defaults of every `proxyaddr.*` and `proxyanswers.*` key (the shipped catalog) with `over` on top: the
 /// setting a node with no settings file reads, and a test's.
 pub fn defaults(over: &[(&str, Value)]) -> Setting {
-    let doc: Value = serde_json::from_str(include_str!("settings/proxy-address.json")).unwrap_or(Value::Null);
-    let mut values: HashMap<String, Value> = doc
-        .get("keys")
-        .and_then(Value::as_object)
-        .map(|keys| keys.iter().map(|(k, v)| (k.clone(), v.get("default").cloned().unwrap_or(Value::Null))).collect())
-        .unwrap_or_default();
-    for (k, v) in over {
-        values.insert((*k).to_owned(), v.clone());
-    }
-    Arc::new(move |key: &str| values.get(key).cloned().unwrap_or(Value::Null))
+    let over: HashMap<String, Value> = over.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect();
+    Arc::new(move |key: &str| over.get(key).cloned().unwrap_or_else(|| crate::settings::default(key)))
 }
 
 /// Seconds on a monotonic clock: what deadlines and backoffs are judged on.

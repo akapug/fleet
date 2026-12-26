@@ -71,6 +71,9 @@ pub(crate) const VOICE_EOT_MAX_BODY_BYTES: usize = 512 * 1024;
 const VOICE_EOT_DEFAULT_TIMEOUT_MS: usize = 500;
 const VOICE_EOT_MIN_TIMEOUT_MS: usize = 100;
 const VOICE_EOT_MAX_TIMEOUT_MS: usize = 5000;
+/// `console.voice_ahead_ms`: the silence after which the page works ahead on an answer; 0 never does.
+const VOICE_DEFAULT_AHEAD_MS: u64 = 200;
+const VOICE_MAX_AHEAD_MS: u64 = 5_000;
 /// Catalog max for `console.voice_stt_max_redemption_ms` (`shipped_fleet.json`; default 2500 rides the page).
 const VOICE_STT_MAX_MAX_REDEMPTION_MS: usize = 15000;
 /// Default and max for `console.voice_stt_phantom_ms` (`shipped_fleet.json`): the measured
@@ -79,7 +82,7 @@ const VOICE_STT_DEFAULT_PHANTOM_MS: usize = 1500;
 const VOICE_STT_MAX_PHANTOM_MS: usize = 60000;
 /// Default and catalog max for `console.voice_stt_keep_turns` (`shipped_fleet.json`):
 /// how many recent voice turn WAV+JSON captures the console keeps under
-/// `<state>/console/voice-turns/` for QC; 0 disables persistence.
+/// `<state>/console/voice-turns/` for QC; 0 keeps none and removes those already there.
 const VOICE_STT_DEFAULT_KEEP_TURNS: u64 = 20;
 const VOICE_STT_MAX_KEEP_TURNS: u64 = 1000;
 /// `console.voice_stt_url` names the transcription endpoint (an OpenAI-compatible
@@ -593,11 +596,13 @@ fn read_row_range_inner(
         let st = lock_unpoison(row_range_cache());
         st.map.get(&room_path).and_then(|e| {
             let same_inode = e.stamp.dev == cur_stamp.dev && e.stamp.ino == cur_stamp.ino;
+            let prev_total = e.start_idx.saturating_add(e.span_count);
+            // A window past every held row (more came than it holds) has nothing to slide: it is read whole.
             let prefix_ok = e.start_idx <= start_idx
+                && start_idx <= prev_total
                 && summary.spans.get(e.start_idx).is_some_and(|s| s.0 == e.base)
                 && (e.start_idx == start_idx || e.rows.len() == e.span_count);
             let proof_ok = !e.tail_proof.is_empty() && e.span_count > 0 && e.end >= e.tail_proof.len() as u64;
-            let prev_total = e.start_idx.saturating_add(e.span_count);
             let is_append = end > e.end
                 && total > prev_total
                 && summary.spans.get(prev_total).is_some_and(|s| s.0 == e.end)
@@ -979,9 +984,31 @@ const UNREAD_CACHE_MAX_ENTRIES: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedRoomUnread { stamp: crate::backing::FileStamp, mark: (Option<String>, Option<u64>), unread: usize, mentions: usize, more: bool }
 
-/// Bounded per-room stamp-keyed cache for [`ChatPage::unread_summary_cached`].
+/// Bounded per-room stamp-keyed cache for [`ChatPage::unread_summary`].
 #[derive(Default)]
-pub(crate) struct UnreadCache { cap: usize, names: Vec<String>, rooms: HashMap<String, CachedRoomUnread> }
+pub(crate) struct UnreadCache {
+    cap: usize,
+    names: Vec<String>,
+    rooms: HashMap<String, CachedRoomUnread>,
+    /// What the last whole walk counted beside `rooms` (rooms that did not read, rooms past the hold); `None` before the first.
+    rest: Option<UnreadSummary>,
+    /// A walk is on its way beside a draw: one at a time. `walked` rings when it ends.
+    pub(crate) filling: bool,
+    pub(crate) walked: Arc<std::sync::Condvar>,
+}
+
+impl UnreadCache {
+    fn count(&self) -> Option<UnreadSummary> {
+        let mut out = self.rest.clone()?;
+        for h in self.rooms.values() { out.unread += h.unread; out.mentions += h.mentions; out.more |= h.more; }
+        Some(out)
+    }
+}
+
+/// Where the owner's read mark of `room` stands.
+fn mark_of(store: &ChatStore, room: &str) -> (Option<String>, Option<u64>) {
+    read_mark(store, room).map_or((None, None), |st| (nonempty_str(&st, "rid").map(str::to_owned), st.get("n").and_then(Value::as_u64)))
+}
 
 /// The Chat page over duty 9's store.
 pub struct ChatPage {
@@ -992,7 +1019,14 @@ pub struct ChatPage {
     pub(crate) voice_front: Arc<crate::voice_front::VoiceFront>,
     /// Disambiguates voice turn captures written inside the same clock tick.
     voice_turn_seq: AtomicU64,
+    /// The end of the record of his words, and what [`ChatPage::wrote_last`] took from it, until he says more.
+    wrote: Mutex<Option<WroteHeld>>,
 }
+
+type WroteHeld = (Arc<[u8]>, Arc<Vec<Wrote>>);
+
+/// To whom and when one message of the record of his words went.
+struct Wrote { speaker: Option<String>, room: Option<String>, seat: Option<String>, session: Option<String>, at: String }
 
 pub enum VoiceTts {
     Audio { status: u16, content_type: String, body: Vec<u8> },
@@ -1009,8 +1043,8 @@ pub struct VoiceTurnMeta {
 }
 
 impl ChatPage {
-    pub(crate) fn unread_summary(&self, cs: &ConsoleSettings, cache: &Mutex<UnreadCache>) -> UnreadSummary {
-        let (names, cap) = (self.owner_names(), cs.chat_unread_cap);
+    pub(crate) fn unread_summary(&self, cap: usize, cache: &Mutex<UnreadCache>) -> UnreadSummary {
+        let names = self.owner_names();
         let (marked_slugs, _) = chat_dir_flags(&self.store);
         let mut out = UnreadSummary::default();
         let mut targets = Vec::new();
@@ -1023,56 +1057,70 @@ impl ChatPage {
                     Meta::Missing => continue,
                     Meta::Unreadable => { out.not_read += 1; continue; }
                 };
-                let mark = if marked_slugs.contains(&slug(&room)) {
-                    read_mark(&self.store, &room).map_or((None, None), |st| (
-                        nonempty_str(&st, "rid").map(str::to_owned),
-                        st.get("n").and_then(Value::as_u64),
-                    ))
-                } else { (None, None) };
+                let mark = if marked_slugs.contains(&slug(&room)) { mark_of(&self.store, &room) } else { (None, None) };
                 targets.push((room, crate::backing::FileStamp::from_meta(&meta), mark));
             }
         }
         let mut misses = Vec::new();
-        let needs_sync = {
+        {
             let st = lock_unpoison(cache);
             let valid = st.cap == cap && st.names == names;
             for (room, stamp, mark) in &targets {
-                if valid {
-                    if let Some(h) = st.rooms.get(room).filter(|h| h.stamp == *stamp && h.mark == *mark) {
-                        out.unread += h.unread; out.mentions += h.mentions; out.more |= h.more;
-                        continue;
-                    }
+                if !valid || !st.rooms.get(room).is_some_and(|h| h.stamp == *stamp && h.mark == *mark) {
+                    misses.push((room.clone(), *stamp, mark.clone()));
                 }
-                misses.push((room.clone(), *stamp, mark.clone()));
             }
-            !valid || st.rooms.len() != targets.len()
-        };
+        }
         let mut computed = Vec::with_capacity(misses.len());
         for (room, stamp, mark) in misses {
             let (src, _) = self.rows.get(&self.store, &room);
             match unread_from_summary(&self.store, &room, &src, cap, &names) {
-                Some(got) => {
-                    let more = got.more > 0;
-                    out.unread += got.unread; out.mentions += got.mentions; out.more |= more;
-                    computed.push((room, Some(CachedRoomUnread { stamp, mark, unread: got.unread, mentions: got.mentions, more })));
-                }
+                Some(got) => computed.push((room, Some(CachedRoomUnread { stamp, mark, unread: got.unread, mentions: got.mentions, more: got.more > 0 }))),
                 None => { out.not_read += 1; computed.push((room, None)); }
             }
         }
-        if needs_sync || !computed.is_empty() {
-            let live: BTreeSet<&str> = targets.iter().map(|(r, _, _)| r.as_str()).collect();
-            let mut st = lock_unpoison(cache);
-            if st.cap != cap || st.names != names { st.rooms.clear(); st.cap = cap; st.names = names; }
-            st.rooms.retain(|k, _| live.contains(k.as_str()));
-            for (room, entry) in computed {
-                match entry {
-                    Some(e) if st.rooms.contains_key(&room) || st.rooms.len() < UNREAD_CACHE_MAX_ENTRIES => { st.rooms.insert(room, e); }
-                    None => { st.rooms.remove(&room); }
-                    Some(_) => {}
-                }
+        let live: BTreeSet<&str> = targets.iter().map(|(r, _, _)| r.as_str()).collect();
+        let mut st = lock_unpoison(cache);
+        if st.cap != cap || st.names != names { st.rooms.clear(); st.cap = cap; st.names = names; }
+        st.rooms.retain(|k, _| live.contains(k.as_str()));
+        for (room, entry) in computed {
+            match entry {
+                Some(e) if st.rooms.contains_key(&room) || st.rooms.len() < UNREAD_CACHE_MAX_ENTRIES => { st.rooms.insert(room, e); }
+                None => { st.rooms.remove(&room); }
+                Some(e) => { out.unread += e.unread; out.mentions += e.mentions; out.more |= e.more; }
             }
         }
-        out
+        st.rest = Some(out);
+        st.count().unwrap_or_default()
+    }
+
+    /// The count the last walk left, at once; `None` before the first. A room whose read mark moved since (he read it) is
+    /// counted again now, so it loses its count at this draw.
+    pub(crate) fn unread_held(&self, cache: &Mutex<UnreadCache>) -> Option<UnreadSummary> {
+        let (rooms, cap, names) = {
+            let st = lock_unpoison(cache);
+            st.rest.as_ref()?;
+            (st.rooms.iter().map(|(r, h)| (r.clone(), h.mark.clone())).collect::<Vec<_>>(), st.cap, st.names.clone())
+        };
+        for (room, was) in rooms {
+            let mark = mark_of(&self.store, &room);
+            if mark == was { continue; }
+            let fresh = match regular_meta(&self.store.room_path(&room)) {
+                Meta::File(m) => {
+                    let (src, _) = self.rows.get(&self.store, &room);
+                    unread_from_summary(&self.store, &room, &src, cap, &names).map(|got| CachedRoomUnread {
+                        stamp: crate::backing::FileStamp::from_meta(&m), mark, unread: got.unread, mentions: got.mentions, more: got.more > 0,
+                    })
+                }
+                _ => None,
+            };
+            let mut st = lock_unpoison(cache);
+            match fresh {
+                Some(e) => { st.rooms.insert(room, e); }
+                None => { st.rooms.remove(&room); }
+            }
+        }
+        lock_unpoison(cache).count()
     }
     /// Over the chat store at \`chat_dir\`, whose global dir (keys, settings) is \`state_root\`, as duty 9 binds it.
     pub fn new(chat_dir: &Path, state_root: &Path) -> Self {
@@ -1093,6 +1141,7 @@ impl ChatPage {
                 settings_root.to_path_buf(),
             )),
             voice_turn_seq: AtomicU64::new(0),
+            wrote: Mutex::new(None),
         }
     }
 
@@ -1109,6 +1158,19 @@ impl ChatPage {
         if self.briefing.set(reader).is_err() {
             // First binding wins.
         }
+    }
+
+    pub(crate) fn chat_store(&self) -> &ChatStore {
+        &self.store
+    }
+
+    pub(crate) fn voice_front_lead(&self) -> String {
+        self.voice_front.config().lead
+    }
+
+    /// Bind in-process console readers (all-projects tasks, transcript statuses) for voice look-ups.
+    pub fn bind_voice_lookups(&self, lookups: crate::voice_lookups::VoiceLookups) {
+        self.voice_front.bind_lookups(lookups);
     }
 
     /// Build a bounded live status digest from `loop.md` NOW and cached room summaries.
@@ -1147,11 +1209,14 @@ impl ChatPage {
         let (open_asks, seat_last_rows) =
             crate::voice_front::digest_from_room_rows(&room_tails, &roster_seats, &owner_names);
         let lead_headlines = crate::voice_front::extract_lead_headlines(&room_tails, &cfg.lead, 3);
-        let briefing = self
+        let mut briefing = self
             .briefing
             .get()
             .map(|read| read())
             .unwrap_or_default();
+        if briefing.project_headlines.is_empty() {
+            briefing.project_headlines = self.voice_front.cached_project_headlines(&self.store, &cfg.lead);
+        }
         let routing_table = crate::voice_front::build_routing_table(&self.store, cfg, &roster);
         crate::voice_front::LiveDigest {
             scoreboard,
@@ -1163,6 +1228,7 @@ impl ChatPage {
             routing_table,
             dm_history: Vec::new(),
             ask_id: String::new(),
+            made_ms: crate::voice_call::now_epoch_ms(),
         }
     }
 
@@ -1371,8 +1437,7 @@ impl ChatPage {
         let me: Vec<String> = self.owner_names().iter().map(|n| dm_room(n)).collect();
         let by_lane: HashMap<String, &str> = agents.iter().map(|a| (dm_room(&a.seat).to_lowercase(), a.seat.as_str())).collect();
         let projects: BTreeSet<&str> = agents.iter().filter_map(|a| a.project.as_deref()).collect();
-        let policy = fleetd_seats::team::home_policy(global).ok();
-        let leads: BTreeSet<String> = projects.into_iter().filter_map(|p| fleetd_seats::team::lead(global, p, policy.as_ref()?).ok()?).collect();
+        let leads = crate::projects::leads(global, &projects);
         let wrote = self.wrote_last(agents);
         let faces = match crate::backing::read_face_book(self.store.fleet_global(), 1 << 20) { crate::backing::Faces::Ready(map) => Some(map), _ => None };
         for room in rooms.iter_mut() {
@@ -1419,17 +1484,30 @@ impl ChatPage {
         let raw = self.settings.foreign(fleetd_infra::ownerwords::RECORD_KEY);
         let record = fleetd_infra::ownerwords::record_path(self.store.fleet_global(), raw.as_ref().and_then(Value::as_str), None);
         let Ok((bytes, _)) = crate::backing::read_cached_append_tail_bytes(&record, TAIL) else { return HashMap::new() };
+        let mut held = self.wrote.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = match held.as_ref().filter(|(of, _)| Arc::ptr_eq(of, &bytes)) {
+            Some((_, rows)) => Arc::clone(rows),
+            None => {
+                let rows = Arc::new(bytes.split(|b| *b == b'\n').filter_map(parse_obj).filter_map(|row| {
+                    let word = |k: &str| nonempty_str(&row, k).map(str::to_owned);
+                    fleetd_infra::ownerwords::attributed(&row).ok()?;
+                    let room = row.get("place").and_then(|p| p["room"].as_str()).filter(|r| r.starts_with(DM_PREFIX)).map(str::to_owned);
+                    Some(Wrote { speaker: word("speaker"), room, seat: word("seat"), session: word("session"), at: word("at")? })
+                }).collect::<Vec<_>>());
+                *held = Some((bytes, Arc::clone(&rows)));
+                rows
+            }
+        };
+        drop(held);
         let of_session: HashMap<&str, &str> = agents.iter().filter_map(|a| Some((a.session.as_deref()?, a.seat.as_str()))).collect();
         let names = self.owner_names();
         let mut last: HashMap<String, String> = HashMap::new();
-        for row in bytes.split(|b| *b == b'\n').filter_map(parse_obj) {
-            let word = |k: &str| nonempty_str(&row, k);
-            if word("speaker").is_some_and(|s| !names.iter().any(|n| n.eq_ignore_ascii_case(s))) || fleetd_infra::ownerwords::attributed(&row).is_err() { continue; }
-            let room = row.get("place").and_then(|p| p["room"].as_str()).filter(|r| r.starts_with(DM_PREFIX)).map(str::to_owned);
-            let seat = || word("seat").or_else(|| of_session.get(word("session")?).copied()).map(dm_room);
-            let (Some(lane), Some(at)) = (room.or_else(seat), word("at")) else { continue };
+        for row in rows.iter() {
+            if row.speaker.as_ref().is_some_and(|s| !names.iter().any(|n| n.eq_ignore_ascii_case(s))) { continue; }
+            let seat = || row.seat.as_deref().or_else(|| of_session.get(row.session.as_deref()?).copied()).map(dm_room);
+            let Some(lane) = row.room.clone().or_else(seat) else { continue };
             let kept = last.entry(lane.to_lowercase()).or_default();
-            if at > kept.as_str() { *kept = at.to_owned(); }
+            if row.at > *kept { *kept = row.at.clone(); }
         }
         last
     }
@@ -1478,18 +1556,6 @@ impl ChatPage {
     /// Whether the room a held page shows has moved since the page was read.
     pub fn moved(&self, facts: &Map<String, Value>, room: &str) -> bool {
         facts.get("room").is_some_and(|r| r.is_object() && r["gen"] != json!(self.generation(room)))
-    }
-
-    fn presence(&self, cs: &ConsoleSettings) -> Value {
-        let (rows, failed) = fleetd_chat::roster::roster_checked(&self.store);
-        if failed { return json!({"why": "the roster can't be read"}); }
-        let (now, fresh) = (now_s(), cs.chat_presence_s as f64);
-        let mut seen: Vec<(f64, String)> = rows.iter().map(|(seat, val)| {
-            (fleetd_chat::roster::last_seen(&self.store, seat, val.as_object()).unwrap_or(0.0), seat.clone())
-        }).collect();
-        seen.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let up: Vec<String> = seen.iter().filter(|(at, _)| now - *at <= fresh).map(|(_, s)| s.clone()).collect();
-        json!({"up": up, "idle": seen.len().saturating_sub(up.len())})
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1572,7 +1638,8 @@ impl ChatPage {
         } else {
             unread_from_summary(&self.store, name, src, cs.chat_unread_cap, names).map_or(Value::Null, |u| u.to_value())
         };
-        let presence = if dm { Value::Null } else { self.presence(cs) };
+        // Filled on the draw from the agents' own states (http::count_presence).
+        let presence = if dm { Value::Null } else { json!({}) };
         let show_chat_faces = self.settings.foreign("face.show_chat").and_then(|v| v.as_bool()).unwrap_or(true);
         let faces = if show_chat_faces {
             match crate::backing::read_face_book(self.store.fleet_global(), 1 << 20) {
@@ -1639,6 +1706,15 @@ impl ChatPage {
                                "tts": tts,
                                "stt": stt,
                                "stt_phantom_ms": self.voice_size("console.voice_stt_phantom_ms", VOICE_STT_DEFAULT_PHANTOM_MS, VOICE_STT_MAX_PHANTOM_MS)});
+                if vf_virtual_ok
+                    && room["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&vf_cfg.seat))
+                    && cs.write_routes.contains("/api/owner/voice/call")
+                {
+                    voice["front"] = json!(true);
+                    if stt == "parakeet" {
+                        voice["ahead_ms"] = json!(self.settings.foreign("console.voice_ahead_ms").and_then(|v| v.as_u64()).unwrap_or(VOICE_DEFAULT_AHEAD_MS).min(VOICE_MAX_AHEAD_MS));
+                    }
+                }
                 if stt == "parakeet"
                     && cs.write_routes.contains("/api/owner/voice/eot")
                     && self.voice_eot_url().is_some()
@@ -1991,6 +2067,74 @@ impl ChatPage {
         });
     }
 
+    pub fn voice_call(self: &Arc<Self>, payload: &Map<String, Value>) -> (u16, Value) {
+        let event = trimmed_field(payload, "event").to_ascii_lowercase();
+        let seat = trimmed_field(payload, "seat");
+        let vf_cfg = self.voice_front.config();
+        if !vf_cfg.enabled() || (!seat.is_empty() && !seat.eq_ignore_ascii_case(&vf_cfg.seat)) {
+            return (200, json!({"ok": true, "ignored": true}));
+        }
+        match event.as_str() {
+            "open" => {
+                self.voice_warm();
+                (200, json!({"ok": true}))
+            }
+            "close" => {
+                self.voice_front.on_call_close();
+                (200, json!({"ok": true}))
+            }
+            "quiet" => (200, json!({"ok": true, "out": self.voice_front.still_out()})),
+            "heard" => {
+                let row_id = trimmed_field(payload, "row_id");
+                if !row_id.is_empty() {
+                    self.voice_front.on_row_heard(&row_id);
+                }
+                (200, json!({"ok": true}))
+            }
+            "cut" => {
+                let row_id = trimmed_field(payload, "row_id");
+                let turn_id = trimmed_field(payload, "turn_id");
+                self.voice_front.on_cut_in(&turn_id, (!row_id.is_empty()).then_some(row_id.as_str()));
+                (200, json!({"ok": true}))
+            }
+            "sound" => {
+                let mut line = json!({"at_ms": crate::voice_call::now_epoch_ms(), "row_id": trimmed_field(payload, "row_id").chars().take(64).collect::<String>()});
+                line["mic"] = json!(["phone", "earbuds", "default"].into_iter().find(|m| *m == trimmed_field(payload, "mic")));
+                for k in ["first_ms", "lat_ms", "lat1_ms", "mic_db", "tones", "taken", "ec", "ns", "agc", "rate", "ch"] {
+                    line[k] = payload.get(k).filter(|v| v.is_number() || v.is_boolean()).cloned().unwrap_or_default();
+                }
+                match crate::owner_writes::append_jsonl_raw(&self.store.fleet_global().join(".state/voice-sound.jsonl"), &line) {
+                    Ok(()) => (200, json!({"ok": true})),
+                    Err(e) => err_json(500, &e),
+                }
+            }
+            "net" => {
+                let vad = ["on", "slow", "error", "not_loaded"].into_iter().find(|v| *v == trimmed_field(payload, "vad"));
+                let mut line = json!({"at_ms": crate::voice_call::now_epoch_ms(), "vad": vad});
+                for k in ["vad_ms", "vad_worst_ms"] {
+                    line[k] = payload.get(k).filter(|v| v.is_number()).cloned().unwrap_or_default();
+                }
+                match crate::owner_writes::append_jsonl_raw(&self.store.fleet_global().join(".state/voice-sound.jsonl"), &line) {
+                    Ok(()) => (200, json!({"ok": true})),
+                    Err(e) => err_json(500, &e),
+                }
+            }
+            "try" => {
+                let now = Instant::now();
+                let words = trimmed_field(payload, "text");
+                let digest = if words.is_empty() {
+                    crate::voice_front::LiveDigest::default()
+                } else {
+                    // The turn that follows uses the same status, or it would not ask the same question.
+                    self.voice_front.digest(now, !self.voice_front.is_warm(now), || self.voice_front_digest(&vf_cfg))
+                };
+                let no = payload.get("no").and_then(Value::as_u64).unwrap_or(0);
+                (200, json!({"ok": true, "say": self.voice_front.try_ahead(no, &words, &vf_cfg, &digest)}))
+            }
+            _ => err_json(400, "event must be open, close, quiet, heard, cut, sound, net, or try"),
+        }
+    }
+
     /// What every `/api/owner/voice/*` route answers when both engines are "none".
     fn voice_off(&self) -> Option<(u16, Value)> {
         let none = |k: &str| self.settings.foreign(k).as_ref().and_then(Value::as_str) == Some("none");
@@ -2236,14 +2380,48 @@ impl ChatPage {
         }
     }
 
+    /// `console.voice_stt_keep_turns`, 20 when unset. `None` when the settings cannot be read or
+    /// the value is not a count: that is neither 0 nor the default, so nothing is written or deleted.
+    fn voice_keep_turns(&self) -> Option<u64> {
+        match self.settings.try_foreign("console.voice_stt_keep_turns").ok()? {
+            None => Some(VOICE_STT_DEFAULT_KEEP_TURNS),
+            Some(value) => value.as_u64().map(|n| n.min(VOICE_STT_MAX_KEEP_TURNS)),
+        }
+    }
+
+    /// Hold `<state>/console/voice-turns/` to the newest `console.voice_stt_keep_turns` recordings
+    /// (0 removes them all). Run at console start, at every voice request and after a kept turn.
+    /// Only names [`recording_stem`] takes are removed, no link is followed to reach the folder,
+    /// and every failure is swallowed: no request fails over it.
+    pub fn sweep_voice_recordings(&self) {
+        let Some(keep) = self.voice_keep_turns() else { return };
+        let Ok(root) = std::path::absolute(&self.store.global_dir).and_then(|p| HeldDirectory::open(&p)) else { return };
+        let Ok(console_dir) = root.open_dir_child(OsStr::new("console")) else { return };
+        let Ok(turns) = console_dir.open_dir_child(OsStr::new("voice-turns")) else { return };
+        let Ok(names) = turns.list_names() else { return };
+        let is_regular = |name: &OsStr| turns.stat_child(name).is_ok_and(|st| st.mode & 0o170000 == 0o100000);
+        // Stems sort chronologically (zero-padded nanos then seq): the first are the oldest.
+        // Only regular files count toward `keep` and only regular files are unlinked; symlinks and subdirs stay.
+        let stems: BTreeSet<&str> = names
+            .iter()
+            .filter_map(|n| {
+                let stem = recording_stem(n.to_str()?)?;
+                is_regular(n).then_some(stem)
+            })
+            .collect();
+        for stem in stems.iter().take(stems.len().saturating_sub(keep as usize)) {
+            for ext in ["wav", "json"] {
+                let name = format!("{stem}.{ext}");
+                if is_regular(OsStr::new(&name)) {
+                    let _ = turns.unlink_child(OsStr::new(&name), false);
+                }
+            }
+        }
+    }
+
     fn persist_voice_turn(&self, audio: &[u8], media: &str, meta: &VoiceTurnMeta, status: u16, body: &Value) {
-        let keep = self
-            .settings
-            .foreign("console.voice_stt_keep_turns")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(VOICE_STT_DEFAULT_KEEP_TURNS)
-            .min(VOICE_STT_MAX_KEEP_TURNS);
-        if keep == 0 || audio.is_empty() {
+        let keep_failed = || self.settings.foreign("console.voice_stt_keep_failed").and_then(|v| v.as_bool()) == Some(true);
+        if status == 503 || (status != 200 && !keep_failed()) || matches!(self.voice_keep_turns(), None | Some(0)) {
             return;
         }
         let Ok(root) = std::path::absolute(&self.store.global_dir).and_then(|p| HeldDirectory::open(&p)) else { return };
@@ -2276,22 +2454,7 @@ impl ChatPage {
             sidecar.to_string().as_bytes(),
             ReplaceOptions { mode: 0o600 },
         );
-        // Bound the directory to the newest `keep` turn pairs: stems sort chronologically
-        // (zero-padded nanos then seq), so the head of the sorted list is the oldest.
-        let Ok(names) = turns.list_names() else { return };
-        let mut stems: BTreeSet<String> = names
-            .iter()
-            .filter_map(|n| n.to_str())
-            .filter_map(|n| n.rsplit_once('.'))
-            .filter(|(s, ext)| (ext == &"wav" || ext == &"json") && s.bytes().next().is_some_and(|b| b.is_ascii_digit()))
-            .map(|(s, _)| s.to_owned())
-            .collect();
-        while stems.len() > keep as usize {
-            let Some(oldest) = stems.iter().next().cloned() else { break };
-            let _ = turns.unlink_child(OsStr::new(&format!("{oldest}.wav")), false);
-            let _ = turns.unlink_child(OsStr::new(&format!("{oldest}.json")), false);
-            stems.remove(&oldest);
-        }
+        self.sweep_voice_recordings();
     }
 
     /// A `console.voice_*` string override: `default` when unset, blank or not a string.
@@ -2313,6 +2476,14 @@ impl ChatPage {
             .and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
             .unwrap_or(default).min(max)
     }
+}
+
+/// The stem of a recording this console wrote, `<digits>-<digits>.wav` or `.json`; any other name is not ours.
+fn recording_stem(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let (nanos, seq) = stem.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (matches!(ext, "wav" | "json") && digits(nanos) && digits(seq)).then_some(stem)
 }
 
 fn trimmed_field(payload: &Map<String, Value>, key: &str) -> String {
@@ -2573,10 +2744,12 @@ pub fn draw(data: &Value) -> String {
     );
     let strip: String = TABS.iter().map(|(key, label)| {
         let href = format!("{base}?tab={key}");
-        let new = match data["lanes_new"].as_u64().unwrap_or(0) { n if n > 0 && *key == "agents" => format!(" <b>{n} new</b>"), _ => String::new() };
+        let counted = data["tabs"][*key].as_u64().unwrap_or(0);
+        let new = match data["lanes_new"].as_u64().unwrap_or(0) { n if n > 0 && *key == "agents" => format!(" <b>new in {n} chat{}</b>", if n == 1 { "" } else { "s" }), _ => String::new() };
         format!(
-            r#"<a class="pill{}" href="{}"{}>{label} <small>{}</small>{new}</a>"#,
-            if *key == tab { " ok" } else { "" }, esc(&href), if *key == tab { r#" aria-current="page""# } else { "" }, data["tabs"][*key].as_u64().unwrap_or(0)
+            r#"<a class="pill{}" href="{}"{}>{label} <small>{counted}{}</small>{new}</a>"#,
+            if *key == tab { " ok" } else { "" }, esc(&href), if *key == tab { r#" aria-current="page""# } else { "" },
+            match *key { "agents" => if counted == 1 { " chat" } else { " chats" }, "quiet" => if counted == 1 { " room" } else { " rooms" }, _ => "" }
         )
     }).collect();
     let lanes = format!(r#"<div class="chips tabs">{strip}</div>"#);
@@ -2626,7 +2799,7 @@ pub fn draw(data: &Value) -> String {
     };
     // His agents come first; starting a lane with one that has none stands under them.
     items.insert_str(if dms { items.len() } else { 0 }, &creation_controls(data, dms));
-    let side = format!(r#"<section class="list{}">{lanes}{form}<div class="items"{}>{items}</div>{more}{head}</section>"#, if current.is_empty() { "" } else { " has-room" }, opt_attr("data-first", data["first"].as_str()));
+    let side = format!(r#"<section class="list{}"><h1>Chat</h1>{lanes}{form}<div class="items"{}>{items}</div>{more}{head}</section>"#, if current.is_empty() { "" } else { " has-room" }, opt_attr("data-first", data["first"].as_str()));
     format!(r#"<div class="chat">{side}<div class="raildrag" id="chatrail" title="drag to resize — double-click resets"></div>{pane}</div>"#)
 }
 
@@ -2977,7 +3150,8 @@ fn room_pane(data: &Value, room: &Value) -> String {
         )
     } else { rows_html(room, total, &tones, Talk::of(room, data)) };
     let tab = data["tab"].as_str().unwrap_or(TABS[0].0);
-    let older = if total > last { format!(r#"<a class="more" href="?last={}{}">Earlier messages</a>"#, last * 2, if truthy(room.get("tome")) { "&tome=1" } else { "" }) } else { String::new() };
+    // Nothing shown above it, nothing to go back from: a reader without a session gets no lines.
+    let older = if total > last && room["lines"].as_array().is_some_and(|l| !l.is_empty()) { format!(r#"<a class="more" href="?last={}{}">Earlier messages</a>"#, last * 2, if truthy(room.get("tome")) { "&tome=1" } else { "" }) } else { String::new() };
     let (dm, seat, may_write) = (truthy(room.get("dm")), room["seat"].as_str(), truthy(data.get("write")));
     // The change stream is for a session, as the words are.
     let live = if truthy(data.get("hidden")) { String::new() } else { format!("/chat/{}?stream=1{}", quote(name), room["said"]["read_to"].as_u64().map_or_else(String::new, |n| format!("&amp;said={n}"))) };
@@ -3020,18 +3194,16 @@ fn room_pane(data: &Value, room: &Value) -> String {
 const PRESENCE_SHOWN: usize = 12;
 
 fn presence_strip(got: Option<&Value>) -> String {
-    let Some(obj) = got.and_then(Value::as_object) else { return String::new(); };
-    if let Some(why) = obj.get("why").and_then(Value::as_str) { return format!(r#"<p class="notice warn">{}</p>"#, esc(why)); }
+    let Some((obj, of)) = got.and_then(Value::as_object).and_then(|o| Some((o, o.get("of")?.as_u64()?))) else { return String::new(); };
     let up: Vec<&str> = obj.get("up").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    let idle = obj.get("idle").and_then(Value::as_u64).unwrap_or(0);
-    if up.is_empty() && idle == 0 { return String::new(); }
     let shown = &up[..up.len().min(PRESENCE_SHOWN)];
     let more = up.len().saturating_sub(shown.len());
     let head = if shown.is_empty() { "Nobody up".to_string() } else { format!("Up: {}", shown.iter().map(|s| esc(s)).collect::<Vec<_>>().join(", ")) };
     let extra = if more > 0 { format!(" +{more}") } else { String::new() };
-    let idle_html = if idle > 0 { format!(" <small>{idle} idle</small>") } else { String::new() };
-    let here = match up.len() { 0 => "No agent is up".to_string(), 1 => "1 agent is up".to_string(), n => format!("{n} agents are up") };
-    format!(r#"<details class="here"><summary>{here}</summary><p class="presence">{head}{extra}{idle_html}</p></details>"#)
+    let rest = of.saturating_sub(up.len() as u64);
+    let rest = if rest > 0 { format!(" <small>{rest} not up</small>") } else { String::new() };
+    let here = format!("{} of {of} agents {} up", up.len(), if up.len() == 1 { "is" } else { "are" });
+    format!(r#"<details class="here"><summary>{here}</summary><p class="presence">{head}{extra}{rest}</p></details>"#)
 }
 
 fn strip_stamp(line: &str) -> &str {

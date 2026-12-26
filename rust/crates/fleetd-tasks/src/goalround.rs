@@ -115,7 +115,7 @@ pub fn due(t: &Arc<Tasks>) -> Result<(Vec<String>, Option<f64>), String> {
 fn run(t: &Tasks, rid: &str, by: Option<&str>) -> Result<Row, Stop> {
     let (rec, st) = t.with_record(|r| {
         r.refresh()?;
-        Ok((r.get(rid).cloned(), r.settings.goalloop.clone()))
+        Ok((r.full(rid)?, r.settings.goalloop.clone()))
     })?;
     let Some(rec) = rec else {
         return Err(Stop::No(format!("no follow-through record {rid}")));
@@ -170,7 +170,7 @@ fn run(t: &Tasks, rid: &str, by: Option<&str>) -> Result<Row, Stop> {
     });
     let recorded = t.with_record(|r| {
         r.refresh()?;
-        let current = r.get(rid).cloned().unwrap_or(rec);
+        let current = r.full(rid)?.unwrap_or(rec);
         let was = s(&current, "state").to_owned();
         let state = match was.as_str() {
             _ if closed(&current) => was.clone(),

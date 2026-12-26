@@ -1834,6 +1834,18 @@ func (s *RouteState) ResolveBind(args []string, lookup func(string) string) *Rou
 		}
 	}
 	if project == "" {
+		if args[0] == "book" {
+			root, err := s.BoxRoot()
+			if err != nil {
+				return routeRefusal(2, "fab: REFUSED: the front could not read this box's fabd client root (%v); nothing was sent", err)
+			}
+			if !HoldsClient(root) {
+				return routeRefusal(2, "fab book: REFUSED: the box root %s holds no %s: enroll this box once (`python3 -I "+
+					"scripts/fabd_enroll.py enroll --fleet-home FLEET_HOME` from the release, with fabd_node.onboard_fleets "+
+					"naming its fleet), or bind a root with --client-root", root, routeClientFile)
+			}
+			return s.clientDecision(args, root, nil, false)
+		}
 		cwd, _ := os.Getwd()
 		return routeRefusal(2, "%s: REFUSED: %s is no registered project's checkout, so no fabd binds this call: run it from the "+
 			"project's checkout, or name --project or --client-root", word, cwd)

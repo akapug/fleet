@@ -6,6 +6,9 @@ pub const DUTY: &str = "gates, land, Judge, keeper, pushhook";
 #[cfg(test)]
 #[path = "../../../testsupport/census_row.rs"]
 mod census_row;
+#[cfg(test)]
+#[path = "../../../testsupport/home.rs"]
+mod testhome;
 // The one wait for an event (rust/testsupport/wait.rs).
 #[cfg(test)]
 #[path = "../../../testsupport/wait.rs"]
@@ -29,11 +32,10 @@ pub mod watch;
 use fleetd_infra::crypto::sha256;
 use fleetd_judge::{ArtifactTree, GitOid};
 
-/// The crate's process-wide memos no duty holds, for the front's heap census: the Judge's blob digests and
-/// the land meter/config stat-keyed caches.
+/// The crate's process-wide memos no duty holds, for the front's heap census:
+/// the land meter/config stat-keyed caches and lifecycle table.
 pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = fleetd_judge::heap_census();
-    out.extend(land::shared::caches_census());
+    let mut out = land::shared::caches_census();
     out.extend(land::meter::census());
     out.push(land::stand::lifecycle_census());
     out

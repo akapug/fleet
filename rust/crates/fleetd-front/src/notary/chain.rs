@@ -677,7 +677,8 @@ pub struct Checker {
     fed: Vec<Fed>,
     rows_fed: u64,
     genesis: Option<PyJson>,
-    fps: HashMap<i64, [u8; 32]>,
+    genesis_fp: Option<[u8; 32]>,
+    entry_fps: Vec<[u8; 32]>,
     prev: Option<[u8; 32]>,
     expect: Option<i64>,
     chain_msg: Option<String>,
@@ -716,7 +717,8 @@ impl Checker {
             fed: Vec::new(),
             rows_fed: 0,
             genesis: None,
-            fps: HashMap::new(),
+            genesis_fp: None,
+            entry_fps: Vec::new(),
             prev: None,
             expect: None,
             chain_msg: None,
@@ -757,9 +759,31 @@ impl Checker {
         (self.cold, self.verified, self.read_bytes, self.box_pk, self.witness_pk, self.between) = (cold, verified, read, box_pk, witness_pk, between);
     }
 
-    /// What the state holds in memory, for the checker cache's budget.
+    /// Look up the verified 32-byte fingerprint of entry `seq` (0 = genesis, `rotated + 1..=last` contiguous).
+    fn fp_at(&self, seq: i64) -> Option<&[u8; 32]> {
+        if let Some(base) = self.rotated.checked_add(1) {
+            if let Some(off) = seq.checked_sub(base) {
+                if let Ok(idx) = usize::try_from(off) {
+                    if let Some(fp) = self.entry_fps.get(idx) {
+                        return Some(fp);
+                    }
+                }
+            }
+        }
+        if seq == 0 {
+            self.genesis_fp.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// What the state holds in memory, for the checker cache's budget and heap census.
     pub fn bytes(&self) -> u64 {
-        (self.fps.len() * 56 + self.heads.len() * 96 + self.wrows.len() * 160 + self.fed.len() * 512) as u64 + 512
+        let fps_b = self.entry_fps.capacity().saturating_mul(std::mem::size_of::<[u8; 32]>());
+        let heads_b = self.heads.capacity().saturating_mul(std::mem::size_of::<Head>() + 48);
+        let wrows_b = self.wrows.capacity().saturating_mul(160);
+        let fed_b = self.fed.capacity().saturating_mul(512);
+        (fps_b + heads_b + wrows_b + fed_b + std::mem::size_of::<Self>()) as u64
     }
 
     /// A bounded status, against the supplied witness rows and keys.
@@ -995,7 +1019,7 @@ impl Checker {
         if self.rows_fed == 1 {
             if k.as_deref() == Some("g") {
                 let fp = fingerprint(&row);
-                self.fps.insert(0, fp);
+                self.genesis_fp = Some(fp);
                 self.prev = Some(fp);
                 self.genesis = Some(row);
             }
@@ -1047,7 +1071,7 @@ impl Checker {
                         return;
                     };
                     let fp = fingerprint(&row);
-                    self.fps.insert(expect, fp);
+                    self.entry_fps.push(fp);
                     self.prev = Some(fp);
                     self.expect = Some(next);
                     self.last = expect;
@@ -1109,7 +1133,7 @@ impl Checker {
         for h in &self.heads {
             if !(h.ok && h.log.as_deref() == glog) {
                 msgs.push(format!("the box's head over entry {} does not hold under the box's key", h.seq));
-            } else if self.fps.get(&h.seq).map(|f| &f[..]) != h.fp.as_deref() {
+            } else if self.fp_at(h.seq).map(|f| &f[..]) != h.fp.as_deref() {
                 msgs.push(format!("entries up to {} differ from what the box signed at {}", h.seq, utc(h.t, 'T')));
             } else {
                 signed = signed.max(h.seq);
@@ -1124,7 +1148,7 @@ impl Checker {
                 msgs.push(format!("a witness row for entry {seq} does not hold under the witness's key"));
             } else if *seq > self.last {
                 msgs.push(format!("the witness held entry {seq} at {}; the log ends at {}", utc(*seen, 'T'), self.last));
-            } else if self.fps.get(seq).map(|f| &f[..]) != fp.as_deref() {
+            } else if self.fp_at(*seq).map(|f| &f[..]) != fp.as_deref() {
                 msgs.push(format!("entries up to {seq} differ from what the witness held at {}", utc(*seen, 'T')));
             } else {
                 witnessed.push((*seq, *seen));

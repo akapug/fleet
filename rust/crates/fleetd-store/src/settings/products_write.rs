@@ -240,6 +240,7 @@ pub struct RevertOpts<'a> {
     pub drop_dose: bool,
     /// As [`SetOpts::refuse_clear`], judged on the file this revert drops from.
     pub refuse_clear: bool,
+    pub scope: Option<&'a Scope>,
 }
 
 /// Result of a write operation.
@@ -654,24 +655,23 @@ impl Product {
                 )));
             }
         }
-        if let Some(scope) = opts.scope {
-            scope
-                .preflight(
-                    self.name,
-                    opts.project,
-                    canon,
-                    self.cat.is_project_scoped(canon),
+        let kept_area = match opts.scope {
+            Some(scope) => scope
+                .preflight_entry(
+                    (self.name, opts.project, canon, entry, self.cat.is_project_scoped(canon)),
                     &value,
                     opts.drop_name,
                 )
-                .map_err(WriteErr::AdmitDenied)?;
-        }
+                .map_err(WriteErr::AdmitDenied)?,
+            None => None,
+        };
         if opts.project.is_some() && !self.cat.is_project_scoped(canon) {
             return Err(WriteErr::Refused(format!("{canon} is host-scoped, not a project setting")));
         }
         admit(canon).map_err(WriteErr::AdmitDenied)?;
 
-        let at_default = matches!(expected, None | Some(Expected::Standing(_))) && self.at_default(canon, entry, &value, opts);
+        let at_default = matches!(expected, None | Some(Expected::Standing(_)))
+            && self.at_default_with_area(canon, entry, &value, opts, kept_area.is_some());
         if at_default && opts.follow_default && !opts.pin {
             self.refuse_lost_words(canon, entry, &value, who, opts, Self::now_secs())?;
             return self.follow_default(canon, value, who, opts, admit);
@@ -745,30 +745,30 @@ impl Product {
             .get("default")
             .and_then(val::as_list)
             .unwrap_or(&[]);
-        let new_val = match (opts.word_edit, opts.drop_name, opts.scope) {
+        let (new_val, kept_area) = match (opts.word_edit, opts.drop_name, opts.scope) {
             (Some(edit), _, _) => match &under_end {
-                Some(held) => held.live.clone(),
+                Some(held) => (held.live.clone(), kept_area),
                 None => {
                     let none = Value::Array(vec![]);
                     let keyed = keyed_base.as_ref().map(|base| (base, raw_edit.as_ref().unwrap_or(&none)));
-                    edit_words(canon, &old_val, keyed, &edit).map_err(WriteErr::Refused)?
+                    (edit_words(canon, &old_val, keyed, &edit).map_err(WriteErr::Refused)?, kept_area)
                 }
             },
-            (None, Some(drop_name), Some(scope)) => scope
-                .drop_word_for(self.name, opts.project, canon, drop_name, &old_val, default_words)
-                .map_err(WriteErr::AdmitDenied)?,
-            (None, Some(drop_name), None) => scoped::drop_word(&old_val, drop_name, default_words),
+            (None, Some(drop_name), Some(scope)) => (
+                scope
+                    .drop_word_for(self.name, opts.project, canon, drop_name, &old_val, default_words)
+                    .map_err(WriteErr::AdmitDenied)?,
+                None,
+            ),
+            (None, Some(drop_name), None) => (scoped::drop_word(&old_val, drop_name, default_words), None),
             (None, None, Some(scope)) => scope
-                .merge_write_for(
-                    self.name,
-                    opts.project,
-                    canon,
-                    self.cat.is_project_scoped(canon),
+                .merge_write_entry(
+                    (self.name, opts.project, canon, entry, self.cat.is_project_scoped(canon)),
                     &old_val,
                     &value,
                 )
                 .map_err(WriteErr::AdmitDenied)?,
-            (None, None, None) => value,
+            (None, None, None) => (value, None),
         };
 
         if let Some(why) = catalog::value_error(canon, &new_val, entry, Some(&self.state_root))
@@ -869,13 +869,21 @@ impl Product {
         }
 
         // Step 1: Append intent row to `settings-changes.jsonl` BEFORE atomic rename
+        let mut extra: Vec<(&'static str, Value)> = ends
+            .into_iter()
+            .map(|u| ("ended_until", u))
+            .chain(ask_fields(opts))
+            .collect();
+        if let Some(area) = kept_area.as_deref() {
+            extra.extend(area_ledger_fields(who, area, opts.because));
+        }
         self.ledger_row_marked(
             "set",
             canon,
             [old_val.clone(), new_val.clone()],
             (who, opts.because, opts.project),
             Some(until_iso.as_deref()),
-            ends.into_iter().map(|u| ("ended_until", u)).chain(ask_fields(opts)).collect(),
+            extra,
         )?;
         // Step 2: Atomic publish of `settings.json`
         write_override_pairs(&target, pairs)?;
@@ -1013,8 +1021,13 @@ impl Product {
     }
 
     fn at_default(&self, canon: &str, entry: &Value, value: &Value, opts: &SetOpts<'_>) -> bool {
+        self.at_default_with_area(canon, entry, value, opts, false)
+    }
+
+    fn at_default_with_area(&self, canon: &str, entry: &Value, value: &Value, opts: &SetOpts<'_>, area_keeper_write: bool) -> bool {
         let timed = opts.until.is_some_and(|u| !u.trim().is_empty());
-        if timed || opts.scope.is_some() || opts.drop_name.is_some() || opts.word_edit.is_some() || self.cat.is_cross_read(canon) {
+        let fab_project_write = self.name == "fab" && opts.project.is_some();
+        if timed || (opts.scope.is_some() && !area_keeper_write && !fab_project_write) || opts.drop_name.is_some() || opts.word_edit.is_some() || self.cat.is_cross_read(canon) {
             return false;
         }
         let now = Self::now_secs();
@@ -1052,6 +1065,7 @@ impl Product {
             watches: opts.watches,
             drop_dose: true,
             refuse_clear: opts.refuse_clear && emptied(&value),
+            scope: opts.scope,
         };
         Ok(match self.revert_keys_inner(Some(&[canon.to_string()]), false, who, &revert, admit)? {
             WriteResult::Wrote { rc, mut out, err, version, old_value, .. } => {
@@ -1133,6 +1147,12 @@ impl Product {
         if let Some(why) = opts.project.and_then(products::check_project_name) {
             return Err(WriteErr::Refused(why));
         }
+        if all && opts.scope.is_some() {
+            return Err(WriteErr::AdmitDenied(format!(
+                "{} may not revert --all: name a key of an area this seat keeps",
+                scoped::SCOPED_CAP
+            )));
+        }
         let (target, _guard) = self.lock_override(opts.project, opts.expected_version)?;
         let mut pairs = read_override_pairs(&target)?;
 
@@ -1160,6 +1180,17 @@ impl Product {
                     }
                 })
                 .collect::<Result<_, _>>()?
+        };
+
+        let revert_areas = match opts.scope {
+            Some(scope) => scope
+                .check_revert(self.name, opts.project, all, &to_revert, |k| {
+                    self.cat
+                        .resolve_key(k)
+                        .and_then(|c| self.cat.keys.get_key_value(c).map(|(ck, e)| (ck.as_str(), e)))
+                })
+                .map_err(WriteErr::AdmitDenied)?,
+            None => std::collections::HashMap::new(),
         };
 
         for k in &to_revert {
@@ -1205,6 +1236,9 @@ impl Product {
                 let after = restored.clone().unwrap_or(def);
                 let mut mark: Vec<(&'static str, Value)> = ended_until.iter().map(|u| ("ended_until", u.clone())).collect();
                 mark.extend(ask_fields_for(opts.other_side, opts.watches));
+                if let Some(area) = revert_areas.get(k) {
+                    mark.extend(area_ledger_fields(who, area, opts.because));
+                }
                 self.ledger_row_marked("revert", k, [old_val.clone(), after.clone()], (who, opts.because, opts.project), None, mark)?;
                 last_old = old_val;
                 last_new = after;
@@ -1438,14 +1472,11 @@ impl Product {
 
     /// Who last set `key` on this layer, and why; both empty when the ledger holds no row for it.
     fn last_set(&self, key: &str, project: Option<&str>) -> (String, String) {
-        let text = |row: &Value, a: &str, b: &str| {
-            row.get(a).or_else(|| row.get(b)).and_then(Value::as_str).unwrap_or_default().to_string()
-        };
         super::swings::read_rows(&self.changes_path(), key)
             .into_iter()
-            .filter(|(_, row)| text(row, "op", "action") == "set" && row.get("project").and_then(Value::as_str) == project)
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .map_or_else(Default::default, |(_, row)| (text(&row, "who", "by"), text(&row, "why", "because")))
+            .filter(|row| row.op == "set" && row.project.as_deref() == project)
+            .max_by(|a, b| a.ts.cmp(&b.ts))
+            .map_or_else(Default::default, |row| (row.who.unwrap_or_default(), row.why))
     }
 }
 
@@ -1483,6 +1514,14 @@ struct ReadbackRow {
 
 fn ask_fields(opts: &SetOpts<'_>) -> Vec<(&'static str, Value)> {
     ask_fields_for(opts.other_side, opts.watches)
+}
+
+fn area_ledger_fields(who: &str, area: &str, because: &str) -> [(&'static str, Value); 3] {
+    [
+        ("seat", Value::Str(who.to_string())),
+        ("area", Value::Str(area.to_string())),
+        ("because", Value::Str(because.to_string())),
+    ]
 }
 
 fn ask_fields_for(other_side: Option<&str>, watches: Option<&str>) -> Vec<(&'static str, Value)> {
@@ -1602,8 +1641,14 @@ fn read_override_pairs(target: &Path) -> Result<Vec<(String, Value)>, WriteErr> 
 fn write_override_pairs(target: &Path, pairs: Vec<(String, Value)>) -> Result<(), WriteErr> {
     let mut pretty = val::dumps_pretty(&Value::Object(pairs));
     pretty.push('\n');
+    let len = pretty.len() as u64;
     replace_atomic(target, pretty.as_bytes(), ReplaceOptions { mode: 0o600 })
-        .map_err(|e| WriteErr::Refused(format!("override write failed: {e}")))
+        .map_err(|e| WriteErr::Refused(format!("override write failed: {e}")))?;
+    match val::loads_strict(&pretty) {
+        Ok(doc @ Value::Object(_)) => products::seed_own_write(target, doc, len),
+        _ => products::invalidate_memo(target),
+    }
+    Ok(())
 }
 
 /// An empty list, map or text: what a write blanks a key with.

@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""stage-guest-culture REPO DEST: the skills and work rules another person's agent gets (fleet seat guest, its call culture).
+
+Written once, when a release is staged, into DEST/skills/NAME/... and DEST/rules/... from the tree at REPO: the names are the
+shipped default of seats.guest_culture. DEST/rules/notes.json holds the general lessons (NOTES) which the hook on that computer matches
+against a prompt there; being in that file is their mark, and one that the filter would change, or that names a person, a computer or a seat, is left out and named.
+What leaves goes through the public copy's own filter first (export/manifest.json's
+replace rows, then scripts/scrub-public); a tree that has no such filter is the public copy already. A file that still names a
+person, a computer or a home folder stops the stage, by its name and line."""
+import importlib.machinery
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+RULES = {"plain.md": "culture/plain/rules.md", "arc.md": "contrib/cultures/arc/rules.md", "compact.md": "docs/fleet/CONSTITUTION.md"}
+SKILLS = "contrib/cultures/arc/skills"
+NOTES = "contrib/cultures/arc/member-notes.json"
+# Rulings in the owner's own words, which the filter does not know as quotes.
+STAYS = ("best-practices/REFERENCE.md", "commonsense/REFERENCE.md")
+NEVER = re.compile(r"/home/(?!you\b|USER\b|user\b|me\b|\$|<)[a-z]|\b(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|192\.168|10\.\d+)\.\d+\.\d+\b|[\w.+-]+@(?:gmail|hotmail|outlook)\.")
+
+
+def names_here(repo: Path) -> re.Pattern | None:
+    """The people, computers and seats of this installation, as the public copy's filter reads them; none on a computer without a fleet."""
+    if not (repo / "scripts/scrub-public").is_file():
+        return None
+    sys.dont_write_bytecode = True
+    scrub = importlib.machinery.SourceFileLoader("scrub", str(repo / "scripts/scrub-public")).load_module()
+    home = Path(os.environ.get("FLEET_HOME") or Path.home() / ".fleet") / "_global"
+    names = set(scrub.load_operator_names(home / "local-names.json"))
+    if (home / "fleetd-front/seats").is_dir():
+        names |= scrub.names_of(home / "fleetd-front/seats", json.loads((repo / "export/words.json").read_text()))
+    return re.compile(r"(?i)(?<![a-z0-9])(?:%s)(?![a-z0-9])" % "|".join(map(re.escape, sorted(names)))) if names else None
+
+
+def main() -> int:
+    repo, dest = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+    catalog = json.loads((repo / "rust/crates/fleetd-store/src/settings/shipped_fleet.json").read_text())
+    names = next(part["seats.guest_culture"]["default"] for part in catalog.values() if isinstance(part, dict) and "seats.guest_culture" in part)
+    with tempfile.TemporaryDirectory(prefix="guest-culture-") as tmp:
+        bundle = Path(tmp)
+        for name in names:
+            if (repo / SKILLS / name).is_dir():  # a public copy holds fewer
+                shutil.copytree(repo / SKILLS / name, bundle / SKILLS / name)
+        for rel in RULES.values():
+            (bundle / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / rel, bundle / rel)
+        notes = {n["id"]: n for n in json.loads((repo / NOTES).read_text())}
+        (bundle / "notes").mkdir()
+        for name, note in notes.items():
+            (bundle / "notes" / f"{name}.md").write_text("\n".join([note["text"], *note["words"], ""]))
+        manifest = repo / "export/manifest.json"
+        if manifest.is_file():
+            for row in json.loads(manifest.read_text())["replace"]:
+                path = bundle / row["path"]
+                if not path.is_file():
+                    continue
+                text = (repo / row["from"]).read_text()
+                for edit in row.get("edits", []):
+                    if text.count(edit["find"]) != edit.get("count", 1):
+                        sys.exit(f"stage-guest-culture: {row['path']} does not hold what export/manifest.json replaces")
+                    text = text.replace(edit["find"], edit["replace"])
+                path.write_text(text)
+            ran = subprocess.run([sys.executable, "-I", str(repo / "scripts/scrub-public"), "--repo", str(bundle), "--words", str(repo / "export/words.json")],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if ran.returncode != 0:
+                sys.exit(f"stage-guest-culture: the public filter refused: {ran.stderr.strip()[-600:]}")
+        clean, named = [], names_here(repo)
+        for name, note in notes.items():
+            path = bundle / "notes" / f"{name}.md"
+            text = path.read_text() if path.is_file() else ""
+            path.unlink(missing_ok=True)
+            if text != "\n".join([note["text"], *note["words"], ""]) or NEVER.search(text) or (named and named.search(text)):
+                print(f"stage-guest-culture: the note {name} is left out: it holds a name, an address or a quote of this installation", file=sys.stderr)
+            else:
+                clean.append(note)
+        for rel in STAYS:
+            (bundle / SKILLS / rel).unlink(missing_ok=True)
+        bad = [f"{p.relative_to(bundle)}:{n}" for p in sorted(bundle.rglob("*")) if p.is_file()
+               for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1) if NEVER.search(line)]
+        if bad:
+            sys.exit(f"stage-guest-culture: a home folder, an address or a mail account would leave: {', '.join(bad[:20])}")
+        (dest / "rules").mkdir(parents=True)
+        for name, rel in RULES.items():
+            shutil.copyfile(bundle / rel, dest / "rules" / name)
+        (dest / "rules/notes.json").write_text(json.dumps(clean, indent=0) + "\n")
+        shutil.copytree(bundle / SKILLS, dest / "skills")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

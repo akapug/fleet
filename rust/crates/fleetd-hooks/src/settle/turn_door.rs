@@ -331,9 +331,9 @@ fn extract_tag(text: &str, open: &str, close: &str) -> Option<String> {
 }
 
 /// Maximum entries held in `PROMPT_MEMO` (per `(transcript, session, prompt_id)`).
-const PROMPT_MEMO_MAX: usize = 256;
+const PROMPT_MEMO_MAX: usize = 512;
 /// Hard byte ceiling for `PROMPT_MEMO` line/tail buffers + metadata.
-const PROMPT_MEMO_MAX_BYTES: usize = 2 * 1024 * 1024;
+const PROMPT_MEMO_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum single prompt line cached in `PROMPT_MEMO` so one huge prompt never evicts the rest.
 const PROMPT_MEMO_LINE_CAP: usize = 256 * 1024;
 /// Default tail overlap verified on `NotFound` entries when `punt.tail_hold_verify_bytes` is small.
@@ -477,6 +477,60 @@ fn probe_prompt_memo(
     let Some(entry) = prompt_memo().lock().unwrap_or_else(|e| e.into_inner()).get_clone(key) else {
         return MemoProbe::Miss;
     };
+    // Fast settled-stat check: when the transcript has not changed and is past the 2 s racy-clean
+    // window, return the cached prompt lookup in 0 bytes without opening or re-reading the prompt line.
+    if let Some(stamp) = fleetd_infra::filecache::FileStamp::of_file(path) {
+        if stamp.settled() {
+            let s_mtime = stat_ns(stamp.mtime, stamp.mtime_nsec);
+            let s_ctime = stat_ns(stamp.ctime, stamp.ctime_nsec);
+            match &entry {
+                PromptMemoVal::Found {
+                    dev: e_dev,
+                    ino: e_ino,
+                    size: e_size,
+                    mtime_ns: e_mtime,
+                    ctime_ns: e_ctime,
+                    line_lo,
+                    line_hi,
+                    doc,
+                    cursor,
+                    ..
+                } if stamp.dev == *e_dev
+                    && stamp.ino == *e_ino
+                    && stamp.len == *e_size
+                    && s_mtime == *e_mtime
+                    && s_ctime == *e_ctime =>
+                {
+                    let window_start = stamp.len.saturating_sub(limit);
+                    let truncated = window_start > 0;
+                    if *line_lo >= window_start
+                        && !(*line_lo == window_start && truncated)
+                        && *line_hi < stamp.len
+                    {
+                        return MemoProbe::HitFound(doc.clone(), cursor.clone());
+                    }
+                }
+                PromptMemoVal::NotFound {
+                    dev: e_dev,
+                    ino: e_ino,
+                    size: e_size,
+                    mtime_ns: e_mtime,
+                    ctime_ns: e_ctime,
+                    limit: e_limit,
+                    ..
+                } if stamp.dev == *e_dev
+                    && stamp.ino == *e_ino
+                    && stamp.len == *e_size
+                    && limit <= *e_limit
+                    && s_mtime == *e_mtime
+                    && s_ctime == *e_ctime =>
+                {
+                    return MemoProbe::HitNotFound;
+                }
+                _ => {}
+            }
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     // fail-open-allow: memo probe miss falls through to tail_read's own no-follow read on any open failure
@@ -1192,5 +1246,57 @@ mod tests {
         assert_eq!(eff.args.get("message").and_then(Value::as_str), Some("fix the flaky test"));
 
         let _ = std::fs::remove_dir_all(&global);
+    }
+
+    /// danger: stuck: turn_door::probe_prompt_memo re-reads the prompt line from disk on every settled PreToolUse call
+    #[test]
+    fn settled_prompt_memo_hit_reads_zero_bytes_on_repeat_pretool() {
+        let global = std::env::temp_dir().join(format!(
+            "g5-turndoor-settled-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&global);
+        let chat = global.join("chat");
+        std::fs::create_dir_all(&chat).unwrap();
+        let session = "sess-turndoor-settled";
+        let transcript = global.join(format!("{session}.jsonl"));
+        let rec = json!({
+            "type": "user",
+            "sessionId": session,
+            "promptId": "p-settled-1",
+            "uuid": "u-settled-1",
+            "isSidechain": false,
+            "message": {"role": "user", "content": format!("status check {}", "w".repeat(16 * 1024))},
+        });
+        std::fs::write(&transcript, format!("{rec}\n")).unwrap();
+
+        let env = BTreeMap::from([
+            ("FLEET_CHAT_NAME".to_string(), "test-seat".to_string()),
+            ("FLEET_CHAT_ROOM".to_string(), "main".to_string()),
+        ]);
+        let settings = Settings::new();
+        let Value::Object(payload) = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": session,
+            "prompt_id": "p-settled-1",
+            "transcript_path": transcript.to_string_lossy(),
+        }) else {
+            unreachable!()
+        };
+
+        assert!(effect(&global, &payload, &chat, &env, &settings).is_none());
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..10 {
+            assert!(effect(&global, &payload, &chat, &env, &settings).is_none());
+        }
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let _ = std::fs::remove_dir_all(&global);
+        assert!(
+            delta < 2048,
+            "10 settled repeat PreToolUse turn_door::effect calls must read < 2 KiB, read {delta} B"
+        );
     }
 }

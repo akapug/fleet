@@ -606,21 +606,37 @@ fn refuse_with_min_len(repo: &Repo, audience: &str, admit_file: Option<&str>, id
             return 2;
         }
     };
-    for n in &notes {
-        let _ = writeln!(err, "{n}");
+    let shown_admit = show(selected.as_bytes());
+    let refused: Vec<&Hit> = found.iter().filter(|f| !admitted.contains_key(&f.2) || f.0.starts_with(NEVER_ADMITTED)).collect();
+    let mut admitted_lines = Vec::new();
+    for (rel, n, number, _) in &found {
+        if let Some((at, _)) = admitted.get(number).filter(|_| !rel.starts_with(NEVER_ADMITTED)) {
+            admitted_lines.push(format!("{TAG} WARN: admitted, not refused: {}:{n} — private-names list entry {number}, admitted by {shown_admit}:{at}", show(rel.as_bytes())));
+        }
+    }
+    if refused.is_empty() && own.is_none() {
+        for n in &notes {
+            let _ = writeln!(err, "{n}");
+        }
+        for line in &admitted_lines {
+            let _ = writeln!(err, "{line}");
+        }
+        return 0;
     }
     if let Some(own) = &own {
         let _ = writeln!(err, "{TAG} REFUSED: {own}");
     }
-    let shown_admit = show(selected.as_bytes());
-    let refused: Vec<&Hit> = found.iter().filter(|f| !admitted.contains_key(&f.2) || f.0.starts_with(NEVER_ADMITTED)).collect();
-    for (rel, n, number, _) in &found {
-        if let Some((at, _)) = admitted.get(number).filter(|_| !rel.starts_with(NEVER_ADMITTED)) {
-            let _ = writeln!(err, "{TAG} WARN: admitted, not refused: {}:{n} — private-names list entry {number}, admitted by {shown_admit}:{at}", show(rel.as_bytes()));
-        }
-    }
     if refused.is_empty() {
-        return if own.is_some() { 1 } else { 0 };
+        if !admitted_lines.is_empty() {
+            let _ = writeln!(err, "{TAG} noted, not refused: {} admitted line(s):", admitted_lines.len());
+            for line in &admitted_lines {
+                let _ = writeln!(err, "{line}");
+            }
+        }
+        for n in &notes {
+            let _ = writeln!(err, "{n}");
+        }
+        return 1;
     }
     let _ = writeln!(err, "{TAG} REFUSED: {} added line(s) in a public-bound path of a published repository name one of the operator's private projects, hosts or people:", refused.len());
     let _ = writeln!(err, "{TAG} write the stand-in each `corrected:` line below names, at the columns it names. The name is not printed here so this refusal can be pasted anywhere. One-commit owner override: {SKIP_ENV}=1");
@@ -655,6 +671,15 @@ fn refuse_with_min_len(repo: &Repo, audience: &str, admit_file: Option<&str>, id
     paths.sort();
     paths.dedup();
     let _ = writeln!(err, "{TAG} next: after writing each stand-in, run: git add -- {} && git commit", paths.join(" "));
+    if !admitted_lines.is_empty() {
+        let _ = writeln!(err, "{TAG} noted, not refused: {} admitted line(s):", admitted_lines.len());
+        for line in &admitted_lines {
+            let _ = writeln!(err, "{line}");
+        }
+    }
+    for n in &notes {
+        let _ = writeln!(err, "{n}");
+    }
     1
 }
 
@@ -716,6 +741,339 @@ fn needles(repo: &Repo) -> Result<Vec<String>, String> {
 fn own_address(repo: &Repo) -> String {
     repo.git(&["var", "GIT_AUTHOR_IDENT"]).text().split_once('<').and_then(|(_, r)| r.split_once('>'))
         .map(|(a, _)| a.trim().to_lowercase()).unwrap_or_default()
+}
+
+/// The repository's own names (each lowercased name -> why it belongs to this repository), or why none apply
+/// (declared non-private audience, project-owned `checks/settings.json`, or a public/unreadable remote).
+/// Shared by `rail_private_name` and `nevertrack` so both rungs enforce the exact same rule as `checks/pushed.go`.
+pub(super) struct OwnNames {
+    names: std::collections::BTreeMap<String, &'static str>,
+    disabled_why: Option<&'static str>,
+}
+
+impl OwnNames {
+    /// Whether this repository is known as private: no declared non-private audience, no project policy of its own,
+    /// no public or unreadable remote. Never a refusal by itself, only what the rungs may say aloud about it.
+    pub(super) fn private(&self) -> bool {
+        self.disabled_why.is_none()
+    }
+
+    /// Whether `needle_lower` is one of this repository's own names (`Ok(why)`), or why it is not (`Err(why)`).
+    pub(super) fn reason(&self, needle_lower: &str) -> Result<&'static str, &'static str> {
+        if let Some(why) = self.disabled_why {
+            return Err(why);
+        }
+        self.names
+            .get(needle_lower)
+            .copied()
+            .ok_or("not among this repository's own names")
+    }
+
+    pub(super) fn hide(&self, text: &[u8], needle: &str) -> Vec<u8> {
+        let (low, needle) = (text.to_ascii_lowercase(), needle.as_bytes().to_ascii_lowercase());
+        let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || !b.is_ascii());
+        let mut out = text.to_vec();
+        for name in self.names.keys().map(String::as_bytes).filter(|_| !needle.is_empty()) {
+            for at in (0..low.len()).filter(|&at| low[at..].starts_with(name)) {
+                let end = at + name.len();
+                if word(at.checked_sub(1).and_then(|i| low.get(i))) || word(low.get(end)) {
+                    continue;
+                }
+                for hit in (at..end).filter(|&i| low[i..end].starts_with(&needle)) {
+                    out[hit..hit + needle.len()].fill(1);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The findings, less each needle that is exactly one of this repository's [`own_names_at`]. Asked only when a needle was found.
+/// Each needle hit records `"own name (<why>)"` (admitted note) or `"not own name (<why>)"` (refusal reason).
+fn less_own_names(
+    repo: &Repo,
+    p: &ChangePolicy,
+    rev: &str,
+    needles: &[String],
+    mut found: Vec<Finding>,
+    admitted_hits: &mut Vec<String>,
+) -> Vec<Finding> {
+    if found.iter().any(|f| f.needle > 0) {
+        let own = own_names_at(repo, Some(p.shipped), Some(rev));
+        found.retain_mut(|f| {
+            if f.needle == 0 {
+                return true;
+            }
+            let needle = &needles[f.needle - 1];
+            let inside = !String::from_utf8_lossy(&own.hide(f.text.as_bytes(), needle)).to_ascii_lowercase().contains(&needle.to_ascii_lowercase());
+            match own.reason(needle).or_else(|why| inside.then_some("inside the repository's own name").ok_or(why)) {
+                Ok(why) => {
+                    admitted_hits.push(format!("{TAG} {}:{} — own name ({why}), allowed in this private repository", f.path, f.line));
+                    false
+                }
+                Err(why) => {
+                    f.said.push_str(&format!(" — not own name ({why})"));
+                    true
+                }
+            }
+        });
+    }
+    found
+}
+
+/// What this repository calls itself, lower-cased: its name in this host's project registry, the last part and full `owner/name` slug of its origin's address, and by its manifests at `rev` the name of its top package.json and Cargo.toml, and the one scope its packages share ([`shared_package_scope`]; unscoped or unparseable sub-packages, or two scopes, name none, since one may be a neighbour's).
+pub(super) fn own_names_at(repo: &Repo, shipped: Option<bool>, rev: Option<&str>) -> OwnNames {
+    let disabled = |why: &'static str| OwnNames {
+        names: std::collections::BTreeMap::new(),
+        disabled_why: Some(why),
+    };
+    let private = match own_setting(repo, AUDIENCE_KEY) {
+        Ok(None) => true,
+        Ok(Some(word)) => ["LOCAL", "TEAM"].iter().any(|a| word.trim().eq_ignore_ascii_case(a)),
+        Err(_) => false,
+    };
+    if !private {
+        return disabled("repository audience is not private");
+    }
+    // `rail_private_name` passes `Some(p.shipped)` because a project with its own `checks/settings.json`
+    // is governed by that policy there (and in `checks/pushed.go`). `nevertrack` passes `None` because it
+    // has no `checks/settings.json` policy of its own, so a private repo with `checks/settings.json` keeps
+    // its own-name exemption in `nevertrack` while non-private audiences and public remotes remain refused.
+    let has_own_policy = match shipped {
+        Some(false) => true,
+        Some(true) => a_trunk_holds_policy(repo),
+        None => false,
+    };
+    if has_own_policy {
+        return disabled("repository has its own checks/settings.json");
+    }
+    let remotes = repo.git(&["config", "--local", "--get-regexp", r"^remote\..*\.(push)?url$"]);
+    if !matches!(remotes.rc, Some(0 | 1))
+        || remotes.text().lines().filter_map(|l| l.split_once(' ')).any(|(_, url)| super::hostpath::known_public(repo, url))
+    {
+        return disabled("repository has a public or unreadable remote");
+    }
+    let mut names = std::collections::BTreeMap::new();
+    let mut add = |raw: &str, why: &'static str| {
+        let key = raw.trim().to_lowercase();
+        if !key.is_empty() {
+            names.entry(key).or_insert(why);
+        }
+    };
+    let global = repo.var("FLEET_HOME").map_or_else(super::nevertrack::fleet_global, |home| Path::new(&home).join("_global"));
+    // fail-open-allow: a registry that does not read names nothing, so the needle stays one.
+    let registry: serde_json::Value = fleetd_infra::fs::read_regular(&global.join("registry.json")).ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let add_registry = |store: &Path, add: &mut dyn FnMut(&str, &'static str)| {
+        if let Some(projects) = registry["projects"].as_object() {
+            for (name, _) in projects.iter().filter(|(_, project)| {
+                project["path"].as_str().map(Path::new).is_some_and(|path| path == store || path.join(".git") == store)
+            }) {
+                add(name, "registry project name");
+            }
+        }
+    };
+    if let Some((_, store)) = repo.dirs() {
+        add_registry(&store, &mut add);
+    }
+    let add_origin = |url: &str, slug: Option<&str>, add: &mut dyn FnMut(&str, &'static str)| {
+        let trimmed = url.trim_end_matches('/');
+        if let Some(repo_name) = trimmed.strip_suffix(".git").unwrap_or(trimmed).rsplit(['/', ':']).next() {
+            add(repo_name, "origin repository name");
+        }
+        if let Some(slug) = slug {
+            add(slug, "origin owner/name slug");
+        }
+    };
+    // origin's address, else that of the one remote there is, whatever it is called.
+    // If that address is a local git repository (e.g. a `--shared` clone), follow one hop only.
+    let remotes_text = remotes.text();
+    if let Some(url) = own_setting(repo, "remote.origin.url").ok().and_then(|url| url.or_else(|| sole_remote_url(&remotes_text))) {
+        if let Some(slug) = origin_slug(&url) {
+            add_origin(&url, Some(&slug), &mut add);
+        } else if let Some(parent) = local_remote_repo(repo, &url) {
+            let parent_private = match own_setting(&parent, AUDIENCE_KEY) {
+                Ok(None) => true,
+                Ok(Some(word)) => ["LOCAL", "TEAM"].iter().any(|a| word.trim().eq_ignore_ascii_case(a)),
+                Err(_) => false,
+            };
+            if !parent_private {
+                return disabled("repository audience is not private");
+            }
+            let parent_remotes = parent.git(&["config", "--local", "--get-regexp", r"^remote\..*\.(push)?url$"]);
+            if !matches!(parent_remotes.rc, Some(0 | 1))
+                || parent_remotes.text().lines().filter_map(|l| l.split_once(' ')).any(|(_, u)| super::hostpath::known_public(repo, u))
+            {
+                return disabled("repository has a public or unreadable remote");
+            }
+            if let Some((_, parent_store)) = parent.dirs() {
+                add_registry(&parent_store, &mut add);
+            }
+            let parent_remotes_text = parent_remotes.text();
+            let hop_url = own_setting(&parent, "remote.origin.url")
+                .ok()
+                .and_then(|u| u.or_else(|| sole_remote_url(&parent_remotes_text)));
+            if let Some((hop_url, slug)) = hop_url.and_then(|u| origin_slug(&u).map(|s| (u, s))) {
+                add_origin(&hop_url, Some(&slug), &mut add);
+            } else {
+                add_origin(&url, None, &mut add);
+            }
+        } else {
+            add_origin(&url, None, &mut add);
+        }
+    }
+    if let Some(rev) = rev {
+        let read = |file: &str| git::blob(repo, &format!("{rev}:{file}")).map(|raw| String::from_utf8_lossy(&raw).into_owned());
+        if let Some(manifest) = read("package.json") {
+            let doc: serde_json::Value = serde_json::from_str(&manifest).unwrap_or_default();
+            let name = doc["name"].as_str().unwrap_or("");
+            for part in name.strip_prefix('@').unwrap_or(name).split('/') {
+                add(part, "package.json name");
+            }
+            if let Some(scope) = shared_package_scope(repo, rev, package_scope(name)) {
+                add(&scope, "shared package scope");
+            }
+        }
+        if let Some(manifest) = read("Cargo.toml") {
+            if let Some(crate_name) = cargo_name(&manifest) {
+                add(crate_name, "Cargo.toml package name");
+            }
+        }
+    }
+    OwnNames { names, disabled_why: None }
+}
+
+/// The sole `remote.*.url` from `git config --local --get-regexp '^remote\..*\.(push)?url$'`, if there is exactly one.
+fn sole_remote_url(remotes_text: &str) -> Option<String> {
+    let mut urls = remotes_text.lines().filter_map(|l| l.split_once(' ')).filter(|(key, _)| key.ends_with(".url"));
+    urls.next().filter(|_| urls.next().is_none()).map(|(_, url)| url.to_owned())
+}
+
+/// If `url` is a local directory pointing to the root of a git repository (worktree or bare), return a `Repo` at it
+/// for a single-hop own-name lookup (e.g. a `--shared` clone whose `origin` is a local path). Never follows non-local
+/// URLs or plain subdirectories inside another repository. `checks/pushed.go` `localRemoteRepo` asks the same.
+fn local_remote_repo(base: &Repo, url: &str) -> Option<Repo> {
+    let url = url.trim();
+    if url.is_empty() || origin_slug(url).is_some() || (url.contains(':') && !url.starts_with("file://")) {
+        return None;
+    }
+    let local = url.strip_prefix("file://").unwrap_or(url);
+    if local.is_empty() {
+        return None;
+    }
+    let path = base.root.join(local);
+    if !path.is_dir() {
+        return None;
+    }
+    let real = std::fs::canonicalize(&path).ok()?;
+    let probe = Repo { root: path, env: base.env.clone() };
+    for flag in ["--show-toplevel", "--absolute-git-dir"] {
+        let o = probe.git(&["rev-parse", flag]);
+        let t = o.text();
+        if o.ok() && t.ends_with('\n') && std::fs::canonicalize(&t[..t.len() - 1]).ok().as_ref() == Some(&real) {
+            return Some(probe);
+        }
+    }
+    None
+}
+
+/// The `owner/name` slug of a hosted remote URL (`https://host/owner/repo.git` or `git@host:owner/repo.git`),
+/// lowercased; `None` for local paths, `file://`, malformed URLs, or single-segment paths. Never returns bare `owner`.
+/// `checks/pushed.go` `originSlug` asks the same.
+fn origin_slug(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || (c as u32) < 32) {
+        return None;
+    }
+    let (host, raw_path) = if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(scheme, "https" | "http" | "ssh" | "git") || rest.contains(['?', '#']) {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/')?;
+        let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let (host, port) = hostport.rsplit_once(':').map_or((hostport, None), |(h, p)| (h, Some(p)));
+        if let Some(p) = port {
+            if p.parse::<u32>().map_or(true, |n| n == 0 || n >= 65536) {
+                return None;
+            }
+        }
+        (host, path)
+    } else {
+        let (head, path) = url.split_once(':')?;
+        if head.matches('@').count() > 1 || path.is_empty() || path.contains(['?', '#'])
+            || head.split_once('@').is_some_and(|(u, _)| u.is_empty() || u.contains(['/', ':']))
+        {
+            return None;
+        }
+        let host = head.rsplit_once('@').map_or(head, |(_, h)| h);
+        (host, path)
+    };
+    if host.is_empty() || host.contains('/') || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return None;
+    }
+    let path = raw_path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() < 2
+        || parts.iter().any(|p| p.is_empty() || *p == "." || *p == ".." || !p.chars().all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c)))
+    {
+        return None;
+    }
+    Some(parts.join("/").to_lowercase())
+}
+
+/// The `@scope` of a package's top-level `"name"` (`"@scope/pkg"` -> `Some("scope")`), or `None` when unscoped/malformed.
+fn package_scope(name: &str) -> Option<&str> {
+    let (scope, pkg) = name.trim().strip_prefix('@')?.split_once('/')?;
+    let (scope, pkg) = (scope.trim(), pkg.trim());
+    (!scope.is_empty() && !pkg.is_empty()).then_some(scope)
+}
+
+/// The one `@scope` shared by every sub-package down to two folders (`*/package.json`, `*/*/package.json`) at `rev`
+/// (and matching the top `package.json`'s own scope when scoped). Only top-level JSON `"name"` fields count; any
+/// unscoped, non-blob, or unparseable sub-package, or two different scopes, names none. checks/pushed.go asks the same.
+fn shared_package_scope(repo: &Repo, rev: &str, top_scope: Option<&str>) -> Option<String> {
+    let listed = repo.git(&["ls-tree", "-r", "-z", "--end-of-options", rev]);
+    if !listed.ok() {
+        return None;
+    }
+    let mut oids = BTreeSet::new();
+    for entry in listed.out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let tab = entry.iter().position(|b| *b == b'\t')?;
+        let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) else { continue };
+        if !path.ends_with("/package.json") || path.matches('/').count() > 2 {
+            continue;
+        }
+        let mut parts = std::str::from_utf8(&entry[..tab]).ok()?.split_whitespace();
+        let (mode, kind, oid) = (parts.next()?, parts.next()?, parts.next()?);
+        if mode == "120000" || kind != "blob" {
+            return None;
+        }
+        oids.insert(oid.to_owned());
+    }
+    let mut scopes = BTreeSet::new();
+    if let Some(s) = top_scope {
+        scopes.insert(s.to_lowercase());
+    }
+    let blobs = git::batch_blobs(repo, &oids).ok()?;
+    for oid in &oids {
+        let raw = blobs.get(oid)?;
+        let doc: serde_json::Value = serde_json::from_slice(raw).ok()?;
+        let name = doc.get("name").and_then(serde_json::Value::as_str)?;
+        let scope = package_scope(name)?;
+        scopes.insert(scope.to_lowercase());
+        if scopes.len() > 1 {
+            return None;
+        }
+    }
+    (scopes.len() == 1).then(|| scopes.into_iter().next().unwrap_or_default())
+}
+
+/// The name in a Cargo.toml's `[package]` table.
+fn cargo_name(manifest: &str) -> Option<&str> {
+    let package = manifest.lines().map(str::trim).skip_while(|l| *l != "[package]").skip(1).take_while(|l| !l.starts_with('['));
+    package.filter_map(|l| l.split_once('=')).find(|(key, _)| key.trim() == "name")
+        .and_then(|(_, value)| value.trim().strip_prefix('"')?.split('"').next())
 }
 
 /// The record a passed confirmed finding is written to, under the repository's common dir (as provenance's records are):
@@ -1007,7 +1365,7 @@ fn judge(lines: &[(String, usize, String)], names: &[String], needles: &[String]
                 admitted_hits.push(format!("{TAG} admitted, not refused: {say}{by}"));
                 continue;
             }
-            refused.push(Finding { path: seen.clone(), line: *n, kind, said: format!("{TAG} REFUSED: {say}") });
+            refused.push(Finding { path: seen.clone(), line: *n, text: text.clone(), needle, kind, said: format!("{TAG} REFUSED: {say}") });
         }
     }
     if !addressed.is_empty() {
@@ -1058,21 +1416,28 @@ pub fn change_refuse(repo: &Repo, pass: Option<&str>, err: &mut dyn Write) -> i3
     };
     let own = own_address(repo);
     let needles: Vec<String> = needles.into_iter().filter(|n| *n != own).collect();
-    let rows = allow_rows_at(repo, &base, "", &p, |s| shown(s, &names, &needles), err);
+    let mut notes = Vec::new();
+    let rows = allow_rows_at(repo, &base, "", &p, |s| shown(s, &names, &needles), &mut notes);
     let lines = match added_lines(repo, &base, &p.unscanned_dirs) {
         Ok(l) => l,
-        Err(why) => return unknown(why, err),
+        Err(why) => {
+            let _ = err.write_all(&notes);
+            return unknown(why, err);
+        }
     };
-    p.say_judge(err);
-    let (refused, admitted_hits) = judge(&lines, &names, &needles, &rows, &p, err);
+    p.say_judge(&mut notes);
+    let (refused, mut admitted_hits) = judge(&lines, &names, &needles, &rows, &p, &mut notes);
+    let refused = less_own_names(repo, &p, &base, &needles, refused, &mut admitted_hits);
     // An admitted hit is said, as the staged rung says it, so a reader knows why the commit went on.
     if refused.is_empty() {
+        let _ = err.write_all(&notes);
         for line in &admitted_hits {
             let _ = writeln!(err, "{line}");
         }
         return 0;
     }
     if let Some(why) = only_named(repo, &p) {
+        let _ = err.write_all(&notes);
         return say_named(why, &refused, &admitted_hits, err);
     }
     // A confirmed finding is passed only by a named pass word, and each pass is written to the record first, so a passed
@@ -1092,16 +1457,24 @@ pub fn change_refuse(repo: &Repo, pass: Option<&str>, err: &mut dyn Write) -> i3
         for line in &admitted_hits {
             let _ = writeln!(err, "{line}");
         }
+        let _ = err.write_all(&notes);
         if unrecorded == 0 {
             return 0;
         }
         return 1;
     }
     let _ = writeln!(err, "{TAG} the lines this change adds name private things ({CHANGE_PASS_ENV}=<word> passes an unreadable change, or a finding it records):");
-    for line in admitted_hits.iter().chain(refused.iter().map(|f| &f.said)) {
-        let _ = writeln!(err, "{line}");
+    for f in &refused {
+        let _ = writeln!(err, "{}", f.said);
     }
     let _ = writeln!(err, "{TAG} write a stand-in ('a sibling project', 'the operator's host', 'a teammate', node-a, project-b); the name is never printed here so this refusal can be pasted anywhere");
+    if !admitted_hits.is_empty() {
+        let _ = writeln!(err, "{TAG} noted, not refused: {} line(s) admitted or own name:", admitted_hits.len());
+        for line in &admitted_hits {
+            let _ = writeln!(err, "{line}");
+        }
+    }
+    let _ = err.write_all(&notes);
     1
 }
 
@@ -1167,20 +1540,27 @@ pub fn range_refuse(repo: &Repo, base: &str, tip: &str, pass: Option<&str>, err:
     };
     let own = own_address(&repo);
     let needles: Vec<String> = needles.into_iter().filter(|n| *n != own).collect();
-    let rows = allow_rows_at(&repo, base, tip, &p, |s| shown(s, &names, &needles), err);
+    let mut notes = Vec::new();
+    let rows = allow_rows_at(&repo, base, tip, &p, |s| shown(s, &names, &needles), &mut notes);
     let lines = match added_lines_against(&repo, &p.unscanned_dirs, &[base, tip]) {
         Ok(l) => l,
-        Err(why) => return unknown(why, err),
+        Err(why) => {
+            let _ = err.write_all(&notes);
+            return unknown(why, err);
+        }
     };
-    p.say_judge(err);
-    let (refused, admitted_hits) = judge(&lines, &names, &needles, &rows, &p, err);
+    p.say_judge(&mut notes);
+    let (refused, mut admitted_hits) = judge(&lines, &names, &needles, &rows, &p, &mut notes);
+    let refused = less_own_names(&repo, &p, base, &needles, refused, &mut admitted_hits);
     if refused.is_empty() {
+        let _ = err.write_all(&notes);
         for line in &admitted_hits {
             let _ = writeln!(err, "{line}");
         }
         return 0;
     }
     if let Some(why) = only_named(&repo, &p) {
+        let _ = err.write_all(&notes);
         return say_named(why, &refused, &admitted_hits, err);
     }
     if let Some(word) = pass.as_deref().filter(|w| valid_pass(w)) {
@@ -1197,13 +1577,21 @@ pub fn range_refuse(repo: &Repo, base: &str, tip: &str, pass: Option<&str>, err:
         for line in &admitted_hits {
             let _ = writeln!(err, "{line}");
         }
+        let _ = err.write_all(&notes);
         return if unrecorded == 0 { 0 } else { 1 };
     }
     let _ = writeln!(err, "{TAG} the lines {base}..{tip} add name private things ({CHANGE_PASS_ENV}=<word> passes an unreadable range, or a finding it records):");
-    for line in admitted_hits.iter().chain(refused.iter().map(|f| &f.said)) {
-        let _ = writeln!(err, "{line}");
+    for f in &refused {
+        let _ = writeln!(err, "{}", f.said);
     }
     let _ = writeln!(err, "{TAG} write a stand-in ('a sibling project', 'the operator's host', 'a teammate', node-a, project-b); the name is never printed here so this refusal can be pasted anywhere");
+    if !admitted_hits.is_empty() {
+        let _ = writeln!(err, "{TAG} noted, not refused: {} line(s) admitted or own name:", admitted_hits.len());
+        for line in &admitted_hits {
+            let _ = writeln!(err, "{line}");
+        }
+    }
+    let _ = err.write_all(&notes);
     1
 }
 
@@ -1387,8 +1775,12 @@ fn valid_pass(word: &str) -> bool {
 struct Finding {
     path: String,
     line: usize,
+    /// The needle's number, 0 for a name.
+    needle: usize,
     kind: String,
     said: String,
+    /// The added line itself, never printed.
+    text: String,
 }
 
 /// How long the commit's change rung may run before it says CANNOT TELL: measured 0.02-0.10 s on a one-file change of
@@ -1723,6 +2115,71 @@ mod tests {
         std::fs::remove_file(&broken).unwrap();
         assert!(run_change(&repo, &[]).1.contains("named, not refused: its fab.audience is LOCAL"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: refusal: a project's own name is no needle in it, and stays one where the world reads, as a neighbour's does everywhere.
+    #[test]
+    fn a_repositorys_own_names_are_no_needles_in_it() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/commitguard/scan-lines.json")).unwrap();
+        let table = &table["own_names"];
+        let mut wrong = Vec::new();
+        for state in table["states"].as_array().unwrap() {
+            let (root, mut repo) = scratch("own", &["quokkazzz"], &[]);
+            let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+            let head = || repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+            git(&["rm", "-q", "--cached", "local-names.json", "needles.txt"]);
+            std::fs::write(root.join(".git/info/exclude"), "/local-names.json\n/needles.txt\n/home/\n").unwrap();
+            if state["settings"] == true {
+                git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            }
+            git(&["rm", "-q", "-r", "checks"]);
+            let mut files = table["files"].as_object().unwrap().clone();
+            files.extend(state["files"].as_object().cloned().unwrap_or_default());
+            for (path, text) in files.iter().filter_map(|(path, text)| Some((path, text.as_str()?))) {
+                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(path), text).unwrap();
+            }
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "two"]);
+            git(&["remote", "add", "origin", table["origin"].as_str().unwrap()]);
+            if let Some(audience) = state["audience"].as_str() {
+                git(&["config", "fab.audience", audience]);
+            }
+            let needles: Vec<&str> = table["needles"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+            std::fs::write(root.join("needles.txt"), needles.join("\n")).unwrap();
+            let global = root.join("home/_global");
+            std::fs::create_dir_all(&global).unwrap();
+            let store = repo.dirs().unwrap().1;
+            std::fs::write(global.join("registry.json"), serde_json::json!({"projects": {"zorblnear": {"path": "/nowhere"},
+                (table["registry"].as_str().unwrap()): {"path": store.parent().unwrap()}}}).to_string()).unwrap();
+            let public: Vec<&str> = state["public"].as_str().into_iter().collect();
+            std::fs::write(global.join("settings.json"), serde_json::json!({"judge.public_repos": public}).to_string()).unwrap();
+            let base = head();
+            for key in ["FLEET_HOME", "FAB_HOME"] {
+                repo.env.push((key.into(), root.join("home").to_string_lossy().into_owned()));
+            }
+            for case in table["lines"].as_array().unwrap() {
+                std::fs::write(root.join("a.ts"), format!("{}\n", case["line"].as_str().unwrap())).unwrap();
+                assert!(repo.git(&["add", "a.ts"]).ok());
+                let free = case["own"].is_string() && state["frees"].as_array().unwrap().contains(&case["own"]);
+                let at_commit = run_change(&repo, &[]);
+                assert!(repo.git(&["commit", "-qm", "case"]).ok());
+                let tip = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+                for (rc, said) in [at_commit, run_range(&repo, &base, &tip, &[])] {
+                    let label_ok = if free {
+                        said.contains("own name (") && !said.contains("not own name (")
+                    } else {
+                        said.contains("not own name (")
+                    };
+                    if rc != i32::from(!free) || said.contains("carries a private needle") == free || !label_ok || said.contains("zorbl") {
+                        wrong.push(format!("{}, {}: exit {rc}, said: {said}", state["what"], case["what"]));
+                    }
+                }
+                assert!(repo.git(&["reset", "-q", "--hard", &base]).ok());
+            }
+            clear(&root);
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -2119,5 +2576,148 @@ mod tests {
         let (rc, said) = run(&["--min-len-in-code", "33"]);
         assert_eq!(rc, 2, "min_len_in_code=33 must be UNKNOWN: {said}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refused_lines_print_before_noted_and_admitted_lines_in_commit_hook() {
+        let (root, mut repo) = scratch("order14990", &["quokkazzz"], &[]);
+        for key in ["FLEET_HOME", "FAB_HOME"] {
+            repo.env.push((key.into(), root.join("home").to_string_lossy().into_owned()));
+        }
+        let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        git(&["rm", "-q", "--cached", "local-names.json", "needles.txt"]);
+        std::fs::write(root.join(".git/info/exclude"), "/local-names.json\n/needles.txt\n/home/\n").unwrap();
+        git(&["rm", "-q", "-r", "checks"]);
+        std::fs::write(root.join("package.json"), r#"{"name":"@zorbltimes/platform"}"#).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        let base = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        git(&["remote", "add", "origin", "https://github.com/example-org/zorbltimes.git"]);
+        std::fs::write(root.join("needles.txt"), "zorbltimes\nzorblnear\n").unwrap();
+        let global = root.join("home/_global");
+        std::fs::create_dir_all(&global).unwrap();
+        let store = repo.dirs().unwrap().1;
+        std::fs::write(
+            global.join("registry.json"),
+            serde_json::json!({"projects": {"zorbltimes": {"path": store.parent().unwrap()}}}).to_string(),
+        ).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"judge.public_repos":[]}"#).unwrap();
+
+        // 67 own-name noted lines + 1 refusing foreign needle line + 1 email warning.
+        let mut body = String::new();
+        for i in 0..67 {
+            body.push_str(&format!("import '@zorbltimes/pkg-{i}';\n"));
+        }
+        body.push_str(&format!("const contact = 'alice{}corp.org';\n", "@"));
+        body.push_str("const foreign = 'zorblnear';\n");
+        std::fs::write(root.join("src.ts"), &body).unwrap();
+        git(&["add", "src.ts"]);
+
+        let check_order = |label: &str, rc: i32, said: &str| {
+            assert_eq!(rc, 1, "{label}: expected refusal:\n{said}");
+            let refused_at = said.find("REFUSED:").unwrap_or_else(|| panic!("{label}: missing REFUSED:\n{said}"));
+            let noted_at = said.find("noted, not refused: 67 ").unwrap_or_else(|| panic!("{label}: missing noted, not refused: 67:\n{said}"));
+            let own_at = said.find("own name (").unwrap_or_else(|| panic!("{label}: missing own name:\n{said}"));
+            let warn_at = said.find("WARNING, not refused here:").unwrap_or_else(|| panic!("{label}: missing email warning:\n{said}"));
+            let defaults_at = said.find("judged by fleet's defaults").unwrap_or_else(|| panic!("{label}: missing defaults note:\n{said}"));
+            assert!(refused_at < noted_at, "{label}: REFUSED must precede noted, not refused:\n{said}");
+            assert!(refused_at < own_at, "{label}: REFUSED must precede own name lines:\n{said}");
+            assert!(refused_at < warn_at, "{label}: REFUSED must precede WARNING:\n{said}");
+            assert!(refused_at < defaults_at, "{label}: REFUSED must precede defaults note:\n{said}");
+        };
+
+        let (rc, said) = run_change(&repo, &[]);
+        check_order("change_refuse", rc, &said);
+
+        git(&["commit", "-qm", "refused change"]);
+        let tip = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        let (rc, said) = run_range(&repo, &base, &tip, &[]);
+        check_order("range_refuse", rc, &said);
+
+        // Staged rung (--staged --audience WORLD): refusing line must precede admitted line.
+        let (sroot, srepo) = scratch("staged14990", &["zorblone", "zorbltwo"], &[("README.md", "about zorblone and zorbltwo\n")]);
+        let id1 = admit_id(1, &["zorblone".into(), "zorbltwo".into()], 8).unwrap();
+        std::fs::create_dir_all(sroot.join(".fab")).unwrap();
+        std::fs::write(sroot.join(".fab/private-names-admit"), format!("1 {id1} fixture admit\n")).unwrap();
+        assert!(srepo.git(&["add", ".fab/private-names-admit"]).ok());
+        let argv: Vec<String> = ["--staged", "--audience", "WORLD", "--admit-id-len", "8"].iter().map(|s| (*s).to_owned()).collect();
+        let mut err = Vec::new();
+        let rc = main(&argv, &srepo, &mut err);
+        let said = String::from_utf8(err).unwrap();
+        assert_eq!(rc, 1, "staged must refuse entry 2:\n{said}");
+        let refused_at = said.find("REFUSED:").unwrap_or_else(|| panic!("staged missing REFUSED:\n{said}"));
+        let admitted_at = said.find("admitted, not refused:").unwrap_or_else(|| panic!("staged missing admitted:\n{said}"));
+        assert!(refused_at < admitted_at, "staged REFUSED must precede admitted, not refused:\n{said}");
+
+        clear(&root);
+        let _ = std::fs::remove_dir_all(sroot);
+    }
+
+    #[test]
+    fn shared_clone_change_rung_resolves_one_hop_own_names() {
+        let (parent_root, parent) = scratch("shared-pn-parent", &["quokkazzz"], &[]);
+        let git = |r: &Repo, args: &[&str]| assert!(r.git(args).ok(), "git {args:?}: {}", r.git(args).err_text());
+        git(&parent, &["rm", "-q", "--cached", "local-names.json", "needles.txt"]);
+        git(&parent, &["rm", "-q", "-r", "checks"]);
+        std::fs::write(parent_root.join(".git/info/exclude"), "/local-names.json\n/needles.txt\n/home/\n").unwrap();
+        std::fs::write(parent_root.join("README.md"), "seed\n").unwrap();
+        git(&parent, &["add", "-A"]);
+        git(&parent, &["commit", "-qm", "base"]);
+        git(&parent, &["remote", "add", "github", "https://github.com/example/ZorblOrigin.git"]);
+        std::fs::write(parent_root.join("needles.txt"), "zorblhub\nzorblorigin\nexample/zorblorigin\nzorblnear\n").unwrap();
+        let global = parent_root.join("home/_global");
+        std::fs::create_dir_all(&global).unwrap();
+        let parent_store = parent.dirs().unwrap().1;
+        std::fs::write(
+            global.join("registry.json"),
+            serde_json::json!({"projects": {"ZorblHub": {"path": parent_store.parent().unwrap()}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"judge.public_repos":[]}"#).unwrap();
+
+        let clone_root = parent_root.parent().unwrap().join(format!(
+            "g5-pn-shared-clone-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&clone_root);
+        let status = std::process::Command::new("git")
+            .args(["clone", "-q", "--shared"])
+            .arg(&parent_root)
+            .arg(&clone_root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git clone --shared failed");
+
+        let mut clone = Repo::at(&clone_root);
+        for (k, v) in [
+            ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+            ("FAB_PRIVATE_NAMES_FILE", parent_root.join("local-names.json").to_string_lossy().into_owned()),
+            ("FAB_PRIVATE_NEEDLES", parent_root.join("needles.txt").to_string_lossy().into_owned()),
+            ("FLEET_HOME", parent_root.join("home").to_string_lossy().into_owned()),
+            ("FAB_HOME", parent_root.join("home").to_string_lossy().into_owned()),
+        ] {
+            clone.env.push((k.into(), v));
+        }
+
+        // Own slug + registry name pass through one-hop in rail_private_name.
+        std::fs::write(clone_root.join("a.ts"), "const slug = 'example/ZorblOrigin';\nconst hub = 'ZorblHub';\n").unwrap();
+        git(&clone, &["add", "a.ts"]);
+        let (rc, said) = run_change(&clone, &[]);
+        assert_eq!(rc, 0, "--shared clone change rung must allow one-hop own names: {said}");
+        assert!(said.contains("own name (") && !said.contains("not own name (") && !said.contains("zorbl"), "{said}");
+
+        // Neighbour still refuses.
+        std::fs::write(clone_root.join("a.ts"), "const other = 'zorblnear';\n").unwrap();
+        git(&clone, &["add", "a.ts"]);
+        let (rc, said) = run_change(&clone, &[]);
+        assert_eq!(rc, 1, "--shared clone change rung must refuse neighbour: {said}");
+        assert!(said.contains("not own name (") && !said.contains("zorbl"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&clone_root);
+        let _ = std::fs::remove_dir_all(&parent_root);
     }
 }

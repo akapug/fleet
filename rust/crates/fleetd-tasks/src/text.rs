@@ -315,6 +315,52 @@ fn strip_driver_logs(note: &str) -> String {
     out
 }
 
+/// End byte past a release/version sha reference (`release <sha>`, `live release <sha>`, `version <sha>`, `release:<sha>`, `version:<sha>`, case-insensitive) at `at`, or None.
+fn end_release_ref(bytes: &[u8], at: usize) -> Option<usize> {
+    if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
+        return None;
+    }
+    for word in ["release", "version"] {
+        if !ascii_starts(bytes, at, word) {
+            continue;
+        }
+        let mut p = at + word.len();
+        let sep_start = p;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t' | b':' | b'=') {
+            p += 1;
+        }
+        if p == sep_start {
+            continue;
+        }
+        let hex_len = bytes[p..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+        let end = p + hex_len;
+        let boundary_ok = bytes
+            .get(end)
+            .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'-');
+        if (7..=64).contains(&hex_len) && boundary_ok {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Replace each release/version sha reference in `note` with one space, leaving every other byte unchanged.
+fn strip_release_refs(note: &str) -> String {
+    let bytes = note.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(note.len()), 0);
+    while i < bytes.len() {
+        if let Some(end) = end_release_ref(bytes, i) {
+            out.push(' ');
+            i = end;
+            continue;
+        }
+        let ch_len = note[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&note[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// The commit-shape checks both arms share: a run of 7 to 64 hex digits, not followed by `-` (a trailing `-` makes it a
 /// longer word, e.g. `sha-abc1234`).
 fn sha_run_ok(lower: &str, at: usize, run: &str) -> bool {
@@ -331,7 +377,7 @@ fn bare_sha_at(lower: &str, at: usize, run: &str) -> bool {
 }
 
 pub fn cited(note: &str) -> Vec<String> {
-    let lower = strip_chat_citations(&strip_driver_logs(note)).to_lowercase();
+    let lower = strip_release_refs(&strip_chat_citations(&strip_driver_logs(note))).to_lowercase();
     let mut out: Vec<String> = Vec::new();
     for (at, run) in runs(&lower) {
         if !sha_run_ok(&lower, at, run) {
@@ -349,9 +395,9 @@ pub fn cited(note: &str) -> Vec<String> {
     out
 }
 
-/// Whether `note` cites a BARE commit-shaped sha — the shape a chat message id is mistaken for: a 7-to-64 hex run standing alone, not all digits, after the driver-log and typed-chat strips.
+/// Whether `note` cites a BARE commit-shaped sha — the shape a chat message id is mistaken for: a 7-to-64 hex run standing alone, not all digits, after the driver-log, typed-chat, and release/version strips.
 pub fn cites_bare_sha(note: &str) -> bool {
-    let lower = strip_chat_citations(&strip_driver_logs(note)).to_lowercase();
+    let lower = strip_release_refs(&strip_chat_citations(&strip_driver_logs(note))).to_lowercase();
     runs(&lower).into_iter().any(|(at, run)| bare_sha_at(&lower, at, run))
 }
 
@@ -410,6 +456,14 @@ mod tests {
         // A bare sha is still a commit; the strip only removes a typed chat receipt.
         assert!(commit_cited("landed 3fbd936e2f"));
         assert_eq!(cited("batch:abcdef12"), Vec::<String>::new());
+        for rel in ["live release 85b45e6e0207", "LIVE RELEASE: 85b45e6e0207", "release 85b45e6e0207", "release:85b45e6e0207", "version 63dced346657"] {
+            assert_eq!(cited(rel), Vec::<String>::new(), "{rel}");
+            assert!(!cites_bare_sha(rel), "{rel}");
+        }
+        assert_eq!(
+            cited("SEEN: live release 85b45e6e0207 (holds fa91f99863fbb2948531b43f46ccb8a74e543d06)"),
+            vec!["fa91f99863fbb2948531b43f46ccb8a74e543d06".to_owned()]
+        );
     }
 
     #[test]

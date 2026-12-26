@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 /// So many of the newest take-outs on the same files are held against a change.
 const LOOKED_AT: usize = 20;
 
+/// So many tests are asked before a change comes back. One fault can turn hundreds red, and so many are never all answered in
+/// the time that the door waits: the change then went in again with the same fault, unasked.
+pub const PROOF_MOST: usize = 16;
+
 /// One landing that went out, with all that comes back of it now.
 pub(super) struct Back {
     pub stay: Stay,
@@ -87,14 +91,23 @@ impl Door<'_> {
             let because = |stay: &Stay| book.because(&stay.out.as_ref()?.place.commit).filter(|b| !matches!(b, Because::Word { by, .. } if is_own_word(by))).cloned();
             book.outs().filter(|stay| on(stay)).filter_map(|stay| Some(Back { because: because(stay)?, proved: book.proved(stay), suspected: book.suspected(stay), stay: stay.clone() })).take(LOOKED_AT).collect()
         };
-        // A file that is not there has no lines.
-        let text = |commit: &Oid, path: &str| self.git.contents(&format!("{commit}:{path}")).unwrap_or_default();
+        // A file that is not there has no lines; a read that fails is not an empty file — what came back cannot be ruled out.
+        let text = |commit: &Oid, path: &str| self.git.contents_or_none(&format!("{commit}:{path}")).map(|t| t.unwrap_or_default());
         let is_back = |back: &Back| {
             let was = &back.stay.landed.place;
             let own = over && branch_of(&back.stay.landed.change) == branch_of(&c.id);
             back.stay.landed.touched.paths.iter().filter(|p| paths.is_none_or(|paths| paths.contains(*p))).any(|p| {
-                let (landed, main, new) = (text(&was.commit, p), text(&new.parent, p), text(&new.commit, p));
-                new != main && ((landed == new) || Lines::of(&text(&was.parent, p), &landed, &main, &new).are_back(own))
+                let (landed, main, new) = match (text(&was.commit, p), text(&new.parent, p), text(&new.commit, p)) {
+                    (Ok(l), Ok(m), Ok(n)) => (l, m, n),
+                    _ => return true,
+                };
+                // The same bytes can be a coincidence: what counts is the lines the take-out unmade that this
+                // change makes again, not a file that happens to end as the taken-out landing left it.
+                new != main
+                    && match text(&was.parent, p) {
+                        Ok(before) => Lines::of(&before, &landed, &main, &new).are_back(own),
+                        Err(_) => true,
+                    }
             })
         };
         outs.into_iter().filter(is_back).collect()
@@ -122,9 +135,26 @@ impl Way<'_> {
         !self.proofs().is_empty() && self.door.limits.proof_again_ms > 0 && self.door.others.beside.is_some() && !self.proof_asked.load(Ordering::SeqCst)
     }
 
+    /// All that proved it red, and of those that were only red beside it as many as [PROOF_MOST] leaves room for, from as many
+    /// programs as there are.
     fn proofs(&self) -> BTreeSet<&TestId> {
         let (book, now, window) = (self.door.book(), self.door.now(), self.door.limits.proof_retire_ms);
-        self.back.get().into_iter().flatten().flat_map(|b| &b.proved).filter(|t| !book.proof_retired(t, now, window)).collect()
+        let all: BTreeSet<&TestId> =
+            self.back.get().into_iter().flatten().flat_map(|b| &b.proved).filter(|t| !book.proof_retired(t, now, window)).collect();
+        if all.len() <= PROOF_MOST {
+            return all;
+        }
+        let suspects = self.suspects();
+        let mut few: BTreeSet<&TestId> = all.difference(&suspects).copied().collect();
+        let mut programs: BTreeMap<&[String], Vec<&TestId>> = BTreeMap::new();
+        for test in all.intersection(&suspects) {
+            programs.entry(test.program()).or_default().push(test);
+        }
+        let deepest = programs.values().map(Vec::len).max().unwrap_or(0);
+        let in_turn = (0..deepest).flat_map(|nth| programs.values().filter_map(move |of| of.get(nth).copied()));
+        let room = PROOF_MOST.saturating_sub(few.len());
+        few.extend(in_turn.take(room));
+        few
     }
 
     /// Those that only the word of a person laid on what it brings back.
@@ -145,7 +175,7 @@ impl Way<'_> {
         let mut asks: Vec<Ask> = self.proofs().into_iter().map(|t| ask(t, on)).collect();
         // fail-open-allow: main that git does not read says nothing, so its suspects count as silent and run behind it
         if let Some(main) = history::commit(&self.door.git, &on.parent).ok().map(|c| c.place) {
-            asks.extend(self.suspects().into_iter().map(|t| ask(t, &main)));
+            asks.extend(self.suspects().intersection(&self.proofs()).map(|t| ask(t, &main)));
         }
         Some(std::thread::spawn(move || run.run(&asks)))
     }

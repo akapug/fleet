@@ -81,9 +81,18 @@ impl Check {
 /// The remedy a seat with no waiter answers, whatever ended its last turn: one class, its text naming the seat's own arm.
 const WAITER_REMEDY: &str = "waiter re-arm";
 
-pub fn program_checks(seat: &str, read: &Result<(Verdict, Facts), String>, arm: &str) -> Vec<Check> {
+pub fn program_checks(
+    seat: &str,
+    read: &Result<(Verdict, Facts), String>,
+    arm: &str,
+    record: Option<&Map<String, Value>>,
+) -> Vec<Check> {
     match read {
-        Ok((verdict, facts)) => vec![state_check(seat, verdict), waiter_check(facts, arm), hooks_check(seat, facts)],
+        Ok((verdict, facts)) => vec![
+            state_check(seat, verdict),
+            waiter_check(facts, arm),
+            hooks_check(seat, facts, record, arm),
+        ],
         Err(why) => ["state", "waiter", "hooks"].into_iter().map(|name| Check::unknown(name, why.as_str())).collect(),
     }
 }
@@ -142,7 +151,7 @@ fn waiter_check(facts: &Facts, arm: &str) -> Check {
 }
 
 /// Whether the seat's hooks answer in a turn: a guard whose hook is dead refuses nothing.
-fn hooks_check(seat: &str, facts: &Facts) -> Check {
+fn hooks_check(seat: &str, facts: &Facts, record: Option<&Map<String, Value>>, arm: &str) -> Check {
     const NAME: &str = "hooks";
     let detail = |key: &str| facts.details.get(key).map(String::as_str);
     if program_unread(facts) {
@@ -151,24 +160,52 @@ fn hooks_check(seat: &str, facts: &Facts) -> Check {
     if facts.program.as_word() != Some(state::RUNNING) {
         return Check::say(NAME, NA, "not running");
     }
-    if facts.hookless.is_read() && facts.hookless.truthy() {
-        return Check::say(NAME, NA, "no hook: its harness installs no fleet hook host");
-    }
+    // `facts.hookless` answers whether only a pane line can WAKE the seat, not whether fleet writes it hooks: a family that
+    // names a hook host but wakes no itself (devin, grok) is hookless for the wake and still carries a host. Only a family
+    // with no host of its own is told it has none; a host that is named is read for its calls below, as any other seat's is.
+    let host = record.and_then(|r| fleetd_seats::recipe::hook_host(
+        r.get("harness").and_then(Value::as_str).unwrap_or(""),
+        Some(r),
+    ));
+    let hookless = facts.hookless.is_read() && facts.hookless.truthy();
+    let (host, pane_woken) = match host {
+        Some(host) => (Some(host), false),
+        // No host of its own: hookless for the wake, and nothing for a hook of fleet to answer.
+        None if hookless => return Check::say(NAME, NA, "no hook: its harness installs no fleet hook host"),
+        None => (None, hookless),
+    };
     match facts.turn.as_word() {
         Some(state::TURN_MID) => {}
         Some(turn) if state::ENDED_TURNS.contains(&turn) => return Check::say(NAME, NA, "between turns: an idle seat makes no calls to see"),
         _ => return Check::unknown(NAME, format!("whether it is in a turn does not read ({})", detail("turn").unwrap_or("turn unread"))),
     }
-    match facts.answered {
+    match &facts.answered {
         Fact::Bool(true) => Check::say(NAME, OK, detail("answered").unwrap_or("its hooks saw a call")),
+        // A hooked family with no hook host of its own whose hooks record did not read: n/a with the wake named beside it,
+        // never a claim that its harness installs no hook at all.
+        Fact::Unknown if pane_woken => Check::say(
+            NAME,
+            NA,
+            format!("its hook record does not read; only a pane line wakes it, re-arm with {arm}"),
+        ),
         Fact::Unknown => Check::unknown(NAME, detail("answered").unwrap_or("its hook record does not read")),
-        _ => Check::new(
+        // A hooked family whose turn ran with no call of fleet's hooks: a relaunch re-binds them, as any hooked seat's do.
+        Fact::Bool(false) => Check::new(
             NAME,
             FAULT,
-            format!("in a turn and its hooks are not answering: {}", detail("answered").unwrap_or("no recent call")),
+            format!(
+                "in a turn and its hooks are not answering: {}{}",
+                detail("answered").unwrap_or("no recent call"),
+                match host {
+                    Some(host) => format!(" (a {} hook host fleet writes)", host),
+                    None => String::new(),
+                }
+            ),
             "`fleet hooks status` names the wiring; a relaunch re-binds its hooks",
             Some(format!("fleet seat relaunch {seat}")),
         ),
+        // The answered instrument read something other than a call or no call: what it read is named, not guessed at.
+        read => Check::unknown(NAME, format!("its hook record reads {:?} ({})", read, detail("answered").unwrap_or("no reason"))),
     }
 }
 
@@ -310,30 +347,21 @@ fn live_main_pid(seat: &str, census: &fleetd_seats::census::Census) -> Result<Op
         .map(|r| r.pid))
 }
 
-/// What effort level fleet expects `seat` to run at, and why:
-/// 1. Record's own `launch_args` `--effort`,
-/// 2. Record's own `effort` field,
-/// 3. Record's own `launch_env.CLAUDE_CODE_EFFORT_LEVEL`,
-/// 4. `seats.role_traits` `effort` trait (`high` by default, settable per role or per seat).
-fn expected_effort(seat: &str, record: &Map<String, Value>, settings: &Settings) -> (String, String) {
-    let words: Vec<String> = record.get("launch_args").and_then(Value::as_array).into_iter().flatten()
-        .map(|w| w.as_str().map_or_else(|| w.to_string(), str::to_owned)).collect();
-    if let Some(level) = launch_word(&words, "--effort") {
-        return (level.to_lowercase(), "its record's launch_args".to_owned());
+/// What effort level fleet expects `seat` to run at, and why, through `fleetd-seats`'s single
+/// [`fleetd_seats::duty::resolve_seat_effort`] helper so doctor, start, and where never drift.
+fn expected_effort(seat: &str, record: &Map<String, Value>, settings: &Settings, global: &Path) -> fleetd_seats::duty::SeatEffort {
+    let mut smap = Map::new();
+    for key in ["seat.launch_flags", fleetd_seats::recipe::SEAT_ENV_KEY, "seats.native_family", fleetd_infra::role_traits::KEY] {
+        let v = settings.value(key);
+        if !v.is_null() {
+            smap.insert(key.to_owned(), v);
+        }
     }
-    if let Some(level) = record.get("effort").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        return (level.to_lowercase(), "its record's effort".to_owned());
-    }
-    if let Some(level) = record.get("launch_env").and_then(|e| e.get(EFFORT_ENV)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        return (level.to_lowercase(), "its record's launch_env".to_owned());
-    }
-    let rows = settings.words(fleetd_infra::role_traits::KEY);
-    let role = record.get("role").and_then(Value::as_str).map(|r| r.trim().to_lowercase()).filter(|r| !r.is_empty());
-    let said = fleetd_infra::role_traits::Traits::new(&rows, seat, role.as_deref()).get(fleetd_infra::role_traits::EFFORT);
-    (said.value, format!("seats.role_traits ({})", said.why))
+    fleetd_seats::duty::resolve_seat_effort(global, seat, record, &smap, None)
 }
 
-/// Judged against the seat's expected level (its record override, else `seats.role_traits` `effort` trait,
+/// Judged against the seat's expected level ([`fleetd_seats::duty::resolve_seat_effort`]:
+/// `seat.launch_flags`, record overrides, `seat.env`, else `seats.role_traits` `effort` trait,
 /// `high` by default). Nothing is rewritten; a mismatch recommends `fleet seat relaunch <seat>`.
 /// A stopped seat reads `n/a` naming what its next start will pass.
 pub fn effort_check(
@@ -349,10 +377,14 @@ pub fn effort_check(
     if !matches!(harness, "claude" | "claude-native" | "claude-proxy") {
         return Check::say(NAME, NA, format!("a {harness} seat runs no claude effort"));
     }
-    let (want, want_why) = expected_effort(seat, record, settings);
+    let expected = expected_effort(seat, record, settings, global);
+    let (want, want_why) = (expected.said.value, expected.said.why);
     let pid = match live_main_pid(seat, census) {
         Ok(Some(pid)) => pid,
-        Ok(None) => return Check::say(NAME, NA, format!("not running; next start sets --effort {want} ({want_why})")),
+        Ok(None) => {
+            let how = if expected.pass_flag { format!("--effort {want}") } else { want.clone() };
+            return Check::say(NAME, NA, format!("not running; next start sets {how} ({want_why})"));
+        }
         Err(why) => return Check::unknown(NAME, why),
     };
     let pid_dir = proc_root.join(pid.to_string());
@@ -570,6 +602,8 @@ const SKILLS_MISSING_REMEDY: &str = "the existing census owner may create only t
 const SKILLS_VENDOR_RELINK_REMEDY: &str = "move the link or folder there aside, then `fleet skills sync --apply` links it to the hub";
 const SKILLS_USER_RELINK_REMEDY: &str = "move the link or folder there aside, then `fleet skills sync --apply` links it to the hub; needs user";
 
+/// Resolve the canonical skills hub directory from `FLEET_SKILLS_CANONICAL` / `MELD_SKILLS_CANONICAL`,
+/// else `<fab_global>/registry-authored.json` `host.skills_canonical`.
 pub fn read_skills_hub(fab_global: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let canon = |raw: &str| {
         let expanded = crate::gc_retain::expand_user(raw.trim());
@@ -634,14 +668,23 @@ fn resolve_skills_home(
             let Some(cli) = record
                 .get("cli")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| fleetd_seats::recipe::program_row(record).and_then(|f| f.cli))
+                .or_else(|| record.get("family").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
             else {
                 return Err("record has no catalog skills home; needs user".into());
+            };
+            let base_home = if cli == "agy" {
+                fleetd_seats::home::agy_launch_home(record, user_home)
+                    .unwrap_or_else(|| user_home.to_path_buf())
+            } else {
+                user_home.to_path_buf()
             };
             for entry in settings.words("seats.vendor_cli_skills_home") {
                 if let Some((k, v)) = entry.split_once('=') {
                     if k.trim() == cli && !v.trim().is_empty() {
-                        return Ok(expand_path(v.trim(), Some(user_home)));
+                        return Ok(expand_path(v.trim(), Some(&base_home)));
                     }
                 }
             }
@@ -722,6 +765,148 @@ pub fn seat_skills_link_check(
         )
     } else {
         Check::new(SKILLS_ELSEWHERE_NAME, UNKNOWN, detail, SKILLS_USER_RELINK_REMEDY, None)
+    }
+}
+
+/// Check name for one isolated `agy` seat's account home config (`skills`, `skills.json`, `hooks.json`, `rules`).
+pub const AGY_HOME_CONFIG_NAME: &str = "agy account home config";
+/// Estate-level check name over every `<fleet_home>/agy-homes/<acct>` directory on disk.
+pub const AGY_ESTATE_HOMES_NAME: &str = "agy account homes";
+const AGY_HOME_CONFIG_REMEDY: &str =
+    "`fleet skills sync --apply` links missing Fleet config into agy account homes; move any non-symlink conflict aside first";
+
+fn agy_shared_hooks_path(settings: &Settings, user_home: &Path) -> Option<PathBuf> {
+    for entry in settings.words("seats.vendor_cli_hooks_file") {
+        if let Some((k, v)) = entry.split_once('=') {
+            if k.trim() == "agy" && !v.trim().is_empty() {
+                return Some(expand_path(v.trim(), Some(user_home)));
+            }
+        }
+    }
+    None
+}
+
+fn agy_audit_hub(fleet_home: &Path, fab_global: Option<&Path>, hub_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(h) = hub_override {
+        return h.is_dir().then(|| h.to_path_buf());
+    }
+    if let Ok(Some(h)) = read_skills_hub(fab_global) {
+        if h.is_dir() {
+            return Some(h);
+        }
+    }
+    let fallback = fleet_home.join("_global/skills-hub");
+    fallback.is_dir().then_some(fallback)
+}
+
+fn format_agy_report_fault(label: &str, report: &fleetd_seats::home::AgyAccountConfigReport) -> String {
+    let mut parts = Vec::new();
+    if !report.missing.is_empty() {
+        parts.push(format!("missing {}", report.missing.join(", ")));
+    }
+    if !report.conflicts.is_empty() {
+        parts.push(format!("conflict {}", report.conflicts.join(", ")));
+    }
+    format!("{label}: {}", parts.join("; "))
+}
+
+/// Check whether an isolated `agy` seat's account home (`HOME=~/.fleet/agy-homes/<acct>`) has Fleet's
+/// `skills`, `skills.json`, `hooks.json`, and `rules` wired (or shares `~/.gemini/config` via whole-dir symlink).
+pub fn agy_seat_config_check(
+    record: &Map<String, Value>,
+    settings: &Settings,
+    fleet_home: &Path,
+    fab_global: Option<&Path>,
+    hub_override: Option<&Path>,
+) -> Check {
+    let user_home = fleet_home.parent().unwrap_or(fleet_home);
+    let Some(acct_home) = fleetd_seats::home::agy_launch_home(record, user_home) else {
+        return Check::say(AGY_HOME_CONFIG_NAME, NA, "not an isolated agy account home");
+    };
+    let vwords = settings.words("seats.vendor_cli_skills_home");
+    let shared_cfg = fleetd_seats::home::agy_shared_config_dir(&vwords, user_home);
+    let shared_hooks = agy_shared_hooks_path(settings, user_home);
+    let hub = agy_audit_hub(fleet_home, fab_global, hub_override);
+    let label = acct_home
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("agy-home");
+    match fleetd_seats::home::sync_agy_account_config(
+        label,
+        &acct_home,
+        &shared_cfg,
+        shared_hooks.as_deref(),
+        hub.as_deref(),
+        fleet_home,
+        false,
+    ) {
+        Ok(report) if report.is_ok() => Check::say(
+            AGY_HOME_CONFIG_NAME,
+            OK,
+            if report.shared_whole_dir {
+                "whole-dir symlink to shared agy config"
+            } else {
+                "agy account home wired to shared Fleet config"
+            },
+        ),
+        Ok(report) => Check::new(
+            AGY_HOME_CONFIG_NAME,
+            FAULT,
+            format_agy_report_fault(label, &report),
+            AGY_HOME_CONFIG_REMEDY,
+            None,
+        ),
+        Err(why) => Check::unknown(AGY_HOME_CONFIG_NAME, format!("agy account home unreadable ({why})")),
+    }
+}
+
+/// Estate-level check across every `<fleet_home>/agy-homes/<acct>` directory on disk (including dormant accounts
+/// with no currently-active seat). Returns `n/a` when the host has no `agy-homes/` entries.
+pub fn agy_account_homes_check(
+    fleet_home: &Path,
+    settings: &Settings,
+    fab_global: Option<&Path>,
+    hub_override: Option<&Path>,
+) -> Check {
+    let homes = fleetd_seats::home::agy_account_homes(fleet_home);
+    if homes.is_empty() {
+        return Check::say(AGY_ESTATE_HOMES_NAME, NA, "no agy account homes");
+    }
+    let user_home = fleet_home.parent().unwrap_or(fleet_home);
+    let vwords = settings.words("seats.vendor_cli_skills_home");
+    let shared_cfg = fleetd_seats::home::agy_shared_config_dir(&vwords, user_home);
+    let shared_hooks = agy_shared_hooks_path(settings, user_home);
+    let hub = agy_audit_hub(fleet_home, fab_global, hub_override);
+    let mut problems = Vec::new();
+    for (acct_name, acct_home) in &homes {
+        match fleetd_seats::home::sync_agy_account_config(
+            acct_name,
+            acct_home,
+            &shared_cfg,
+            shared_hooks.as_deref(),
+            hub.as_deref(),
+            fleet_home,
+            false,
+        ) {
+            Ok(report) if report.is_ok() => {}
+            Ok(report) => problems.push(format_agy_report_fault(acct_name, &report)),
+            Err(why) => problems.push(format!("{acct_name}: unreadable ({why})")),
+        }
+    }
+    if problems.is_empty() {
+        Check::say(
+            AGY_ESTATE_HOMES_NAME,
+            OK,
+            format!("{} agy account home(s) wired", homes.len()),
+        )
+    } else {
+        Check::new(
+            AGY_ESTATE_HOMES_NAME,
+            FAULT,
+            problems.join("; "),
+            AGY_HOME_CONFIG_REMEDY,
+            None,
+        )
     }
 }
 

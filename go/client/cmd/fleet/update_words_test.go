@@ -46,3 +46,24 @@ func TestInitLocalNamesAFabdFromAnotherRelease(t *testing.T) {
 		t.Errorf("another state root's fabd: %s", pid)
 	}
 }
+
+func TestUpdateHelpNamesFleetUpgradeOnlyWhereItStands(t *testing.T) {
+	was := updateWordsOnPath
+	defer func() { updateWordsOnPath = was }()
+	updateWordsOnPath = func(string) bool { return false }
+	page := productHelp(&routeTable{Routes: map[string]string{}}, t.TempDir(), "fleet")
+	if strings.Contains(page, "fleet-upgrade --help") {
+		t.Errorf("help names a program the PATH does not carry:\n%s", page)
+	}
+	if !strings.Contains(page, "release follower") || !strings.Contains(page, "not on this machine") {
+		t.Errorf("help does not say how this machine is updated:\n%s", page)
+	}
+	updateWordsOnPath = func(string) bool { return true }
+	page = productHelp(&routeTable{Routes: map[string]string{}}, t.TempDir(), "fleet")
+	if !strings.Contains(page, "To update Fleet and Fab: fleet-upgrade (fleet-upgrade --help)") {
+		t.Errorf("help with fleet-upgrade on the PATH does not name it:\n%s", page)
+	}
+	if strings.Contains(page, "release follower") {
+		t.Errorf("help names the follower beside the command that stands:\n%s", page)
+	}
+}

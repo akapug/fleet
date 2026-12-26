@@ -18,6 +18,10 @@
 //! age) and runaway (one cgroup outside fab_cgroup using runaway_cores more than the node's fab bookings hold;
 //! runaway_ignore is a regex of cgroups never judged).
 //!
+//! DAY: once a day the last whole day's jobs beside the day before's, by the five numbers the recorded hour is
+//! judged by (fleetd-fab tests/placement_day.rs): a line in every report, and a watched flag when one is a quarter
+//! worse and past its own step.
+//!
 //! --post sends the queue flags, an unread node list and a change in the watched flags to the room
 //! (`fab_share.room`, or --room) waking the owner (`fab_share.owner`, or --owner); a post carrying a duplicate
 //! wakes the seats its jobs serve instead, the owner in cc, as the unit's own enrolled identity. A failed post
@@ -96,7 +100,7 @@ const SETTINGS_READ_MAX: u64 = 4 * 1024 * 1024;
 const STATE_READ_MAX: u64 = 64 * 1024 * 1024;
 
 /// The watched flags' kinds, and the flags --post sends every run they stand.
-const WATCHED: [&str; 6] = ["cpu ", "io ", "load ", "overrun ", "duplicate ", "runaway "];
+const WATCHED: [&str; 7] = ["cpu ", "io ", "load ", "overrun ", "duplicate ", "runaway ", "day "];
 const QUEUE_FLAG: [&str; 2] = ["queue: ", "fab nodes: UNKNOWN"];
 
 /// The post's heading: a reader that greps "FAB SHARE CHECK" keeps reading it.
@@ -723,6 +727,49 @@ fn server_rows(state: &Path, now: f64, hist: i64, loadavg: Option<Vec<f64>>) -> 
         out.push(json!({"loadavg": l.iter().map(|x| round2(*x)).collect::<Vec<_>>()}));
     }
     out
+}
+
+/// A day's five numbers, and how many jobs ended: what a landing's jobs waited in the middle and in the slowest tenth, the
+/// longest wait of a p0, the core-minutes a job held and did not use, and how many of 1,000 jobs ended without a start.
+const DAY: [(&str, &str, f64); 5] = [("landing_middle_s", "landing's jobs waited in the middle, s", 10.0), ("landing_tenth_s", "in their slowest tenth, s", 15.0),
+    ("p0_longest_s", "longest wait of a p0, s", 300.0), ("unused_core_min", "core-min a job held and did not use", 1.0), ("never_started", "of 1,000 jobs never started", 5.0)];
+/// The share by which a number may be worse than the day before, beside its own step in `DAY`.
+const DAY_WORSE: f64 = 0.25;
+/// A day begins at 08:00 UTC, in the estate's quiet hours.
+const DAY_START_S: i64 = 28_800;
+
+fn day_of(db: &Connection, from: i64) -> Option<Value> {
+    let mut stmt = db.prepare("SELECT s.spec FROM finished_jobs f CROSS JOIN job_specs s ON s.project_id = f.project_id AND s.job_id = f.job_id WHERE f.stamp >= ? AND f.stamp < ?").ok()?;
+    let mut found = stmt.query([from, from + 86_400]).ok()?;
+    let (mut landing, mut p0, mut unused, mut never, mut jobs) = (Vec::new(), 0.0_f64, 0.0, 0, 0);
+    while let Some(row) = found.next().ok()? {
+        let bytes = match row.get_ref(0).ok()? { ValueRef::Blob(b) | ValueRef::Text(b) => b, _ => continue };
+        let Some(spec) = serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v.get(FAB_SPEC_KEY).cloned()) else { continue };
+        jobs += 1;
+        let used = |k: &str| num(spec.get("kind_use").and_then(|u| u.get(k)));
+        let Some(wall) = used("wall_s") else { never += 1; continue };
+        unused += (used("held_core_s").unwrap_or(0.0) - used("used_core_s").or(used("held_core_s")).unwrap_or(0.0)).max(0.0) / 3600.0;
+        let (Some(sent), Some(ended)) = (num(spec.get("created_ms")), num(spec.get("finished_ms"))) else { continue };
+        let waited = ((ended - sent) / 1000.0 - wall).max(0.0);
+        if spec.get("priority").and_then(Value::as_str) == Some("p0") { p0 = p0.max(waited); }
+        if spec.get("idempotency_key").and_then(Value::as_str).is_some_and(|k| k.starts_with("land-")) { landing.push(waited); }
+    }
+    landing.sort_by(f64::total_cmp);
+    let at = |tenths: usize| landing.get(landing.len().saturating_sub(1) * tenths / 10).copied().unwrap_or(0.0).round();
+    (jobs > 0).then(|| json!({"landing_middle_s": at(5), "landing_tenth_s": at(9), "p0_longest_s": p0.round(), "unused_core_min": (unused * 60.0 / f64::from(jobs)).round(), "never_started": (f64::from(never) * 1000.0 / f64::from(jobs)).round(), "jobs": jobs}))
+}
+
+/// The day's line, and as a flag when one of its numbers is worse than the day before's.
+fn day_line(days: &Value, name: &str) -> Option<(String, bool)> {
+    let (day, before) = (days.get("day")?, days.get("before")?);
+    let mut worse = false;
+    let words: Vec<String> = DAY.iter().map(|(key, says, step)| {
+        let (a, b) = (num(day.get(*key)).unwrap_or(0.0), num(before.get(*key)).unwrap_or(0.0));
+        let bad = a > b * (1.0 + DAY_WORSE) && a - b >= *step;
+        worse |= bad;
+        format!("{says} {a:.0} ({b:.0}{})", if bad { ", WORSE" } else { "" })
+    }).collect();
+    Some((format!("day {name}: {} jobs ({}), the day before in brackets: {}", opt(day.get("jobs")), opt(before.get("jobs")), words.join("; ")), worse))
 }
 
 /// Identity admission needs *all* registered hosts, not just live inventory rows.
@@ -1370,6 +1417,8 @@ trait World {
     /// its bound a probe's rc is 124 and its stdout what came first.
     fn probes(&mut self, jobs: &[Probe]) -> Vec<(i64, String)>;
     fn load_sample(&mut self, c: &Conf) -> Option<Value>;
+    /// The five numbers of the day of jobs that ended `from` to a day later (day_of).
+    fn day(&mut self, _state: &Path, _from: i64) -> Option<Value> { None }
     /// One chat post of `text` to `room`; true when fleet chat took it.
     fn post(&mut self, room: &str, text: &str, timeout: Duration) -> bool;
 }
@@ -1442,6 +1491,12 @@ impl World for System {
 
     fn server(&mut self, state: &Path, now: f64, hist: i64) -> Vec<Value> {
         server_rows(state, now, hist, loadavg())
+    }
+
+    fn day(&mut self, state: &Path, from: i64) -> Option<Value> {
+        let db = Connection::open_with_flags(state.join("fabd.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+        let _ = db.busy_timeout(Duration::from_secs(5));
+        day_of(&db, from)
     }
 
     fn probes(&mut self, jobs: &[Probe]) -> Vec<(i64, String)> {
@@ -1592,7 +1647,14 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
     if hosts.is_empty() && rows_with(&server, "fabd_unknown").next().is_none() {
         flags.insert(0, "fab nodes: UNKNOWN, fabd's inventory named none and fab_share.nodes is unset; no node read".into());
     }
+    // The last whole day beside the one before it, read once a day.
+    let from = (now.trunc() as i64 - DAY_START_S).div_euclid(86_400) * 86_400 + DAY_START_S - 86_400;
+    let kept = prior.get("days").filter(|d| d.get("from").and_then(Value::as_i64) == Some(from)).cloned();
+    let days = kept.or_else(|| fabd.as_ref().ok().and_then(|(_, state)| Some(json!({"from": from, "day": world.day(state, from)?, "before": world.day(state, from - 86_400)?}))));
+    let day = days.as_ref().and_then(|d| day_line(d, &fleetd_infra::time::epoch_ts(from)[..10]));
+    if let Some((line, true)) = &day { flags.push(line.clone()); }
     let mut doc = Map::new();
+    if let Some(days) = days { doc.insert("days".into(), days); }
     doc.insert("at".into(), json!(now.trunc() as i64));
     doc.insert("settings".into(), c.named());
     doc.insert("nodes".into(), Value::Object(nodes.iter().map(|(h, n)| (h.clone(), n.to_json())).collect()));
@@ -1634,6 +1696,7 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
     } else {
         report(&nodes, &server, &flags, posted, sample.as_ref().map(|s| (host.as_str(), s, file.as_str())))
     };
+    if let Some((line, _)) = day.filter(|_| !args.json) { out.push_str(&format!("{line}\n")); }
     if let Some(path) = &args.state {
         out.push_str(if prior.get("flags") != Some(&json!(flags)) { "CHANGED\n" } else { "UNCHANGED\n" });
         let tmp = with_suffix(path, ".tmp");

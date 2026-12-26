@@ -14,6 +14,7 @@
 #[path = "../../../testsupport/census_row.rs"]
 mod census_row;
 mod agentcost;
+pub use agentcost::stated_kind;
 mod helperresults;
 pub mod accounts;
 pub mod apicredit;
@@ -22,9 +23,8 @@ pub mod autoswitch;
 pub mod credhomes;
 pub mod board;
 pub mod burn;
-pub mod burnreset;
 pub mod capacity;
-mod capexpiry;
+pub(crate) mod capexpiry;
 pub mod census;
 pub mod ceilings;
 pub mod capverbs;
@@ -37,17 +37,20 @@ pub mod codexstore;
 pub mod codexverbs;
 pub mod costplan;
 pub mod creds;
-pub(crate) mod devin;
+pub(crate) use fleetd_seats::devinlive as devin;
+pub mod doorb;
 pub mod facts;
 mod gz;
 mod key429;
 pub mod lend;
+pub mod hubroof;
 pub mod familyboard;
 mod keyspend;
 pub mod keybudget;
 pub mod lanes;
 pub mod localmeter;
 pub mod meters;
+pub mod looptest;
 pub mod modes;
 pub mod moneyread;
 pub mod orcaread;
@@ -78,6 +81,7 @@ pub mod stated;
 pub mod proxy429;
 pub mod tokencost;
 pub mod usagefold;
+pub mod statusreading;
 pub mod usageread;
 pub mod width;
 pub mod vendorread;
@@ -154,6 +158,8 @@ pub struct Planner {
     sources: board::Sources,
     settings: Option<Arc<fleetd_store::SettingsDuty>>,
     memos: seatlive::Clock,
+    /// Whom the memo writer tells of a published count that differs from the living helpers, bound with `bodies`' doors.
+    red: seatlive::Red,
     plan: plan::Plan,
     /// Coalesced autoswitch refusal-kick controller: duty 6 hands it served refusal events.
     kicker: Arc<autoswitch::Kicker>,
@@ -185,12 +191,14 @@ impl Planner {
         if let Some(helpers) = sources.helpers.clone() {
             resident.count_helpers(helpers);
         }
+        let red = seatlive::Red::default();
         let memos = seatlive::Clock::start(seatlive::SeatLive::new(seatlive::Wired {
             resident: Arc::clone(&resident),
             root: state_root.to_path_buf(),
             rows: sources.rows.clone(),
             chat_dir: sources.chat_dir.clone(),
             sessions_dir: sources.sessions_dir.clone(),
+            red: Arc::clone(&red),
         }));
         Planner {
             state_root: state_root.to_path_buf(),
@@ -198,6 +206,7 @@ impl Planner {
             sources,
             settings: None,
             memos,
+            red,
             plan: plan::Plan::default(),
             kicker: Arc::new(autoswitch::Kicker::new()),
             agentcost: Arc::new(std::sync::Mutex::new(agentcost::Reading::new(state_root))),
@@ -250,6 +259,9 @@ impl Planner {
     pub fn bodies(&self, seams: Seams) -> Vec<(&'static str, fleetd_bones::clock::Mount)> {
         use fleetd_bones::clock::Mount;
         let root = &self.state_root;
+        if let (Some(lead), Some(tell)) = (seams.lead.clone(), seams.tell.clone()) {
+            let _ = self.red.set((lead, tell));
+        }
         let seats_resident = Arc::clone(&self.resident);
         let seats_read: planlead::Seats = Arc::new(move |now: f64| {
             let held = seats_resident.held();
@@ -276,7 +288,7 @@ impl Planner {
                 due_in: Some(probe::Pass::every(root)),
                 at_start: false,
                 doc: probe::PASS_DOC.to_owned(),
-                body: Box::new(probe::Pass::new(root, burnreset::Doors { tell: seams.tell.clone(), push: seams.push.clone(), lead: seams.lead.clone(), fab: Some(fleetd_infra::fabhome::for_global(root)) }, self.sources.rows.clone())),
+                body: Box::new(probe::Pass::new(root, capexpiry::Doors { tell: seams.tell.clone(), push: seams.push.clone(), lead: seams.lead.clone(), fab: Some(fleetd_infra::fabhome::for_global(root)) }, self.sources.rows.clone())),
             }),
             (modetell::PASS_ID, Mount {
                 inputs: vec![fleetd_bones::clock::Input::File(root.join(crate::settings::OVERRIDES))],
@@ -300,6 +312,9 @@ impl Planner {
                     trunk: seams.trunk.clone(),
                     fill: self.sources.fill.clone(),
                     hand: seams.hand.clone(),
+                    makers: self.sources.makers.clone(),
+                    lands: self.sources.lands.clone(),
+                    carried: self.sources.carried.clone(),
                 })),
             }),
             (key429::alarm::PASS_ID, Mount {
@@ -506,6 +521,12 @@ impl Duty for Planner {
             Some("q") if words.get(1).map(String::as_str) == Some("cost-plan") => self.costplan.lines(&words[2..], now),
             Some("q") if words.get(1).map(String::as_str) == Some("planpace") => {
                 let held = self.resident.held();
+                if words.iter().any(|w| w == "--ledger") {
+                    return Ok(match pace::replay::report(&self.state_root, &words[2..], &held.pace.records, now, &held.knobs) {
+                        Ok(lines) => fleetd_infra::duty::CliAnswer::out(0, lines),
+                        Err(why) => fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q planpace --ledger: {why}")),
+                    }.to_value());
+                }
                 fleetd_infra::duty::CliAnswer::out(0, pace::readout(&held.pace.held, &words[2..], now, &held.knobs))
             }
             _ => return Err(Refusal::new("unsupported_operation")),

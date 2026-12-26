@@ -575,7 +575,7 @@ fn propose_card(
             Err(why) => return Err(why.text().to_owned()),
         }
     } else {
-        cards.file_decision(&title, &context, options, &owner, refs, Some(by.to_owned()))?
+        cards.file_decision(&title, &context, options, &owner, refs, Some(by.to_owned()), &Map::new())?
     };
 
     let cid = bound_card
@@ -794,12 +794,17 @@ fn execute(
                 if !p.words.is_empty() || (p.switches.contains("--all") && p.switches.contains("--done")) {
                     return Err(USAGE.to_owned());
                 }
-                let mut selected: Vec<Value> = r
-                    .items(true)
-                    .into_iter()
-                    .filter(|row| is_criteria_row(row))
-                    .map(|row| entry(r, row, &cards))
-                    .collect();
+                let mut selected: Vec<Value> = Vec::new();
+                for row in r.items(true).into_iter().filter(|row| is_criteria_row(row)) {
+                    let full_row;
+                    let row = if r.is_cold(s(row, "id")) {
+                        full_row = r.full(s(row, "id"))?;
+                        full_row.as_ref().unwrap_or(row)
+                    } else {
+                        row
+                    };
+                    selected.push(entry(r, row, &cards));
+                }
                 if p.sub == "cycle" {
                     if p.opts.contains_key("--since") && p.opts.contains_key("--days") {
                         return Err("--since and --days are alternatives".into());
@@ -925,7 +930,7 @@ fn execute(
                 }
                 let old = match p.opts.get("--from") {
                     Some(from_id) => {
-                        let found = r.get(from_id).cloned();
+                        let found = r.full(from_id)?;
                         let valid = found.as_ref().is_some_and(|row| {
                             !closed(row)
                                 && !is_criteria_row(row)
@@ -1026,7 +1031,7 @@ fn execute(
                     return Err(USAGE.to_owned());
                 }
                 let rid = &p.words[0];
-                let Some(row) = r.get(rid).filter(|row| is_criteria_row(row)).cloned() else {
+                let Some(row) = r.full(rid)?.filter(is_criteria_row) else {
                     return Err(format!("no owner-criteria goal {rid}"));
                 };
                 if sub == "show" {

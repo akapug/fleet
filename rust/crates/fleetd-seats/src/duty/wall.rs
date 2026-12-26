@@ -606,7 +606,7 @@ impl SeatsDuty {
                         };
                         let own_resume = |seat: &str, line: &str| self.wall_resume_as_kernel(seat, line);
                         let seams = crate::walldoor::Seams {
-                            lanes: &|_| (vec![], Some("no lane ledger is bound here".into())),
+                            lanes: &|seat| self.lane_rows_at(seat),
                             tickets: &|_| (Some(vec![]), None),
                             stop: None,
                             resume: Some(&own_resume),
@@ -756,7 +756,7 @@ impl SeatsDuty {
                         if let Some(lead) = (pager.lead)(&record) { let _ = (pager.deliver)(&lead, text, key); }
                     }
                 };
-                let seams = crate::walldoor::Seams { lanes: &|_| (vec![], Some("no lane ledger is bound here".into())), tickets: &tickets,
+                let seams = crate::walldoor::Seams { lanes: &|seat| self.lane_rows_at(seat), tickets: &tickets,
                     stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
                 let wall = crate::walldoor::Wall { until, reading: &banner, since: now, meter: &|| Ok(until), login: None };
                 let said = door.enter_pane(&seams, &seat, &wall, now, observed.as_deref());
@@ -803,7 +803,7 @@ impl SeatsDuty {
             let settings = read_settings_map(&global).map(|m| m.into_iter().collect()).unwrap_or_default();
             Some(crate::wallfront::FrontSpec {
                 seat: seat.to_owned(), upstream_port: 0, port: 0, route: PathBuf::new(),
-                fleet_home: home.to_path_buf(), state_root: state_root.clone(), chat_dir: chat_dir.clone(), settings,
+                fleet_home: home.to_path_buf(), state_root: state_root.clone(), chat_dir: chat_dir.clone(), settings, release_root: None,
             })
         };
         let (s1, s2, s3) = (spec_for.clone(), spec_for.clone(), spec_for);
@@ -1114,7 +1114,7 @@ impl SeatsDuty {
                 continue;
             }
             let Some((until, why)) = self.wall_rest_for(&seat, &standing.because, standing.at) else { continue };
-            lines.push(match rest::date_over(&self.global_dir, &seat, &standing, until) {
+            lines.push(match rest::date_over(&self.global_dir, &seat, &standing, Some(until), Default::default()) {
                 Ok(dated) => match door.adopt(&seat, &dated) {
                     Ok(()) => format!("{seat}: wall door took its open-ended wall rest by {}: {why}", dated.by),
                     Err(err) => format!("{seat}: its open-ended wall rest ends {}, and the wall door could not take it: {err}", rest::epoch_ts(until)),
@@ -1330,7 +1330,7 @@ impl SeatsDuty {
         let stations = self.pane_door.get().map(|(_, landfast)| crate::walldoor::tickets_of(landfast.clone()));
         let tickets = |s: &str| stations.as_ref().map_or_else(|| (Some(vec![]), None), |read| read(s));
         let seams = crate::walldoor::Seams {
-            lanes: &|_| (vec![], Some("no lane ledger is bound here".into())),
+            lanes: &|seat| self.lane_rows_at(seat),
             tickets: &tickets,
             stop: Some(&stop),
             resume: None,

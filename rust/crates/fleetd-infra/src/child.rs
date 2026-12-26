@@ -449,7 +449,13 @@ pub fn bounded(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
 /// `fleetd fold-child` does).
 #[track_caller]
 pub fn capped(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, cap: usize) -> io::Result<Bounded> {
-    capped_inner(cmd, stdin, timeout, cap).map(|(answer, _)| answer)
+    capped_inner(cmd, stdin, timeout, cap, false).map(|(answer, _)| answer)
+}
+
+/// `capped`, and then whatever the child left running in its group is killed: for a program fleet only asks a question.
+#[track_caller]
+pub fn capped_and_ended(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, cap: usize) -> io::Result<Bounded> {
+    capped_inner(cmd, stdin, timeout, cap, true).map(|(answer, _)| answer)
 }
 
 #[track_caller]
@@ -474,6 +480,7 @@ fn capped_inner(
     stdin: Option<&[u8]>,
     timeout: Duration,
     cap: usize,
+    end_group: bool,
 ) -> io::Result<(Bounded, IoCounters)> {
     let pending = take_pending_subcommand();
     let deadline = Deadline::after(timeout).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unrepresentable child deadline"))?;
@@ -481,6 +488,7 @@ fn capped_inner(
     { use std::os::unix::process::CommandExt; cmd.process_group(0); }
     let retry_deadline = Deadline::after(ETXTBSY_RETRY_BUDGET).map_or(deadline, |d| if d.instant() < deadline.instant() { d } else { deadline });
     let child = spawn_retry_until(cmd, retry_deadline)?;
+    let group = child.id();
     #[cfg(target_os = "linux")]
     let pidfd = open_pidfd(child.id()); // Readiness gets the last available fd before accounting.
     let (reap, batch) = reap_of(cmd, pending, child.id());
@@ -492,6 +500,11 @@ fn capped_inner(
         capped_threads(child, stdin, deadline, cap, reap)
     };
     let (answer, counters) = run()?;
+    // The group keeps its number while a member lives; with none left this finds nothing to kill.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if end_group {
+        let _ = crate::isolation::kill_process_group(group);
+    }
     if let (Some(start), Some(input)) = (batch, stdin) { note_batch(start, cmd, input, &answer); }
     Ok((answer, counters))
 }
@@ -1295,6 +1308,26 @@ mod tests {
         cmd
     }
 
+    /// A reap that comes past 2 s is still waited for: `dead` waits the reap itself, never a wall clock of its own.
+    /// danger: false-green: with a wall clock of its own it answers "not dead" at 2 s on a busy node, and the test that
+    /// calls it reads a grandchild still running as one it killed.
+    #[test]
+    fn a_reap_that_comes_past_two_seconds_is_still_waited_for() {
+        let dir = scratch("deadtooth");
+        let pids = dir.join("gc");
+        // The grandchild leaves at 8 s and its parent reaps it; that reap is the event, and it comes past 2 s.
+        let mut cmd = sh(&format!("sleep 8 & echo $! > {}; wait", pids.display()));
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("spawn the sleeper");
+        let gc_pid = pid_in(&pids);
+        let dead = dead(gc_pid);
+        let _ = std::process::Command::new("kill").arg("-9").arg(gc_pid.to_string()).status();
+        let _ = std::process::Command::new("kill").arg("-9").arg(child.id().to_string()).status();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(dead, "dead answered before the reap of {gc_pid}");
+    }
+
     /// The pid a test child wrote to `file`, waited for briefly (the child writes it as it starts).
     fn pid_in(file: &Path) -> i32 {
         let until = Instant::now() + Duration::from_secs(5);
@@ -1307,21 +1340,16 @@ mod tests {
         }
     }
 
-    /// Gone or a zombie awaiting its new parent's reap: either way no longer running.
+    /// Gone or a zombie awaiting its new parent's reap: either way no longer running. The wait is for the reap itself
+    /// (`crate::testwait`, one look every 2 ms), never a wall-clock guess of how long the parent takes to reap.
     fn dead(pid: i32) -> bool {
-        let until = Instant::now() + Duration::from_secs(2);
-        loop {
+        crate::testwait::seen(|| {
             let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
                 .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next()));
-            if matches!(state, None | Some('Z') | Some('X')) {
-                return true;
-            }
-            if Instant::now() >= until {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            matches!(state, None | Some('Z') | Some('X')).then_some(())
+        })
+        .is_some()
     }
 
     #[test]

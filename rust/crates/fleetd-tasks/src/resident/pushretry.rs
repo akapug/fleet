@@ -1,19 +1,18 @@
-//! Periodic on the look clock (`"clock": "look"` in `ledger/duty5.jsonl`), with no file inputs: `settings.json` writes
-//! never wake the pass, and curl I/O never stalls the main `bones-clock` thread. Each card's retry cooldown
-//! (`decide.push_retry_s`) is enforced against its revision timestamp, this pass's in-memory attempt map, and the
-//! durable `.state/owner-pushes.jsonl` record so restarts and adjacent ticks never duplicate pushes inside the window.
-//! After a push succeeds, the pass takes the ledger lock, re-reads the current row, and stamps `owner_pushed_ts` only
-//! when the card is still open, at the same revision, and still unstamped.
+//! The backlog is the open cards not filed by the owner and unstamped (`owner_pushed_ts` null), so nothing is lost over
+//! a restart. After a push leaves, the pass takes the ledger lock, re-reads each row, and stamps it only when it is
+//! still open, at the same revision, and still unstamped. It runs on the look clock: curl I/O never stalls
+//! `bones-clock`, and `settings.json` writes never wake it.
 
 use super::PushRetry;
 use crate::ledger::Row;
 use crate::owner::cards;
 use crate::settings::{count, text};
-use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
+use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::Bones;
 use fleetd_chat::owner_cards::{card_rev, filed_by_owner, now_ts, pushed, s, Cards, CLAIM};
 use fleetd_infra::fs::open_no_follow;
-use fleetd_infra::time::parse_ts_epoch;
+use fleetd_infra::oncall::call_is_open;
+use fleetd_infra::time::{parse_ts_epoch, safe_duration_secs};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -26,6 +25,7 @@ const RETRY_DEFAULT_S: u64 = 300;
 const QUIET_DEFAULT_S: u64 = 30;
 const MAX_WAIT_DEFAULT_S: u64 = 300;
 const PUSH_NAMED_DEFAULT: u64 = 6;
+const CALL_QUIET_DEFAULT_MIN: u64 = 10;
 
 struct Knobs {
     decisions_file: String,
@@ -33,6 +33,7 @@ struct Knobs {
     push_quiet_s: f64,
     push_max_wait_s: f64,
     push_named: usize,
+    call_quiet_s: u64,
 }
 
 impl Knobs {
@@ -43,7 +44,11 @@ impl Knobs {
         let push_quiet_s = count(v, "decide.push_quiet_s", QUIET_DEFAULT_S, 0, 3_600).unwrap_or(QUIET_DEFAULT_S) as f64;
         let push_max_wait_s = count(v, "decide.push_max_wait_s", MAX_WAIT_DEFAULT_S, 0, 86_400).unwrap_or(MAX_WAIT_DEFAULT_S) as f64;
         let push_named = count(v, "decide.push_named", PUSH_NAMED_DEFAULT, 1, 100).unwrap_or(PUSH_NAMED_DEFAULT) as usize;
+        // 0 is "a call never hangs up by itself": a forgotten one must still not count as open for ever.
+        let call_min = count(v, "console.voice_quiet_end_min", CALL_QUIET_DEFAULT_MIN, 0, 240).ok().filter(|&m| m > 0);
+        let call_quiet_s = call_min.unwrap_or(CALL_QUIET_DEFAULT_MIN) * 60;
         Self {
+            call_quiet_s,
             decisions_file,
             retry: Duration::from_secs(retry_s),
             push_quiet_s,
@@ -70,18 +75,13 @@ fn batch_push_body(rows: &[&Row], push_named: usize) -> String {
     lines.join("\n")
 }
 
-/// Whether a batch of due cards is ready to push now under `decide.push_quiet_s` and `decide.push_max_wait_s`:
-/// returns true once the newest card has been quiet for `push_quiet_s` OR the oldest card has waited `push_max_wait_s`.
-fn batch_ready(rows: &[&Row], now: f64, quiet_s: f64, max_wait_s: f64) -> bool {
-    if rows.len() <= 1 || quiet_s <= 0.0 {
-        return true;
-    }
-    let oldest = rows.iter().filter_map(|r| card_epoch(r)).reduce(f64::min);
+fn ready_in(rows: &[&Row], now: f64, quiet_s: f64, max_wait_s: f64) -> f64 {
     let newest = rows.iter().filter_map(|r| card_epoch(r)).reduce(f64::max);
-    match (oldest, newest) {
-        (Some(o), Some(n)) => (now - n) >= quiet_s || (now - o) >= max_wait_s,
-        _ => true,
-    }
+    newest.map_or(0.0, |n| (n + quiet_s).min(oldest_epoch(rows, now) + max_wait_s) - now)
+}
+
+fn oldest_epoch(rows: &[&Row], now: f64) -> f64 {
+    rows.iter().filter_map(|r| card_epoch(r)).reduce(f64::min).unwrap_or(now)
 }
 
 fn owed<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<Row> {
@@ -130,29 +130,24 @@ fn durable_attempts(root: &Path, ids: &HashSet<&str>) -> Result<HashMap<String, 
         let Some(reference) = row.get("ref").and_then(Value::as_str) else {
             continue;
         };
-        if !ids.contains(reference) {
-            continue;
-        }
         if row.get("kind").and_then(Value::as_str).is_some_and(|k| k != "decision") {
             continue;
         }
         let Some(at) = row.get("at").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
             continue;
         };
-        latest
-            .entry(reference.to_owned())
-            .and_modify(|prev: &mut f64| {
-                if at > *prev {
-                    *prev = at;
-                }
-            })
-            .or_insert(at);
+        // A batch is recorded as `id,id`.
+        for id in reference.split(',').filter(|id| ids.contains(id)) {
+            let prev = latest.entry(id.to_owned()).or_insert(at);
+            *prev = prev.max(at);
+        }
     }
     Ok(latest)
 }
 
 struct Tick {
     root: std::path::PathBuf,
+    front: std::path::PathBuf,
     configured: Box<dyn Fn() -> bool + Send + Sync>,
     push: PushRetry,
     last_attempt: HashMap<(String, Option<i64>), f64>,
@@ -197,79 +192,47 @@ impl Body for Tick {
             }
         };
         let mut changed = false;
+        // An attempt made before the card's current text was filed is not one of this push: a revision is owed anew.
         let due: Vec<&Row> = backlog
             .iter()
             .filter(|row| {
                 let id = s(row, "id");
-                let rev = card_rev(row);
-                let key = (id.to_owned(), rev);
-                !(card_epoch(row).is_some_and(|ts| now - ts < retry_s)
-                    || self.last_attempt.get(&key).is_some_and(|&ts| now - ts < retry_s)
-                    || durable.get(id).is_some_and(|&ts| now - ts < retry_s))
+                let filed = card_epoch(row).unwrap_or(0.0);
+                let cooling = |&ts: &f64| ts >= filed && now - ts < retry_s;
+                !(self.last_attempt.get(&(id.to_owned(), card_rev(row))).is_some_and(cooling)
+                    || durable.get(id).is_some_and(cooling))
             })
             .collect();
-        if due.len() > 1 && !batch_ready(&due, now, knobs.push_quiet_s, knobs.push_max_wait_s) {
+        if due.is_empty() {
             ctx.wake_in(knobs.retry);
             return Outcome::Unchanged;
         }
-        let batch_body = if due.len() > 1 {
-            Some(batch_push_body(&due, knobs.push_named))
-        } else {
-            None
-        };
-        if let Some(body) = batch_body {
-            let ids_ref: Vec<&str> = due.iter().map(|r| s(r, "id")).collect();
-            for row in &due {
-                self.last_attempt.insert((s(row, "id").to_owned(), card_rev(row)), now);
-            }
-            if (self.push)(&body, "fleet decision", "decision", "decision-cards", Some(&ids_ref.join(","))) {
-                let _held = match card_book.book.lock() {
-                    Ok(held) => held,
-                    Err(why) => {
-                        ctx.wake_in(knobs.retry);
-                        return Outcome::Failed(unmarked(&ids_ref.join(", "), &why));
-                    }
-                };
-                if card_book.book.read().is_ok() {
-                    for row in &due {
-                        let id = s(row, "id");
-                        let rev = card_rev(row);
-                        if let Some(current) = card_book.book.rows.get(id).cloned() {
-                            if s(&current, "status") == "open" && card_rev(&current) == rev && !pushed(&current) {
-                                let ts = now_ts();
-                                let mut stamped = current;
-                                stamped.insert("owner_pushed_ts".into(), json!(ts));
-                                stamped.insert(CLAIM.into(), Value::Null);
-                                stamped.insert("last_updated".into(), json!(ts));
-                                if card_book.book.append(&stamped) {
-                                    self.last_attempt.remove(&(id.to_owned(), rev));
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
+        let mut wait = ready_in(&due, now, knobs.push_quiet_s, knobs.push_max_wait_s);
+        let left = oldest_epoch(&due, now) + knobs.push_max_wait_s - now;
+        if wait <= 0.0 && left > 0.0 && call_is_open(&self.front, now as u64, knobs.call_quiet_s) {
+            wait = knobs.push_quiet_s.max(1.0).min(left);
+        }
+        if wait > 0.0 {
+            ctx.wake_in(safe_duration_secs(wait.max(1.0)));
+            return Outcome::Unchanged;
+        }
+        let ids: Vec<&str> = due.iter().map(|r| s(r, "id")).collect();
+        let ids = ids.join(",");
+        for row in &due {
+            self.last_attempt.insert((s(row, "id").to_owned(), card_rev(row)), now);
+        }
+        if (self.push)(&batch_push_body(&due, knobs.push_named), "fleet decision", "decision", "decision-cards", Some(&ids)) {
+            let _held = match card_book.book.lock() {
+                Ok(held) => held,
+                Err(why) => {
+                    ctx.wake_in(knobs.retry);
+                    return Outcome::Failed(unmarked(&ids, &why));
                 }
-            }
-        } else if let Some(row) = due.first().copied() {
-            let id = s(row, "id");
-            let rev = card_rev(row);
-            let key = (id.to_owned(), rev);
-            self.last_attempt.insert(key.clone(), now);
-            if (self.push)(
-                &cards::card_push_body(row),
-                "fleet decision",
-                "decision",
-                "decision-cards",
-                Some(id),
-            ) {
-                let _held = match card_book.book.lock() {
-                    Ok(held) => held,
-                    Err(why) => {
-                        ctx.wake_in(knobs.retry);
-                        return Outcome::Failed(unmarked(id, &why));
-                    }
-                };
-                if card_book.book.read().is_ok() {
+            };
+            if card_book.book.read().is_ok() {
+                for row in &due {
+                    let id = s(row, "id");
+                    let rev = card_rev(row);
                     if let Some(current) = card_book.book.rows.get(id).cloned() {
                         if s(&current, "status") == "open" && card_rev(&current) == rev && !pushed(&current) {
                             let ts = now_ts();
@@ -278,7 +241,7 @@ impl Body for Tick {
                             stamped.insert(CLAIM.into(), Value::Null);
                             stamped.insert("last_updated".into(), json!(ts));
                             if card_book.book.append(&stamped) {
-                                self.last_attempt.remove(&key);
+                                self.last_attempt.remove(&(id.to_owned(), rev));
                                 changed = true;
                             }
                         }
@@ -297,26 +260,29 @@ fn unmarked(ids: &str, why: &str) -> String {
 }
 
 /// Mount the retry pass on `bones`, bound to the decisions ledger under `root` (the front's global dir — the same
-/// file the door writes). The closures are the front's owner notifier seam (`owner::OwnerNotifier`, bound over the
+/// file the door writes), `front` is where the console keeps its call sheets. The closures are the front's owner notifier seam (`owner::OwnerNotifier`, bound over the
 /// front's `Arc<FrontOwnerNotifier>`), so the retry pushes through the SAME notifier the door uses — there is no
 /// second notifier (fleetd-front lib.rs, the retry mount).
 pub fn mount(
     bones: &Bones,
     root: &Path,
+    front: &Path,
     configured: Box<dyn Fn() -> bool + Send + Sync>,
     push: PushRetry,
 ) -> Result<(), String> {
-    let retry = Knobs::from(&super::values(root)).retry;
+    let knobs = Knobs::from(&super::values(root));
+    let boot = knobs.retry.min(safe_duration_secs(knobs.push_quiet_s.max(1.0)));
     bones
         .mount(
             PASS,
             Mount {
-                inputs: Vec::new(),
-                due_in: Some(retry),
+                inputs: vec![Input::File(root.join(&knobs.decisions_file))],
+                due_in: Some(boot),
                 at_start: false,
-                doc: "the owner-push retry arm: an open unpushed decision card whose push did not leave is pushed again inside the window".into(),
+                doc: "the owner's decision cards: one push for those filed close together, held while his call is open, sent again when it did not leave".into(),
                 body: Box::new(Tick {
                     root: root.to_path_buf(),
+                    front: front.to_path_buf(),
                     configured,
                     push,
                     last_attempt: HashMap::new(),

@@ -31,6 +31,11 @@ pub fn default_equivalents() -> Vec<String> {
     Vec::new()
 }
 
+/// What the hub-cost rule says of a root no checkout holds (rules/hub_cost.ts `OUTSIDE_GIT`).
+const OUTSIDE_GIT: &str = "outside any git checkout";
+
+const PROTECTED_ROOT: &str = "protected/unresolved root";
+
 /// `judge.pa_equivalent_rules` default: the rules whose refusal of a heavy call names its pa equivalent.
 pub const DEFAULT_RULES: &[&str] = &["hub-cost", "hub-load-guard"];
 
@@ -158,8 +163,16 @@ impl PaHints {
         })
     }
 
-    /// The pa line for a refusal by `rule` of the call whose tool is `tool` and whose payload is `payload`, if any.
-    pub fn for_refusal(&self, rule: &str, payload: &Map<String, Value>) -> Option<&str> {
+    /// The pa line for a refusal by `rule`, for `reason`, of the call whose payload is `payload`, if any.
+    pub fn for_refusal(&self, rule: &str, payload: &Map<String, Value>, reason: &str) -> Option<&str> {
+        let own = format!("{} ", self.assistant.join(" "));
+        let refused = !self.assistant.is_empty() && reason.contains(&own);
+        self.equivalent(rule, payload)
+            .filter(|row| !(row.contains("<dir>") && (reason.contains(OUTSIDE_GIT) || reason.contains(PROTECTED_ROOT))))
+            .filter(|row| !(refused && row.contains(&own)))
+    }
+
+    fn equivalent(&self, rule: &str, payload: &Map<String, Value>) -> Option<&str> {
         if !self.rules.iter().any(|r| r == rule) {
             return None;
         }
@@ -247,10 +260,12 @@ impl PaHints {
         None
     }
 
-    /// Group #2: rewrite a standalone two-stage native-mode `<assistant> grep <args> [2>&1|2>/dev/null] | head [-n N|-N|bare]`
-    /// into `<assistant> grep <args>` with `--limit min(existing, N)` (default `N=10` for bare `head`), dropping `| head`.
+    /// Group #2: rewrite safe two-stage native-mode `[timeout <dur>] <assistant> grep <args> [2>&1|2>/dev/null] | head [-n N|-N|bare]`
+    /// segments inside a command (standalone, after `cd <dir> &&`, or across top-level `;`/`\n` chains) into
+    /// `[timeout <dur>] <assistant> grep <args>` with `--limit min(existing, N)` (default `N=10` for bare `head`), dropping `| head`.
     /// Never touches git-grep mode (`--` or short flags `-n`/`-l`/`-c` where `--limit` is invalid), unsafe `head` flags
-    /// (`-c`, `-n +5`, `-n -5`), multi-stage pipes, loops, redirects on `head`, or compound commands.
+    /// (`-c`, `-n +5`, `-n -5`), multi-stage pipes, loops, redirects on `head`, `set`/`shopt`/`trap`, control flow (`if`/`case`),
+    /// subshells, background `&`, or segments followed by `&&`/`||` where exit status gates later commands.
     pub fn pa_grep_head_rewrite(&self, payload: &Map<String, Value>) -> Option<String> {
         if self.assistant.is_empty() || payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
             return None;
@@ -259,17 +274,62 @@ impl PaHints {
         if command.is_empty() || command.len() > MAX_HINT_COMMAND_BYTES {
             return None;
         }
-        let (left_raw, _right_raw) = split_single_safe_pipe(command)?;
         let read = fleetd_infra::shell::read(command, None, &std::collections::BTreeMap::new(), 4);
+        if read.unread.is_some()
+            || read.loops > 0
+            || !read.loop_bodies.is_empty()
+            || read.commands.iter().any(|c| matches!(c.program(), "set" | "shopt" | "trap"))
+        {
+            return None;
+        }
+        let segments = split_top_level_segments(command)?;
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+        for seg in segments {
+            if matches!(seg.next_op, Some("&&" | "||")) {
+                continue;
+            }
+            let slice = &command[seg.start..seg.end];
+            let trim_start_off = slice.len() - slice.trim_start().len();
+            let trimmed = slice.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let trim_start = seg.start + trim_start_off;
+            let trim_end = trim_start + trimmed.len();
+            if let Some(rewritten) = self.rewrite_pa_grep_head_segment(trimmed) {
+                replacements.push((trim_start, trim_end, rewritten));
+            }
+        }
+        if replacements.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(command.len() + 16 * replacements.len());
+        let mut at = 0;
+        for (start, end, text) in replacements {
+            out.push_str(&command[at..start]);
+            out.push_str(&text);
+            at = end;
+        }
+        out.push_str(&command[at..]);
+        Some(out)
+    }
+
+    fn rewrite_pa_grep_head_segment(&self, seg: &str) -> Option<String> {
+        let (left_raw, _right_raw) = split_single_safe_pipe(seg)?;
+        let read = fleetd_infra::shell::read(seg, None, &std::collections::BTreeMap::new(), 4);
         if read.unread.is_some() || read.loops > 0 || !read.loop_bodies.is_empty() || read.commands.len() != 2 {
             return None;
         }
         let (c0, c1) = (&read.commands[0], &read.commands[1]);
+        let has_timeout = match c0.wrapped.as_slice() {
+            [] => false,
+            [w] if w == "timeout" => true,
+            _ => return None,
+        };
         if c0.piped_from.is_some()
             || c1.piped_from != Some(0)
             || !c0.assigns.is_empty()
             || !c1.assigns.is_empty()
-            || !c0.wrapped.is_empty()
             || !c1.wrapped.is_empty()
             || c0.stdin_body.is_some()
             || c1.stdin_body.is_some()
@@ -305,7 +365,7 @@ impl PaHints {
             return None;
         }
         let head_n = parse_safe_head_limit(c1)?;
-        rewrite_pa_grep_limit(left_raw, prefix_len, head_n)
+        rewrite_pa_grep_limit(left_raw, &self.assistant, has_timeout, head_n)
     }
 
     fn resolved_assistant_grep(&self, path: Option<&str>) -> Option<(String, String)> {
@@ -341,18 +401,7 @@ impl PaHints {
             .enumerate()
             .filter(|(_, c)| c.program() == "git" && c.args().first().is_some_and(|w| !w.dynamic && w.text == "grep"))
             .collect();
-        if greps.len() != starts.len()
-            || greps.iter().any(|(_, c)| {
-                let gargs = &c.args()[1..];
-                c.words[0].text != "git"
-                    || !c.assigns.is_empty()
-                    || !c.wrapped.is_empty()
-                    || c.piped_from.is_some()
-                    || c.origin == "remote"
-                    || !has_raw_git_grep_trigger(gargs)
-                    || !answered_shape(gargs)
-            })
-        {
+        if greps.len() != starts.len() {
             return None;
         }
         let is_wc_l = |c: &fleetd_infra::shell::Command| -> bool {
@@ -365,19 +414,35 @@ impl PaHints {
                 && !c.args()[0].glob
                 && matches!(c.args()[0].text.as_str(), "-l" | "--lines")
         };
-        let has_terminal_wc_l = greps.iter().any(|(gidx, _)| {
-            read.commands.iter().enumerate().any(|(widx, wc)| {
+        let mut wc_spans: Vec<(usize, usize)> = Vec::new();
+        for ((gidx, c), span) in greps.iter().zip(starts.iter().copied()) {
+            let pipes_to_terminal_wc_l = read.commands.iter().enumerate().any(|(widx, wc)| {
                 wc.piped_from == Some(*gidx)
                     && is_wc_l(wc)
                     && !read.commands.iter().any(|other| other.piped_from == Some(widx))
-            })
-        });
-        if !has_terminal_wc_l {
+            });
+            if !pipes_to_terminal_wc_l {
+                continue;
+            }
+            let gargs = &c.args()[1..];
+            if c.words[0].text != "git"
+                || !c.assigns.is_empty()
+                || !c.wrapped.is_empty()
+                || c.piped_from.is_some()
+                || c.origin == "remote"
+                || !has_raw_git_grep_trigger(gargs)
+                || !answered_shape(gargs)
+            {
+                return None;
+            }
+            wc_spans.push(span);
+        }
+        if wc_spans.is_empty() {
             return None;
         }
-        let mut out = String::with_capacity(command.len() + 16 * starts.len());
+        let mut out = String::with_capacity(command.len() + 16 * wc_spans.len());
         let mut at = 0;
-        for (start, end) in starts {
+        for (start, end) in wc_spans {
             out.push_str(&command[at..start]);
             out.push_str(&tool);
             out.push_str(&tail);
@@ -454,6 +519,135 @@ fn parse_safe_head_limit(cmd: &fleetd_infra::shell::Command) -> Option<u64> {
         [flag, val] if matches!(flag.text.as_str(), "-n" | "--lines") => parse_pos_limit(&val.text),
         _ => None,
     }
+}
+
+struct TopSegment {
+    start: usize,
+    end: usize,
+    next_op: Option<&'static str>,
+}
+
+/// Split a top-level shell list on unquoted `;`, `\n`, `&&`, `||`, rejecting subshells, groups, command substitutions,
+/// heredocs, process substitutions, comments, background `&`, `;;`, and shell control-flow keywords (`if`/`case`/loops).
+fn split_top_level_segments(command: &str) -> Option<Vec<TopSegment>> {
+    const FORBIDDEN_TOP_LEVEL: &[u8] = b"(){}`";
+    let b = command.as_bytes();
+    let mut out = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let ch = b[i];
+        if FORBIDDEN_TOP_LEVEL.contains(&ch) {
+            return None;
+        }
+        match ch {
+            b'\\' => {
+                if i + 1 >= b.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            b'\'' => {
+                let close = b[i + 1..].iter().position(|&q| q == b'\'')?;
+                i = i + 2 + close;
+            }
+            b'"' => {
+                let mut j = i + 1;
+                loop {
+                    let c = *b.get(j)?;
+                    if c == b'\\' {
+                        j += 2;
+                    } else if c == b'"' {
+                        i = j + 1;
+                        break;
+                    } else if c == b'`' || (c == b'$' && b.get(j + 1) == Some(&b'(')) {
+                        return None;
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+            b'$' if b.get(i + 1) == Some(&b'(') => return None,
+            b'<' if matches!(b.get(i + 1), Some(b'<' | b'(')) => return None,
+            b'>' if b.get(i + 1) == Some(&b'(') => return None,
+            b'#' if i == 0 || matches!(b[i - 1], b' ' | b'\t' | b';' | b'&' | b'|' | b'\n' | b'\r') => return None,
+            b';' => {
+                if b.get(i + 1) == Some(&b';') {
+                    return None;
+                }
+                out.push(TopSegment { start: seg_start, end: i, next_op: Some(";") });
+                i += 1;
+                seg_start = i;
+            }
+            b'\n' | b'\r' => {
+                out.push(TopSegment { start: seg_start, end: i, next_op: Some("\n") });
+                i += 1;
+                seg_start = i;
+            }
+            b'&' => {
+                if b.get(i + 1) == Some(&b'&') {
+                    if b.get(i + 2) == Some(&b'&') {
+                        return None;
+                    }
+                    out.push(TopSegment { start: seg_start, end: i, next_op: Some("&&") });
+                    i += 2;
+                    seg_start = i;
+                } else if i > 0 && b[i - 1] == b'>' {
+                    i += 1;
+                } else if b.get(i + 1) == Some(&b'>') {
+                    i += 2;
+                } else {
+                    return None;
+                }
+            }
+            b'|' => {
+                if b.get(i + 1) == Some(&b'|') {
+                    if b.get(i + 2) == Some(&b'|') {
+                        return None;
+                    }
+                    out.push(TopSegment { start: seg_start, end: i, next_op: Some("||") });
+                    i += 2;
+                    seg_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.push(TopSegment { start: seg_start, end: b.len(), next_op: None });
+    for seg in &out {
+        let first = command[seg.start..seg.end].split_whitespace().next().unwrap_or("");
+        if matches!(
+            first,
+            "if" | "then" | "elif" | "else" | "fi" | "case" | "esac" | "for" | "while" | "until" | "do" | "done" | "select" | "function" | "coproc"
+        ) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn is_literal_timeout_duration(text: &str) -> bool {
+    let body = text.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(text);
+    if body.is_empty() {
+        return false;
+    }
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for ch in body.bytes() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits > 0
 }
 
 /// Split a single top-level two-stage pipeline `LEFT | RIGHT`, rejecting control operators, subshells,
@@ -599,14 +793,77 @@ fn tokenize_left(left: &str) -> Option<Vec<RawToken>> {
     Some(out)
 }
 
-fn rewrite_pa_grep_limit(left: &str, prefix_len: usize, head_n: u64) -> Option<String> {
+fn rewrite_pa_grep_limit(left: &str, assistant: &[String], has_timeout: bool, head_n: u64) -> Option<String> {
     let tokens = tokenize_left(left)?;
     let arg_tokens: Vec<&RawToken> = tokens.iter().filter(|t| !t.stderr_redir).collect();
-    if arg_tokens.len() <= prefix_len {
+    let prefix_start = if has_timeout {
+        let first = arg_tokens.first()?;
+        if first.quoted || first.text != "timeout" {
+            return None;
+        }
+        let mut i = 1usize;
+        while i < arg_tokens.len() {
+            let tok = arg_tokens[i];
+            if tok.quoted {
+                return None;
+            }
+            let t = tok.text.as_str();
+            if t == "--" {
+                i += 1;
+                break;
+            }
+            if matches!(t, "--foreground" | "--preserve-status" | "-v" | "--verbose") {
+                i += 1;
+                continue;
+            }
+            if matches!(t, "-k" | "--kill-after" | "-s" | "--signal") {
+                let val = arg_tokens.get(i + 1)?;
+                if val.quoted {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            if t.starts_with("--kill-after=")
+                || t.starts_with("--signal=")
+                || (t.starts_with("-k") && t.len() > 2)
+                || (t.starts_with("-s") && t.len() > 2)
+            {
+                i += 1;
+                continue;
+            }
+            if t.starts_with('-') {
+                return None;
+            }
+            break;
+        }
+        let dur = arg_tokens.get(i)?;
+        if dur.quoted || !is_literal_timeout_duration(&dur.text) {
+            return None;
+        }
+        i + 1
+    } else {
+        0
+    };
+    let prefix_end = prefix_start + assistant.len() + 1;
+    if arg_tokens.len() <= prefix_end {
+        return None;
+    }
+    let bin_tok = arg_tokens[prefix_start];
+    if bin_tok.quoted || bin_tok.text.rsplit('/').next() != Some(assistant[0].as_str()) {
+        return None;
+    }
+    for (tok, want) in arg_tokens[prefix_start + 1..prefix_start + assistant.len()].iter().zip(&assistant[1..]) {
+        if tok.quoted || tok.text != *want {
+            return None;
+        }
+    }
+    let grep_tok = arg_tokens[prefix_start + assistant.len()];
+    if grep_tok.quoted || grep_tok.text != "grep" {
         return None;
     }
     let mut existing: Option<(u64, usize, usize)> = None;
-    let mut idx = prefix_len;
+    let mut idx = prefix_end;
     while idx < arg_tokens.len() {
         let tok = arg_tokens[idx];
         if tok.text == "--limit" {
@@ -780,6 +1037,11 @@ fn named(pattern: &str) -> Named {
 pub(crate) struct GrepHintClock(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>>>);
 
 impl GrepHintClock {
+    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
+        fleetd_infra::heap::Reading::new("hooks.grep_hints", "pa_hint.rs:GrepHintClock::0", "pa_hint.grep_hint_seats")
+            .read(&self.0, |r, m| r.of(m.len(), m))
+    }
+
     /// Whether `seat` may be hinted at `now`; a true answer starts its next window.
     pub(crate) fn take(&self, seat: &str, now: std::time::Instant, every: std::time::Duration) -> bool {
         let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1019,13 +1281,35 @@ mod tests {
             ("echo x; rg -n needle ~", "astool pa grep 'PATTERN' --path <dir>"),
             ("sudo find / -name '*.rs' | head", "--action list_files"),
         ] {
-            let line = hints.for_refusal("hub-cost", &bash(command)).unwrap_or_else(|| panic!("{command}: no pa line"));
+            let line = hints.for_refusal("hub-cost", &bash(command), "").unwrap_or_else(|| panic!("{command}: no pa line"));
             assert!(line.starts_with("pa: ") && line.contains(says), "{command}: {line}");
         }
         let grep_tool = payload(json!({"tool_name": "Grep", "tool_input": {"pattern": "x", "path": "/"}}));
-        assert!(hints.for_refusal("hub-cost", &grep_tool).is_some_and(|l| l.contains("astool pa grep")));
+        assert!(hints.for_refusal("hub-cost", &grep_tool, "").is_some_and(|l| l.contains("astool pa grep")));
         let glob_tool = payload(json!({"tool_name": "Glob", "tool_input": {"pattern": "**/*.rs", "path": "/"}}));
-        assert!(hints.for_refusal("hub-cost", &glob_tool).is_some_and(|l| l.contains("list_files")));
+        assert!(hints.for_refusal("hub-cost", &glob_tool, "").is_some_and(|l| l.contains("list_files")));
+    }
+
+    // danger: refusal: without it a refusal names as the way on the very call it refused
+    #[test]
+    fn a_walk_refused_at_a_root_no_hub_walk_starts_from_names_no_pa_call_over_dir() {
+        let hints = configured();
+        let grep = bash("grep -rn needle /home/op/.fleet");
+        for reason in [
+            "Refused before traversal: `grep` has unknown recursive work at a protected/unresolved root or through followed symlinks. On the hub a recursive walk starts only from a root that resolves inside one git checkout.",
+            "Refused before exec: a root outside any git checkout: name the files, or run it on a node.",
+        ] {
+            assert_eq!(hints.for_refusal("hub-cost", &grep, reason), None, "{reason}");
+        }
+        // A refusal for another cause still names the pa call.
+        assert!(hints.for_refusal("hub-cost", &grep, "Refused: too heavy.").is_some_and(|l| l.contains("--path <dir>")));
+        let beside = bash("cd /w; astool pa grep needle --path src; grep -n needle f.txt");
+        for (reason, named) in [
+            ("Refused before exec: `astool pa grep` is heavy outside a git tree. Stage the input.", false),
+            ("Refused before exec: `grep` is heavy outside a git tree. Stage the input.", true),
+        ] {
+            assert_eq!(hints.for_refusal("hub-cost", &beside, reason).is_some(), named, "{reason}");
+        }
     }
 
     #[test]
@@ -1034,10 +1318,10 @@ mod tests {
         assert!(PaHints::shipped().equivalents.is_empty() && PaHints::shipped().angle.is_empty() && !PaHints::shipped().rewrite_grep);
         let hints = configured();
         // A credential guard's refusal never suggests a way around it.
-        assert_eq!(hints.for_refusal("credential-read", &bash("grep -r token ~/.ssh")), None);
-        assert_eq!(hints.for_refusal("hub-cost", &bash("make -j8")), None);
-        assert_eq!(hints.for_refusal("hub-cost", &bash("git grep -n x")), None);
-        assert_eq!(PaHints::from_parts(&[], &["hub-cost".into()], "").for_refusal("hub-cost", &bash("rustc x.rs")), None);
+        assert_eq!(hints.for_refusal("credential-read", &bash("grep -r token ~/.ssh"), ""), None);
+        assert_eq!(hints.for_refusal("hub-cost", &bash("make -j8"), ""), None);
+        assert_eq!(hints.for_refusal("hub-cost", &bash("git grep -n x"), ""), None);
+        assert_eq!(PaHints::from_parts(&[], &["hub-cost".into()], "").for_refusal("hub-cost", &bash("rustc x.rs"), ""), None);
     }
 
     /// The shipped catalog and this module's defaults are one text: a reader without the setting reads what it ships.
@@ -1225,8 +1509,8 @@ mod tests {
     fn the_longest_shape_wins_whatever_the_row_order() {
         let rows = vec!["cargo=any cargo".to_string(), "cargo run=a snippet".to_string()];
         let hints = PaHints::from_parts(&rows, &["hub-cost".into()], "");
-        assert_eq!(hints.for_refusal("hub-cost", &bash("cargo run")), Some("a snippet"));
-        assert_eq!(hints.for_refusal("hub-cost", &bash("cargo build")), Some("any cargo"));
+        assert_eq!(hints.for_refusal("hub-cost", &bash("cargo run"), ""), Some("a snippet"));
+        assert_eq!(hints.for_refusal("hub-cost", &bash("cargo build"), ""), Some("any cargo"));
     }
 
     /// danger: refusal: safe `pa grep | head` and `git grep | wc -l` rewrites must preserve exact semantics and refuse unsafe forms.
@@ -1242,7 +1526,7 @@ mod tests {
         let on = format!("{}:/usr/bin", dir.display());
         let hints = configured();
 
-        // Group #2: native-mode `pa grep | head` -> `--limit min(existing, N)` without `| head`.
+        // Group #2: native-mode `pa grep | head` -> `--limit min(existing, N)` without `| head` (including after `cd <dir> &&`).
         for (input, want) in [
             ("astool pa grep 'fn where' --path src 2>&1 | head -20", "astool pa grep 'fn where' --path src --limit 20 2>&1"),
             ("astool pa grep 'fn where' --path src 2>/dev/null | head -n 15", "astool pa grep 'fn where' --path src --limit 15 2>/dev/null"),
@@ -1250,10 +1534,20 @@ mod tests {
             ("astool pa grep 'x' --limit 50 2>&1 | head -15", "astool pa grep 'x' --limit 15 2>&1"),
             ("astool pa grep 'x' --limit=50 | head --lines=12", "astool pa grep 'x' --limit=12"),
             ("astool pa grep 'x' --path src | head", "astool pa grep 'x' --path src --limit 10"),
+            ("cd /repo && astool pa grep 'fn where' --path src 2>&1 | head -20", "cd /repo && astool pa grep 'fn where' --path src --limit 20 2>&1"),
+            ("cd '/my repo' && astool pa grep 'x' --path src | head", "cd '/my repo' && astool pa grep 'x' --path src --limit 10"),
+            // Chained `;` / `\n` segments (no set -e, no following &&/||) and leading `timeout <dur>` wrapper.
+            ("astool pa grep 'x' --path src | head -20; echo hi", "astool pa grep 'x' --path src --limit 20; echo hi"),
+            ("cd /repo; astool pa grep 'x' --path src | head -20", "cd /repo; astool pa grep 'x' --path src --limit 20"),
+            ("ls src 2>/dev/null | head; echo ===; astool pa grep 'task births' --path src 2>&1 | head -8", "ls src 2>/dev/null | head; echo ===; astool pa grep 'task births' --path src --limit 8 2>&1"),
+            ("timeout 120 astool pa grep 'ninelives' --path src 2>&1 | head -20", "timeout 120 astool pa grep 'ninelives' --path src --limit 20 2>&1"),
+            ("timeout -s TERM 30s astool pa grep 'x' --limit 50 --path src | head -10", "timeout -s TERM 30s astool pa grep 'x' --limit 10 --path src"),
+            ("astool pa grep 'a' --path src | head -5\nastool pa grep 'b' --path src | head -7", "astool pa grep 'a' --path src --limit 5\nastool pa grep 'b' --path src --limit 7"),
         ] {
             assert_eq!(hints.pa_grep_head_rewrite(&bash(input)).as_deref(), Some(want), "{input}");
         }
-        // Group #2 negatives: git-grep mode, unsafe head flags, redirects, multi-stage pipes, quoted --limit.
+        // Group #2 negatives: git-grep mode, unsafe head flags, redirects, multi-stage pipes, quoted --limit,
+        // short-circuiting `&&`/`||` after `pa grep | head`, `set -e`, control flow (`if`), subshells, background `&`.
         for bad in [
             "astool pa grep -n 'x' -- src | head -20",
             "astool pa grep 'x' -- src | head -20",
@@ -1266,10 +1560,16 @@ mod tests {
             "astool pa grep '--limit' --path src | head -20",
             "astool pa grep 'x' --limit 10 --limit 20 | head -5",
             "astool pa grep 'x' --path src | head -0",
-            "astool pa grep 'x' --path src | head -20; echo hi",
             "astool pa grep '[' f.txt | head -20 && echo next",
             "astool pa grep '[' f.txt | head -20 || echo fallback",
             "set -e; astool pa grep '[' f.txt | head -20",
+            "set -o errexit; astool pa grep 'x' --path src | head -20",
+            "cd /repo && astool pa grep 'x' --path src | head -20 && echo ok",
+            "if astool pa grep 'x' --path src | head -5; then echo yes; fi",
+            "(astool pa grep 'x' --path src | head -5)",
+            "astool pa grep 'x' --path src | head -5 &",
+            "timeout $T astool pa grep 'x' --path src | head -10",
+            "env FOO=1 astool pa grep 'x' --path src | head -10",
         ] {
             assert_eq!(hints.pa_grep_head_rewrite(&bash(bad)), None, "must not rewrite: {bad}");
         }
@@ -1282,6 +1582,16 @@ mod tests {
             ("git grep alpha -- f.txt | wc -l", format!("{exe_s} pa grep alpha -- f.txt | wc -l")),
             ("git grep -- alpha f.txt | wc -l", format!("{exe_s} pa grep -- alpha f.txt | wc -l")),
             ("cd /r && git grep -c 'bar' -- rust | wc --lines", format!("cd /r && {exe_s} pa grep -c 'bar' -- rust | wc --lines")),
+            // Compound command mixing `git grep ... | wc -l` with sibling `git grep ... | head` or unsupported `-o`:
+            // ONLY the `| wc -l` spans rewrite; leaving `| head` untouched prevents turning it into refused `pa grep | head`.
+            (
+                "git grep -n 'a' -- src | wc -l && git grep -in 'audit' -- src | head -15",
+                format!("{exe_s} pa grep -n 'a' -- src | wc -l && git grep -in 'audit' -- src | head -15"),
+            ),
+            (
+                "git grep -n 'a' -- src | wc -l && git grep -o 'b' -- src",
+                format!("{exe_s} pa grep -n 'a' -- src | wc -l && git grep -o 'b' -- src"),
+            ),
         ] {
             assert_eq!(hints.git_grep_wc_rewrite(&bash(input), Some(&on)), Some(want), "{input}");
         }

@@ -13,11 +13,177 @@
 
 use super::{is_oid, storage_problem, GcGit};
 use crate::settings::Settings;
+use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::revlist_cache::{packed_refs_has_prefix_status, resolve_ref_sha_no_spawn, PackedPrefixStatus};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Most pins one pass takes: one transaction, half a second of git's ref locks for these many in a store of 45,000.
 const PER_PASS: usize = 5_000;
+const PIN_PLAN_CACHE_MAX: usize = 32;
+const LOOSE_SPACE_WALK_CAP: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinPlanKey {
+    common: PathBuf,
+    space: String,
+    trunk: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinPlanStamp {
+    trunk_oid: String,
+    packed_refs: Option<FileStamp>,
+    loose_space_fp: u64,
+    pack_dir: Option<FileStamp>,
+    config: Option<FileStamp>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PinPlanSummary {
+    all: usize,
+    going: usize,
+}
+
+type PinPlanCache = Vec<(PinPlanKey, PinPlanStamp, PinPlanSummary)>;
+static PIN_PLAN_CACHE: OnceLock<Mutex<PinPlanCache>> = OnceLock::new();
+
+fn pin_plan_cache() -> &'static Mutex<PinPlanCache> {
+    PIN_PLAN_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![pin_plan_cache_census()]));
+        Mutex::new(Vec::new())
+    })
+}
+
+fn pin_plan_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new("tasks.workgc.pin_plan_cache", "workgc_pins.rs:PIN_PLAN_CACHE", "PIN_PLAN_CACHE_MAX")
+        .bound(PIN_PLAN_CACHE_MAX);
+    let Some(held) = PIN_PLAN_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(held, |r, c| {
+        let bytes: usize = c.iter().map(|(k, s, _)| {
+            k.common.as_os_str().len() + k.space.len() + k.trunk.len() + s.trunk_oid.len() + 192
+        }).sum();
+        r.entries(c.len()).bytes(bytes as u64)
+    })
+}
+
+fn settled_regular_opt(path: &Path) -> Option<Option<FileStamp>> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Some(None),
+        Ok(m) if m.file_type().is_file() => {
+            let st = FileStamp::from_meta(&m);
+            st.settled().then_some(Some(st))
+        }
+        _ => None,
+    }
+}
+
+fn dir_stamp_opt(path: &Path) -> Option<Option<FileStamp>> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Some(None),
+        Ok(m) if m.file_type().is_dir() => Some(Some(FileStamp::from_meta(&m))),
+        _ => None,
+    }
+}
+
+fn loose_space_fingerprint(dir: &Path) -> Option<u64> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    let mut items: Vec<(PathBuf, FileStamp)> = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let rd = match std::fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                if cur == dir {
+                    return Some(0);
+                }
+                return None;
+            }
+            Err(_) => return None,
+        };
+        for entry in rd {
+            let entry = entry.ok()?;
+            seen += 1;
+            if seen > LOOSE_SPACE_WALK_CAP {
+                return None;
+            }
+            let p = entry.path();
+            let m = std::fs::symlink_metadata(&p).ok()?;
+            let st = FileStamp::from_meta(&m);
+            if m.file_type().is_dir() {
+                stack.push(p.clone());
+                items.push((p, st));
+            } else if m.file_type().is_file() && st.settled() {
+                items.push((p, st));
+            } else {
+                return None;
+            }
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (p, st) in items {
+        for b in p.as_os_str().as_encoded_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for v in [st.dev, st.ino, st.len, st.mtime_ns() as u64, st.ctime_ns() as u64] {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    Some(h)
+}
+
+fn pin_plan_stamp(root: &Path, common: &Path, space: &str, trunk: &str) -> Option<PinPlanStamp> {
+    if crate::git::has_git_bin_override()
+        || common.join("reftable").exists()
+        || common.join("shallow").exists()
+    {
+        return None;
+    }
+    let trunk_oid = resolve_ref_sha_no_spawn(root, trunk)?;
+    let packed_refs = settled_regular_opt(&common.join("packed-refs"))?;
+    let loose_space_fp = loose_space_fingerprint(&common.join(space))?;
+    let pack_dir = dir_stamp_opt(&common.join("objects").join("pack"))?;
+    let config = settled_regular_opt(&common.join("config"))?;
+    Some(PinPlanStamp { trunk_oid, packed_refs, loose_space_fp, pack_dir, config })
+}
+
+fn pin_plan_cache_get(key: &PinPlanKey, stamp: &PinPlanStamp) -> Option<PinPlanSummary> {
+    let mut held = pin_plan_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = held.iter().position(|(k, s, _)| k == key && s == stamp)?;
+    let entry = held.remove(pos);
+    let summary = entry.2;
+    held.push(entry);
+    Some(summary)
+}
+
+fn pin_plan_cache_put(key: PinPlanKey, stamp: PinPlanStamp, summary: PinPlanSummary) {
+    let mut held = pin_plan_cache().lock().unwrap_or_else(|e| e.into_inner());
+    fleetd_infra::filecache::hold_newest(&mut held, PIN_PLAN_CACHE_MAX, (key, stamp, summary), |a, b| a.0 == b.0);
+}
+
+fn pin_plan_cache_evict(key: &PinPlanKey) {
+    if let Some(c) = PIN_PLAN_CACHE.get() {
+        c.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _, _)| k != key);
+    }
+}
+
+fn format_dry_pin_line(trunk: &str, from: &str, open: bool, all: usize, going_len: usize) -> String {
+    let now = going_len.min(PER_PASS);
+    let said = format!("{going_len} of {all} pinned commit(s) are held by {trunk} or by another pin");
+    let shut = match from {
+        _ if open => String::new(),
+        "" => ", once work.gc_pins_since is set".into(),
+        at => format!(", from {at} on"),
+    };
+    format!("fab work gc: {said}: {now} pin(s) would go{shut}")
+}
 
 #[derive(Default)]
 pub(super) struct Pins {
@@ -41,7 +207,37 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         return out;
     }
     let open = since.is_some_and(|at| at <= crate::clock::now());
+    let space = settings.retire.rescue_namespace.trim_end_matches('/');
+    let cache_key = space.starts_with("refs/rescue/").then(|| PinPlanKey {
+        common: std::fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf()),
+        space: space.to_owned(),
+        trunk: trunk.clone(),
+    });
+    let pre_stamp = cache_key.as_ref().and_then(|_| pin_plan_stamp(root, common, space, &trunk));
+    if let (Some(key), Some(st)) = (cache_key.as_ref(), pre_stamp.as_ref()) {
+        if let Some(cached) = pin_plan_cache_get(key, st) {
+            if cached.going == 0 {
+                return out;
+            }
+            if !apply || !open {
+                out.lines.push(format_dry_pin_line(&trunk, from, open, cached.all, cached.going));
+                return out;
+            }
+        }
+    }
     let done = plan(root, common, &trunk, settings, gc).and_then(|(tip, all, going)| {
+        if let Some(key) = cache_key.as_ref() {
+            if (!apply || !open || going.is_empty())
+                && pre_stamp.is_some()
+                && pin_plan_stamp(root, common, space, &trunk) == pre_stamp
+            {
+                if let Some(st) = pre_stamp.clone() {
+                    pin_plan_cache_put(key.clone(), st, PinPlanSummary { all, going: going.len() });
+                }
+            } else {
+                pin_plan_cache_evict(key);
+            }
+        }
         if going.is_empty() { return Ok(None); }
         let now = going.len().min(PER_PASS);
         let said = format!("{} of {all} pinned commit(s) are held by {trunk} or by another pin", going.len());
@@ -55,7 +251,13 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
     match done {
         Ok(None) => {}
         Ok(Some((line, n))) => { out.lines.push(format!("fab work gc: {line}")); out.retired = n; }
-        Err(why) => { out.lines.push(format!("fab work gc: the pins stay: {why}")); out.failed = Some(why); }
+        Err(why) => {
+            if let Some(key) = cache_key.as_ref() {
+                pin_plan_cache_evict(key);
+            }
+            out.lines.push(format!("fab work gc: the pins stay: {why}"));
+            out.failed = Some(why);
+        }
     }
     out
 }
@@ -120,11 +322,11 @@ fn any_pin(common: &Path, space: &str) -> bool {
         Ok(mut names) => names.next().is_some(),
         Err(e) => !absent(&e),
     };
-    // fail-open-allow: only an absent file answers no; one that does not read answers yes, and git reads the refs itself
-    loose || match std::fs::read(common.join("packed-refs")) {
-        Ok(packed) => String::from_utf8_lossy(&packed).contains(&format!(" {space}/")),
-        Err(e) => !absent(&e),
-    }
+    // fail-open-allow: only absent/missing answers no; unreadable packed-refs answers yes so git reads the refs itself
+    loose || matches!(
+        packed_refs_has_prefix_status(common, &format!("{space}/")),
+        PackedPrefixStatus::Present | PackedPrefixStatus::Unreadable
+    )
 }
 
 /// The deletion: the list on disk, then one transaction. Answers where the list is.
@@ -150,4 +352,86 @@ fn take(state_root: &Path, root: &Path, common: &Path, trunk: (&str, &str), sett
     if ran.ok() { return Ok(at); }
     let _ = std::fs::remove_file(&at);
     Err(format!("the deletion did not commit, so nothing went ({})", ran.err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-C"]).arg(dir).args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output().expect("git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// danger: stuck: workgc_pins any_pin reads multi-MB packed-refs whole and retire re-runs for-each-ref + rev-list on settled unchanged repos
+    #[test]
+    fn any_pin_binary_searches_and_retire_dry_hits_settled_cache() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("fleet-pins-s101-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let state = base.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("f.txt"), "hello\n").unwrap();
+        run_git(&repo, &["add", "f.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        let head = run_git(&repo, &["rev-parse", "HEAD"]);
+        let common = repo.join(".git");
+
+        // Build >1.2 MiB sorted packed-refs with one rescue pin pointing to HEAD (covered by main).
+        let mut body = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for i in 0..14_000u32 {
+            body.push_str(&format!("{sha} refs/heads/lane/item-{i:05}-padding-for-realistic-ref-length\n"));
+        }
+        body.push_str(&format!("{head} refs/heads/main\n"));
+        body.push_str(&format!("{head} refs/rescue/worktree/room-a/{head}\n"));
+        assert!(body.len() > 1_200_000);
+        let packed = common.join("packed-refs");
+        std::fs::write(&packed, body.as_bytes()).unwrap();
+        let _ = std::fs::remove_file(common.join("refs/heads/main"));
+
+        // 1. any_pin must binary-search instead of reading >1.2 MiB whole.
+        #[cfg(target_os = "linux")]
+        {
+            let b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+            assert!(any_pin(&common, "refs/rescue/worktree"));
+            assert!(!any_pin(&common, "refs/rescue/absent"));
+            let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+            assert!(d < 256 * 1024, "any_pin over >1.2 MiB sorted packed-refs must not read whole file (got {d} B)");
+        }
+
+        // Advance the thread-local test clock past the 2 s racy-clean settle window so FileStamp::settled() engages.
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        let git = crate::git::Git { timeout: std::time::Duration::from_secs(30) };
+        let gc = GcGit::new(&git);
+        let mut settings = Settings::from_values(&serde_json::Map::new()).unwrap();
+        settings.gc_pins_since = String::new();
+
+        // 2. First dry-run retire scans; second settled dry-run hits cache with 0 git calls and identical line.
+        let first = retire(&state, &repo, Some(&common), Some("main"), &settings, &gc, true);
+        assert!(first.failed.is_none() && first.lines.len() == 1, "first: {:?}", first.lines);
+        let calls_after_first = gc.calls.get();
+        let second = retire(&state, &repo, Some(&common), Some("main"), &settings, &gc, true);
+        assert_eq!(second.lines, first.lines);
+        assert_eq!(gc.calls.get(), calls_after_first, "settled unchanged dry-run retire must spawn 0 git calls");
+
+        // 3. Opening gc_pins_since must NOT serve dry-run summary when pins can now be deleted.
+        settings.gc_pins_since = "2001-01-01T00:00:00Z".into();
+        let applied = retire(&state, &repo, Some(&common), Some("main"), &settings, &gc, true);
+        assert!(applied.failed.is_none(), "applied failed: {:?}", applied.failed);
+        assert_eq!(applied.retired, 1, "opening gc_pins_since must delete the pin instead of returning dry-run cache");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

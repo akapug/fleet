@@ -1143,7 +1143,7 @@ pub fn export_tree_with_disk_verdicts(
         );
         let cfg_ok = cfg_refusals.is_empty();
         refusals.append(&mut cfg_refusals);
-        if cfg_ok && opts.mode == ExportMode::Apply {
+        if cfg_ok {
             public_copy::apply_public_copy_scrub(
                 spec,
                 opts,

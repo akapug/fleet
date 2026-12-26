@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": [
+      "es2023"
+    ],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "types": [],
+    "rootDirs": [
+      "..",
+      "."
+    ],
+    "strict": true,
+    "noEmit": true,
+    "erasableSyntaxOnly": true
+  },
+  "include": [
+    "*.ts"
+  ]
+}

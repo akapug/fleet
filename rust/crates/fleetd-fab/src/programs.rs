@@ -28,9 +28,10 @@ const FAMILY_WORDS: usize = 3;
 const WHOLE_MAX: usize = 160;
 const MAX_DEPTH: usize = 4;
 
-/// What a command runs: each program once in the order met, and whether part of it could not be read.
+/// What a command runs: each program once in the order met, whether part of it could not be read, and the words of each
+/// cargo call from its verb on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Programs { pub names: Vec<String>, pub unread: bool }
+pub struct Programs { pub names: Vec<String>, pub unread: bool, pub(crate) cargo: Vec<Vec<String>> }
 
 impl Programs {
     pub fn of(argv: &[String]) -> Self {
@@ -79,10 +80,7 @@ impl Programs {
     /// rest stands as its hash.
     pub fn whole(&self) -> Option<String> {
         let line = self.names.join(" && ");
-        match line.char_indices().nth(WHOLE_MAX) {
-            Some((cut, _)) => Some(format!("{}\u{2026}{}", &line[..cut], &sha256_hex(line.as_bytes())[..8])),
-            None => (!line.is_empty()).then_some(line),
-        }
+        (!line.is_empty()).then(|| cut_name(&line))
     }
 
     fn add(&mut self, name: Option<String>) {
@@ -105,6 +103,7 @@ impl Programs {
         } else if !is_program(name) || name == "eval" {
             self.unread = true;
         } else {
+            if let Some(at) = (name == "cargo").then(|| verb_at(args, CARGO_VALUES)) { self.cargo.push(args[at..].iter().map(|w| (*w).to_owned()).collect()); }
             self.add(Some(program_name(name, args)));
         }
     }
@@ -118,18 +117,23 @@ impl Programs {
             i += if !a.starts_with("--") && a.ends_with(['o', 'O']) { 2 } else { 1 };
         }
         match args.get(i) {
-            Some(script) if inline => self.script(script, depth + 1),
+            Some(script) if inline => self.script(script, args.get(i + 2..).unwrap_or_default(), depth + 1),
             Some(file) => self.add(file_name(file)),
             None => self.unread = true,
         }
     }
 
-    fn script(&mut self, script: &str, depth: usize) {
+    /// `operands`: the words after the script's `$0`, which stand where it names them; not in a script with functions, whose own
+    /// operands read the same.
+    fn script(&mut self, script: &str, mut operands: &[&str], depth: usize) {
         let text = without_heredocs(script);
         let Some(commands) = split_shell_commands(&text).filter(|_| depth <= MAX_DEPTH) else { self.unread = true; return };
         let functions = functions_of(&text);
+        if !functions.is_empty() { operands = &[]; }
         for command in commands {
-            self.command(&command.iter().map(String::as_str).collect::<Vec<_>>(), &functions, depth);
+            let words: Vec<String> = command.into_iter().flat_map(|w| with_operands(w, operands)).collect();
+            if words.first().is_some_and(|w| w == "shift") { operands = operands.get(1..).unwrap_or_default(); }
+            self.command(&words.iter().map(String::as_str).collect::<Vec<_>>(), &functions, depth);
         }
     }
 
@@ -155,6 +159,22 @@ impl Programs {
     }
 }
 
+/// A name of at most WHOLE_MAX characters: past them the rest stands as the whole's hash.
+pub(crate) fn cut_name(line: &str) -> String {
+    match line.char_indices().nth(WHOLE_MAX) {
+        Some((cut, _)) => format!("{}\u{2026}{}", &line[..cut], &sha256_hex(line.as_bytes())[..8]),
+        None => line.to_owned(),
+    }
+}
+
+/// One word of a `-c` script with the operands it names: `$@` and `${@:N}` are all of them or those from the Nth on.
+fn with_operands(word: String, operands: &[&str]) -> Vec<String> {
+    if operands.is_empty() || !word.contains('$') { return vec![word]; }
+    let from = match word.as_str() { "$@" | "$*" => Some(1), w => w.strip_prefix("${@:").and_then(|w| w.strip_suffix('}')).and_then(|n| n.parse::<usize>().ok()) };
+    if let Some(from) = from { return operands.get(from.max(1) - 1..).unwrap_or_default().iter().map(|w| (*w).to_owned()).collect(); }
+    vec![(1..=9).fold(word, |w, n| match operands.get(n - 1) { Some(value) => w.replace(&format!("${{{n}}}"), value).replace(&format!("${n}"), value), None => w })]
+}
+
 /// The text of a command substitution from past its `$(` to the bracket that closes it; None when none does.
 fn substitution(rest: &str) -> Option<&str> {
     let mut depth = 1;
@@ -165,7 +185,7 @@ pub fn family(argv: &[String]) -> Option<String> {
     let (programs, first) = (Programs::of(argv), family_of(argv));
     let word = |n: &str| n.split(' ').next().unwrap_or_default().to_owned();
     // Of a line that runs more than git, git names nothing (Programs::of), and neither does a builtin.
-    let nameless = first.as_deref().map(word).is_none_or(|w| NAMELESS.split_whitespace().any(|n| n == w) || (w == "git" && programs.names.iter().any(|n| word(n) != "git")));
+    let nameless = first.as_deref().map(word).is_none_or(|w| !is_program(&w) || NAMELESS.split_whitespace().chain(RUNNERS).chain(NO_COMMAND).any(|n| n == w) || (w == "git" && programs.names.iter().any(|n| word(n) != "git")));
     if programs.names.len() > 1 || nameless { programs.whole().or(first) } else { first }
 }
 
@@ -179,7 +199,7 @@ pub fn output_file(argv: &[String]) -> Option<String> {
     let tokens = tokenize_shell(&script)?;
     tokens.windows(2).find_map(|pair| {
         let ((op, operator), (file, sign)) = (&pair[0], &pair[1]);
-        (*operator && op.contains('>') && !op.contains('<') && !op.ends_with(">&") && !sign && !file.starts_with("/dev/") && !file.starts_with('&'))
+        (*operator && op.contains('>') && !op.contains('<') && !op.ends_with(">&") && !sign && !file.starts_with("/dev/") && !file.starts_with(['&', '=']))
             .then(|| file.clone())
     })
 }
@@ -229,10 +249,20 @@ fn file_name(path: &str) -> Option<String> {
     Some(match parts.next().filter(|dir| is_program(dir) && !path.starts_with("/tmp/")) { Some(dir) => format!("{dir}/{file}"), None => file.to_owned() })
 }
 
+/// cargo's options before its verb that take a value.
+const CARGO_VALUES: &[&str] = &["--manifest-path", "--config", "--color", "-Z", "-C", "--target-dir"];
+
+/// Where a program's verb stands: past its options, `values` naming those that take one.
+fn verb_at(args: &[&str], values: &[&str]) -> usize {
+    let mut i = 0;
+    while let Some(a) = args.get(i).filter(|a| a.starts_with(['-', '+'])) { i += if values.contains(a) { 2 } else { 1 }; }
+    i.min(args.len())
+}
+
 /// A program with its subcommand: one word for the tools whose next words are filters or paths, else up to three.
 fn program_name(name: &str, args: &[&str]) -> String {
     let values: &[&str] = match name {
-        "cargo" => &["--manifest-path", "--config", "--color", "-Z", "-C", "--target-dir"],
+        "cargo" => CARGO_VALUES,
         "go" => &["-C"],
         "rustc" => return name.to_owned(),
         "git" => &["-C", "-c", "--git-dir", "--work-tree"],
@@ -241,9 +271,7 @@ fn program_name(name: &str, args: &[&str]) -> String {
             return std::iter::once(name).chain(words).collect::<Vec<_>>().join(" ");
         }
     };
-    let mut i = 0;
-    while let Some(a) = args.get(i).filter(|a| a.starts_with(['-', '+'])) { i += if values.contains(a) { 2 } else { 1 }; }
-    args.get(i).filter(|a| is_subword(a)).map_or_else(|| name.to_owned(), |verb| format!("{name} {verb}"))
+    args.get(verb_at(args, values)).filter(|a| is_subword(a)).map_or_else(|| name.to_owned(), |verb| format!("{name} {verb}"))
 }
 
 /// The script with each heredoc's body dropped: it is data, whatever its lines read like. A `<<` with no closing line
@@ -312,6 +340,8 @@ mod tests {
             (vec!["cargo", "+nightly", "--config", "a=1", "test", "some_filter"], "cargo test"),
             (vec!["timeout", "-k", "5", "300", "env", "-u", "A", "B=1", "nice", "-n", "5", "cargo", "clippy"], "cargo clippy"),
             (vec!["bash", "-euo", "pipefail", "-c", "cd rust && cargo build --release"], "cargo build"),
+            (vec!["bash", "-c", "timeout \"$2\" cargo clippy -p \"$1\" -- \"${@:3}\"", "lint", "one", "600", "-D"], "cargo clippy"),
+            (vec!["sh", "-c", "cd \"$1\" && shift && exec \"$@\"", "_", "rust", "cargo", "check"], "cargo check"),
             (vec!["/bin/bash", "-lc", "echo 'start; cargo test'; cd src && env FOO=1 go test ./..."], "go test"),
             (vec!["sh", "-c", "echo start\nexec /usr/bin/rustc main.rs"], "rustc"),
             (vec!["bash", "/home/x/lane-1/scripts/land-gate", "--base", "x"], "scripts/land-gate"),
@@ -335,7 +365,7 @@ mod tests {
             assert_eq!(of(&argv), Programs::default(), "{argv:?}");
         }
         for argv in [vec!["sh", "-c", "echo 'open"], vec!["bash"], vec!["sh", "-c", "$TOOL run"], vec!["python3", "-"], vec!["sh", "-c", "eval \"$X\""]] {
-            assert_eq!(of(&argv), Programs { names: Vec::new(), unread: true }, "{argv:?}");
+            assert_eq!(of(&argv), Programs { unread: true, ..Programs::default() }, "{argv:?}");
         }
     }
 

@@ -22,7 +22,7 @@
 
 use super::{build_relaunch_start, account_at_start, paid_start_refusal, project_mcp, SeatsDuty, StartAsker};
 use crate::wake::relaunch::{process_gone, unknown_why, ProcessGone};
-use fleetd_infra::duty::{CliAnswer, Refusal};
+use fleetd_infra::duty::{Call, CliAnswer, Refusal};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -30,9 +30,14 @@ use std::path::PathBuf;
 
 pub(super) const OP: &str = "seat.restore";
 
-const USAGE: &str = "usage: fleet seat restore-launch [--nul] [--cli PROGRAM] -- <argv>\n  the entry shim's question for a `claude --resume SID` (or, with --cli, a vendor CLI's own resume of SID) no fleet\n  start made: prints the start of the seat that owns SID, in this pane (one word per line; each NUL-terminated with\n  --nul), or nothing when the words run as typed. Read-only.";
+const USAGE: &str = "usage: fleet seat restore-launch [--nul] [--entered] [--cli PROGRAM] -- <argv>\n  the entry shim's question for a `claude --resume SID` (or, with --cli, a vendor CLI's own resume of SID) no fleet\n  start made: prints the start of the seat that owns SID, in this pane (one word per line; each NUL-terminated with\n  --nul), or nothing when the words run as typed. Read-only.";
 
 pub(super) const REFUSED: i32 = 3;
+
+/// What holds a seat put down on purpose: `$0` is its name in the process list, `$1` the line, the rest the question as it
+/// was asked. Only an empty line starts (words typed into the tab, by hand or by a program, start nothing), and the start
+/// is asked for then, so it is built from what is true at Enter. One line, so newline framing can carry it.
+const HOLD: &str = r#"printf "%s\n" "$1"; shift; [ -t 0 ] || exit 0; while IFS= read -r typed; do [ -z "$typed" ] || { printf "%s\n" "only a bare Enter starts it"; continue; }; start=(); mapfile -d "" -t start < <(fleet seat restore-launch --nul --entered "$@"); [ ${#start[@]} -eq 0 ] || exec "${start[@]}"; printf "%s\n" "nothing started; Enter asks again"; done"#;
 
 /// The one caller-environment name the answer reads: the asking shell's config home, compared with the record's.
 pub(super) const CALLER_ENV: [&str; 1] = ["CLAUDE_CONFIG_DIR"];
@@ -51,8 +56,8 @@ pub(super) fn reads_caller_env(request: &Map<String, Value>) -> bool {
 }
 
 /// The keyed door: `cli.run`'s words after `seat restore-launch`.
-pub(super) fn serve_words(duty: &SeatsDuty, request: &Map<String, Value>, rest: &[String]) -> CliAnswer {
-    answer(duty, rest, request.get("env").and_then(Value::as_object))
+pub(super) fn serve_words(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
+    answer(duty, rest, call.request.get("env").and_then(Value::as_object), Some(call.caller_text("name").unwrap_or("caller")))
 }
 
 /// The keyless door: op [`OP`] with `words` (`--nul -- <claude argv>`). The front hands `env` only to a peer it proved
@@ -66,18 +71,24 @@ pub(super) fn serve_op(duty: &SeatsDuty, request: &Map<String, Value>) -> Result
     let Some(words) = words else {
         return Err(Refusal::with("invalid_request", "seat.restore needs the claude words after --"));
     };
-    Ok(answer(duty, &words, Some(env)).to_value())
+    Ok(answer(duty, &words, Some(env), None).to_value())
 }
 
 fn refused(text: String) -> CliAnswer {
     CliAnswer::refuse(REFUSED, text)
 }
 
-fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -> CliAnswer {
+fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>, asker: Option<&str>) -> CliAnswer {
     let (nul, args) = match args.split_first() {
         Some((first, rest)) if first == "--nul" => (true, rest),
         _ => (false, args),
     };
+    // Set by [`HOLD`] alone: a person pressed Enter.
+    let (entered, args) = match args.split_first() {
+        Some((first, rest)) if first == "--entered" => (true, rest),
+        _ => (false, args),
+    };
+    let asked_words = args;
     // A vendor entry shim names its program (`--cli agy`); the claude shim names none, so a claude question never reaches a
     // vendor seat and a vendor question never reaches a claude one.
     let (cli, args) = match args.split_first() {
@@ -114,6 +125,18 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
         many => return refused(format!("{say} is named by {} seats ({}); nothing started: `fleet seat where <seat>` reads each",
             many.len(), many.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(", "))),
     };
+    if let Some(mark) = crate::record::test_mark(record) {
+        if mark.until <= crate::record::now_epoch() {
+            let ended = crate::record::epoch_ts(mark.until).unwrap_or_else(|| mark.until.to_string());
+            return refused(format!("{say} is seat {seat}'s, whose test ended at {ended}; a test seat does not start past its end, so nothing starts here and a shell is left. To bring it back: `fleet seat start {seat} --test --test-until T` (runs it as a test again), or without --test to start it plainly"));
+        }
+    }
+    if let Ok((Some(_), None)) = crate::record::archive_live(&duty.global_dir, seat) {
+        return refused(format!("{say} is seat {seat}, which is archived; nothing starts here and a shell is left. To bring it back: `fleet seat archive {seat} --unarchive`, then `fleet seat start {seat}` or `fleet seat relaunch {seat}`"));
+    }
+    if let Some(end) = super::expertwake::ended(record, crate::record::now_epoch()) {
+        return refused(format!("{say} is seat {seat}, an expert whose goal's time ended at {end}; nothing starts here and a shell is left. `fleet expert open TOPIC --goal TEXT --apply` wakes it again"));
+    }
     if let Some(why) = running(duty, seat, record, &session) {
         return refused(format!("{say} is seat {seat}'s, and it runs now ({why}); nothing started, so the session is never open twice: `fleet seat relaunch {seat}` restarts it"));
     }
@@ -126,6 +149,19 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
         crate::wake::Reader::Read(r) if !crate::wake::rest::over(&r, now) => Some(r),
         _ => None,
     };
+    // Before anything a start does (account, MCP projection, the helper door): a held tab has started nothing.
+    if !entered {
+        if let Some((since, why)) = put_down(record, rested.as_ref(), now) {
+            let line: String = format!("{seat} is stopped since {since}, because {why}. Enter starts it").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            let mut argv: Vec<String> = ["/bin/bash", "-c", HOLD, "fleet-held"].map(str::to_owned).into();
+            argv.push(line);
+            argv.extend(asked_words.iter().cloned());
+            if argv.iter().any(|w| w.contains('\0') || (!nul && w.contains('\n'))) {
+                return refused(format!("{say}: seat {seat} is stopped and these words cannot be carried; nothing started"));
+            }
+            return CliAnswer::out(0, argv);
+        }
+    }
     let Some(cwd) = ["worktree", "repo"].iter().find_map(|k| record.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).map(PathBuf::from) else {
         return refused(format!("{say} is seat {seat}'s, and its record names no folder (worktree or repo) to start it in; nothing started: `fleet seat relaunch {seat} --cwd DIR` starts it"));
     };
@@ -157,6 +193,18 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
     // Its last process ended with the pane it is restored into: its helpers are listed and counted as after any restart.
     super::relaunch::door_stopped(duty, seat, record, Some(&session));
     super::relaunch::door_started(duty, seat);
+    let asker_label = match asker {
+        Some(who) => who.to_owned(),
+        None => {
+            let shim = cli.map_or_else(|| "claude-shim".to_owned(), |p| format!("{p}-shim"));
+            if entered { format!("seat.restore ({shim}, after Enter)") } else { format!("seat.restore ({shim})") }
+        }
+    };
+    crate::wake::relaunch::append_log(
+        &duty.state_root.join("seats"),
+        seat,
+        &format!("fleet seat restore-launch by {asker_label}: started session={session} in {}", start.cwd),
+    );
     let mut out = CliAnswer::out(0, argv);
     out.notes.push(format!("{say} is seat {seat}'s; it starts as that seat (the start `fleet seat relaunch {seat}` plans)"));
     out.notes.extend(account.map(|said| format!("{say}: {said}")));
@@ -175,6 +223,26 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
         out.notes.push(format!("{say}: the seat's start carries its own words; these typed ones are not carried: {}", question.other.join(" ")));
     }
     out
+}
+
+/// Since when and why somebody put this seat down on purpose, or None: the mark `fleet seat stop` leaves, a rest a
+/// person ordered that still stands ([`crate::wake::rest::ordered`]: not a wall, not a derived rest, not a node drain),
+/// or the desired-down mark of `fleet seat down`.
+fn put_down(record: &Map<String, Value>, rest: Option<&crate::wake::rest::RestRecord>, now: f64) -> Option<(String, String)> {
+    use crate::wake::rest;
+    let said = |mark: &Value, key: &str| mark.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+    let marked = |mark: &Value| {
+        let since = said(mark, "at").unwrap_or_else(|| "an unrecorded time".to_owned());
+        let why = said(mark, "reason").unwrap_or_else(|| said(mark, "by").map_or_else(|| "nobody said why".to_owned(), |by| format!("{by} stopped it")));
+        (since, why)
+    };
+    if rest::stop_words(record).is_some() {
+        return record.get(rest::STOPPED).map(marked);
+    }
+    if let Some(r) = rest.filter(|r| rest::ordered(r, now)) {
+        return Some((rest::epoch_ts(r.at), r.because.clone()));
+    }
+    rest::down_of(record).map(|down| marked(&down))
 }
 
 /// A vendor CLI's own resume words: the value its resume flag names, whatever the family, since the seat it must

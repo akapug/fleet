@@ -70,7 +70,7 @@ pub struct Settings {
 impl Settings {
     /// The chat store's own settings.
     pub fn of(store: &ChatStore) -> Self {
-        let s = store.settings();
+        let s = store.settings().snapshot();
         Self {
             after_s: s.int("chat.owed_ask_after_s"),
             seen_after_s: s.int("chat.owed_ask_seen_after_s"),
@@ -690,10 +690,31 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
                 if answered(&ans, &aid, m.get("from"), names, &place, *end, key) {
                     continue;
                 }
-                if !asks.contains_key(&aid) && guard.is_some_and(|g| *end <= g) {
+                let is_dm = room.starts_with(DM_PREFIX);
+                let own_dm = is_dm && crate::readop::dm_lane_allowed_for(store, &ack_gate.my_lanes, room);
+                let foreign_dm = is_dm && !own_dm;
+                let has_own_copy = foreign_dm
+                    && !aid.is_empty()
+                    && ack_gate
+                        .my_lanes
+                        .iter()
+                        .any(|own| crate::span_index::has_row_id_fast(store, own, &aid).unwrap_or(false));
+                if has_own_copy {
+                    continue;
+                }
+                let upgrading_to_own = own_dm
+                    && asks.get(&aid).and_then(|v| str_of(v.get("room"))).is_some_and(|existing| {
+                        existing != room.as_str()
+                            && existing.starts_with(DM_PREFIX)
+                            && !crate::readop::dm_lane_allowed_for(store, &ack_gate.my_lanes, existing)
+                    });
+                if !asks.contains_key(&aid) && !upgrading_to_own && guard.is_some_and(|g| *end <= g) {
                     continue; // read before: the replay guard
                 }
-                let entry = asks.entry(aid.clone()).or_insert_with(|| {
+                let prev_told = upgrading_to_own
+                    .then(|| asks.get(&aid).and_then(|v| v.get("told")).cloned())
+                    .flatten();
+                let make_entry = |told: Value| {
                     let mut a = Map::new();
                     a.insert("room".to_string(), json!(room));
                     a.insert("from".to_string(), m.get("from").cloned().unwrap_or(Value::Null));
@@ -701,12 +722,18 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
                     a.insert("spot".to_string(), at_json(dev, ino, *end));
                     a.insert("key".to_string(), key.map_or(Value::Null, int_json));
                     a.insert("text".to_string(), json!(row_text(str_of(m.get("text")).unwrap_or(""), Some(&aid), MAX_BYTES)));
-                    a.insert("told".to_string(), json!(0));
+                    a.insert("told".to_string(), told);
                     if !ask {
                         a.insert("kind".to_string(), json!("invite"));
                     }
                     Value::Object(a)
-                });
+                };
+                let entry = if upgrading_to_own {
+                    asks.insert(aid.clone(), make_entry(prev_told.unwrap_or_else(|| json!(0))));
+                    asks.get_mut(&aid).expect("just inserted")
+                } else {
+                    asks.entry(aid.clone()).or_insert_with(|| make_entry(json!(0)))
+                };
                 if let Value::Object(a) = entry {
                     a.insert("generation".to_string(), generation.clone());
                 }
@@ -723,15 +750,32 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
         rooms.insert(room.clone(), at_json(dev, ino, off));
         floor.insert(room.clone(), at_json(dev, ino, trusted));
     }
-    // Prune any pre-existing held asks in foreign DM lanes whose row on disk is not ackable by this seat.
     asks.retain(|aid, val| {
-        let Some(room) = val.as_object().and_then(|a| str_of(a.get("room"))) else { return true };
-        if !room.starts_with(DM_PREFIX) || crate::readop::dm_lane_allowed_for(store, &ack_gate.my_lanes, room) {
-            return true;
+        let Some(obj) = val.as_object_mut() else { return true };
+        let Some(room) = str_of(obj.get("room")).map(str::to_owned) else { return true };
+        let is_foreign_dm = room.starts_with(DM_PREFIX)
+            && !crate::readop::dm_lane_allowed_for(store, &ack_gate.my_lanes, &room);
+        if is_foreign_dm {
+            for own in &ack_gate.my_lanes {
+                if let Ok(Some(row)) = crate::span_index::find_first_obj_by_id_fast(store, own, aid) {
+                    if !ack_gate.allows(own, &row) {
+                        return false;
+                    }
+                    obj.insert("room".to_string(), json!(own));
+                    obj.insert("from".to_string(), row.get("from").cloned().unwrap_or(Value::Null));
+                    obj.insert("ts".to_string(), row.get("ts").cloned().unwrap_or(Value::Null));
+                    obj.insert("text".to_string(), json!(row_text(str_of(row.get("text")).unwrap_or(""), Some(aid), MAX_BYTES)));
+                    obj.remove("spot");
+                    obj.remove("key");
+                    if let Some(gen) = proofs.get(own).and_then(|p| p.get("generation")).cloned() {
+                        obj.insert("generation".to_string(), gen);
+                    }
+                    return true;
+                }
+            }
         }
-        let path = store.room_key_path(&slug(room));
-        match crate::span_index::find_first_obj_by_id_path(&path, aid) {
-            Ok(Some(row)) => ack_gate.allows(room, &row),
+        match crate::span_index::find_first_obj_by_id_fast(store, &room, aid) {
+            Ok(Some(row)) => ack_gate.allows(&room, &row),
             _ => true,
         }
     });
@@ -998,51 +1042,59 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
     order.sort_by_key(|(_, m)| m.get("ts").filter(|t| truthy(Some(t))).map(py_str).unwrap_or_default());
     let proofs = ledger_map(&state, "proofs")?;
     let mut rooms: BTreeMap<String, Arc<Acks>> = BTreeMap::new();
-    let ask_zone = crate::askdue::zone(&store.settings());
+    let mut ask_zone: Option<Arc<fleetd_infra::time::Zone>> = None;
     let mut engagement: Option<Engagement<'_>> = None;
     let mut ack_gate: Option<crate::ackop::AckGate<'_>> = None;
     for (aid, ask) in order {
         let Some(at) = epoch(ask.get("ts")).map(|e| e as f64) else { continue };
         let told = float_or_zero(ask.get("told")).ok_or("ValueError: an owed ask's told is not a number")?;
-        let from = if str_of(ask.get("kind")) == Some("invite") {
-            at + after
+        if now - told < after {
+            continue;
+        }
+        let due_now = if str_of(ask.get("kind")) == Some("invite") {
+            now >= at + after
         } else {
-            let engaged = engagement
-                .get_or_insert_with(|| Engagement::new(store, seat, now))
-                .engaged(ask);
-            crate::askdue::owed_from_engaged(
+            crate::askdue::is_owed_at_lazy(
                 &text_or(ask.get("text"), ""),
                 at as i64,
+                now,
                 s.after_s,
                 s.seen_after_s,
-                &ask_zone,
-                engaged,
-            ) as f64
+                || Arc::clone(ask_zone.get_or_insert_with(|| crate::askdue::zone(&store.settings().snapshot()))),
+                || engagement.get_or_insert_with(|| Engagement::new(store, seat, now)).engaged(ask),
+            )
         };
-        if now < from || now - told < after {
+        if !due_now {
             continue;
         }
         let room = text_or(ask.get("room"), "");
-        if room.starts_with(DM_PREFIX) {
-            let gate = ack_gate.get_or_insert_with(|| crate::ackop::AckGate::for_seat(store, seat));
-            if !crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, &room) {
-                let path = store.room_key_path(&slug(&room));
-                if let Ok(Some(row)) = crate::span_index::find_first_obj_by_id_path(&path, aid) {
-                    if !gate.allows(&room, &row) {
-                        continue;
-                    }
-                }
-            }
-        }
         if let Some(read) = names.take() {
             known = with_aliases(store, seat, &read(), now as i64);
         }
         let by = rooms.entry(room.clone()).or_insert_with(|| ack_map(store, &room)).get(aid.as_str());
-        if acked(by, ask.get("from"), &known) {
+        let mut is_acked = acked(by, ask.get("from"), &known);
+        if !is_acked && room.starts_with(DM_PREFIX) {
+            let gate = ack_gate.get_or_insert_with(|| crate::ackop::AckGate::for_seat(store, seat));
+            if !crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, &room) {
+                is_acked = gate.my_lanes.iter().any(|own| {
+                    let own_by = rooms.entry(own.clone()).or_insert_with(|| ack_map(store, own)).get(aid.as_str());
+                    acked(own_by, ask.get("from"), &known)
+                });
+            }
+        }
+        if is_acked {
             continue;
         }
         if str_of(ask.get("kind")) == Some("invite") && invite_over(store, seat, ask, now) {
             continue;
+        }
+        if !room.is_empty() {
+            let gate = ack_gate.get_or_insert_with(|| crate::ackop::AckGate::for_seat(store, seat));
+            if let Ok(Some(row)) = crate::span_index::find_first_obj_by_id_fast(store, &room, aid) {
+                if !gate.allows(&room, &row) {
+                    continue;
+                }
+            }
         }
         let place = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { format!("#{room}") };
         let sender = launder(&text_or(ask.get("from"), "?"));
@@ -1783,6 +1835,73 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// danger: stuck: owedasks::due reads settings.json 7x during racy window and reads counters.json via Engagement on every PostToolUse even for told or outside-band asks
+    #[test]
+    fn due_skips_engagement_and_multi_settings_reads_for_told_and_outside_band_asks() {
+        let (root, store) = chat("due-lazy-engagement-settings");
+        let names = vec!["bob".to_string()];
+        // 140 KB settings.json matching live hub size (unsettled inside 2s racy window).
+        let big_pad = "p".repeat(138_000);
+        fs::write(
+            store.global_dir.join("settings.json"),
+            json!({"chat.owed_ask_after_s": 1800, "chat.owed_ask_seen_after_s": 7200, "_pad": big_pad}).to_string(),
+        ).unwrap();
+        // Roster + live session counters.json (~8 KB, as on every live PostToolUse).
+        fs::write(root.join(".roster.json"), json!({"bob": {"session": "sess-bob", "last_seen": NOW}}).to_string()).unwrap();
+        let sess_dir = store.global_dir.join(".state/reflex-state/sess-bob");
+        fs::create_dir_all(&sess_dir).unwrap();
+        let c_pad = "c".repeat(8000);
+        fs::write(sess_dir.join("counters.json"), json!({"call-at": NOW - 5.0, "_pad": c_pad}).to_string()).unwrap();
+        // Owed ledger with 1 recently told ask (inside after_s) and 1 young ask (not yet after_s old).
+        let owed_doc = json!({
+            "scanned": NOW,
+            "asks": {
+                "aaaa000000000001": {"room": "main", "from": "alice", "ts": ts(NOW - 3000.0), "told": NOW - 60.0, "text": "@bob [ACT] already told"},
+                "aaaa000000000002": {"room": "main", "from": "alice", "ts": ts(NOW - 300.0), "told": 0.0, "text": "@bob [ACT] too young"},
+            },
+            "proofs": {"main": {"availability": "observed", "complete": true, "generation": [1, 1]}},
+        });
+        save(&ledger_path(&store, "bob", "owed"), owed_doc.as_object().unwrap()).unwrap();
+
+        // Part A: 5 calls while settings.json is unsettled must read settings at most 1x/call (< 1.1 MB, not ~4.9 MB).
+        let mark_a = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..5 {
+            let s = Settings::of(&store);
+            let (rows, _) = due(&store, "bob", || names.clone(), NOW, &s).unwrap();
+            assert!(rows.is_empty());
+        }
+        let delta_a = fleetd_infra::proc::thread_read_delta(mark_a).unwrap_or(0);
+        assert!(delta_a < 1_100_000, "5 Settings::of+due calls on unsettled 140 KB settings.json must not re-read 7x/call (< 1.1 MB, got {delta_a} B)");
+
+        // Part B: once settings/roster settle, 20 PostToolUse due() calls must skip Engagement/counters.json (< 16 KiB).
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
+        let s = Settings::of(&store);
+        let _ = due(&store, "bob", || names.clone(), NOW, &s).unwrap();
+        let mark_b = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..20 {
+            let (rows, _) = due(&store, "bob", || names.clone(), NOW, &s).unwrap();
+            assert!(rows.is_empty());
+        }
+        let delta_b = fleetd_infra::proc::thread_read_delta(mark_b).unwrap_or(0);
+        assert!(delta_b < 16 * 1024, "20 settled due() calls on told/young asks must skip Engagement/counters.json (< 16 KiB, got {delta_b} B)");
+
+        // Part C: parity inside [at + after_s, at + seen_after_s) — engaged ask defers; older ask past seen_after_s rings.
+        let owed_band = json!({
+            "scanned": NOW,
+            "asks": {
+                "aaaa000000000003": {"room": "main", "from": "alice", "ts": ts(NOW - 3000.0), "told": 0.0, "text": "@bob [ACT] inside engaged band"},
+                "aaaa000000000004": {"room": "main", "from": "alice", "ts": ts(NOW - 8000.0), "told": 0.0, "text": "@bob [ACT] past seen_after_s"},
+            },
+            "proofs": {"main": {"availability": "observed", "complete": true, "generation": [1, 1]}},
+        });
+        save(&ledger_path(&store, "bob", "owed"), owed_band.as_object().unwrap()).unwrap();
+        let (rows, _) = due(&store, "bob", || names.clone(), NOW, &s).unwrap();
+        let ids: Vec<_> = rows.iter().filter_map(|(id, _)| id.as_deref()).collect();
+        assert_eq!(ids, vec!["aaaa000000000004"], "engaged ask inside [after_s, seen_after_s) defers; ask past seen_after_s rings");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// danger: refusal: without this guard, OWED ASK shows rows that `fleet chat ack` refuses as "not yours", training seats to ignore alarms.
     #[test]
     fn owed_ask_goes_only_to_a_seat_whose_ack_the_chat_door_accepts() {
@@ -1846,5 +1965,159 @@ mod tests {
         assert!(!due_ids(&store, b, NOW + 2100.0).contains(&"aaaa14838001".into()));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn third_case_fd4e04dc56e3_and_ack_gate_parity_across_all_rooms() {
+        let (root, store) = chat("task-14838-fd4e04dc56e3-parity");
+        let settings = crate::settings::Settings::new(&root);
+        let acker = crate::ackop::Acker { store: &store, settings: &settings };
+        let (a, b, c) = ("lead-alpha", "lead-beta", "worker-gamma");
+        for s in [a, b, c] {
+            crate::roster::join(&store, s, "main").unwrap();
+        }
+        let (dm_a, dm_b, dm_c) = (crate::store::dm_room(a), crate::store::dm_room(b), crate::store::dm_room(c));
+        let append_dm = |lane: &str, row: &Value| {
+            let p = store.room_path(lane);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            writeln!(fs::OpenOptions::new().create(true).append(true).open(p).unwrap(), "{row}").unwrap();
+        };
+
+        assert!(work(&store, b, &[b.into()], &[], true, NOW, &limits(0)).unwrap());
+        let at = ts(NOW + 10.0);
+
+        append_dm(&dm_a, &json!({
+            "ts": at, "from": "bones", "id": "fd4e04dc56e3", "to": [a, c], "origin": "fleetd",
+            "text": format!("[ACT] @{a} seat mood: @{c} is live but its mood check-in is stale; 2 asks went unanswered. Obligation mood-ask/{c}")
+        }));
+        append_dm(&dm_b, &json!({
+            "ts": at, "from": "bones", "id": "fd4e04dc56e3", "to": [b, c], "origin": "fleetd",
+            "text": format!("[ACT] @{b} seat mood: @{c} is live but its mood check-in is stale; 2 asks went unanswered. Obligation mood-ask/{c}")
+        }));
+
+        // (2) Multi-lane collision where higher-priority lane (public room #main) is Foreign for `b`,
+        //     while lower-priority party DM lane (`dm_c`) is ackable by `b`.
+        append(&root, &json!({
+            "ts": at, "from": "bones", "id": "bbbb14838001", "to": [a], "origin": "fleetd",
+            "text": format!("[ACT] @{a} public copy for alpha")
+        }));
+        append_dm(&dm_c, &json!({
+            "ts": at, "from": "bones", "id": "bbbb14838001", "to": [b], "origin": "fleetd",
+            "text": format!("[ACT] @{b} health notice for beta in gamma lane")
+        }));
+
+        // (3) Multi-lane collision where `b` is SENDER in `dm_a` (is_dm_sender=true, but Foreign to `a`)
+        //     and RECIPIENT in `dm_c` (Allowed for `b`).
+        append_dm(&dm_a, &json!({
+            "ts": at, "from": b, "id": "bbbb14838002", "to": [a], "dm": a,
+            "text": format!("[ACT] @{a} sent by beta to alpha")
+        }));
+        append_dm(&dm_c, &json!({
+            "ts": at, "from": "bones", "id": "bbbb14838002", "to": [b], "origin": "fleetd",
+            "text": format!("[ACT] @{b} follow-up in gamma lane")
+        }));
+
+        assert!(work(&store, b, &[b.into()], &[], true, NOW + 20.0, &limits(0)).unwrap());
+        let shown = due_ids(&store, b, NOW + 2000.0);
+        for id in ["fd4e04dc56e3", "bbbb14838001", "bbbb14838002"] {
+            assert!(shown.contains(&id.to_string()), "expected {id} in due_ids: {shown:?}");
+            let (_l, notes, rc) = acker.render(&[id.into(), "done".into()], b, Some("ok"), None);
+            assert_eq!(rc, 0, "ack of shown OWED ASK {id} must succeed: {notes:?}");
+        }
+        assert!(due_ids(&store, b, NOW + 2010.0).is_empty(), "all acked asks must clear");
+
+        // (4) Stale pre-existing ledger entries in a public room (`main`) and in `b`'s OWN DM lane
+        //     (`dm_b`) whose rows on disk are Foreign for `b` must be refused by ack, suppressed by
+        //     `due()`, and pruned by `work()`.
+        append(&root, &json!({
+            "ts": at, "from": "bones", "id": "cccc14838001", "to": [a], "origin": "fleetd",
+            "text": format!("[ACT] @{a} foreign public row")
+        }));
+        append_dm(&dm_b, &json!({
+            "ts": at, "from": "bones", "id": "cccc14838002", "to": [a], "dm": a, "origin": "fleetd",
+            "text": format!("[ACT] @{a} foreign row sitting in beta lane")
+        }));
+        for fid in ["cccc14838001", "cccc14838002"] {
+            let (_l, notes, rc) = acker.render(&[fid.into(), "done".into()], b, None, None);
+            assert_ne!(rc, 0, "control: {fid} must be refused by ack: {notes:?}");
+        }
+        let owed_path = ledger_path(&store, b, "owed");
+        let mut stale = load(&owed_path).unwrap();
+        let asks_map = stale.entry("asks").or_insert_with(|| json!({})).as_object_mut().unwrap();
+        asks_map.insert("cccc14838001".into(), json!({
+            "room": "main", "from": "bones", "ts": at, "text": format!("[ACT] @{a} foreign public row"), "generation": 1, "told": 0
+        }));
+        asks_map.insert("cccc14838002".into(), json!({
+            "room": dm_b, "from": "bones", "ts": at, "text": format!("[ACT] @{a} foreign row sitting in beta lane"), "generation": 1, "told": 0
+        }));
+        let proofs_map = stale.entry("proofs").or_insert_with(|| json!({})).as_object_mut().unwrap();
+        proofs_map.insert("main".into(), json!({"availability": "observed", "generation": 1, "complete": true}));
+        proofs_map.insert(dm_b.clone(), json!({"availability": "observed", "generation": 1, "complete": true}));
+        save(&owed_path, &stale).unwrap();
+
+        let after_stale = due_ids(&store, b, NOW + 2100.0);
+        for fid in ["cccc14838001", "cccc14838002"] {
+            assert!(!after_stale.contains(&fid.to_string()), "due() must not emit un-ackable {fid}: {after_stale:?}");
+        }
+        assert!(work(&store, b, &[b.into()], &[], true, NOW + 2110.0, &limits(0)).unwrap());
+        let pruned = load(&owed_path).unwrap();
+        for fid in ["cccc14838001", "cccc14838002"] {
+            assert!(pruned["asks"].get(fid).is_none(), "scan() must prune un-ackable {fid}: {pruned:?}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: owedasks::due cold-indexes a 12-37 MB room via span_index instead of preading 1 row via rowindex
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owedasks_due_uses_rowindex_pread_instead_of_cold_indexing_whole_room() {
+        let (root, store) = chat("rowindex-pread");
+        let room_path = store.room_path("bigroom");
+        let pad = "p".repeat(1800);
+        let mut body = String::with_capacity(2_100_000);
+        let at = "2026-09-21T14:13:20Z";
+        for i in 0..1050 {
+            body.push_str(&format!(
+                "{}\n",
+                json!({"ts": at, "from": "other", "id": format!("pad{i:09}"), "room": "bigroom", "text": pad})
+            ));
+        }
+        let target_id = "aaaa14093001";
+        body.push_str(&format!(
+            "{}\n",
+            json!({"ts": at, "from": "lead", "id": target_id, "room": "bigroom", "to": ["seat-a"], "text": "[ACT] @seat-a handle this"})
+        ));
+        assert!(body.len() > 1_900_000, "room must be > 1.9 MB, got {}", body.len());
+        fs::write(&room_path, &body).unwrap();
+
+        // Build rowindex only (span_index stays cold for bigroom).
+        let _ = crate::rowindex::scan_room(&store, "bigroom", &std::collections::BTreeSet::from([target_id.to_owned()]), &[]);
+
+        let owed_path = ledger_path(&store, "seat-a", "owed");
+        let doc = json!({
+            "scanned": NOW + 1000.0,
+            "asks": {
+                target_id: {
+                    "room": "bigroom", "from": "lead", "ts": at,
+                    "text": "[ACT] @seat-a handle this", "generation": 1, "told": 0
+                }
+            },
+            "proofs": {
+                "bigroom": {"availability": "observed", "generation": 1, "complete": true}
+            }
+        });
+        save(&owed_path, doc.as_object().unwrap()).unwrap();
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (rows, _stale) = due(&store, "seat-a", || vec!["seat-a".into()], NOW + 2000.0, &limits(0)).unwrap();
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let _ = fs::remove_dir_all(&root);
+        assert!(rows.iter().any(|(id, _)| id.as_deref() == Some(target_id)), "target ask must be returned: {rows:?}");
+        assert!(
+            delta < 256 * 1024,
+            "owedasks::due over cold {}-byte room with clean rowindex read {delta} B (expected < 256 KiB single-row pread)",
+            body.len()
+        );
     }
 }

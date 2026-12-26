@@ -207,7 +207,8 @@ impl super::MapIndex {
                     continue;
                 }
             }
-            let low = task_text(&urow.rid, row).to_lowercase();
+            let full = super::folds::resolve_task_row(urow);
+            let low = task_text(&urow.rid, &full).to_lowercase();
             let matched = coverage(&low, terms);
             if matched.len() < floor {
                 continue;

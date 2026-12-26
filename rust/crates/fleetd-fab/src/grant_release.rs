@@ -371,7 +371,7 @@ pub enum MeterRejection {
     Invalid,
 }
 
-fn metered(state: &RunningJobGrantState) -> bool {
+pub(crate) fn metered(state: &RunningJobGrantState) -> bool {
     state.unmetered.iter().all(|m| m == "docker" && state.docker_metered)
 }
 

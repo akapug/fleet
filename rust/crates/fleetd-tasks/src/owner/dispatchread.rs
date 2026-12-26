@@ -1,6 +1,6 @@
 
 use super::dispatch::LEDGER;
-use super::reviewrows::{self, Rows};
+use super::reviewrows::Rows;
 use super::{py, say_line};
 use crate::argv::{self, Arity, Flag};
 use crate::verbs::Say;
@@ -26,6 +26,7 @@ const OWED_FLAGS: &[Flag] = &[
 ];
 
 /// Only dispatch uses the live fold. `owed` has a separate, lazy verified snapshot reader.
+#[cfg(test)]
 pub(super) fn read(rows: &Rows, seat: &str, verb: &str, args: &[String], melds_window_h: u64) -> Say {
     let (op, rest) = match (verb, args) {
         ("fab dispatch", [op, rest @ ..]) => (op.as_str(), rest),
@@ -37,6 +38,29 @@ pub(super) fn read(rows: &Rows, seat: &str, verb: &str, args: &[String], melds_w
         "weekly" => weekly(rows, rest, crate::clock::now()),
         "melds" => melds(rows, rest, crate::clock::now(), melds_window_h),
         _ => Say::default().fail(2, "usage: fab dispatch list | show <row-id-prefix> | weekly [--days N] [--json] | melds [--hours N]"),
+    }
+}
+
+/// Dispatch read over the bounded resident book: serves `--open`/`--held` directly from hot RAM,
+/// rehydrates only matching cold entries for `show`/`--id-prefix`/`weekly`/`melds`, and materializes
+/// a temporary full view only for unfiltered historical `list` without pinning cold rows in RAM.
+pub(super) fn read_book(
+    book: &super::dispatch::Book,
+    seat: &str,
+    verb: &str,
+    args: &[String],
+    melds_window_h: u64,
+) -> Result<Say, String> {
+    let (op, rest) = match (verb, args) {
+        ("fab dispatch", [op, rest @ ..]) => (op.as_str(), rest),
+        (op, rest) => (op, rest),
+    };
+    match op {
+        "list" => list_book(book, seat, rest),
+        "show" | "triage" => Ok(show_book(book, rest)),
+        "weekly" => weekly_book(book, rest, crate::clock::now()),
+        "melds" => melds_book(book, rest, crate::clock::now(), melds_window_h),
+        _ => Ok(Say::default().fail(2, "usage: fab dispatch list | show <row-id-prefix> | weekly [--days N] [--json] | melds [--hours N]")),
     }
 }
 
@@ -223,6 +247,89 @@ fn list(rows: &Rows, seat: &str, args: &[String]) -> Say {
     say
 }
 
+fn list_book(book: &super::dispatch::Book, seat: &str, args: &[String]) -> Result<Say, String> {
+    let opts = match options(args, LIST_FLAGS, false) {
+        Ok(opts) => opts,
+        Err(why) => return Ok(Say::default().fail(2, &format!("fab dispatch: {why}"))),
+    };
+    if book.cold.is_empty() || opts["open"] == true || opts["held"] == true {
+        return Ok(list(&book.rows, seat, args));
+    }
+    let prefixes = items(&opts["prefix"]);
+    if !prefixes.is_empty() {
+        let mut subset = Rows::new();
+        for (id, row) in &book.rows {
+            if prefixes.iter().any(|p| id.starts_with(p.as_str().unwrap_or_default())) {
+                subset.insert(id.clone(), row.clone());
+            }
+        }
+        let cold = book.rehydrate_matching(|e| prefixes.iter().any(|p| e.id.starts_with(p.as_str().unwrap_or_default())))?;
+        for row in cold {
+            subset.insert(text(&row, "id").to_owned(), row);
+        }
+        return Ok(list(&subset, seat, args));
+    }
+    let full = book.materialize_full()?;
+    Ok(list(&full, seat, args))
+}
+
+fn format_show_row(say: &mut Say, row: &Value, now: f64) {
+    let elapsed = strict_ts_epoch(text(row, "ts")).map(|ts| now - ts);
+    say.out(&format!("{:.12} {} {} {}", text(row, "id"), state(row, elapsed), py(row.get("recipient")), py(row.get("lane"))));
+    say.out(&format!("  from {}, {}, at {:.12}, {}", py(row.get("sender")), or(text(row, "kind"), "?"),
+        text(row, "tip"), py(row.get("ts"))));
+    for (key, label) in [("verdict_ref", "verdict"), ("hold_reason", "held"), ("close_reason", "closed"), ("retire_reason", "retired")] {
+        if truthy(&row[key]) { say.out(&format!("  {label}: {}", py(row.get(key)))); }
+    }
+    if truthy(&row["superseded_by"]) { say.out(&format!("  carried on by {:.12}", text(row, "superseded_by"))); }
+    if truthy(&row["task"]) { say.out(&format!("  task: {}", py(row.get("task")))); }
+    let tasks = items(&row["finding_tasks"]);
+    let findings = items(&row["findings"]);
+    for i in 0..tasks.len().max(findings.len()) {
+        let task = tasks.get(i).filter(|t| truthy(t)).map_or_else(|| "-".into(), |t| py(Some(t)));
+        let finding = findings.get(i).filter(|v| truthy(v)).map(|v| py(Some(v))).unwrap_or_default();
+        say.out(&format!("  finding {task}: {finding}"));
+    }
+    if !findings.is_empty() && tasks.is_empty() {
+        say.out("  findings kept on this row: no task to file them on, and a finding is never a new row");
+    }
+    if truthy(&row["findings_standalone"]) {
+        say.out("  findings filed standalone by an older release: each is its own row, not a comment on this one");
+    }
+    for kept in items(&row["unbound_verdicts"]).iter().filter(|r| r.is_object()) {
+        say.out(&format!("  UNBOUND verdict by @{} at {} — {}/{} at {:.12}, REFUSED (it authorizes nothing): {}",
+            or(text(kept, "recorded_by"), "?"), or(text(kept, "ts"), "?"), or(text(kept, "polarity"), "?").to_uppercase(),
+            or(text(kept, "basis"), "UNMARKED").to_uppercase(), or(text(kept, "reviewed_tip"), "?"), or(text(kept, "refused"), "?")));
+        for (key, label) in [("findings", "finding"), ("findings_carried", "finding carried"),
+            ("design_findings", "design finding"), ("worse_than_main_paths", "worse than main"), ("notes", "note")] {
+            for value in items(&kept[key]) { say.out(&format!("    {label}: {}", py(Some(value)))); }
+        }
+        for (key, label) in [("patch_tip", "patch tip"), ("no_patch_because", "no cure committed, because"), ("verdict_ref", "evidence")] {
+            if truthy(&kept[key]) { say.out(&format!("    {label}: {}", text(kept, key))); }
+        }
+    }
+}
+
+fn show_book(book: &super::dispatch::Book, args: &[String]) -> Say {
+    let mut ids = args.iter().filter(|a| !a.starts_with('-')).peekable();
+    if ids.peek().is_none() {
+        return Say::default().fail(2, "usage: fab dispatch show <row-id-prefix>");
+    }
+    let mut say = Say::default();
+    let now = crate::clock::now();
+    for id in ids {
+        match book.resolve_owned(id) {
+            Ok(row) => format_show_row(&mut say, &row, now),
+            Err(why) => {
+                say.err(&format!("fab dispatch: {why}"));
+                say.code = 1;
+            }
+        }
+    }
+    say
+}
+
+#[cfg(test)]
 fn show(rows: &Rows, args: &[String]) -> Say {
     let mut ids = args.iter().filter(|a| !a.starts_with('-')).peekable();
     if ids.peek().is_none() {
@@ -231,50 +338,56 @@ fn show(rows: &Rows, args: &[String]) -> Say {
     let mut say = Say::default();
     let now = crate::clock::now();
     for id in ids {
-        let row = match reviewrows::resolve(rows, id) {
-            Ok(row) => row,
+        match super::reviewrows::resolve(rows, id) {
+            Ok(row) => format_show_row(&mut say, row, now),
             Err(why) => {
                 say.err(&format!("fab dispatch: {why}"));
                 say.code = 1;
-                continue;
-            }
-        };
-        let elapsed = strict_ts_epoch(text(row, "ts")).map(|ts| now - ts);
-        say.out(&format!("{:.12} {} {} {}", text(row, "id"), state(row, elapsed), py(row.get("recipient")), py(row.get("lane"))));
-        say.out(&format!("  from {}, {}, at {:.12}, {}", py(row.get("sender")), or(text(row, "kind"), "?"),
-            text(row, "tip"), py(row.get("ts"))));
-        for (key, label) in [("verdict_ref", "verdict"), ("hold_reason", "held"), ("close_reason", "closed"), ("retire_reason", "retired")] {
-            if truthy(&row[key]) { say.out(&format!("  {label}: {}", py(row.get(key)))); }
-        }
-        if truthy(&row["superseded_by"]) { say.out(&format!("  carried on by {:.12}", text(row, "superseded_by"))); }
-        if truthy(&row["task"]) { say.out(&format!("  task: {}", py(row.get("task")))); }
-        let tasks = items(&row["finding_tasks"]);
-        let findings = items(&row["findings"]);
-        for i in 0..tasks.len().max(findings.len()) {
-            let task = tasks.get(i).filter(|t| truthy(t)).map_or_else(|| "-".into(), |t| py(Some(t)));
-            let finding = findings.get(i).filter(|v| truthy(v)).map(|v| py(Some(v))).unwrap_or_default();
-            say.out(&format!("  finding {task}: {finding}"));
-        }
-        if !findings.is_empty() && tasks.is_empty() {
-            say.out("  findings kept on this row: no task to file them on, and a finding is never a new row");
-        }
-        if truthy(&row["findings_standalone"]) {
-            say.out("  findings filed standalone by an older release: each is its own row, not a comment on this one");
-        }
-        for kept in items(&row["unbound_verdicts"]).iter().filter(|r| r.is_object()) {
-            say.out(&format!("  UNBOUND verdict by @{} at {} — {}/{} at {:.12}, REFUSED (it authorizes nothing): {}",
-                or(text(kept, "recorded_by"), "?"), or(text(kept, "ts"), "?"), or(text(kept, "polarity"), "?").to_uppercase(),
-                or(text(kept, "basis"), "UNMARKED").to_uppercase(), or(text(kept, "reviewed_tip"), "?"), or(text(kept, "refused"), "?")));
-            for (key, label) in [("findings", "finding"), ("findings_carried", "finding carried"),
-                ("design_findings", "design finding"), ("worse_than_main_paths", "worse than main"), ("notes", "note")] {
-                for value in items(&kept[key]) { say.out(&format!("    {label}: {}", py(Some(value)))); }
-            }
-            for (key, label) in [("patch_tip", "patch tip"), ("no_patch_because", "no cure committed, because"), ("verdict_ref", "evidence")] {
-                if truthy(&kept[key]) { say.out(&format!("    {label}: {}", text(kept, key))); }
             }
         }
     }
     say
+}
+
+fn melds_book(book: &super::dispatch::Book, args: &[String], now: f64, default_hours: u64) -> Result<Say, String> {
+    let opts = match options(args, &[Flag("--hours", "hours", Arity::Value)], false) {
+        Ok(opts) => opts,
+        Err(why) => return Ok(Say::default().fail(2, &format!("fab dispatch: {why}"))),
+    };
+    let Some(hours) = window(&opts["hours"], default_hours) else {
+        return Ok(Say::default().fail(2, "fab dispatch: --hours needs a positive integer"));
+    };
+    if book.cold.is_empty() {
+        return Ok(melds(&book.rows, args, now, default_hours));
+    }
+    let since_i64 = (now - hours as f64 * 3600.0).floor() as i64 - 1;
+    let mut subset = book.rows.clone();
+    let cold = book.rehydrate_matching(|e| e.is_review && (e.unknown_ts || e.latest_ts >= since_i64))?;
+    for row in cold {
+        subset.insert(text(&row, "id").to_owned(), row);
+    }
+    Ok(melds(&subset, args, now, default_hours))
+}
+
+fn weekly_book(book: &super::dispatch::Book, args: &[String], now: f64) -> Result<Say, String> {
+    const FLAGS: &[Flag] = &[Flag("--days", "days", Arity::Value), Flag("--json", "json", Arity::Switch)];
+    let opts = match options(args, FLAGS, false) {
+        Ok(opts) => opts,
+        Err(why) => return Ok(Say::default().fail(2, &format!("fab dispatch: {why}"))),
+    };
+    let Some(days) = window(&opts["days"], 7) else {
+        return Ok(Say::default().fail(2, "fab dispatch: --days needs a positive integer"));
+    };
+    if book.cold.is_empty() {
+        return Ok(weekly(&book.rows, args, now));
+    }
+    let since_i64 = (now - days as f64 * 86_400.0).floor() as i64 - 1;
+    let mut subset = book.rows.clone();
+    let cold = book.rehydrate_matching(|e| e.is_review && (e.unknown_ts || e.latest_ts >= since_i64))?;
+    for row in cold {
+        subset.insert(text(&row, "id").to_owned(), row);
+    }
+    Ok(weekly(&subset, args, now))
 }
 
 fn window(raw: &Value, default: u64) -> Option<u64> {
@@ -634,6 +747,7 @@ fn owed(cache: &OwedCache, args: &[String], import: impl FnOnce() -> Result<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::reviewrows;
     use serde_json::json;
 
     fn fold(events: &[Value]) -> Rows {

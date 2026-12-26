@@ -53,12 +53,12 @@ document.addEventListener("click", async ev => {
   // What he typed, and no button's words, is kept as his; the door drops what is no field of the press.
   if (act !== "ask") body.said = act !== "revise" && draft() || body.context;
   busy = true; if (card) card.style.opacity = ".5"; say("…");
-  let ok = false, again = false, bad = true, msg = "";
+  let ok = false, again = false, bad = true, msg = "Not known whether it was saved. Look again.";
   try {
     const r = await fetch("/api/decisions/" + ({ask: "file", later: "dismiss"}[act] || act), {method:"POST",mode:"same-origin",headers:{"Content-Type":"application/json","X-Fleet-Page":key,...win?.headers()}, body: JSON.stringify(body)});
-    const a = await r.json().catch(() => ({error: "The console said " + r.status + "."}));
+    const a = await r.json().catch(() => ({error: msg, code: "unknown"}));
     ok = r.ok && !a.error;
-    again = r.status === 409;
+    again = r.status === 409 || a.code === "unknown";
     const to = card?.dataset.who || "the agent", sent = "Sent to " + (a.to || to) + ".";
     const done = {file: sent, ask: sent, verdict: sent, comment: sent + " The card stays open.", revise: "Saved, revision " + (a.rev || "?") + ".",
                   withdraw: "Withdrawn.", dismiss: b.value ? sent : "Done. It is closed.", later: "Back " + (a.back || "later") + "."}[act];
@@ -67,7 +67,7 @@ document.addEventListener("click", async ev => {
              : (a.error || "Not recorded.");
     bad = !ok || !!a.delivery_error || !!a.warning;
     say(msg, bad);
-  } catch (e) { msg = e.said || "No answer from fleet. Nothing was saved."; say(msg, true); }
+  } catch (e) { again = !e.said; msg = e.said || msg; say(msg, true); }
   if (ok && act !== "deliver" && act !== "later" && card) {
     store?.removeItem(slot(id));
     const box = card.querySelector("textarea[data-draft]");
@@ -76,8 +76,8 @@ document.addEventListener("click", async ev => {
   if (ok && act === "file") for (const s of ["to", "title", "context"]) if (field(s)) field(s).value = "";
   const leaves = ["verdict", "dismiss", "later"].includes(act);
   if (ok || again) {
-    try { if (typeof refresh === "function") await refresh(); else location.reload(); } catch {}
-    if (!win && leaves && document.contains(card)) location.reload();
+    try { await refresh(); } catch {}
+    if (ok && !win && leaves && document.contains(card)) location.reload();
     say(msg, bad);
   }
   busy = false;

@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
@@ -421,12 +421,14 @@ fn dangling_target(path: &Path, base: &Path) -> io::Result<std::path::PathBuf> {
 pub fn regular_files(dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
-            out.push(path);
+        let entry = entry?;
+        // The listing itself says what an entry is, and never follows a link: a folder of 800 costs no 800 stats.
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            out.push(entry.path());
         }
     }
-    out.sort();
+    // By bytes: one folder's paths differ in their names alone, and a path compares part by part.
+    out.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     Ok(out)
 }
 
@@ -516,6 +518,24 @@ impl HeldDirectory {
         #[cfg(not(target_os = "linux"))]
         {
             replace_in_open_dir(&self.0, name, data, options)
+        }
+    }
+
+    // writes: fleet's own
+    pub fn replace_in_place(&self, name: &std::ffi::OsStr, data: &[u8], options: ReplaceOptions) -> Result<(), InPlaceError> {
+        check_child_name(name).map_err(InPlaceError::Write)?;
+        #[cfg(target_os = "linux")]
+        {
+            replace_in_place(&self.descriptor_path().join(name), data, options)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (file, created) = open_in_place_at(&self.0, name).map_err(InPlaceError::Write)?;
+            write_in_place(&file, data, options)?;
+            if created {
+                self.0.sync_all().map_err(InPlaceError::Sync)?;
+            }
+            Ok(())
         }
     }
 
@@ -751,6 +771,36 @@ fn open_directory(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// An open file under a shared flock(2). Dropping it unlocks explicitly, as [`LockGuard`] does and for its reason.
+#[derive(Debug)]
+pub struct SharedLocked(File);
+
+impl std::ops::Deref for SharedLocked {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl io::Read for SharedLocked {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Drop for SharedLocked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Opens an existing file read-only and holds a shared flock(2) lock on it until what is returned is dropped.
+pub fn open_shared_locked(path: &Path) -> io::Result<SharedLocked> {
+    let file = File::open(path)?;
+    file.lock_shared()?;
+    Ok(SharedLocked(file))
+}
+
 /// Probe an existing file on a newly opened descriptor. Never creates a file
 /// or waits; if acquired, release the lock before reporting it was free.
 pub fn exclusive_lock_is_held(file: &File) -> io::Result<bool> {
@@ -866,6 +916,36 @@ impl std::error::Error for ReplaceError {
     }
 }
 
+/// Why [`replace_in_place`] stopped, told apart the way [`ReplaceError`] tells a rename's two
+/// sides apart.
+#[derive(Debug)]
+pub enum InPlaceError {
+    /// The open, chmod, length cut or write failed; `path` may hold part of `data` — a reader that
+    /// parses it fails loudly, never silently half-applies.
+    Write(io::Error),
+    /// Every byte landed; only a durability `fsync` (of the file, or of a just-created name's
+    /// parent) failed — the new content is already what every reader sees, and a crash before the
+    /// next sync could undo it.
+    Sync(io::Error),
+}
+
+impl std::fmt::Display for InPlaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Write(err) => write!(f, "in-place write failed: {err}"),
+            Self::Sync(err) => write!(f, "in-place sync failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for InPlaceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Write(err) | Self::Sync(err) => Some(err),
+        }
+    }
+}
+
 pub fn create_private_dirs(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
@@ -920,6 +1000,67 @@ static SYNCED_REPLACES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 /// [`replace_atomic`] without its two syncs: one rename still shows a reader the old record or the new one whole, but a crash may keep the old.
 pub fn replace_unsynced(path: &Path, data: &[u8], options: ReplaceOptions) -> Result<(), ReplaceError> { replace_with_sync(path, data, options, false, |_| Ok(())).map(|_| ()) }
+
+// writes: fleet's own
+pub fn replace_in_place(path: &Path, data: &[u8], options: ReplaceOptions) -> Result<(), InPlaceError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| InPlaceError::Write(io::Error::from(io::ErrorKind::InvalidInput)))?;
+    check_child_name(name).map_err(InPlaceError::Write)?;
+    // The parent is opened as a directory (a link to it is followed, as `replace_atomic` follows
+    // it); the name beneath it is opened by `openat`, never followed.
+    let parent = open_parent_dir(parent_dir(path)).map_err(InPlaceError::Write)?;
+    let (file, created) = open_in_place_at(&parent, name).map_err(InPlaceError::Write)?;
+    write_in_place(&file, data, options)?;
+    if created {
+        parent.sync_all().map_err(InPlaceError::Sync)?;
+    }
+    Ok(())
+}
+
+/// `name`'s own inode opened `O_WRONLY` beneath held `dir`, created when absent: the open never
+/// follows the final component (`at::openat` adds `O_NOFOLLOW`), a FIFO fails fast on `O_NONBLOCK`,
+/// and `AlreadyExists` on the create means a racing opener's file is the one to write — it is
+/// opened again, never replaced. Returns the file and whether this call created the name.
+fn open_in_place_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<(File, bool)> {
+    const FLAGS: libc::c_int = libc::O_WRONLY | libc::O_NONBLOCK;
+    match at::openat(dir, name, FLAGS, 0) {
+        Ok(file) => Ok((file, false)),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        Err(_) => match at::openat(dir, name, FLAGS | libc::O_CREAT | libc::O_EXCL, 0o600) {
+            Ok(file) => Ok((file, true)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                at::openat(dir, name, FLAGS, 0).map(|file| (file, false))
+            }
+            Err(err) => Err(err),
+        },
+    }
+}
+
+/// The shared body of both in-place replaces: `file` is the target's own inode. The length is cut
+/// to `data`'s FIRST — a shorter write never leaves the old tail standing past the new end as
+/// stale lines a parser could resurrect, and a longer one grows on NULs a parser refuses — then
+/// every byte lands at offset 0 and the file is synced. Either way a reader mid-write fails
+/// loudly, never silently half-applies; that torn window is the price of keeping the inode a
+/// watcher holds.
+// writes: fleet's own
+fn write_in_place(file: &File, data: &[u8], options: ReplaceOptions) -> Result<(), InPlaceError> {
+    let write = |result: io::Result<()>| result.map_err(InPlaceError::Write);
+    if options.mode & !0o777 != 0 {
+        return Err(InPlaceError::Write(io::ErrorKind::InvalidInput.into()));
+    }
+    let meta = file.metadata().map_err(InPlaceError::Write)?;
+    if !meta.is_file() {
+        return Err(InPlaceError::Write(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    write(file.set_permissions(Permissions::from_mode(options.mode)))?;
+    write(file.set_len(data.len() as u64))?;
+    write(file.write_all_at(data, 0))?;
+    file.sync_all().map_err(InPlaceError::Sync)
+}
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -1496,6 +1637,15 @@ pub fn open_fifo_wronly_nonblock(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Whether the far end of the pipe or socket `to` writes to is closed, asked without writing.
+#[allow(unsafe_code)]
+pub fn reader_gone(to: &impl std::os::fd::AsRawFd) -> bool {
+    let mut fd = libc::pollfd { fd: to.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: one valid pollfd for the length of the call, which does not wait.
+    let n = unsafe { libc::poll(&mut fd, 1, 0) };
+    n > 0 && fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+}
+
 /// Current real user ID (`getuid(2)`), for D-Bus SASL EXTERNAL authentication against the user systemd manager.
 #[allow(unsafe_code)]
 pub fn current_uid() -> u32 {
@@ -1708,6 +1858,66 @@ mod tests {
         assert_eq!(fs::read(dir.join("dest")).unwrap(), b"ordinary");
         replace_atomic_checked(&dest, b"checked", options, || Ok(())).unwrap();
         assert_eq!(fs::read(dir.join("dest")).unwrap(), b"checked");
+    }
+
+    #[test]
+    fn in_place_replace_keeps_the_inode_and_leaves_no_staging() {
+        let scratch = Scratch::new();
+        let dest = scratch.0.join("config.yaml");
+        fs::write(&dest, b"old-content-that-is-longer").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
+        let ino = fs::symlink_metadata(&dest).unwrap().ino();
+        replace_in_place(&dest, b"new", ReplaceOptions { mode: 0o600 }).unwrap();
+        assert_eq!(fs::symlink_metadata(&dest).unwrap().ino(), ino, "the inode a watch holds stays");
+        assert_eq!(fs::read(&dest).unwrap(), b"new", "no old tail stands past the new end");
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+        replace_in_place(&dest, b"a-much-longer-replacement-payload", ReplaceOptions { mode: 0o600 }).unwrap();
+        assert_eq!(fs::symlink_metadata(&dest).unwrap().ino(), ino);
+        assert_eq!(fs::read(&dest).unwrap(), b"a-much-longer-replacement-payload");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1, "no temp sibling is left");
+        // The control: a rename really does move the inode, so the kept inode above is no accident.
+        let renamed = scratch.0.join("renamed.yaml");
+        fs::write(&renamed, b"old").unwrap();
+        let moved = fs::symlink_metadata(&renamed).unwrap().ino();
+        replace_atomic(&renamed, b"new", ReplaceOptions { mode: 0o600 }).unwrap();
+        assert_ne!(fs::symlink_metadata(&renamed).unwrap().ino(), moved, "the rename arm must move the inode");
+    }
+
+    /// danger: refusal: without the link and directory refusals the write lands on a file that is
+    /// not the config's own inode.
+    #[test]
+    fn in_place_replace_creates_a_missing_file_and_refuses_links_and_dirs() {
+        let scratch = Scratch::new();
+        let dest = scratch.0.join("fresh.yaml");
+        replace_in_place(&dest, b"made", ReplaceOptions { mode: 0o600 }).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"made");
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+        let referent = scratch.0.join("referent");
+        let link = scratch.0.join("link.yaml");
+        fs::write(&referent, b"keep").unwrap();
+        symlink(&referent, &link).unwrap();
+        assert!(replace_in_place(&link, b"new", ReplaceOptions { mode: 0o600 }).is_err(), "a symlink is refused, never written through");
+        assert_eq!(fs::read(&referent).unwrap(), b"keep");
+        let dir = scratch.0.join("dir.yaml");
+        fs::create_dir(&dir).unwrap();
+        assert!(replace_in_place(&dir, b"new", ReplaceOptions { mode: 0o600 }).is_err(), "a directory is refused");
+    }
+
+    #[test]
+    fn held_directory_in_place_replace_keeps_the_inode() {
+        let scratch = Scratch::new();
+        let held = HeldDirectory::open(&scratch.0).unwrap();
+        let dest = scratch.0.join("config.yaml");
+        fs::write(&dest, b"held-old").unwrap();
+        let ino = fs::symlink_metadata(&dest).unwrap().ino();
+        held.replace_in_place(std::ffi::OsStr::new("config.yaml"), b"held-new", ReplaceOptions { mode: 0o600 }).unwrap();
+        assert_eq!(fs::symlink_metadata(&dest).unwrap().ino(), ino);
+        assert_eq!(fs::read(&dest).unwrap(), b"held-new");
+        held.replace_in_place(std::ffi::OsStr::new("fresh.yaml"), b"made", ReplaceOptions { mode: 0o600 }).unwrap();
+        assert_eq!(fs::read(scratch.0.join("fresh.yaml")).unwrap(), b"made");
+        assert_eq!(fs::metadata(scratch.0.join("fresh.yaml")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(held.replace_in_place(std::ffi::OsStr::new(".."), b"x", ReplaceOptions { mode: 0o600 }).is_err());
+        assert!(held.replace_in_place(std::ffi::OsStr::new("a/b"), b"x", ReplaceOptions { mode: 0o600 }).is_err());
     }
 
     #[test]

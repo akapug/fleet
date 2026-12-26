@@ -33,6 +33,8 @@ pub struct Tally {
     pub checks: Vec<String>,
     /// Rungs that could not tell.
     pub through: Vec<String>,
+    /// Non-sensitive structured cause/fact tokens for non-`Rule` `through` rungs (`fault`, `fact`, `cause`).
+    pub through_facts: BTreeMap<String, Vec<(String, String)>>,
     /// Rungs that rewrote the call.
     pub rewrites: Vec<String>,
     /// The caller's seat (`friction._seat`).
@@ -74,14 +76,24 @@ impl Tally {
                     missing.push((rung, lines.iter().map(|l| l.check.clone()).collect()));
                 }
                 RuleVerdict::CannotDecide { fault: Fault::Rule, .. } => tally.through.push(id.to_string()),
-                RuleVerdict::CannotDecide { fault: Fault::Threw, .. } => {
+                RuleVerdict::CannotDecide { fault: Fault::Threw, why } => {
                     let mutating = crate::hosted::MUTATING_RUNGS.contains(&id);
                     if mutating || tool.is_some_and(|t| crate::hosted::EDIT_TOOLS.contains(&t)) || !capacity.iter().any(|c| c == id) {
                         tally.through.push(id.to_string());
+                        let facts = cannot_decide_facts(Fault::Threw, why);
+                        if !facts.is_empty() {
+                            tally.through_facts.entry(id.to_string()).or_insert(facts);
+                        }
                     }
                 }
                 // Any other fault reaches this tally only from a write the composer let through with a note.
-                RuleVerdict::CannotDecide { .. } => tally.through.push(id.to_string()),
+                RuleVerdict::CannotDecide { fault, why } => {
+                    tally.through.push(id.to_string());
+                    let facts = cannot_decide_facts(*fault, why);
+                    if !facts.is_empty() {
+                        tally.through_facts.entry(id.to_string()).or_insert(facts);
+                    }
+                }
                 RuleVerdict::Prefix { text } if !text.is_empty() => tally.rewrites.push(id.to_string()),
                 RuleVerdict::Rewrite { fields, command, prefix, .. }
                     if (!fields.is_empty() || command.is_some() || !prefix.is_empty())
@@ -108,6 +120,102 @@ impl Tally {
     pub fn writes(&self) -> bool {
         self.rung.is_some() || !self.through.is_empty() || !self.rewrites.is_empty()
     }
+}
+
+/// Extract the failing fact name from a `FactUnresolved` or `UndeclaredFact` error message as a safe ledger token.
+fn unresolved_fact_name(why: &str) -> Option<String> {
+    if let Some(rest) = why.strip_prefix("fact ") {
+        if let Some((name, _)) = rest.split_once(':') {
+            let name = name.trim();
+            if token(name) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    if let Some((_, tail)) = why.split_once("undeclared fact \"") {
+        if let Some((name, _)) = tail.split_once('"') {
+            let name = name.trim();
+            if token(name) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    if let Some((_, tail)) = why.split_once("no reader registered for fact \"") {
+        if let Some((name, _)) = tail.split_once('"') {
+            let name = name.trim();
+            if token(name) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    if let Some((_, tail)) = why.split_once("fact ") {
+        if let Some((name, _)) = tail.split_once(':') {
+            let name = name.trim();
+            if token(name) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Classify a non-`Rule` `CannotDecide` reason into a safe, value-free friction token.
+fn cannot_decide_cause(fault: Fault, why: &str) -> Option<String> {
+    match fault {
+        Fault::FactUnresolved => {
+            if why.contains("exceeds cap") {
+                Some("exceeds-cap".into())
+            } else if why.contains("exceeds limit") {
+                Some("exceeds-limit".into())
+            } else if why.contains("rule's runtime") || why.contains("fact_weight") {
+                Some("fact-weight".into())
+            } else if why.contains("reader panicked") {
+                Some("reader-panicked".into())
+            } else if why.contains("invalid args") {
+                Some("invalid-args".into())
+            } else if why.contains("no reader registered") {
+                Some("no-reader".into())
+            } else if why.contains("a rule is handed") {
+                Some("command-too-long".into())
+            } else if why.contains("out of step") {
+                Some("slots-out-of-step".into())
+            } else if why.contains("timed out") || why.contains("deadline") {
+                Some("timeout".into())
+            } else {
+                None
+            }
+        }
+        Fault::Wall => {
+            if why.starts_with(crate::apart::LATE) {
+                Some("call-deadline".into())
+            } else if why.starts_with(crate::apart::FROZEN) {
+                Some("frozen".into())
+            } else {
+                Some("wall-budget".into())
+            }
+        }
+        Fault::Threw => {
+            let cls = why.split(':').next().map(str::trim).unwrap_or("");
+            token(cls).then(|| cls.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn cannot_decide_facts(fault: Fault, why: &str) -> Vec<(String, String)> {
+    if fault == Fault::Rule {
+        return Vec::new();
+    }
+    let mut facts = vec![("fault".to_owned(), fault.name().to_owned())];
+    if matches!(fault, Fault::FactUnresolved | Fault::UndeclaredFact) {
+        if let Some(fact) = unresolved_fact_name(why) {
+            facts.push(("fact".to_owned(), fact));
+        }
+    }
+    if let Some(cause) = cannot_decide_cause(fault, why) {
+        facts.push(("cause".to_owned(), cause));
+    }
+    facts
 }
 
 /// `friction._token`: `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}` — THE definition lives in `fleetd_infra::friction`
@@ -357,7 +465,18 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
     }
     for name in &t.through {
         let reason = format!("{}cant-tell.{name}", t.prefix);
-        append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, n: 1, facts: Vec::new(), caught: None }, s.at);
+        let facts = t
+            .through_facts
+            .get(name)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|(_, v)| token(v))
+                    .map(|(k, v)| (k.clone(), PyJson::str(v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, n: 1, facts, caught: None }, s.at);
     }
     match (&t.rung, s.event) {
         (Some(rung), Event::PreToolUse | Event::Stop) => {
@@ -675,12 +794,12 @@ mod hardening_tests {
         );
 
         // Real seat refusal still records as expected.
-        committed(&dir, &make("fleet-demobc", "real-session", "toolu_real_1"), 240);
+        committed(&dir, &make("fleet-demodc", "real-session", "toolu_real_1"), 240);
         let raw = fs::read_to_string(&ledger).expect("real seat refusal must write friction.jsonl");
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines.len(), 1, "expected exactly 1 row for real seat: {raw}");
         let row: Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(row["seat"], serde_json::json!("fleet-demobc"));
+        assert_eq!(row["seat"], serde_json::json!("fleet-demodc"));
         assert_eq!(row["facts"]["tool_use_id"], serde_json::json!("toolu_real_1"));
         let _ = fs::remove_dir_all(&dir);
     }

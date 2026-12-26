@@ -38,6 +38,8 @@ const COMMANDS: { readonly [angle: string]: string } = {
 const RULE = "heuristic:diagnosis-is-a-portfolio-of-angles-not-one-slow-instrument";
 
 const JOB_RE = /\bjob_[0-9a-f]{8,}\b|\/tasks\/[A-Za-z0-9_-]+\.output\b/;
+const JOB_ALL_RE = /\bjob_[0-9a-f]{8,}\b/g;
+const FAB_KILL_RE = /\bfab[ \t]+(?:job[ \t]+)?(?:kill|cancel)\b/;
 const WAITS_RE = /\bsleep[ \t]+[0-9]|\b(?:until|while)\b[^\n]*?\bdo\b|\b(?:fab|fleet)[ \t]+(?:job[ \t]+)?wait\b|\btail[ \t]+-[A-Za-z]*[fF]|[ \t]--(?:follow|wait)\b/;
 const SCRATCH_RE = /(?:^|\/)(?:tmp|scratch|scratchpad|tasks)(?:\/|$)|\.(?:output|log|jsonl)$/;
 const SHELL_READ_RE = /\b(?:sed|cat|head|tail|less|nl|rg|grep|egrep|awk|bat)\b[^|;&\n]*?(?<![\w/.~-])([\w./~@+-]+\.(?:py|rs|go|ts|tsx|js|mjs|cjs|c|h|cc|cpp|hpp|java|kt|rb|sh|toml|json|ya?ml|md|sql))\b/g;
@@ -62,6 +64,7 @@ interface MutableState {
   started: { [toolUseId: string]: number };
   askedCount: number;
   startedCount: number;
+  redAt: number | null;
 }
 
 function isObject(value: Json): value is { readonly [key: string]: Json } {
@@ -98,6 +101,7 @@ function hydrate(raw: Json): MutableState {
     started: {},
     askedCount: 0,
     startedCount: 0,
+    redAt: null,
   };
   if (!isObject(raw)) return out;
   if (isObject(raw.seen)) {
@@ -146,11 +150,22 @@ function hydrate(raw: Json): MutableState {
       }
     }
   }
+  if (typeof raw.red_at === "number" && Number.isFinite(raw.red_at)) {
+    out.redAt = raw.red_at;
+  }
   return out;
 }
 
 function serialize(state: MutableState): AngleWaitState {
-  return {
+  const out: {
+    seen: { [angle: string]: number };
+    asked: { [seat: string]: number };
+    jobs: { [job: string]: [number, number] };
+    current: string | null;
+    said: string[];
+    started: { [toolUseId: string]: number };
+    red_at?: number;
+  } = {
     seen: state.seen,
     asked: state.asked,
     jobs: state.jobs,
@@ -158,11 +173,36 @@ function serialize(state: MutableState): AngleWaitState {
     said: state.said,
     started: state.started,
   };
+  if (state.redAt !== null) out.red_at = state.redAt;
+  return out;
+}
+
+function clearKilled(sess: MutableState, command: string | null): void {
+  if (!command || !FAB_KILL_RE.test(command)) return;
+  for (const part of command.split(/[;&|\n]+/)) {
+    if (!FAB_KILL_RE.test(part)) continue;
+    JOB_ALL_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = JOB_ALL_RE.exec(part)) !== null) {
+      const jid = m[0];
+      delete sess.jobs[jid];
+      if (sess.current === jid) sess.current = null;
+      const idx = sess.said.indexOf(jid);
+      if (idx >= 0) sess.said.splice(idx, 1);
+    }
+  }
 }
 
 function waitsOn(tool: string, command: string | null): string | null {
   const text = command ?? "";
   if (tool !== "Monitor" && !WAITS_RE.test(text)) return null;
+  if (FAB_KILL_RE.test(text)) {
+    for (const part of text.split(/[;&|\n]+/)) {
+      if (tool !== "Monitor" && !WAITS_RE.test(part)) continue;
+      const partJob = JOB_RE.exec(part);
+      if (partJob) return partJob[0].replace(/^\/+/, "");
+    }
+  }
   const found = JOB_RE.exec(text);
   if (found) return found[0].replace(/^\/+/, "");
   return tool === "Monitor" ? null : "";
@@ -370,6 +410,7 @@ export function judge(facts: Facts, host: Host): Verdict {
         sess.startedCount = MAX_STARTED;
       }
     }
+    clearKilled(sess, command);
     const waiting = waitsOn(tool, command);
     const job = waiting !== null ? waitJob(sess, waiting, now, window) : null;
     if (!job) return finish(null);
@@ -377,6 +418,9 @@ export function judge(facts: Facts, host: Host): Verdict {
     return finish(dueLine(sess, job, now, window, waitS, host));
   }
 
+  if (event === "PostToolUseFailure") {
+    sess.redAt = now;
+  }
   const [shown, asked] = anglesUsed(tool, host, facts.command);
   for (const a of shown) sess.seen[a] = now;
   for (const s of asked) {
@@ -403,6 +447,8 @@ export function judge(facts: Facts, host: Host): Verdict {
     delete sess.started[useId];
     sess.startedCount -= 1;
   }
+  clearKilled(sess, command);
+  if (command && FAB_KILL_RE.test(command) && !WAITS_RE.test(command)) return finish(null);
   let job = waitsOn(tool, command);
   let waitS: number | null = null;
   if (job === null && started !== null) {

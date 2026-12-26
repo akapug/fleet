@@ -4,7 +4,8 @@
 
 use crate::regex::{secret_patterns_default, Regex};
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::collections::BTreeSet;
+use std::sync::{Mutex, OnceLock};
 
 pub const MASKED: &str = "[masked]";
 
@@ -463,9 +464,29 @@ pub fn mask_text(text: &str) -> String {
 
 /// A prompt a person typed, with its secrets masked. One that is nothing but a code (what a sign-in page showed, pasted into
 /// the pane that asked for it) has no name beside it to be known by: it is masked whole.
+///
+/// A seat's carry says the same words again at every prompt: the digest of a text that has nothing to mask is kept, and only
+/// that, so a text with a secret is read by every shape each time and no secret stays in memory.
 pub fn mask_prompt(text: &str) -> String {
-    if lone_code(text.trim()) { MASKED.to_owned() } else { mask_text(text) }
+    static CLEAN: Mutex<BTreeSet<[u8; 32]>> = Mutex::new(BTreeSet::new());
+    let clean = || CLEAN.lock().unwrap_or_else(|e| e.into_inner());
+    let digest = crate::crypto::sha256(&[text.as_bytes()]);
+    if clean().contains(&digest) {
+        return text.to_owned();
+    }
+    let shown = if lone_code(text.trim()) { MASKED.to_owned() } else { mask_text(text) };
+    if shown == text {
+        let mut clean = clean();
+        if clean.len() >= CLEAN_MAX {
+            clean.clear();
+        }
+        clean.insert(digest);
+    }
+    shown
 }
+
+/// How many digests [`mask_prompt`] keeps: every owner word of some fifty seats, in half a megabyte.
+const CLEAN_MAX: usize = 8192;
 
 fn lone_code(t: &str) -> bool {
     if t.is_empty() || t.len() > 4096 || t.contains(char::is_whitespace) {
@@ -659,11 +680,11 @@ mod tests {
     #[test]
     fn a_prompt_that_is_only_a_code_is_masked_whole_and_words_are_not() {
         for code in ["483920", " WDJB-MJHT\n", concat!("4/0A", "hushhush_hushhush-hushhush"), concat!("hush0123456789Hush", "hush#hush42hush")] {
-            assert_eq!(mask_prompt(code), MASKED, "{code}");
+            assert_eq!([mask_prompt(code), mask_prompt(code)], [MASKED, MASKED], "{code}");
         }
         for words in ["yes", "0.1.2", "go 483920 now", "/away", "874c69833283f0b0670a69bcb11a24890ef4a228", "7f9c046e-6433-4eeb-829e-27cc98597f76",
             "https://example.invalid/a/b?c=123456", "rust/crates/fleetd-infra/src/mask123.rs"] {
-            assert_eq!(mask_prompt(words), words);
+            assert_eq!([mask_prompt(words), mask_prompt(words)], [words, words]);
         }
     }
 

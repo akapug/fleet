@@ -12,14 +12,14 @@ use std::path::Path;
 
 use fleetd_infra::lines::Lines;
 use fleetd_infra::transcript::{compact_boundary, is_packed, open as open_transcript, record_epoch, stem, BOUNDARY_NEEDLE};
-use fleetd_seats::{best, openrows};
+use fleetd_seats::{best, openrows, settled};
 use serde_json::{json, Map, Value};
 
 use super::attach::content_text;
 use super::lineage;
 use super::owners::{self, OwnerReader};
 use super::replies::{self, Reply, Step};
-use super::{owners_path, safe_name, store_dir, WITHDRAWN_TOMBSTONE_PREFIX};
+use super::{safe_name, store_dir, WITHDRAWN_TOMBSTONE_PREFIX};
 use crate::facts::truthy;
 
 /// The check's record beside the score log, under the front's state root.
@@ -57,6 +57,8 @@ pub struct Knobs {
     pub best_words: Vec<String>,
     /// `compaction.best_ever_bytes`: 0 carries no list, so none is missed.
     pub best_bytes: usize,
+    /// `compaction.settled_bytes`: 0 carries no list, so none is missed.
+    pub settled_bytes: usize,
     /// What [`lineage::across_sessions`], the carry's own reader of the owner-words record, is asked with.
     pub said: BTreeMap<String, Value>,
 }
@@ -84,6 +86,7 @@ impl Knobs {
             first_turns: num("carry.check_first_turns", 12.0) as usize,
             best_words: list("carry.check_best_words"),
             best_bytes: best::budget(Some(&setting(best::SETTING))),
+            settled_bytes: settled::budget(Some(&setting(settled::SETTING))),
         }
     }
 }
@@ -135,15 +138,38 @@ impl Said {
     }
 }
 
+/// One owner message prepared for checking against the compacted context, never printed in reports.
+#[derive(Clone)]
+struct CheckedWord {
+    at: f64,
+    /// White-space-folded original text (for `called_open` and kept-tail matching).
+    raw: String,
+    /// White-space-folded text after `mask_prompt` (what the carry writes).
+    masked: String,
+    /// True when the entire prompt is a login code or key (`mask_prompt(text).trim() == MASKED`):
+    /// left out by the carry on purpose, never counted as missing.
+    secret_only: bool,
+}
+
+impl CheckedWord {
+    fn of(at: f64, text: &str) -> Self {
+        let m = fleetd_infra::mask::mask_prompt(text);
+        let secret_only = m.trim() == fleetd_infra::mask::MASKED;
+        CheckedWord { at, raw: fold_space(text), masked: fold_space(&m), secret_only }
+    }
+}
+
 struct Read {
     session: String,
     folds: Vec<Seen>,
-    /// The owner's messages by id: when, and the words with white space folded.
-    words: BTreeMap<String, (f64, String)>,
+    /// The owner's messages by id: when, raw folded words, masked folded words, and secret-only flag.
+    words: BTreeMap<String, CheckedWord>,
     /// Why part of the transcript could not be judged.
     unread: Option<&'static str>,
     /// The seat's measured bests; Err says why its record does not read.
     bests: Result<Vec<Value>, String>,
+    /// The seat's settled items; Err says why its record does not read.
+    settled: Result<Vec<Value>, String>,
     /// Where the last compaction's record starts.
     next: u64,
     ino: u64,
@@ -174,18 +200,23 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
         said.clear();
     }
     let reader = OwnerReader::new(global);
-    let mut read = Read { session: session.to_owned(), folds: Vec::new(), words: BTreeMap::new(), unread: None, bests: Ok(Vec::new()), next: start, ino: meta.ino() };
+    let mut read = Read { session: session.to_owned(), folds: Vec::new(), words: BTreeMap::new(), unread: None, bests: Ok(Vec::new()), settled: Ok(Vec::new()), next: start, ino: meta.ino() };
     if !reader.readable() {
         read.unread = Some("the record of what fleet typed does not read, so his messages cannot be told apart");
     }
     // Messages older than this read are the saved rows of the same transcript (owners.json).
-    let saved = owners::cached(global, session);
-    if start > 0 && !super::is_cached_regular(&owners_path(global, session)) {
-        read.unread = read.unread.or(Some("his earlier messages are past the part read and no saved list of them reads"));
-    }
+    let saved = match owners::cached_opt(global, session) {
+        Some(saved) => saved,
+        None => {
+            if start > 0 {
+                read.unread = read.unread.or(Some("his earlier messages are past the part read and no saved list of them reads"));
+            }
+            Vec::new()
+        }
+    };
     let stamp = |ts: &str| fleetd_infra::time::UtcTimestamp::parse_rfc3339(ts).map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
     for w in saved {
-        read.words.insert(w.id, (stamp(&w.ts), fold_space(&w.text)));
+        read.words.insert(w.id, CheckedWord::of(stamp(&w.ts), &w.text));
     }
     let mut running: BTreeMap<String, String> = BTreeMap::new();
     let mut goal: Option<String> = None;
@@ -286,7 +317,7 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
                 }
                 said.insert(w.id.clone(), Said { turn: true, ..Said::default() });
             }
-            read.words.entry(w.id).or_insert_with(|| (stamp(&w.ts), fold_space(&w.text)));
+            read.words.entry(w.id).or_insert_with(|| CheckedWord::of(stamp(&w.ts), &w.text));
         } else if !replay {
             turn_step(raw, &mut said, knobs);
         }
@@ -434,8 +465,16 @@ fn named_file(store: &Path, session: &str, held: &str) -> Option<String> {
     let head = format!("{}.", safe_name(session));
     let names: BTreeSet<&str> = held
         .match_indices(END)
-        .filter_map(|(at, _)| held[..at + END.len()].rsplit(|c: char| c == '/' || c.is_whitespace()).next())
-        .filter(|name| name.starts_with(&head))
+        .filter_map(|(at, _)| {
+            held[..at + END.len()]
+                .rsplit(|c: char| c == '/' || c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '(' | '['))
+                .next()
+        })
+        .filter(|name| {
+            name.strip_prefix(&head)
+                .and_then(|rest| rest.strip_suffix(END))
+                .is_some_and(|mid| !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        })
         .collect();
     let mut all = String::new();
     for name in names {
@@ -452,6 +491,65 @@ fn named(what: &str, lost: &[String], of: usize) -> String {
     format!("{} of {of} {what} missing ({}{more})", lost.len(), short.join(", "))
 }
 
+fn carry_reply_mark<'a>(held: &'a str, id: &str) -> Option<&'a str> {
+    let needle = format!("- [{id} ");
+    let mut from = 0;
+    let mut last = None;
+    while let Some(rel) = held[from..].find(&needle) {
+        let after_id = &held[from + rel + needle.len()..];
+        from += rel + needle.len();
+        let Some((ts, rest)) = after_id.split_once("] ") else { continue };
+        if ts.is_empty() || ts.contains(char::is_whitespace) {
+            continue;
+        }
+        if let Some(mark) = rest.strip_prefix('[').and_then(|r| r.split(']').next()) {
+            if mark.starts_with("answered") || mark == "not answered" || mark.starts_with("short reply only") || mark.starts_with("reply unknown") {
+                last = Some(mark);
+            }
+        }
+    }
+    last
+}
+
+/// Canonical standing-order key for one line of a helper's `SubagentStart` / post-compact context:
+/// store entries (`PREMISE <id>:`, `MOVE <id>:`, `RULE <id>:`, `PRIOR <score> <id>:`) match by stable ID so a store
+/// wording edit between start and compaction still counts as bringing that rule back; ephemeral overflow footers and
+/// provenance sub-lines are skipped.
+fn order_key(line: &str) -> Option<String> {
+    let s = fold_space(line);
+    if s.is_empty()
+        || s.starts_with("[fleet pinned] ")
+        || s.starts_with("(owner source,")
+        || s == "(no owner source)"
+    {
+        return None;
+    }
+    for pfx in ["PREMISE ", "MOVE ", "RULE "] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            if let Some((ident, _)) = rest.split_once(':') {
+                let ident = ident.trim();
+                if !ident.is_empty() && !ident.contains(char::is_whitespace) {
+                    return Some(format!("{pfx}{ident}:"));
+                }
+            }
+        }
+    }
+    if let Some(rest) = s.strip_prefix("PRIOR ") {
+        let mut parts = rest.split_whitespace();
+        let _score = parts.next();
+        if let Some(ident) = parts.next().and_then(|p| p.strip_suffix(':')) {
+            if !ident.is_empty() {
+                return Some(format!("PRIOR {ident}:"));
+            }
+        }
+    }
+    Some(s)
+}
+
+/// Maximum `answer_limit` handover hook deliveries (`PostToolUse` / `PostToolUseFailure` / `UserPromptSubmit`)
+/// inspected after a helper compaction for standing orders deferred past `SessionStart(compact)`'s 10k char bound.
+const HELPER_HELD_TAKES: usize = 3;
+
 /// One compaction judged: what it lost, and what could not be told.
 #[derive(Default)]
 struct Judged {
@@ -463,6 +561,8 @@ struct Judged {
     /// Held, but not whole in context, or never recorded.
     partly: Vec<String>,
     words: (usize, usize),
+    /// Prompts that are only a login code or key, left out by the carry on purpose.
+    secrets_left_out: usize,
     helpers: (usize, usize),
     bests: Bests,
 }
@@ -516,6 +616,33 @@ fn judge_bests(fold: &Seen, last: bool, list: &Result<Vec<Value>, String>, holds
     }
 }
 
+/// The seat's settled list against one compaction: each entry written before it stands in the new context, or the line
+/// that says the list is short does.
+fn judge_settled(fold: &Seen, list: &Result<Vec<Value>, String>, holds: &dyn Fn(&str) -> bool, knobs: &Knobs, out: &mut Judged) {
+    if knobs.settled_bytes == 0 {
+        return;
+    }
+    let list = match list {
+        Ok(list) => list,
+        Err(why) => {
+            out.unknown.push(format!("the seat's record does not read, so its settled list is unknown: {why}"));
+            return;
+        }
+    };
+    let written = |e: &Value| {
+        e.get("at").and_then(Value::as_f64).or_else(|| {
+            let day = fleetd_infra::time::UtcTimestamp::parse_rfc3339(&format!("{}T00:00:00Z", e.get("date")?.as_str()?))?;
+            Some(day.as_unix_f64() + 86_400.0)
+        })
+    };
+    let then: Vec<&Value> = list.iter().filter(|e| written(e).is_some_and(|at| at <= fold.at)).collect();
+    let label = |e: &Value| e.get("date").and_then(Value::as_str).unwrap_or("?").to_owned();
+    let gone: Vec<String> = then.iter().filter(|e| !holds(&fold_space(&settled::line(e)))).map(|e| label(e)).collect();
+    if !gone.is_empty() && !settled::SHORT.iter().any(|said| holds(said)) {
+        out.lost.push(("settled", named("settled items", &gone, then.len())));
+    }
+}
+
 /// What the compactions inside one session's helpers brought back of the standing orders their start gave them.
 #[derive(Default)]
 struct HelperFolds {
@@ -542,7 +669,8 @@ fn helper_files(dir: &Path, since: f64, depth: usize, out: &mut Vec<std::path::P
     }
 }
 
-/// Read one helper's transcript: a compaction in (since, until] is counted, by what its hooks said within `settle_s`.
+/// Read one helper's transcript: a compaction in (since, until] is counted, by what its hooks said within `settle_s`
+/// and by any `answer_limit` handover delivered on the first tool/prompt answers after it.
 fn read_helper(path: &Path, (since, until): (f64, f64), knobs: &Knobs, out: &mut HelperFolds) {
     let lines = open_transcript(path).and_then(|file| {
         let from = file.metadata()?.len().saturating_sub(knobs.transcript_bytes);
@@ -552,8 +680,16 @@ fn read_helper(path: &Path, (since, until): (f64, f64), knobs: &Knobs, out: &mut
         out.unread += 1;
         return;
     };
+    struct FoldRec {
+        at: f64,
+        orders: BTreeSet<String>,
+        back: BTreeSet<String>,
+        held_takes: usize,
+        resumed: bool,
+        closed: bool,
+    }
     let mut orders: BTreeSet<String> = BTreeSet::new();
-    let mut folds: Vec<(f64, BTreeSet<String>)> = Vec::new();
+    let mut folds: Vec<FoldRec> = Vec::new();
     loop {
         let line = match lines.next_line() {
             Ok(Some(line)) => line,
@@ -566,7 +702,7 @@ fn read_helper(path: &Path, (since, until): (f64, f64), knobs: &Knobs, out: &mut
         }
         let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(raw) else { continue };
         if let Some(at) = compact_boundary(&rec) {
-            folds.push((at.unwrap_or(0.0), BTreeSet::new()));
+            folds.push(FoldRec { at: at.unwrap_or(0.0), orders: orders.clone(), back: BTreeSet::new(), held_takes: 0, resumed: false, closed: false });
             continue;
         }
         let Some(att) = rec.get("attachment").and_then(Value::as_object).filter(|a| str_of(a, "type") == "hook_additional_context") else { continue };
@@ -574,26 +710,50 @@ fn read_helper(path: &Path, (since, until): (f64, f64), knobs: &Knobs, out: &mut
             Some(Value::Array(parts)) => parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
             other => other.and_then(Value::as_str).unwrap_or("").to_owned(),
         };
-        let said = text.lines().map(fold_space).filter(|l| !l.is_empty());
+        let said: Vec<String> = text.lines().filter_map(order_key).collect();
+        let event = str_of(att, "hookEvent");
+        if event == "SubagentStart" {
+            if let Some(last) = folds.last_mut().filter(|f| !f.resumed) {
+                last.resumed = true;
+                // Only close the fold if a takes_held event already ran before the resume; otherwise
+                // standing orders deferred by answer_limit still wait for the first tool/prompt answer.
+                if last.held_takes > 0 {
+                    last.closed = true;
+                }
+                orders.clear();
+            }
+            orders.extend(said);
+            continue;
+        }
         let at = record_epoch(&rec).unwrap_or(0.0);
-        match folds.last_mut() {
-            None if str_of(att, "hookEvent") == "SubagentStart" => orders.extend(said),
-            Some((fold, back)) if at >= *fold && at <= *fold + knobs.settle_s => back.extend(said.filter(|l| orders.contains(l))),
-            _ => {}
+        let Some(fold) = folds.last_mut().filter(|f| !f.closed && at >= f.at) else { continue };
+        let takes_held = matches!(event, "PostToolUse" | "PostToolUseFailure" | "UserPromptSubmit");
+        if !fold.resumed && at <= fold.at + knobs.settle_s {
+            if takes_held {
+                fold.held_takes += 1;
+            }
+            fold.back.extend(said.into_iter().filter(|l| fold.orders.contains(l)));
+        } else if takes_held && fold.held_takes < HELPER_HELD_TAKES {
+            fold.held_takes += 1;
+            fold.back.extend(said.into_iter().filter(|l| fold.orders.contains(l)));
         }
     }
-    let folds: Vec<_> = folds.into_iter().filter(|(at, _)| *at > since && *at <= until).collect();
-    if orders.is_empty() {
+    let folds: Vec<_> = folds.into_iter().filter(|f| f.at > since && f.at <= until).collect();
+    if folds.iter().all(|f| f.orders.is_empty()) {
         // A helper fleet gave nothing has nothing to lose; one read in part cannot be told.
         out.unread += usize::from(!whole && !folds.is_empty());
         return;
     }
-    for (at, back) in folds {
+    for fold in folds {
+        if fold.orders.is_empty() {
+            out.unread += usize::from(!whole);
+            continue;
+        }
         out.of += 1;
-        out.whole += usize::from(back.len() * 2 > orders.len());
-        out.lines = (out.lines.0 + back.len(), out.lines.1 + orders.len());
-        if at >= out.last.0 {
-            out.last = (at, path.file_stem().map(|s| s.to_string_lossy().trim_start_matches("agent-").to_owned()).unwrap_or_default());
+        out.whole += usize::from(fold.back.len() * 2 > fold.orders.len());
+        out.lines = (out.lines.0 + fold.back.len(), out.lines.1 + fold.orders.len());
+        if fold.at >= out.last.0 {
+            out.last = (fold.at, path.file_stem().map(|s| s.to_string_lossy().trim_start_matches("agent-").to_owned()).unwrap_or_default());
         }
     }
 }
@@ -602,41 +762,71 @@ fn judge(global: &Path, fold: &Seen, (read, heard): (&Read, &lineage::Lineage), 
     let mut out = Judged::default();
     let file = named_file(&store_dir(global), &read.session, &fold.held);
     let holds = |text: &str| fold.held.contains(text) || file.as_deref().is_some_and(|f| f.contains(text));
-    let mut before: Vec<(&String, &String)> = read.words.iter().filter(|(_, (at, _))| *at <= fold.at).map(|(id, (_, text))| (id, text)).collect();
-    let elsewhere: Vec<(&String, String)> = heard.words.iter().filter(|w| lineage::stamp_epoch(&w.ts).is_some_and(|at| at <= fold.at)).map(|w| (&w.id, fold_space(&w.text))).collect();
+    let mut before: Vec<(&String, CheckedWord)> = read.words.iter().filter(|(_, w)| w.at <= fold.at).map(|(id, w)| (id, w.clone())).collect();
+    let elsewhere: Vec<(&String, CheckedWord)> = heard
+        .words
+        .iter()
+        .filter_map(|w| lineage::stamp_epoch(&w.ts).filter(|at| *at <= fold.at).map(|at| (&w.id, CheckedWord::of(at, &w.text))))
+        .collect();
     // A message a restart or a fold wrote into two sessions is one message.
-    let new: Vec<(&String, &String)> = elsewhere.iter().filter(|(id, text)| !before.iter().any(|(i, t)| i == id || *t == text)).map(|(id, text)| (*id, text)).collect();
+    let new: Vec<(&String, CheckedWord)> = elsewhere
+        .into_iter()
+        .filter(|(id, w)| !before.iter().any(|(i, b)| *i == *id || b.raw == w.raw))
+        .collect();
     before.extend(new);
     out.unknown.extend(heard.short.clone());
-    let missing: Vec<String> = before
+    // A prompt that is only a login code or key is left out by the carry on purpose: never counted as missing, never printed.
+    let mut non_secret: Vec<(&String, CheckedWord)> = Vec::with_capacity(before.len());
+    for (id, w) in before {
+        if w.secret_only {
+            if !fold.kept.contains(id) {
+                out.secrets_left_out += 1;
+            }
+        } else {
+            non_secret.push((id, w));
+        }
+    }
+    let holds_word = |id: &String, w: &CheckedWord| {
+        fold.kept.contains(id) || holds(&w.masked) || holds(&w.raw) || holds(&format!("{WITHDRAWN_TOMBSTONE_PREFIX} statement {id}"))
+    };
+    let missing: Vec<String> = non_secret
         .iter()
-        .filter(|(id, text)| !fold.kept.contains(*id) && !holds(text) && !holds(&format!("{WITHDRAWN_TOMBSTONE_PREFIX} statement {id}")))
+        .filter(|(id, w)| !holds_word(id, w))
         .map(|(id, _)| (*id).clone())
         .collect();
-    let in_context = |id: &String, text: &str| fold.kept.contains(id) || fold.held.contains(text) || fold.held.contains(&format!("{WITHDRAWN_TOMBSTONE_PREFIX} statement {id}"));
-    let context = before.iter().filter(|(id, text)| in_context(id, text)).count();
-    out.words = (context, before.len());
-    let filed = before.len() - context - missing.len();
+    let in_context = |id: &String, w: &CheckedWord| {
+        fold.kept.contains(id)
+            || fold.held.contains(&w.masked)
+            || fold.held.contains(&w.raw)
+            || fold.held.contains(&format!("{WITHDRAWN_TOMBSTONE_PREFIX} statement {id}"))
+    };
+    let context = non_secret.iter().filter(|(id, w)| in_context(id, w)).count();
+    out.words = (context, non_secret.len());
+    let filed = non_secret.len() - context - missing.len();
     if filed > 0 {
-        out.partly.push(format!("{filed} of {} owner messages are only in the carry file", before.len()));
+        out.partly.push(format!("{filed} of {} owner messages are only in the carry file", non_secret.len()));
     }
     if file.is_none() && !missing.is_empty() {
-        out.unknown.push(format!("{} of {} owner messages are only in a carry file that does not read", missing.len(), before.len()));
+        out.unknown.push(format!("{} of {} owner messages are only in a carry file that does not read", missing.len(), non_secret.len()));
     } else if !missing.is_empty() {
-        out.lost.push(("words", named("owner messages", &missing, before.len())));
+        out.lost.push(("words", named("owner messages", &missing, non_secret.len())));
     }
     out.unknown.extend(read.unread.map(str::to_owned));
 
-    // His answer: what the summary says of each recent message, against what the seat wrote back.
+    // His answer: what the summary (and carry mark) says of each recent message, against what the seat wrote back.
     if fold.summary.is_empty() {
         out.unknown.push("no summary of it was found".into());
     }
     let (mut reopened, mut unmet, mut flipped, mut unsure) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (id, said) in &fold.said {
-        let Some((_, text)) = read.words.get(id).filter(|(at, _)| *at <= fold.at && fold.at - at <= knobs.reply_window_s) else { continue };
-        let claim = called_open(&fold.summary, text, knobs);
+        let Some(word) = read.words.get(id).filter(|w| w.at <= fold.at && fold.at - w.at <= knobs.reply_window_s) else { continue };
+        let mark = carry_reply_mark(&fold.held, id).or_else(|| file.as_deref().and_then(|f| carry_reply_mark(f, id)));
+        let carry_answered = mark.is_some_and(|m| m.starts_with("answered"));
+        let carry_open = mark == Some("not answered");
+        let claim = called_open(&fold.summary, &word.raw, knobs);
         match claim {
-            Some(true) if said.full => reopened.push(id.clone()),
+            Some(true) if said.full && !carry_answered => reopened.push(id.clone()),
+            _ if said.full && carry_open => reopened.push(id.clone()),
             Some(false) if !said.any => unmet.push(id.clone()),
             Some(false) if !said.full && was_open.contains(id) => flipped.push(id.clone()),
             Some(false) if !said.full => unsure.push(id.clone()),
@@ -665,6 +855,7 @@ fn judge(global: &Path, fold: &Seen, (read, heard): (&Read, &lineage::Lineage), 
     if fold.goal.as_ref().is_some_and(|g| !fold.goal_held && !holds(g)) { out.lost.push(("goal", "its goal is missing".into())); }
 
     judge_bests(fold, read.folds.last().is_some_and(|f| f.id == fold.id), &read.bests, &holds, knobs, &mut out);
+    judge_settled(fold, &read.settled, &holds, knobs, &mut out);
 
     // Open promises: the fold score's own counts.
     match row.and_then(|r| r.get("fidelity")).and_then(Value::as_object) {
@@ -747,7 +938,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
 
     let mut positions: Map<String, Value> = last.get("sessions").and_then(Value::as_object).cloned().unwrap_or_default();
     positions.retain(|_, p| p.get("at").and_then(Value::as_f64).is_some_and(|at| now - at < KEEP_POSITION_S));
-    let (mut good, mut bad, mut unknown, mut partly, mut machine) = (0usize, 0usize, 0usize, 0usize, 0u64);
+    let (mut good, mut bad, mut unknown, mut partly, mut machine, mut secrets_left_out) = (0usize, 0usize, 0usize, 0usize, 0u64, 0usize);
     let (mut words, mut helpers) = ((0usize, 0usize), (0usize, 0usize));
     let mut bests = Bests::default();
     let mut findings: Vec<Value> = Vec::new();
@@ -772,7 +963,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
             path => read_session(global, session, path, from, said, knobs),
         };
         let read = match read {
-            Ok(read) => Read { bests: best::list(global, front_root, &seat), ..read },
+            Ok(read) => Read { bests: best::list(global, front_root, &seat), settled: settled::list(global, front_root, &seat), ..read },
             Err(why) => {
                 seats.insert(seat.clone());
                 unknown += scored.len().max(1);
@@ -800,6 +991,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
                 said = Judged { unknown: vec!["it was still being written".into()], ..Judged::default() };
             }
             words = (words.0 + said.words.0, words.1 + said.words.1);
+            secrets_left_out += said.secrets_left_out;
             helpers = (helpers.0 + said.helpers.0, helpers.1 + said.helpers.1);
             bests.right += said.bests.right;
             bests.wrong += said.bests.wrong;
@@ -833,7 +1025,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
         }
         if let Some(fold) = read.folds.last() {
             // Only what the next compaction can still be judged on.
-            let recent = |id: &str| read.words.get(id).is_some_and(|(at, _)| fold.at - at <= knobs.reply_window_s);
+            let recent = |id: &str| read.words.get(id).is_some_and(|w| fold.at - w.at <= knobs.reply_window_s);
             let said: Map<String, Value> = fold.said.iter().filter(|(id, _)| recent(id)).map(|(id, s)| (id.clone(), s.to_json())).collect();
             let open: Vec<&String> = was_open.iter().filter(|id| recent(id)).collect();
             positions.insert(session.clone(), json!({"ino": read.ino, "offset": read.next, "fold": fold.id, "at": fold.at, "said": said, "open": open}));
@@ -851,7 +1043,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
     let mut doc = json!({
         "v": 1, "at": now, "since": since, "late_after": now + 2.0 * knobs.every_s, "state": state, "cursor": cursor, "sessions": positions,
         "seats": seats.len(), "compactions": {"good": good, "bad": bad, "unknown": unknown, "partly": partly},
-        "words": {"held": words.0, "of": words.1}, "helpers": {"held": helpers.0, "of": helpers.1},
+        "words": {"held": words.0, "of": words.1}, "secrets_left_out": secrets_left_out, "helpers": {"held": helpers.0, "of": helpers.1},
         "bests": {"right": bests.right, "wrong": bests.wrong, "silent": bests.silent, "early": bests.early},
         "helper_folds": {"of": helper_folds.of, "whole": helper_folds.whole, "lines": {"back": helper_folds.lines.0, "of": helper_folds.lines.1}, "unread": helper_folds.unread},
         "machine_words": machine, "findings": findings, "owed": owed,
@@ -915,6 +1107,9 @@ fn head(doc: &Value) -> String {
     let all = n("good") + n("bad") + n("unknown") + n("partly");
     let of = |k: &str, part: &str| doc[k][part].as_u64().unwrap_or(0);
     let mut tail = String::new();
+    if doc["secrets_left_out"].as_u64().unwrap_or(0) > 0 {
+        tail.push_str(&format!(". Login codes or keys left out on purpose: {}", doc["secrets_left_out"]));
+    }
     if of("helper_folds", "of") > 0 {
         tail.push_str(&format!(". Compactions inside helpers that brought their standing orders back: {} of {}", of("helper_folds", "whole"), of("helper_folds", "of")));
     }

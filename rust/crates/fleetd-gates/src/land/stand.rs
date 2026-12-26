@@ -6,6 +6,7 @@
 
 use super::boxes::Boxes;
 use super::next::{self, folder_head, ByFab};
+use super::shared;
 use fleetd_infra::{crypto, fabhome};
 use fleetd_land::areas::{Areas, Ask};
 use fleetd_land::behind;
@@ -36,6 +37,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: fleet-land [--home DIR] run|stop|heads PROJECT
        fleet-land [--home DIR] enter PROJECT [DIR]
        fleet-land [--home DIR] undo PROJECT CHANGE|SHA WHY... [--preview]
+       fleet-land [--home DIR] giveup PROJECT LANE WHY...
        fleet-land [--home DIR] read PROJECT SHA [--area FOLDER]
        fleet-land [--home DIR] judge PROJECT CHANGE|SHA right|wrong WHY...
        fleet-land merge REPO.json TIP
@@ -127,7 +129,9 @@ impl Follows {
         let (now, all) = (self.now(), Arc::clone(self));
         let mut boxes = Boxes::new(self.jobs(store, over), Box::new(move || all.now().tests_jobs.clone()), now.list_wall_ms, now.tests_a_job, now.tests_first_ms);
         boxes.apart_ms = now.engine.out.apart_ms;
-        boxes.estate = Some(self.home.clone());
+        // The GLOBAL folder, not the fleet home: `fleet q dead-parts` reads `<global>/dead-parts.json`
+        // (fleetd-console/src/lib.rs dead_parts_answer), so a reading written to the home lands where nobody reads it.
+        boxes.estate = Some(self.home.join("_global"));
         boxes
     }
 
@@ -158,6 +162,8 @@ pub(super) enum Asks {
     Undo(desk::Undo),
     /// Drops an undo by name that is not out. Its own order, so that a process that does not know it takes it for no undo.
     Withdraw { project: String, name: String, by: String },
+    /// Says that a refused change on `lane` is given up so nobody is rung about it any more.
+    GiveUp { project: String, lane: String, by: String, why: String, is_lead: bool },
     Judge { project: String, name: String, by: String, right: bool, why: String },
     /// `by` has read exactly this commit.
     Read { project: String, tip: String, by: String },
@@ -168,6 +174,8 @@ pub(super) enum Asks {
     /// The first of these that nobody has in hand.
     Next { project: String, offers: Vec<Offer>, by: String, family: String, hold_ms: u64 },
     ReadAfter { project: String, change: Oid, commits: Vec<Oid>, by: String, family: String, fix: Option<Oid>, why: String },
+    /// Whether this commit of that folder builds on main as it is now. Nothing lands and no row is written.
+    Try { project: String, tip: Oid, from: PathBuf, by: String },
 }
 
 impl Asks {
@@ -238,11 +246,19 @@ fn proven(home: &Path, signed: &str, sig: &str) -> Result<Signed, Fault> {
     if !holds_now(home, &[SEALED, signed.as_bytes()].concat(), sig)? {
         return Err(Fault("no key the front holds now signed this order. Next: ask again by fleet land".into()));
     }
-    let order: Signed = serde_json::from_str(signed).map_err(|e| Fault(format!("a signed order does not read: {e}")))?;
-    if Wall.now_ms().abs_diff(order.at_ms) > PATIENCE.as_millis() as u64 {
-        return Err(Fault(format!("the order is of {}, longer ago than anybody waits. Next: ask again by fleet land", utc(order.at_ms))));
+    serde_json::from_str(signed).map_err(|e| Fault(format!("a signed order does not read: {e}")))
+}
+
+/// What a signed order, whose key the front proved, comes to at this time. One that is older than anybody waits is not served;
+/// the seat in it stays, so its author hears so. One served already is refused.
+fn came(order: Signed, now_ms: u64, seen: &Mutex<HashSet<String>>) -> Result<Came, Fault> {
+    if now_ms.abs_diff(order.at_ms) > PATIENCE.as_millis() as u64 {
+        return Ok(Came::Expired(order.ask, format!("the order is of {}, longer ago than anybody waits. Next: ask again by fleet land", utc(order.at_ms))));
     }
-    Ok(order)
+    if !seen.lock().unwrap_or_else(PoisonError::into_inner).insert(order.id) {
+        return Err(Fault("this order has been served already. Next: ask again by fleet land".into()));
+    }
+    Ok(Came::Order(order.ask, true))
 }
 
 /// An area by the folder the project gives it, and the landing whose commit begins like this. A row about any other would count
@@ -301,6 +317,12 @@ pub(super) fn hand_over(home: &Path, name: &str, mut ask: Asks, seal: &Seal, wai
         *change = commit;
     }
     let tip = ask.change().map(|asked| (asked.tip.clone(), asked.author.clone()));
+    // A try is told to nobody who no longer waits.
+    let next = if matches!(ask, Asks::Try { .. }) {
+        "Next: ask again. That is a new try, on main as it is then; this one's answer is told to nobody"
+    } else {
+        "The work goes on, and its answer comes to you in the project's room. Asked again it is not done twice"
+    };
     let signed = serde_json::to_string(&Signed { id: next_id(), at_ms: Wall.now_ms(), ask }).map_err(|e| Fault(e.to_string()))?;
     let sig = seal(&[SEALED, signed.as_bytes()].concat()).map_err(|e| Fault(format!("the order was not signed: {e}")))?;
     let paper = Paper::Signed { signed, sig };
@@ -308,7 +330,14 @@ pub(super) fn hand_over(home: &Path, name: &str, mut ask: Asks, seal: &Seal, wai
         return Ok((said.done, said.lines));
     }
     let other = tip.and_then(|(tip, by)| carried(home, name, &tip, &by)).unwrap_or_default();
-    Err(Fault(format!("{}{other}{}The work goes on, and its answer comes to you in the project's room. Asked again it is not done twice", words::NOT_YET, waits_on(home, name, &paper))))
+    Err(Fault(format!("{}{other}{}{next}", words::NOT_YET, waits_on(home, name, &paper))))
+}
+
+/// Whether `tip`, a commit of the folder `from` that may be on no branch, builds on main as it is now: asked by an order this
+/// front signs, in the name of a seat that may land there and needs no key for it, as nothing lands. A fault is no answer.
+pub fn try_out(home: &Path, name: &str, by: &str, (from, tip): (&Path, &Oid), seal: &Seal, wait: Duration) -> Result<words::Tried, Fault> {
+    let ask = Asks::Try { project: name.to_owned(), tip: tip.clone(), from: from.to_owned(), by: by.to_owned() };
+    hand_over(home, name, ask, seal, wait).map(|(_, lines)| words::read_tried(lines.first().map_or("", String::as_str)))
 }
 
 /// Says that somebody else has handed in this very commit, and no answer to it is in the log.
@@ -344,10 +373,13 @@ struct Whose {
 /// Whose key the front proved for this order. One by hand is waited for by its shell.
 fn whose(ask: &Result<Came, Fault>) -> Option<Whose> {
     let (seat, about) = match ask {
+        // The front proved the key before the age was read, so the seat in it is the one that asked.
+        Ok(Came::Expired(ask, _)) => return whose(&Ok(Came::Order(ask.clone(), true))),
         Ok(Came::Order(Asks::Enter { asked, .. } | Asks::Request { asked, .. }, true)) => (asked.by(), asked.tip.to_string()),
         Ok(Came::Again(asked)) if seat_of(asked.by()) == asked.by() => (asked.by(), asked.tip.to_string()),
         Ok(Came::Order(Asks::Undo(desk::Undo { name, by, .. }), true)) => (by.as_str(), format!("undo {name}")),
         Ok(Came::Order(Asks::Withdraw { name, by, .. }, true)) => (by.as_str(), format!("withdraw the undo of {name}")),
+        Ok(Came::Order(Asks::GiveUp { lane, by, .. }, true)) => (by.as_str(), format!("give up {lane}")),
         Ok(Came::Order(Asks::Read { tip, by, .. }, true)) => (by.as_str(), format!("read {tip}")),
         Ok(Came::Order(Asks::Reread { area, commit, by, .. }, true)) => (by.as_str(), format!("read {area} whole at {commit}")),
         _ => return None,
@@ -387,11 +419,10 @@ pub(super) struct Landeds {
 pub(super) fn note_landed(orders: &Path, lane: &str, sha: &str) -> Result<(), String> {
     let _ = std::fs::create_dir_all(orders); // fail-open-allow: a project no standing process ever served has none yet
     let id = next_id();
-    let (new, there) = (orders.join(format!("landed-{id}.new")), orders.join(format!("landed-{id}")));
+    let there = orders.join(format!("landed-{id}"));
     serde_json::to_vec(&serde_json::json!({"lane": lane, "sha": sha}))
         .map_err(|e| e.to_string())
-        .and_then(|t| std::fs::write(&new, t).map_err(|e| e.to_string()))
-        .and_then(|()| std::fs::rename(&new, &there).map_err(|e| e.to_string()))
+        .and_then(|t| shared::publish_state(&there, &t).map_err(|e| e.to_string()))
 }
 
 /// What the standing process said landed: one file a landing, named `landed-<id>` in the project's orders.
@@ -416,6 +447,51 @@ pub(super) fn landed(home: &Path) -> Vec<Landeds> {
         }
     }
     found
+}
+
+/// A shared folder that has not reached main since a landing of its project: `<project>.follow` beside the orders,
+/// there until the folder is on main.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Behind {
+    /// Times it was asked since the last landing.
+    pub(super) tries: u32,
+    /// Not asked before this.
+    pub(super) next_s: f64,
+    /// Since when main could not be fetched.
+    pub(super) failing_since_s: Option<f64>,
+    /// The key of the last row the room has of it.
+    pub(super) told: String,
+}
+
+fn behind_file(home: &Path, project: &str) -> PathBuf {
+    home.join(desk::DIR).join(format!("{project}.follow"))
+}
+
+/// Every folder that is still to follow. One whose file does not read is asked as a new one.
+pub(super) fn behind(home: &Path) -> Vec<(String, Behind)> {
+    let files = std::fs::read_dir(home.join(desk::DIR)).into_iter().flatten().flatten().map(|e| e.path());
+    files
+        .filter(|p| p.extension().is_some_and(|x| x == "follow"))
+        .filter_map(|p| {
+            let read = std::fs::read(&p).ok().and_then(|t| serde_json::from_slice(&t).ok()); // fail-open-allow: asked again from the start
+            Some((p.file_stem()?.to_str()?.to_owned(), read.unwrap_or_default()))
+        })
+        .collect()
+}
+
+pub(super) fn keep_behind(home: &Path, project: &str, behind: &Behind) -> Result<(), String> {
+    let file = behind_file(home, project);
+    serde_json::to_vec(behind).map_err(|e| e.to_string()).and_then(|t| shared::publish_state(&file, &t).map_err(|e| format!("{}: {e}", file.display())))
+}
+
+/// Something landed: the folder is asked now, and what its room heard and since when it fails stay.
+pub(super) fn follow_now(home: &Path, project: &str) -> Result<(), String> {
+    let kept = std::fs::read(behind_file(home, project)).ok().and_then(|t| serde_json::from_slice::<Behind>(&t).ok()); // fail-open-allow: none yet
+    keep_behind(home, project, &Behind { tries: 0, next_s: 0.0, ..kept.unwrap_or_default() })
+}
+
+pub(super) fn caught_up(home: &Path, project: &str) {
+    let _ = std::fs::remove_file(behind_file(home, project)); // fail-open-allow: one that stays is asked once more
 }
 
 /// What lay longer than this is no news: the front was away, or its author has asked again long ago.
@@ -580,6 +656,10 @@ pub fn cli(args: &[String]) -> i32 {
         ["enter", name] => home().and_then(|h| enter(&h, name, Path::new("."))),
         ["enter", name, dir] => home().and_then(|h| enter(&h, name, Path::new(dir))),
         ["undo", name, "--withdraw", change] => home().and_then(|h| order(&h, name, &Paper::Hand(Asks::Withdraw { project: (*name).into(), name: (*change).into(), by: seat() }), PATIENCE)),
+        ["giveup", name, lane, why @ ..] if reason(why).is_some() => home().and_then(|h| {
+            let ask = Asks::GiveUp { project: (*name).into(), lane: (*lane).into(), by: seat(), why: reason(why).unwrap_or_default(), is_lead: false };
+            order(&h, name, &Paper::Hand(ask), PATIENCE)
+        }),
         ["undo", name, said @ ..] => match plain(said, Some("--preview")).as_ref().and_then(|(words, asks)| Some((words.split_first()?, *asks))) {
             Some(((change, _), true)) => home().and_then(|h| preview(&h, &kept(&h, name)?.project, change)).map(|lines| Said { done: true, lines }),
             Some(((change, why), false)) if !why.is_empty() => home().and_then(|h| {
@@ -654,9 +734,20 @@ fn settings(home: &Path) -> Product {
     Product::fleet(&home.join("_global"), Some(&fabhome::beside(home)), Catalog::shipped_fleet_arc())
 }
 
+/// Reads `land.next.projects` rows once through the stat-cached settings reader.
+pub(crate) fn projects_words(home: &Path) -> Result<Vec<String>, Fault> {
+    next::words_of(&settings(home), project::PROJECTS)
+}
+
+/// Extracts project names from already-read `land.next.projects` rows.
+pub(crate) fn names_from(rows: &[String]) -> Vec<String> {
+    rows.iter().filter_map(|row| Some(row.split_once('=')?.0.trim().to_string())).collect()
+}
+
 /// Whether an engine that starts now would take its settings; else its own words why not.
-pub(crate) fn starts(home: &Path, name: &str) -> Result<(), Fault> {
-    kept(home, name).map(drop)
+pub(crate) fn starts_with(home: &Path, name: &str, text: &[u8], projects: Result<&[String], &str>) -> Result<(), Fault> {
+    let path = home.join(desk::DIR).join(format!("{name}.json"));
+    kept_from(home, name, &path, text, projects).map(drop)
 }
 
 /// The room of a project, by its name.
@@ -665,23 +756,34 @@ pub(crate) fn room_of(home: &Path, fab_home: &Path, name: &str) -> Result<String
     super::lead::room_of(home, fab_home, &root)
 }
 
-/// The projects this home's settings know. Settings that do not read are said by whoever starts, not here.
-pub(crate) fn names(home: &Path) -> Vec<String> {
-    let rows = next::words_of(&settings(home), project::PROJECTS).unwrap_or_default();
-    rows.iter().filter_map(|row| Some(row.split_once('=')?.0.trim().to_string())).collect()
-}
-
 fn kept(home: &Path, name: &str) -> Result<Kept, Fault> {
     let path = home.join(desk::DIR).join(format!("{name}.json"));
     let text = std::fs::read(&path).map_err(io(&path))?; // fail-open-allow: the error goes out with its path
-    let kept: Kept = serde_json::from_slice(&text).map_err(|e| Fault(format!("{}: {e}", path.display())))?;
+    let projects = projects_words(home);
+    let rows = projects.as_deref().map_err(|Fault(why)| why.as_str());
+    kept_from(home, name, &path, &text, rows)
+}
+
+fn kept_from(home: &Path, name: &str, path: &Path, text: &[u8], projects: Result<&[String], &str>) -> Result<Kept, Fault> {
+    let kept: Kept = serde_json::from_slice(text).map_err(|e| Fault(format!("{}: {e}", path.display())))?;
     if kept.project.name != name || kept.log != desk::log_of(home, name) {
         return Err(Fault(format!("{}: it must name project {name} and the log {}", path.display(), desk::log_of(home, name).display())));
     }
-    if !private(&kept.project) && project::named(name, &next::words_of(&settings(home), project::PROJECTS)?)? != kept.project {
-        return Err(Fault(format!("{}: its project is not the row of {name} in {}. Next: make the two the same", path.display(), project::PROJECTS)));
+    if !private(&kept.project) {
+        let rows = projects.map_err(|why| Fault(why.to_owned()))?;
+        if project::named(name, rows)? != kept.project {
+            return Err(Fault(format!("{}: its project is not the row of {name} in {}. Next: make the two the same", path.display(), project::PROJECTS)));
+        }
     }
     project::check_tests_parts(&kept.project.tests_parts)?;
+    // Each of these ends a part for good while every beat goes on.
+    let engine = &kept.engine;
+    let runs_none = engine.behind.cores == 0 && kept.project.tests_behind == TestsBehind::Engine;
+    for (zero, key, ends) in [(engine.out.out_an_hour == 0, "out.out_an_hour", "takes no red change out"), (engine.hunts_at_once == 0, "hunts_at_once", "hunts no red"), (runs_none, "behind.cores", "runs no test behind main")] {
+        if zero {
+            return Err(Fault(format!("{}: engine.{key} is 0, and with it the engine {ends}. Next: write 1 or more there", path.display())));
+        }
+    }
     Ok(kept)
 }
 
@@ -806,12 +908,20 @@ fn order(home: &Path, name: &str, paper: &Paper, wait: Duration) -> Result<Said,
 
 /// None: the answer is not there yet, and the order stands.
 fn waited(home: &Path, name: &str, paper: &Paper, wait: Duration) -> Result<Option<Said>, Fault> {
+    waited_while(home, name, paper, wait, STARTED_AGAIN)
+}
+
+/// How often a wait looks whether a process still stands.
+const STANDS_EVERY: Duration = Duration::from_secs(5);
+
+/// [waited] that ends once no process has stood for "gone" at a stretch: an engine that died is not waited for.
+fn waited_while(home: &Path, name: &str, paper: &Paper, wait: Duration, gone: Duration) -> Result<Option<Said>, Fault> {
     let dir = orders_of(home, name);
     std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     let id = next_id();
-    let (new, asked, said) = (dir.join(format!("{id}.new")), dir.join(format!("{id}.order")), dir.join(format!("{id}.said")));
+    let (asked, said) = (dir.join(format!("{id}.order")), dir.join(format!("{id}.said")));
     let text = serde_json::to_vec(paper).map_err(|e| Fault(e.to_string()))?;
-    std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &asked)).map_err(io(&asked))?;
+    shared::publish_state(&asked, &text).map_err(io(&asked))?;
     let log = desk::log_of(home, name);
     // Read before the lock is probed, for the probe makes a log that is not there.
     let started_again = wrote_lately(&log, &dir);
@@ -822,7 +932,16 @@ fn waited(home: &Path, name: &str, paper: &Paper, wait: Duration) -> Result<Opti
     };
     eprint!("{idle}");
     let from = Instant::now();
+    let (mut free_since, mut looked) = ((!idle.is_empty()).then_some(from), from);
     while from.elapsed() < wait {
+        if looked.elapsed() >= gone.min(STANDS_EVERY) {
+            looked = Instant::now();
+            free_since = Rows::lock_free(&log).then(|| free_since.unwrap_or(looked));
+            if free_since.is_some_and(|since| since.elapsed() >= gone) {
+                let (s, at) = (gone.as_secs(), asked.display());
+                return Err(Fault(format!("{}no process has stood for {name} for {s} s: the order waits in {at}. Next: tell the seat that keeps the landing process", words::NOT_YET)));
+            }
+        }
         if let Ok(text) = std::fs::read(&said) { // fail-open-allow: not there yet; the wait has an end that says so
             let answer: Heard = serde_json::from_slice(&text).map_err(|e| Fault(format!("{}: {e}", said.display())))?;
             let _ = std::fs::remove_file(&said); // fail-open-allow: an answer that stays is told in the room as well
@@ -879,7 +998,7 @@ fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &dyn Fn(Asks)
     if book.missing > 0 {
         eprintln!("{} commits of main are not looked at yet, so this is too low. Next: ask again", book.missing);
     }
-    let count = book.count(now);
+    let count = book.count();
     let (by, project) = (by.to_owned(), name.to_owned());
     let family = || s.family(&by).map(str::to_owned).ok_or_else(|| Fault(format!("the family of {by:?} is not known. Next: name it in unread.families in {}", path.display())));
     let whole = |c: &unread::Change| {
@@ -898,7 +1017,7 @@ fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &dyn Fn(Asks)
         [] => {
             // What is owed: the first rank to zero, and the day's sample of the rest, each with who read it.
             // The rest of the unread is no debt and is not listed.
-            let sample = unread::sample(&count, &s, &project, now);
+            let sample = unread::sample(count, &s, &project, now);
             let held: std::collections::HashMap<&str, &(String, u64)> =
                 count.unread.iter().filter_map(|c| c.held.as_ref().map(|h| (c.id.as_str(), h))).collect();
             let in_hand = |id: &str| held.get(id).map_or(String::new(), |(who, until)| format!(" [{who} has it until {}]", utc_day(*until)));
@@ -919,7 +1038,7 @@ fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &dyn Fn(Asks)
                     found
                 )
             };
-            let mut lines = vec![unread::line(&count, &s, &project, now)];
+            let mut lines = vec![unread::line(count, &s, &project, now)];
             lines.extend(count.unread.iter().filter(|c| c.rank == 0).map(|c| whole(c) + &c.held.as_ref().map_or(String::new(), |(who, until)| format!(" [{who} has it until {}]", utc_day(*until)))));
             if s.sample_a_day > 0 {
                 lines.push(format!("sample of today ({}):", sample.today.len()));
@@ -930,9 +1049,9 @@ fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &dyn Fn(Asks)
             }
             Ok(Said { done: true, lines })
         }
-        ["--line"] => Ok(Said { done: true, lines: vec![unread::line(&count, &s, &project, now)] }),
+        ["--line"] => Ok(Said { done: true, lines: vec![unread::line(count, &s, &project, now)] }),
         ["next"] => {
-            let offers = unread::offers(&count, &s, &by)?;
+            let offers = unread::offers(count, &s, &by)?;
             let mut said = send(Asks::Next { project: project.clone(), offers, by: by.clone(), family: family()?, hold_ms: s.hold_ms })?;
             if let Some(c) = said.lines.first().and_then(|id| count.unread.iter().find(|c| c.id.as_str() == id)) {
                 let ids: Vec<&str> = c.commits.iter().map(Oid::as_str).collect();
@@ -946,10 +1065,10 @@ fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &dyn Fn(Asks)
             Ok(said)
         }
         ["clean", change] => {
-            answer(book.named(change, now)?, None, String::new())
+            answer(book.named(change)?, None, String::new())
         }
         ["fix", change, commit, why @ ..] if reason(why).is_some() => {
-            answer(book.named(change, now)?, Some(book.commit(commit)?), reason(why).unwrap_or_default())
+            answer(book.named(change)?, Some(book.commit(commit)?), reason(why).unwrap_or_default())
         }
         _ => Err(Fault(UNREAD.into())),
     }
@@ -1112,37 +1231,42 @@ fn run(home: &Path, name: &str) -> Result<(), Fault> {
     say(&Names::read(&log.after(0, usize::MAX)?).say()[0]);
     let jobs = follows.jobs(&store, &over);
     let words = |proof: &Proof| types.words(proof).or_else(|| jobs.words(proof));
-    let clerk = Clerk { home, project: &kept.project, desk: &desk, parts: &parts, words: &words, log, store: &store, orders: &orders, tell, say: &say, hands: Mutex::default(), seen: Mutex::default(), reds: Mutex::new(RedSaid::open(&orders)), trees: &git, out: &kept.engine.out };
+    let tries = |tip: &Oid, from: &Path| -> Result<String, Fault> {
+        desk::bring(&store, from, tip)?;
+        let not = |why: String| Ok(format!("tried, and nothing is known of {tip}: {why}"));
+        let ask = match door.to_try(tip) {
+            Ok(ask) => ask,
+            Err(why) => return not(why),
+        };
+        let by_part = follows.now().project.types.iter().any(|word| word.contains("{part}"));
+        types.spare(&ask).map_or_else(|| not("this project has no warm rooms".into()), |proof| Ok(words::say_tried(tip, &proof, by_part)))
+    };
+    let clerk = Clerk { home, project: &kept.project, desk: &desk, parts: &parts, words: &words, log, store: &store, orders: &orders, tell, say: &say, hands: Mutex::default(), seen: Mutex::default(), reds: Mutex::new(RedSaid::open(&orders)), trees: &git, out: &kept.engine.out, tries: &tries };
     let left = clerk.left_over()?;
     let pool = OrderPool::new(MAX_ORDER_WORKERS, |work| clerk.run_work(work));
+    // The process before this one wrote what a job that is taken over had told it.
+    let mut known: HashMap<(String, Check), usize> = HashMap::new();
+    for e in log.after(0, usize::MAX).unwrap_or_default() { // fail-open-allow: this log is in memory and always reads
+        match &e.event {
+            Event::Answered(p) => *known.entry((p.job.clone(), p.check.clone())).or_default() += 1,
+            Event::PassedBatch(b) => {
+                for item in &b.tests {
+                    *known.entry((b.job.clone(), Check::Test(item.test.clone()))).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    shop.logged(known);
+    // The object store this engine rolls up: its own project's, and no other's.
+    let own = store.join(".git");
     std::thread::scope(|s| {
         let (over, clerk, pool) = (&over, &clerk, &pool);
         for (path, ask) in left {
             pool.submit(s, Work::Finish(path, ask));
         }
         s.spawn(|| {
-            // The process before this one wrote what such a job had told it, and a red told twice would pass for two.
-            let mut known: HashMap<(String, Check), usize> = HashMap::new();
-            for e in log.after(0, usize::MAX).unwrap_or_default() { // fail-open-allow: this log is in memory and always reads
-                match &e.event {
-                    Event::Answered(p) => *known.entry((p.job.clone(), p.check.clone())).or_default() += 1,
-                    Event::PassedBatch(b) => {
-                        for item in &b.tests {
-                            *known.entry((b.job.clone(), Check::Test(item.test.clone()))).or_default() += 1;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let known = Mutex::new(known);
-            shop.left(&|mut heard| {
-                {
-                    let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
-                    heard.retain(|p| known.get_mut(&(p.job.clone(), p.check.clone())).filter(|n| **n > 0).map(|n| *n -= 1).is_none());
-                }
-                if heard.is_empty() {
-                    return;
-                }
+            shop.left(&|heard| {
                 say(&format!("{} answers of tests that the process before this one asked", heard.len()));
                 if let Err(Fault(why)) = log.append_all(Wall.now_ms(), heard.into_iter().map(Event::Answered).collect()) {
                     say(&why);
@@ -1155,8 +1279,8 @@ fn run(home: &Path, name: &str) -> Result<(), Fault> {
                 std::thread::sleep(LOOK);
                 let now: desk::Now = door.waits_on().into_iter().map(|(c, what)| (c.0, what)).collect();
                 if last.as_ref() != Some(&now) {
-                    let (new, to) = (orders.join("now.new"), orders.join(desk::NOW));
-                    let wrote = serde_json::to_vec(&now).map_err(std::io::Error::other).and_then(|t| std::fs::write(&new, t)).and_then(|()| std::fs::rename(&new, &to));
+                    let to = orders.join(desk::NOW);
+                    let wrote = serde_json::to_vec(&now).map_err(std::io::Error::other).and_then(|t| shared::publish_state(&to, &t));
                     last = wrote.is_ok().then_some(now);
                 }
                 if Wall.now_ms().saturating_sub(told) > STALL_MS {
@@ -1195,7 +1319,7 @@ fn run(home: &Path, name: &str) -> Result<(), Fault> {
         });
         s.spawn(|| {
             // What is unread is counted by whoever opens the book (unread_book.rs), so the engine opens it each beat. Its
-            // own thread: the wait for the book's lock and git hold up nothing else.
+            // own thread: reading and git hold up nothing else.
             let (mut next, mut said) = (0, String::new());
             while !ends() {
                 if Wall.now_ms() >= next {
@@ -1230,14 +1354,22 @@ fn run(home: &Path, name: &str) -> Result<(), Fault> {
                 std::thread::sleep(LOOK);
             }
             pool.close();
+            // Only the word calls jobs off; one that ends because its log was taken leaves them to that one.
+            if stop_file.exists() {
+                next::stop_word();
+            }
             over.store(true, Ordering::SeqCst);
             say("stops: nothing new is asked, and what is asked is called off");
         });
-        // Once an hour, nice, a thread of its own rolls up the object store of every project whose packs or loose
-        // objects grew past their bound (fleetd-land rollup.rs); it holds no lock the door needs.
-        fleetd_land::rollup::forever(s, home, &ends, &say);
+        // Once an hour, nice, a thread of its own rolls up the object store of THIS project when its packs or loose
+        // objects grew past their bound (fleetd-land rollup.rs); it holds no lock the door needs. Another project's
+        // store is another engine's to roll, and this one standing for `name` has no say over it.
+        fleetd_land::rollup::forever(s, &own, &ends, &say);
         engine.run(&hear);
     });
+    if let Some(jobs) = next::called_off_by_stop() {
+        say(&format!("stopped: {} of its jobs called off{}{}", jobs.len(), if jobs.is_empty() { "" } else { ": " }, jobs.join(", ")));
+    }
     log.stands()
 }
 
@@ -1357,6 +1489,8 @@ enum Work {
 enum Came {
     /// With the name in it proved by the front, or not.
     Order(Asks, bool),
+    /// A signed order, proved by the front, that is too old to serve, and why. Its author is told.
+    Expired(Asks, String),
     /// A change that was handed in and judged before, and has no answer.
     Again(Asked),
 }
@@ -1424,10 +1558,8 @@ impl RedSaid {
     /// The marks on disk when they changed, written whole beside the orders.
     fn flush(&mut self) -> Result<(), Fault> {
         if self.dirty {
-            let (new, there) = (self.ledger.with_extension("new"), self.ledger.clone());
             let text = serde_json::to_vec(&RedLedger { told: self.told.clone(), done: self.done.clone(), named: self.named.clone() }).map_err(|e| Fault(e.to_string()))?;
-            std::fs::write(&new, text).map_err(io(&new))?;
-            std::fs::rename(&new, &there).map_err(io(&there))?;
+            shared::publish_state(&self.ledger, &text).map_err(io(&self.ledger))?;
             self.dirty = false;
         }
         Ok(())
@@ -1462,6 +1594,34 @@ fn taken_out(state: &RedSaid, red: &heads::OpenRed) -> bool {
     out.is_some_and(|&(out, ..)| !state.proofs.keys().any(|(t, at)| *t == red.test && state.landed_at.get(at).is_some_and(|&seq| seq >= out)))
 }
 
+/// Serves an order of the process before this one until it is answered, at most `times`. Whether the order has its answer.
+/// `serve` takes the order and whether a fault in it is to be asked again instead of answered.
+fn serve_again(path: &Path, ask: &Result<Came, Fault>, times: u32, serve: &dyn Fn(Result<Came, Fault>, bool) -> bool, rest: &dyn Fn() -> bool) -> bool {
+    // An order that does not read or is too old has its answer at once; no later try would change it.
+    let settled = !matches!(ask, Ok(Came::Order(..) | Came::Again(_)));
+    for at in 0..times {
+        let last = at + 1 == times;
+        let waits = path.with_extension("taken").exists();
+        // Before the last try a fault is no answer: the order stays taken, and its author hears only of the last.
+        if serve(ask.clone(), !last && !settled) || settled || (waits && last) {
+            return true;
+        }
+        if !rest() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The one end of an order's work: a panic is a fault like any other, and every fault names the next step.
+fn ended(work: impl FnOnce() -> Result<Said, Fault>) -> Result<Said, Fault> {
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let why = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("no words");
+        Err(Fault(format!("the engine broke off: {why}")))
+    });
+    done.map_err(|Fault(why)| Fault(if why.contains("Next: ") { why } else { format!("{why}. Next: ask the same again") }))
+}
+
 struct Clerk<'a> {
     home: &'a Path,
     project: &'a Project,
@@ -1483,6 +1643,8 @@ struct Clerk<'a> {
     trees: &'a dyn Trees,
     /// The row's limits on what goes out by itself, and its command that says what is live.
     out: &'a take_out::Settings,
+    /// Whether a commit of a folder builds on main as it is now, in a line for whoever asked.
+    tries: &'a (dyn Fn(&Oid, &Path) -> Result<String, Fault> + Sync),
 }
 
 impl Clerk<'_> {
@@ -1558,21 +1720,17 @@ impl Clerk<'_> {
         match work {
             Work::Finish(path, ask) => self.finish(&path, ask),
             Work::Serve(path, ask) => {
-                self.serve(&path, ask);
+                self.serve(&path, ask, false);
             }
         }
     }
 
     fn read(&self, path: &Path) -> Result<Came, Fault> {
         let text = std::fs::read(path).map_err(io(path))?; // fail-open-allow: the error goes out with its path
-        let order = match serde_json::from_slice(&text).map_err(|e| Fault(format!("{}: {e}", path.display())))? {
-            Paper::Signed { signed, sig } => proven(self.home, &signed, &sig)?,
-            Paper::Hand(ask) => return Ok(Came::Order(ask, false)),
-        };
-        if !self.seen.lock().unwrap_or_else(PoisonError::into_inner).insert(order.id) {
-            return Err(Fault("this order has been served already. Next: ask again by fleet land".into()));
+        match serde_json::from_slice(&text).map_err(|e| Fault(format!("{}: {e}", path.display())))? {
+            Paper::Signed { signed, sig } => came(proven(self.home, &signed, &sig)?, Wall.now_ms(), &self.seen),
+            Paper::Hand(ask) => Ok(Came::Order(ask, false)),
         }
-        Ok(Came::Order(order.ask, true))
     }
 
     fn files(&self, kind: &str) -> Result<Vec<PathBuf>, Fault> {
@@ -1603,25 +1761,24 @@ impl Clerk<'_> {
     /// Serves an order of the process before this one. Nobody may wait for it any more, so where a fault keeps its change from
     /// its answer it is asked again, and not left to a person.
     fn finish(&self, path: &Path, ask: Result<Came, Fault>) {
-        for _ in 0..AGAIN_TIMES {
-            let again = ask.clone();
-            let waits = path.with_extension("taken").exists();
-            if self.serve(path, again) || waits || ask.is_err() {
-                return;
-            }
+        let rest = || {
             let until = Wall.now_ms() + AGAIN_MS;
             while Wall.now_ms() < until {
                 if self.orders.join(STOP).exists() {
-                    return;
+                    return false;
                 }
                 std::thread::sleep(LOOK);
             }
+            true
+        };
+        if !serve_again(path, &ask, AGAIN_TIMES, &|ask, retry| self.serve(path, ask, retry), &rest) {
+            (self.say)(&format!("!!!! {} still has no answer: enter it again", path.display()));
         }
-        (self.say)(&format!("!!!! {} still has no answer: enter it again", path.display()));
     }
 
     /// Whether it has its answer; a refusal is one, a fault is none.
-    fn serve(&self, path: &Path, ask: Result<Came, Fault>) -> bool {
+    /// With `retry` a fault is no answer: the order stays taken and the caller asks again.
+    fn serve(&self, path: &Path, ask: Result<Came, Fault>, retry: bool) -> bool {
         let since = Wall.now_ms();
         let tip = match &ask {
             Ok(Came::Order(Asks::Read { tip, .. }, _)) => Some(tip.clone()),
@@ -1630,7 +1787,8 @@ impl Clerk<'_> {
         };
         let to = whose(&ask);
         let again = matches!(ask, Ok(Came::Again(_)));
-        let done = ask.and_then(|ask| match ask {
+        let done = ended(|| ask.and_then(|ask| match ask {
+            Came::Expired(_, why) => Err(Fault(why)),
             Came::Again(asked) => self.enter(asked, true),
             Came::Order(Asks::Enter { asked, .. }, _) if asked.request.is_some() => Err(Fault("a request is asked for by fleet land enter --request alone".into())),
             Came::Order(Asks::Enter { project, mut asked }, proved) if project == self.project.name => {
@@ -1684,6 +1842,13 @@ impl Clerk<'_> {
                 self.may(To::Land, &by)?;
                 Ok(Said { done: true, lines: vec![desk::withdraw(self.log, &name, &(by + mark(proved)), since)?] })
             }
+            Came::Order(Asks::GiveUp { project, lane, by, why, is_lead }, proved) if project == self.project.name => {
+                let lead_proved = is_lead && proved;
+                if !lead_proved {
+                    self.may(To::Land, &by)?;
+                }
+                Ok(Said { done: true, lines: vec![desk::giveup(self.log, &lane, &(by + mark(proved)), lead_proved, &why, since)?] })
+            }
             // Whoever may take a change out by its name may say whether the engine found the right one.
             Came::Order(Asks::Judge { project, name, by, right, why }, proved) if project == self.project.name => {
                 self.may(To::Land, &by)?;
@@ -1703,11 +1868,19 @@ impl Clerk<'_> {
                 self.log.append(since, Event::ReadAfter { change, commits, by, family, fix, why })?;
                 Ok(Said { done: true, lines: vec![line] })
             }
+            Came::Order(Asks::Try { project, tip, from, by }, true) if project == self.project.name => {
+                self.may(To::Land, &by)?;
+                Ok(Said { done: true, lines: vec![(self.tries)(&tip, &from)?] })
+            }
             _ => Err(Fault(format!("this process stands for {}", self.project.name))),
-        });
+        }));
         let answered = done.is_ok();
         // What the stop cut short is no answer: the order stays taken, and the next process gives its author one.
         if !answered && self.orders.join(STOP).exists() {
+            return false;
+        }
+        if let (Err(Fault(why)), true) = (&done, retry) {
+            (self.say)(&format!("!!!! a change is not done yet, and is asked again: {why}"));
             return false;
         }
         let said = done.unwrap_or_else(|Fault(why)| {
@@ -1734,8 +1907,8 @@ impl Clerk<'_> {
         if to.is_none() && !path.with_extension("taken").exists() {
             return;
         }
-        let (new, there) = (path.with_extension("answer"), path.with_extension("said"));
-        let wrote = serde_json::to_vec(&Heard { said, to }).map_err(std::io::Error::other).and_then(|t| std::fs::write(&new, t)).and_then(|()| std::fs::rename(&new, &there));
+        let there = path.with_extension("said");
+        let wrote = serde_json::to_vec(&Heard { said, to }).map_err(std::io::Error::other).and_then(|t| shared::publish_state(&there, &t));
         if let Err(e) = wrote {
             (self.say)(&format!("{}: {e}", there.display()));
         }
@@ -1815,6 +1988,13 @@ impl Clerk<'_> {
         } else {
             (HashMap::new(), 0, Vec::new(), Vec::new())
         };
+        // Those of one pass of the rounds: one row for each author.
+        let slower: Vec<(u64, words::Slower)> = new.iter().filter_map(|e| if let Event::Beat { did, .. } = &e.event { Some((e.at_ms, words::slower(did)?)) } else { None }).collect();
+        for (author, at_ms, line) in slower_rows(&self.project.trunk, &slower) {
+            let seat = if author.is_empty() { self.lead().unwrap_or_else(|| self.project.name.clone()) } else { author };
+            let name = format!("slower-{at_ms}-{}", &crypto::sha256_hex(seat.as_bytes())[..12]);
+            self.answer(&self.orders.join(&name), Said { done: false, lines: vec![line] }, Some(Whose { seat, about: name }));
+        }
         for e in &new {
             if let Event::Asked(c) = &e.event {
                 if c.through.is_none() {
@@ -1852,6 +2032,9 @@ impl Clerk<'_> {
                 // A name in it wakes nobody but the seat it is for.
                 let lines = vec![scan.line().replace('@', "(at)")];
                 self.answer(&self.orders.join(&name), Said { done: false, lines }, Some(Whose { seat, about: name }));
+                continue;
+            }
+            if matches!(&e.event, Event::Beat { did, .. } if words::slower(did).is_some()) {
                 continue;
             }
             if let Some(none) = if let Event::Beat { did, .. } = &e.event { words::no_answer(did) } else { None } {
@@ -1960,7 +2143,12 @@ impl Clerk<'_> {
         // Reds whose line is settled and that main has not moved on: told one by one, or together when MANY REDS names
         // their head.
         let mut pending: Vec<(heads::OpenRed, String)> = Vec::new();
-        for red in state.reader.open() {
+        // Read once each, however many reds are of one job.
+        let mut printed: HashMap<String, Option<String>> = HashMap::new();
+        let mut greens: Option<HashMap<TestId, Arc<fleetd_land::Green>>> = None;
+        let open = state.reader.open();
+        let tests: BTreeSet<TestId> = open.iter().map(|r| r.test.clone()).collect();
+        for red in open {
             let of = (red.test.clone(), red.first_red.clone());
             // The first failure on a head may be a flake; the second, without a pass between, is the red confirmed.
             // Not settled: red again after the take-out, it is told.
@@ -1978,7 +2166,7 @@ impl Clerk<'_> {
             };
             // The reds lock is held while the job's words are fetched: harmless with this its only taker; were that to
             // change, the words would be read before the lock is taken.
-            let Some(words) = (self.words)(proof) else {
+            let Some(words) = printed.entry(proof.job.clone()).or_insert_with(|| (self.words)(proof)) else {
                 let tries = state.tries.entry(of.clone()).or_default();
                 *tries += 1;
                 if *tries >= TRIES {
@@ -1987,7 +2175,10 @@ impl Clerk<'_> {
                 }
                 continue;
             };
-            let Some(line) = heads::red_says(&words, &red.test) else {
+            // fail-open-allow: without a green run the red keeps all its words
+            let greens = greens.get_or_insert_with(|| heads::greens(&self.log.after(0, usize::MAX).unwrap_or_default(), &tests, &|p| (self.words)(p)));
+            let green = greens.get(&red.test).cloned().unwrap_or_default();
+            let Some(line) = heads::red_says(words, &green, &red.test) else {
                 state.done.insert(of);
                 state.dirty = true;
                 continue;
@@ -2177,11 +2368,10 @@ impl Clerk<'_> {
         (text, stem, to)
     }
 
-    /// The seat that leads this land, for a red whose suspects name nobody: the room's one line is addressed to it.
+    /// Who hears of this land where its suspects name nobody: the room's one line is addressed to it.
     fn lead(&self) -> Option<String> {
         let root = with_facts(self.home, |facts| right::checkout(&self.project.name, facts)).ok()?;
-        let at = Wall.now_ms() as f64 / 1000.0;
-        super::lead::land_lead(self.home, &fabhome::beside(self.home), &root, at).map(|(seat, _)| seat)
+        super::lead::land_told(self.home, &fabhome::beside(self.home), &root)
     }
 
     fn enter(&self, asked: Asked, by_itself: bool) -> Result<Said, Fault> {
@@ -2244,8 +2434,7 @@ impl Clerk<'_> {
         let Some(ask) = ask else { return Ok(()) };
         let Some(words) = areas.question(&ask) else { return Ok(()) };
         // Written before it is asked: a question lost goes to the next after the deadline, and none is asked twice.
-        let new = file.with_extension("new");
-        serde_json::to_vec(&ask).map_err(std::io::Error::other).and_then(|t| std::fs::write(&new, t)).and_then(|()| std::fs::rename(&new, file)).map_err(io(file))?;
+        serde_json::to_vec(&ask).map_err(std::io::Error::other).and_then(|t| shared::publish_state(file, &t)).map_err(io(file))?;
         let stem = format!("area-ask-{}", ask.at_ms);
         let to = Whose { seat: ask.seat.clone(), about: stem.clone() };
         self.answer(&self.orders.join(stem), Said { done: false, lines: vec![words] }, Some(to));
@@ -2303,38 +2492,90 @@ impl Clerk<'_> {
         }
         let from = rows.last().map_or(0, |e| e.seq);
         self.tell.send(Order::Out { change: change.clone(), by, why }).map_err(|_| Fault("the engine has ended".into()))?;
-        let from_then = Instant::now();
         // Asked before, it is on its way.
         let mut bad = fleetd_land::bad::Bad::default();
         bad.read(&rows);
-        let mut accepted = bad.named().contains_key(change);
-        // Until the name is in the log this order's file is all that says it: so an order that is not accepted yet has no answer, and the next process serves it again.
-        while from_then.elapsed() < PATIENCE || !accepted {
-            let new = self.log.after(from, usize::MAX)?;
-            for e in &new {
-                match &e.event {
-                    Event::TakenOut { change: c, commit, .. } if c == change => {
-                        let with = desk::went_with(&new, change, commit);
-                        let back = words::brought_back(&self.log.after(from, usize::MAX)?, commit);
-                        return Ok(Said { done: true, lines: std::iter::once(format!("out of main: {} by {commit}", c.0)).chain(back).chain(words::say_with(&with)).collect() });
-                    }
-                    Event::Stays { change: c, .. } if c == change => accepted = true,
-                    _ => {}
-                }
-            }
-            if self.orders.join(STOP).exists() {
-                return Err(Fault(format!("{} is not out yet and this process stops", change.0)));
-            }
-            std::thread::sleep(LOOK);
-        }
-        Err(Fault(format!("{} is not out yet; the engine goes on with it", change.0)))
+        wait_out(self.log, self.orders, change, from, bad.named().contains_key(change), PATIENCE)
     }
+}
+
+/// Waits for the row that says an undo came to something: the change is out, or the engine took the name up. Whether `accepted`
+/// is that it was before this wait began.
+fn wait_out(log: &Rows, orders: &Path, change: &ChangeId, from: u64, mut accepted: bool, patience: Duration) -> Result<Said, Fault> {
+    let from_then = Instant::now();
+    // Bound by the patience alone: an engine that never writes a row for this name would else hold one order worker until the process stops.
+    while from_then.elapsed() < patience {
+        let new = log.after(from, usize::MAX)?;
+        for e in &new {
+            match &e.event {
+                Event::TakenOut { change: c, commit, .. } if c == change => {
+                    let with = desk::went_with(&new, change, commit);
+                    let back = words::brought_back(&log.after(from, usize::MAX)?, commit);
+                    return Ok(Said { done: true, lines: std::iter::once(format!("out of main: {} by {commit}", c.0)).chain(back).chain(words::say_with(&with)).collect() });
+                }
+                Event::Stays { change: c, .. } if c == change => accepted = true,
+                _ => {}
+            }
+        }
+        if orders.join(STOP).exists() {
+            return Err(Fault(format!("{} is not out yet and this process stops", change.0)));
+        }
+        std::thread::sleep(LOOK);
+    }
+    if !accepted {
+        return Err(Fault(format!("{} is not out, and the engine has written no row of its undo in {} s. Next: fleet land heads shows whether it goes on; ask again if not", change.0, patience.as_secs())));
+    }
+    Err(Fault(format!("{} is not out yet; the engine goes on with it", change.0)))
+}
+
+/// The tests that became far slower, in one line for each author who landed since they were quick; an empty author is
+/// nobody who can be named.
+fn slower_rows(trunk: &str, all: &[(u64, words::Slower)]) -> Vec<(String, u64, String)> {
+    let mut rows: BTreeMap<&str, Vec<&(u64, words::Slower)>> = BTreeMap::new();
+    for one in all {
+        let mut seats: BTreeSet<&str> = one.1.since.iter().map(|(_, author)| seat_of(author)).filter(|s| !s.is_empty()).collect();
+        if seats.is_empty() {
+            seats.insert("");
+        }
+        seats.into_iter().for_each(|seat| rows.entry(seat).or_default().push(one));
+    }
+    let row = |(seat, tests): (&str, Vec<&(u64, words::Slower)>)| {
+        let took = tests.iter().map(|(_, slow)| {
+            let job = if slow.job.is_empty() { String::new() } else { format!("; fab job log {}", slow.job) };
+            format!("{} on {trunk} now takes {} s alone, before {} s{job}", slow.test, slow.now_ms / 1000, slow.was_ms / 1000)
+        });
+        let mut since: Vec<String> = Vec::new();
+        for (change, author) in tests.iter().flat_map(|(_, slow)| &slow.since) {
+            let one = format!("{} by {}", change.0, seat_of(author));
+            if !since.contains(&one) {
+                since.push(one);
+            }
+        }
+        let earlier = tests.iter().map(|(_, slow)| slow.earlier).max().unwrap_or(0);
+        let earlier = if earlier == 0 { String::new() } else { format!(", and {earlier} earlier") };
+        let (it, its) = if tests.len() == 1 { ("It passed", "its") } else { ("They passed", "their") };
+        let took = took.collect::<Vec<_>>().join(". ");
+        let line = format!("{took}. {it} and nothing goes out, but a round waits for it. Landed since {its} last quicker pass: {}{earlier}", since.join(", "));
+        (seat.to_owned(), tests[0].0, line.replace('@', "(at)"))
+    };
+    rows.into_iter().map(row).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// danger: reached-people: nine tests of one round were nine rows to one author
+    #[test]
+    fn the_slow_tests_of_one_round_are_one_row_for_each_author() {
+        let slow = |test: &str, author: &str| {
+            let test = serde_json::from_value(serde_json::json!(["p", "s", test])).unwrap();
+            (7, words::Slower { test, was_ms: 5_000, now_ms: 63_000, job: String::new(), since: vec![(fleetd_land::kinds::ChangeId("lane/x".into()), author.into())], earlier: 0 })
+        };
+        let rows = slower_rows("main", &[slow("a", "ann"), slow("b", "ann"), slow("c", "bob")]);
+        assert_eq!(rows.iter().map(|(seat, _, line)| (seat.as_str(), line.matches("now takes 63 s alone").count())).collect::<Vec<_>>(), [("ann", 2), ("bob", 1)]);
+    }
     use std::sync::Barrier;
     use std::thread::ThreadId;
 
@@ -2609,6 +2850,18 @@ mod untaken_stale_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_wait_ends_when_no_process_has_stood_for_a_while() {
+        let root = std::env::temp_dir().join(format!("g5-stand-waited-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(desk::log_of(&root, "toy").parent().unwrap()).unwrap();
+        let paper = Paper::Hand(Asks::Read { project: "toy".into(), tip: "a".repeat(40), by: "seat-a".into() });
+        // It comes back with these words and not with the "no process stands" of a wait that ran to its end.
+        let err = waited_while(&root, "toy", &paper, Duration::from_secs(60), Duration::from_millis(500)).unwrap_err();
+        assert!(err.0.starts_with(words::NOT_YET) && err.0.contains("no process has stood for toy"), "{}", err.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// danger: stuck: flagged-read asks must honour land.read.pairs and rotate across eligible readers instead of flooding one seat
     #[test]
     fn pick_flagged_reader_uses_pairs_and_round_robins() {
@@ -2627,5 +2880,121 @@ mod untaken_stale_tests {
         assert_eq!(pick_flagged_reader("ann", "claude", &seats, &[], 0).as_deref(), Some("codex-a"));
         assert_eq!(pick_flagged_reader("ann", "claude", &seats, &[], 1).as_deref(), Some("codex-b"));
         assert_eq!(pick_flagged_reader("ann", "claude", &seats, &[], 2).as_deref(), Some("gem-a"));
+    }
+
+    fn undo_by(by: &str) -> Asks {
+        Asks::Undo(desk::Undo { project: "toy".into(), name: "c1".into(), by: by.into(), why: "red".into(), owner: false })
+    }
+
+    /// PP-8, row 12: an undo that the engine never takes up (no `Stays`, no `TakenOut`) is answered once the patience is over; it
+    /// does not hold its order worker until the process stops.
+    #[test]
+    fn an_undo_the_engine_never_takes_up_ends_with_the_patience() {
+        let root = std::env::temp_dir().join(format!("g5-stand-undo-patience-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let log_path = desk::log_of(&root, "toy");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        let rows = Rows::open(&log_path).unwrap();
+        let (tx, rx) = channel();
+        let dir = root.clone();
+        std::thread::spawn(move || {
+            let waited = wait_out(&rows, &dir, &ChangeId("c1".into()), 0, false, Duration::from_millis(400));
+            let _ = tx.send(waited.map(|said| said.done));
+        });
+        let ended = rx.recv_timeout(Duration::from_secs(15));
+        let _ = std::fs::remove_dir_all(&root);
+        let waited = ended.expect("an undo the engine never took up is still waiting long after its patience");
+        let Fault(why) = waited.expect_err("an undo nobody took up is no success");
+        assert!(why.contains("c1"), "the refusal names the change: {why}");
+    }
+
+    /// PP-9, row 13: a taken order that a fault keeps from its answer is asked again, and its author is told only by the last try.
+    #[test]
+    fn a_taken_order_lost_to_a_fault_is_asked_again_before_its_author_hears() {
+        let root = std::env::temp_dir().join(format!("g5-stand-taken-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("1.order");
+        std::fs::write(path.with_extension("taken"), "{}").unwrap();
+        let calls = Mutex::new(Vec::<bool>::new());
+        let ask = Ok(Came::Order(undo_by("ann"), true));
+        // The first two tries meet a fault; the third has its answer.
+        let serve = |_: Result<Came, Fault>, retry: bool| {
+            let mut calls = calls.lock().unwrap();
+            calls.push(retry);
+            calls.len() == 3
+        };
+        let answered = serve_again(&path, &ask, 3, &serve, &|| true);
+        let calls = calls.into_inner().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(answered, "a taken order that came to its answer is done");
+        assert_eq!(calls, vec![true, true, false], "a fault is asked again, not answered, until the last try");
+    }
+
+    /// The last try of a taken order is answered even when it is a fault, and an order that does not read is never asked again.
+    #[test]
+    fn a_taken_order_gets_an_answer_at_the_last_try_and_an_unreadable_one_at_once() {
+        let root = std::env::temp_dir().join(format!("g5-stand-taken-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("2.order");
+        std::fs::write(path.with_extension("taken"), "{}").unwrap();
+        let calls = Mutex::new(Vec::<bool>::new());
+        let serve = |_: Result<Came, Fault>, retry: bool| {
+            calls.lock().unwrap().push(retry);
+            false
+        };
+        assert!(serve_again(&path, &Ok(Came::Order(undo_by("ann"), true)), 3, &serve, &|| true));
+        assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), vec![true, true, false]);
+        assert!(serve_again(&path, &Err(Fault("does not read".into())), 3, &serve, &|| true));
+        assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), vec![false]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_order_whose_work_panics_still_has_an_answer_with_a_next_step() {
+        let Err(Fault(why)) = ended(|| panic!("broke at {}", 1)) else { panic!("a panic is no answer") };
+        assert_eq!(why, "the engine broke off: broke at 1. Next: ask the same again");
+    }
+
+    /// PP-9, row 13: a signed order over an hour old is not served, but the seat that signed it is kept, so its author is told.
+    #[test]
+    fn an_order_over_an_hour_old_is_not_served_but_its_author_is_told() {
+        let now = 1_800_000_000_000u64;
+        let seen = Mutex::new(HashSet::new());
+        let old = Signed { id: "old".into(), at_ms: now - 2 * PATIENCE.as_millis() as u64, ask: undo_by("ann") };
+        let late = came(old, now, &seen);
+        let to = whose(&late).expect("the author of an expired order is told");
+        assert_eq!((to.seat.as_str(), to.about.as_str()), ("ann", "undo c1"));
+        assert!(!matches!(late, Ok(Came::Order(..))), "an expired order is not served");
+        // An order of now is served once.
+        let fresh = || Signed { id: "new".into(), at_ms: now, ask: undo_by("ann") };
+        assert!(matches!(came(fresh(), now, &seen), Ok(Came::Order(_, true))));
+        assert!(came(fresh(), now, &seen).is_err(), "an order is served once");
+    }
+}
+
+/// The dead-parts reading the engine writes after a lints check behind main lands in the folder the page reads: `<fleet home>/_global/dead-parts.json`, which is `fleet q dead-parts`' own path.
+#[cfg(test)]
+mod dead_parts_reading_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn the_engine_writes_the_reading_where_the_page_reads_it() {
+        let home = std::env::temp_dir().join(format!("g5-stand-deadparts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(desk::DIR)).unwrap();
+        let project: Project = serde_json::from_value(serde_json::json!({"name": "toy", "url": "/x", "trunk": "main", "secrets": ["x"], "types": ["x"], "test": ["x"], "parts": [], "job": ["--small"], "door_core_ms": 1, "chosen_core_ms": 1})).unwrap();
+        std::fs::write(
+            home.join(desk::DIR).join("toy.json"),
+            serde_json::to_vec(&serde_json::json!({"project": project, "log": desk::log_of(&home, "toy"), "fab": home.join("client"), "list_wall_ms": 1, "tests_a_job": 1, "door": {"check_ms": 1, "swaps": 1, "names": 1, "red_flows": {}}, "engine": {"behind": {"cores": 1, "round_ms": 1, "longest_age_ms": 1, "keep_ms": 1, "guard_ms": 1, "reruns": 1, "wall_ms": 1, "guess_core_ms": 1, "danger_weight": 1, "beat_ms": 1}, "out": {"red_runs": 1, "green_runs": 1, "cure_runs": 1, "each_at_once": 1, "commits_a_round": 1, "ask_again": 1, "guilty_a_red": 1, "out_an_hour": 1, "core_ms_a_red": 1, "wall_ms": 1, "tests_at": [], "apart_ms": 1, "leave": [], "only_asked": false, "live_at": []}, "look_ms": 1, "again_ms": 1, "hunts_at_once": 1, "fall_with": 1}})).unwrap(),
+        )
+        .unwrap();
+        let kept = kept(&home, "toy").expect("the desk row reads");
+        let follows = Arc::new(Follows { home: home.clone(), name: "toy".into(), now: Mutex::new((Arc::new(kept), String::new())) });
+        let boxes = follows.boxes(&home, &Arc::new(AtomicBool::new(false)));
+        assert_eq!(boxes.estate.as_deref(), Some(home.join("_global").as_path()), "the reading goes where `fleet q dead-parts` reads it");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

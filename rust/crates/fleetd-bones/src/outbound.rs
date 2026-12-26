@@ -672,6 +672,7 @@ mod hardening_tests {
             pass_records: Mutex::new(VecDeque::new()),
             muted: false,
             warming: std::sync::atomic::AtomicBool::new(false),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         });
         let mut fold = Fold {
             shared,

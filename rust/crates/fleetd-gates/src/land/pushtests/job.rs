@@ -419,7 +419,6 @@ pub(super) fn run_with_env(
     }
     if mode == "answer" {
         cmd.env("FAB_PUSH_ANSWER_STOP", s.answer_caused_stop.to_string());
-        cmd.env("FAB_PUSH_WIDEN", if s.refusal_widen_active { "1" } else { "0" });
     }
     if let Some(env_map) = extra_env {
         for key in ["FAB_EXPECT_S", "FAB_REPLACE_X", "FAB_EXCLUDE_HOSTS", "FAB_AVOID_HOSTS"] {
@@ -430,9 +429,8 @@ pub(super) fn run_with_env(
         cmd.envs(env_map);
     }
     let progress = (mode == "each" && s.progress_s > 0).then(|| Progress::new(units, Duration::from_secs(s.progress_s)));
-    let hold = hold_deadline(s);
     let unplaced = UnplacedProbe { fab: &s.fab, root, interval_s: s.tests_unplaced_s };
-    let (code, mut out, expired) = watched(cmd, wall, hold, progress, &unplaced, relay, Duration::from_millis(s.tests_poll_ms));
+    let (code, mut out, expired) = watched(cmd, wall, progress, &unplaced, relay, Duration::from_millis(s.tests_poll_ms));
     if expired {
         out.push_str(&format!("the push-tests job ran past its bound of {} s and was stopped\n", wall.as_secs()));
     }
@@ -569,8 +567,7 @@ fn part_env(
 }
 
 pub(super) fn answer_job_cores(asked: &[&Unit], s: &RungSettings, wide_env: Option<&str>) -> u32 {
-    let mut wide = piecefork::parse_wide_env(wide_env);
-    wide.extend(s.wide_units.iter().cloned());
+    let wide = piecefork::parse_wide_env(wide_env);
     let pieces: Vec<PlannedPiece> = asked
         .iter()
         .map(|u| PlannedPiece {
@@ -710,13 +707,6 @@ pub(super) fn run_parts(
     Ran { rc, parts: all_parts, out, nobase, jobs }
 }
 
-fn hold_deadline(s: &RungSettings) -> Option<Instant> {
-    let stamped = s.hold_end_ns?;
-    let now = fleetd_infra::time::monotonic_s().ok()?;
-    let left = stamped as f64 / 1e9 - now - 2.0 * s.cancel_wait_s as f64;
-    Some(Instant::now() + fleetd_infra::time::safe_duration_secs(left.max(0.0)))
-}
-
 #[derive(Default)]
 struct Clocks {
     submitted: Option<Instant>,
@@ -726,13 +716,8 @@ struct Clocks {
 }
 
 impl Clocks {
-    fn deadline(&self, wall: Duration, hold: Option<Instant>) -> Instant {
-        let from = self.restarted_at.or(self.running_at).or(self.submitted).unwrap_or_else(Instant::now);
-        let deadline = from + wall;
-        match hold {
-            Some(hold) if self.restarted_at.is_some() || self.replaced => deadline.min(hold),
-            _ => deadline,
-        }
+    fn deadline(&self, wall: Duration) -> Instant {
+        self.restarted_at.or(self.running_at).or(self.submitted).unwrap_or_else(Instant::now) + wall
     }
 
     fn see(&mut self, line: &str, relay: &mut dyn FnMut(&str)) {
@@ -860,7 +845,6 @@ fn probe_unplaced_state(probe: &UnplacedProbe<'_>, job_id: &str) -> Option<(Stri
 fn watched(
     mut cmd: Command,
     wall: Duration,
-    hold: Option<Instant>,
     mut progress: Option<Progress<'_>>,
     unplaced: &UnplacedProbe<'_>,
     relay: &mut dyn FnMut(&str),
@@ -893,7 +877,7 @@ fn watched(
     let mut lines = String::new();
     let mut expired = loop {
         let now_i = Instant::now();
-        let deadline = clocks.deadline(wall, hold);
+        let deadline = clocks.deadline(wall);
         let left = deadline.saturating_duration_since(now_i);
         if left.is_zero() {
             break true;
@@ -921,7 +905,7 @@ fn watched(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let tick_now = Instant::now();
-                if tick_now >= clocks.deadline(wall, hold) {
+                if tick_now >= clocks.deadline(wall) {
                     break true;
                 }
                 if clocks.running_at.is_none() && unplaced.interval_s > 0 {
@@ -956,7 +940,7 @@ fn watched(
                     code = status.code().unwrap_or(-1);
                     break;
                 }
-                Ok(None) if Instant::now() < clocks.deadline(wall, hold) => std::thread::sleep(poll),
+                Ok(None) if Instant::now() < clocks.deadline(wall) => std::thread::sleep(poll),
                 _ => {
                     expired = true;
                     break;

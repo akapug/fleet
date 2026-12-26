@@ -1152,8 +1152,14 @@ fn body_spawns(
                 if kw.as_deref() == Some("cwd") {
                     let path = val.as_word();
                     if !path.dynamic {
-                        let base = spawn_cwd.as_deref().filter(|s| !s.is_empty()).unwrap_or("/");
-                        spawn_cwd = Some(normpath(&join(base, &path.text)));
+                        if path.text.starts_with('/') {
+                            spawn_cwd = Some(normpath(&path.text));
+                        } else if let Some(base) = spawn_cwd.as_deref().filter(|s| !s.is_empty()) {
+                            spawn_cwd = Some(normpath(&join(base, &path.text)));
+                        } else {
+                            spawn_cwd = None;
+                            unsettled = true;
+                        }
                     } else {
                         spawn_cwd = None;
                         unsettled = true;
@@ -1172,9 +1178,14 @@ fn body_spawns(
                         host: owner.host.clone(),
                         wrapped: Vec::new(),
                         stdin_body: None,
+                        stdin_body_line: None,
                         piped_from: None,
                         cwds: None,
                         cwd_reached: Vec::new(),
+                        cwd_need: Vec::new(),
+                        cwd_unknown_cd: None,
+                        cwd_unknown_may_stay: false,
+                        stdout_redirected: false,
                     });
                     continue;
                 }
@@ -1228,24 +1239,30 @@ pub fn script_spawns_scored(
 }
 
 /// Every command a Python body spawns, decoded as [`script_spawns_scored`] decodes a call's script: the body's
-/// `os`/`subprocess` spawn calls, with `cwd` and `home` the base its relative paths resolve under. `None` when the
-/// body uses syntax this scanner cannot decode (the caller decides that body itself).
-pub fn spawned_commands(body: &str, cwd: &str, home: &str, max_bytes: usize) -> Option<Vec<Command>> {
+/// `os`/`subprocess` spawn calls, with `cwd` (`None` when the caller's folder is unknown) and `home` the base its
+/// relative paths resolve under. `None` when the body uses syntax this scanner cannot decode (the caller decides that
+/// body itself).
+pub fn spawned_commands(body: &str, cwd: Option<&str>, home: &str, max_bytes: usize) -> Option<Vec<Command>> {
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string());
     let owner = Command {
         words: Vec::new(),
         assigns: Assigns::default(),
         redirects: Vec::new(),
-        cwd: Some(cwd.to_string()),
+        cwd: cwd.map(str::to_string),
         cwd_unsettled: false,
         origin: "subst",
         host: None,
         wrapped: Vec::new(),
         stdin_body: None,
+        stdin_body_line: None,
         piped_from: None,
         cwds: None,
         cwd_reached: Vec::new(),
+        cwd_need: Vec::new(),
+        cwd_unknown_cd: None,
+        cwd_unknown_may_stay: false,
+        stdout_redirected: false,
     };
     body_spawns(body, &owner, &env, max_bytes).ok()
 }
@@ -1268,13 +1285,25 @@ mod tests {
     #[test]
     fn spawned_commands_reads_a_body_handed_over_without_a_call() {
         let body = "import subprocess\nsubprocess.run(['cp', 'a', '/etc/x'])\n";
-        let commands = spawned_commands(body, "/work", "/home/u", 1 << 20).expect("a plain body decodes");
+        let commands = spawned_commands(body, Some("/work"), "/home/u", 1 << 20).expect("a plain body decodes");
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].program(), "cp");
         assert_eq!(commands[0].cwd.as_deref(), Some("/work"));
+        // Unknown caller cwd stays None for relative/inherited spawns, and resolves only explicit absolute `cwd=`.
+        let unk = spawned_commands(
+            "import subprocess\nsubprocess.run(['rm', '-rf', 'rules'])\nsubprocess.run(['rm', '-rf', 'rules'], cwd='sub')\nsubprocess.run(['rm', '-rf', 'rules'], cwd='/tmp/safe')\n",
+            None,
+            "/home/u",
+            1 << 20,
+        )
+        .expect("unknown cwd decodes");
+        assert_eq!(unk.len(), 3);
+        assert_eq!(unk[0].cwd, None);
+        assert_eq!(unk[1].cwd, None);
+        assert_eq!(unk[2].cwd.as_deref(), Some("/tmp/safe"));
         // A body that imports nothing spawns nothing, and a body the tokenizer defers answers None.
-        assert!(spawned_commands("x = 1\n", "/work", "/home/u", 1 << 20).unwrap().is_empty());
-        assert!(spawned_commands("import os\nos.system(f'{x}'", "/work", "/home/u", 1 << 20).is_none());
+        assert!(spawned_commands("x = 1\n", Some("/work"), "/home/u", 1 << 20).unwrap().is_empty());
+        assert!(spawned_commands("import os\nos.system(f'{x}'", Some("/work"), "/home/u", 1 << 20).is_none());
     }
 
     #[test]

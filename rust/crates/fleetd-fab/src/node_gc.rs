@@ -22,7 +22,8 @@ pub const NODE_GC_FILE_NAME: &str = "node-gc.json";
 /// `FAB_GC_DRY=1 fab gc HOST` reads it, dialing no node.
 pub const NODE_GC_TAKEN_FILE_NAME: &str = "node-gc-taken.jsonl";
 const TAKEN_KEEP_S: i64 = 7 * 86_400;
-const TAKEN_MAX_ROWS: usize = 2_000;
+// The busiest node wrote 600 rows in a day: 2,000 kept about three days of the seven.
+const TAKEN_MAX_ROWS: usize = 6_000;
 
 pub const DEFAULT_GC_EVERY_S: u64 = 3600;
 pub const DEFAULT_GC_FILL_CHECK_S: u64 = 300;
@@ -56,8 +57,9 @@ const DEFAULT_GC_CAP_FROM_SLOTS: bool = true;
 pub const GC_OPEN_HOMES: &str = "node.gc_open_homes";
 const DEFAULT_GC_OPEN_HOMES: bool = true;
 /// node.gc_out_fetched_h: the hours a finished job's output stays on its node after its submitter confirmed that it unpacked it
-/// whole (job.artifacts_received); 0, as shipped, keeps it for its days.
+/// whole (job.artifacts_received); 0 keeps it for its days.
 pub const GC_OUT_FETCHED_H: &str = "node.gc_out_fetched_h";
+pub const DEFAULT_GC_OUT_FETCHED_H: u64 = 24;
 /// node.gc_cache_hold: `NAME|HOURS` words, live. A repo's cache folder of that name (<hot>/cache/<repo key>/NAME,
 /// in a job FAB_CACHE_HOME/NAME) used within HOURS counts as in use: neither the cache cap nor a disk short of room
 /// removes it. Such a disk moves it to the node's overflow volume, a link in its place
@@ -86,11 +88,11 @@ pub const GC_OUT_MAX: u64 = 87_600;
 
 /// Does a rule read the receipts, so that a receiver is asked for one?
 pub fn out_marks_wanted(config: &FabConfig) -> bool {
-    extra_u64(&config.extra, GC_OUT_FETCHED_H, 0) > 0
+    extra_u64(&config.extra, GC_OUT_FETCHED_H, DEFAULT_GC_OUT_FETCHED_H) > 0
 }
 
 /// Is `node`'s hot store in memory (tmpfs/ramfs), as its probe read it?
-fn memory_backed(node: &NodeRecord) -> bool { node.extra.get("hot_io_memory").and_then(Value::as_bool) == Some(true) }
+pub(crate) fn memory_backed(node: &NodeRecord) -> bool { node.extra.get("hot_io_memory").and_then(Value::as_bool) == Some(true) }
 
 /// What the free space a waiting job needs is made of, in MiB, as its refusal recorded it (engine.rs build_disk_refusal).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -250,6 +252,7 @@ pub struct NodeGcPolicy {
     pub gc_cap_from_slots: bool,
     pub gc_open_homes: bool,
     pub gc_out_fetched_h: u64,
+    pub gc_out_cold_keep_days: u64,
     pub slots_max: BTreeMap<String, u32>,
     pub gc_waiter_after_s: u64,
     pub hot_tmpfs_evict_for_admission: bool,
@@ -292,7 +295,8 @@ impl NodeGcPolicy {
     }
 
     pub fn from_config(cfg: &FabConfig) -> Self {
-        let mut exclude_hosts = BTreeSet::new();
+        // Fab keeps nothing on a visited computer (crate::visit), so there is nothing to clean.
+        let mut exclude_hosts: BTreeSet<String> = crate::visit::rows(cfg).0.into_keys().collect();
         let mut first_remote_exec = None;
         if let Some(executors) = cfg.extra.get("executors").and_then(Value::as_object) {
             for (name, spec) in executors {
@@ -330,7 +334,8 @@ impl NodeGcPolicy {
             gc_slot_idle_s: u("node.gc_slot_idle_s", DEFAULT_GC_SLOT_IDLE_S),
             gc_cap_from_slots: cfg.extra.get(GC_CAP_FROM_SLOTS).and_then(Value::as_bool).unwrap_or(DEFAULT_GC_CAP_FROM_SLOTS),
             gc_open_homes: cfg.extra.get(GC_OPEN_HOMES).and_then(Value::as_bool).unwrap_or(DEFAULT_GC_OPEN_HOMES),
-            gc_out_fetched_h: u(GC_OUT_FETCHED_H, 0),
+            gc_out_fetched_h: u(GC_OUT_FETCHED_H, DEFAULT_GC_OUT_FETCHED_H),
+            gc_out_cold_keep_days: u(crate::cold_outputs::GC_OUT_COLD_KEEP_DAYS, crate::cold_outputs::DEFAULT_GC_OUT_COLD_KEEP_DAYS),
             slots_max: crate::node_runner::slots_max_words(cfg),
             gc_waiter_after_s: u("node.gc_waiter_after_s", DEFAULT_GC_WAITER_AFTER_S),
             hot_tmpfs_evict_for_admission: cfg.extra.get("node.hot_tmpfs_evict_for_admission").and_then(Value::as_bool)
@@ -790,9 +795,9 @@ impl NodeGcBook {
             && node.extra.get("sampled_at").and_then(Value::as_i64) <= state.get("gc_skip_at").and_then(Value::as_i64)
     }
 
-    pub fn run_node_turn(&self, runner: &NodeRunner, executor_id: &str, host: &str, caps: NodeGcCaps, moment_s: i64, skip: Option<&str>) {
+    pub fn run_node_turn(&self, runner: &NodeRunner, executor_id: &str, host: &str, caps: NodeGcCaps, moment_s: i64, skip: Option<&str>) -> bool {
         let pol = &self.policy;
-        if pol.gc_every_s == 0 { return; }
+        if pol.gc_every_s == 0 { return false; }
         let state = self.state_for(executor_id, host);
         // Said once as the sleep begins, and dropped with it: the word is never left on a node that is up.
         let said_asleep = state.get("gc_skip_why").and_then(Value::as_str) == Some(SKIP_ASLEEP);
@@ -801,7 +806,7 @@ impl NodeGcBook {
                 let found = map_of([("gc_skip_at", json!(moment_s)), ("gc_skip_why", json!(SKIP_ASLEEP))]);
                 let _ = self.note(executor_id, host, found, Some("skipped: asleep"));
             }
-            return;
+            return false;
         }
         if said_asleep {
             let _ = self.note(executor_id, host, map_of([("gc_skip_at", Value::Null), ("gc_skip_why", Value::Null)]), None);
@@ -825,7 +830,7 @@ impl NodeGcBook {
                         let fail = map_of([("reachable", json!(false)), ("error", json!(truncate_chars(&exc, 200)))]);
                         let _ = self.note(executor_id, host, fail, Some("skipped: unreachable"));
                     }
-                    return;
+                    return false;
                 }
                 Ok((pct, free_mb)) => {
                     let back = state.get("reachable").and_then(Value::as_bool) == Some(false);
@@ -870,14 +875,30 @@ impl NodeGcBook {
                 }
             }
         }
-        let Some(reason) = reason else { return };
+        let Some(reason) = reason else { return false };
         if let Some(why) = skip {
             let found = map_of([("gc_skip_at", json!(moment_s)), ("gc_skip_why", json!(why))]);
             let first_word = reason.split_whitespace().next().unwrap_or("gc");
             let _ = self.note(executor_id, host, found, Some(&format!("skipped: {why} ({first_word} due)")));
-            return;
+            return false;
         }
         let _ = self.execute_and_record(runner, executor_id, host, moment_s, pol.gc_keep_days, caps, &reason, true);
+        true
+    }
+
+    pub(crate) fn node_excluded(policy: &NodeGcPolicy, node: &NodeRecord) -> bool {
+        let exec = node.executor.as_deref().or(policy.default_executor.as_deref()).unwrap_or("nodes");
+        node.host == "local"
+            || exec == "local"
+            || node.extra.get("excluded").and_then(Value::as_bool).unwrap_or(false)
+            || policy.exclude_hosts.contains(&node.host)
+    }
+
+    pub(crate) fn node_held(snap: &StoreSnapshot, node: &NodeRecord, now_ms_val: u64) -> bool {
+        snap.node_holds.get(&node.host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now_ms_val))
+            || snap.bookings.holding(&node.host, now_ms_val).any(NodeBooking::is_whole)
+            || snap.bookings.holding(&node.host, now_ms_val).filter_map(NodeBooking::booked_cores).reduce(|a, b| a + b)
+                .is_some_and(|c| c >= u64::from(node.total_cores))
     }
 
     /// Every node this loop may clean, as (executor, host, why it is skipped, caps).
@@ -889,18 +910,11 @@ impl NodeGcBook {
         }
         let mut out = Vec::new();
         for node in snap.nodes.values() {
-            if node.host == "local" { continue; }
-            let exec = node.executor.as_deref().or(self.policy.default_executor.as_deref()).unwrap_or("nodes");
-            if exec == "local"
-                || node.extra.get("excluded").and_then(Value::as_bool).unwrap_or(false)
-                || self.policy.exclude_hosts.contains(&node.host)
-            {
+            if Self::node_excluded(&self.policy, node) {
                 continue;
             }
-            let held = snap.node_holds.get(&node.host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now_ms_val))
-                || snap.bookings.holding(&node.host, now_ms_val).any(NodeBooking::is_whole)
-                || snap.bookings.holding(&node.host, now_ms_val).filter_map(NodeBooking::booked_cores).reduce(|a, b| a + b)
-                    .is_some_and(|c| c >= u64::from(node.total_cores));
+            let exec = node.executor.as_deref().or(self.policy.default_executor.as_deref()).unwrap_or("nodes");
+            let held = Self::node_held(snap, node, now_ms_val);
             let skip = if self.is_asleep(exec, node, asleep) { Some(SKIP_ASLEEP) } else { held.then_some(SKIP_HELD) };
             let mut caps = self.policy.caps(node);
             if caps.slots > 0 {
@@ -979,10 +993,27 @@ impl NodeGcBook {
                 if book.is_stopped() { return; }
                 let key = (executor_id.clone(), host.clone());
                 if !book.busy.lock().is_ok_and(|mut b| b.insert(key.clone())) { continue; }
-                let (book_w, runner_w, fallback_key) = (Arc::clone(&book), Arc::clone(&runner), key.clone());
+                let (book_w, runner_w, store_w, asleep_w, fallback_key) = (Arc::clone(&book), Arc::clone(&runner), Arc::clone(&store), asleep.clone(), key.clone());
                 let spawned = std::thread::Builder::new().name(format!("fabd-node-gc-{host}")).spawn(move || {
                     let _guard = BusyGuard { book: Arc::clone(&book_w), key };
-                    book_w.run_node_turn(&runner_w, &executor_id, &host, caps, moment_s, skip);
+                    let ran = book_w.run_node_turn(&runner_w, &executor_id, &host, caps, moment_s, skip);
+                    if ran && skip.is_none() && !book_w.is_stopped() {
+                        let offload = crate::cold_outputs::offload_node_outputs(&runner_w, &store_w, &host, &book_w.policy, &asleep_w, 1024 * 1024 * 1024);
+                        let cold_reap = store_w.lock().ok().and_then(|g| g.snapshot().nodes.get(&host).cloned())
+                            .map(|node| crate::cold_outputs::reap_node_cold_outputs(&runner_w, &node, &book_w.policy));
+                        let mut errs = offload.errors;
+                        if let Some(ref cr) = cold_reap {
+                            errs.extend(cr.errors.iter().cloned());
+                        }
+                        if !errs.is_empty() {
+                            let msg = truncate_chars(&errs.join("; "), 200);
+                            eprintln!("fabd: node gc cold outputs on {host}: {msg}");
+                            let _ = book_w.note(&executor_id, &host, map_of([("cold_error", json!(msg))]), Some(&format!("cold outputs error: {msg}")));
+                        } else if offload.retired > 0 || cold_reap.as_ref().is_some_and(|c| c.reaped > 0) {
+                            let reaped = cold_reap.as_ref().map_or(0, |c| c.reaped);
+                            let _ = book_w.note(&executor_id, &host, map_of([("cold_error", Value::Null)]), Some(&format!("cold outputs: retired {}, reaped {reaped}", offload.retired)));
+                        }
+                    }
                 });
                 if spawned.is_err() {
                     if let Ok(mut b) = book.busy.lock() { b.remove(&fallback_key); }

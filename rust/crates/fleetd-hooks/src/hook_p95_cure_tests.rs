@@ -589,7 +589,7 @@ fn file_write_dedups_per_call_ffi_facts_on_multipath_bash_and_edit() {
                         Ok(json!({ "exists": false, "kind": "missing", "error": "ENOENT" }))
                     }
                 }
-                "shared.top" | "seat.home" => Ok(Value::Null),
+                "shared.top" | "seat.home" | "shared.tracked" => Ok(Value::Null),
                 _ => Err(format!("unexpected fact {name}({args})")),
             }
         }

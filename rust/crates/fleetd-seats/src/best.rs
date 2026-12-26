@@ -25,42 +25,57 @@ pub fn line(entry: &Value) -> String {
     format!("- {} ({}, {}); reached: {}; killed by: {}", part("value"), part("date"), part("source"), part("reached"), part("killed"))
 }
 
-/// The list as it is carried, "" when it is empty or `budget` is 0. Lines past a budget lowered since they were written are
-/// counted and named, never cut.
-pub fn block(entries: &[Value], budget: usize) -> String {
-    if entries.is_empty() || budget == 0 {
+/// Pack a titled list of whole lines into `budget` bytes; lines past a budget lowered since they were written are
+/// counted and named, never cut. Shared by [`block`] and `crate::settled::block`.
+pub(crate) fn pack_block(head: &str, lines: &[String], budget: usize, setting: &str, cmd: &str) -> String {
+    if lines.is_empty() || budget == 0 {
         return String::new();
     }
-    let whole = std::iter::once(HEAD.to_owned()).chain(entries.iter().map(line)).collect::<Vec<_>>().join("\n");
+    let whole = std::iter::once(head).chain(lines.iter().map(String::as_str)).collect::<Vec<_>>().join("\n");
     if whole.len() <= budget {
         return whole;
     }
-    let (mut out, mut kept) = (HEAD.to_owned(), 0);
-    for l in entries.iter().map(line) {
-        if out.len() + 1 + l.len() > budget { break; }
+    let (mut out, mut kept) = (head.to_owned(), 0);
+    for l in lines {
+        if out.len() + 1 + l.len() > budget {
+            break;
+        }
         out.push('\n');
-        out.push_str(&l);
+        out.push_str(l);
         kept += 1;
     }
-    format!("{out}\n({} more past {SETTING}={budget}; all of them: fleet seat best)", entries.len() - kept)
+    format!("{out}\n({} more past {setting}={budget}; all of them: {cmd})", lines.len() - kept)
 }
 
-/// The one line that stands for a list with no room in an answer; "" for no list.
+/// The list as it is carried, "" when it is empty or `budget` is 0. Lines past a budget lowered since they were written are
+/// counted and named, never cut.
+pub fn block(entries: &[Value], budget: usize) -> String {
+    let lines: Vec<String> = entries.iter().map(line).collect();
+    pack_block(HEAD, &lines, budget, SETTING, "fleet seat best")
+}
+
+/// The one line that stands for a list with no room in an answer; "" for no list. `block` may hold more than the list
+/// (SETTLED and REALM TURNINGS ride beside it), so any line opening with BEST EVER gets this line.
 pub fn pointer(block: &str) -> &'static str {
-    if block.is_empty() { "" } else { "BEST EVER: your measured list did not fit beside the owner's words here; show it now: fleet seat best" }
+    if block.lines().any(|l| l.starts_with("BEST EVER")) { "BEST EVER: your measured list did not fit beside the owner's words here; show it now: fleet seat best" } else { "" }
 }
 
 /// What the block starts a line with when it holds less than the list, on purpose and said so.
 pub const SHORT: [&str; 2] = ["BEST EVER: your measured list did not fit", "more past compaction.best_ever_bytes="];
 
-/// `seat`'s list off its record; Err says why the record does not read.
-pub fn list(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Vec<Value>, String> {
+/// `seat`'s record as a map, None when it has none; Err says why it does not read.
+pub fn record(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<Map<String, Value>>, String> {
     let register = crate::record::Register::new(state_root.join("seats"), global_dir.join("seats")).with_global_dir(global_dir);
     match register.peek_map(seat) {
-        Ok(Some(record)) => record.get("error").map_or_else(|| Ok(entries(&record)), |e| Err(e.as_str().map_or_else(|| e.to_string(), str::to_owned))),
-        Ok(None) => Ok(Vec::new()),
+        Ok(Some(record)) => record.get("error").map_or_else(|| Ok(Some(record.clone())), |e| Err(e.as_str().map_or_else(|| e.to_string(), str::to_owned))),
+        Ok(None) => Ok(None),
         Err(why) => Err(why.to_string()),
     }
+}
+
+/// `seat`'s list off its record; Err says why the record does not read.
+pub fn list(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Vec<Value>, String> {
+    record(global_dir, state_root, seat).map(|record| record.map_or_else(Vec::new, |record| entries(&record)))
 }
 
 /// `seat`'s block off its record. A record that does not read says so: the seat must not take silence for an empty list.

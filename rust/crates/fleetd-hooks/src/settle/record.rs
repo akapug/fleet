@@ -1314,7 +1314,9 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
                     p
                 }
             };
-            c.set("dirty-streak", PyJson::int(if is_commit || !dirty { 0 } else { int(&c, "dirty-streak") + 1 }));
+            // A commit Claude Code moved to the background reports an empty success and is not finished: a hook may refuse it.
+            let committed = is_commit && resp.and_then(|r| r.get("backgroundTaskId")).is_none();
+            c.set("dirty-streak", PyJson::int(if committed || !dirty { 0 } else { int(&c, "dirty-streak") + 1 }));
         }
         if tool == "Bash" && !cmd.is_empty() && !rearm {
             let norm = norm_ws(&cmd);
@@ -1841,10 +1843,17 @@ mod dirty_cache_tests {
             assert_eq!(spawn_count(&log), 3, "index change must invalidate worktree cache immediately");
             assert_eq!(read_last_dirty(&dir, "s5"), Some(1));
 
+            // danger: false-green: a commit still running (a hook may yet refuse it) silences the uncommitted-work count.
+            let mut moved = bash_payload("s5", &repo, "git commit -m 'update a'");
+            moved.insert("tool_response".into(), serde_json::json!({"stdout": "", "stderr": "", "backgroundTaskId": "b1"}));
+            record(&env, &moved, 1_700_000_065.5, None).unwrap();
+            let c = read(&session_dir(&dir, "s5").join("counters.json")).unwrap();
+            assert_eq!(py_int(c.get("dirty-streak")), 2, "{c:?}");
+
             // 7. Real git commit + PostToolUse `git commit` probes immediately -> clean (0).
             run_real_git(&repo, &["commit", "-q", "-m", "update a"]);
             record(&env, &bash_payload("s1", &repo, "git commit -m 'update a'"), 1_700_000_066.0, None).unwrap();
-            assert_eq!(spawn_count(&log), 4, "git commit must always probe immediately");
+            assert_eq!(spawn_count(&log), 5, "git commit must always probe immediately");
             assert_eq!(read_last_dirty(&dir, "s1"), Some(0));
         });
 

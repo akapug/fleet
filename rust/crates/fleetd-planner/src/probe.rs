@@ -111,8 +111,7 @@ fn native_rows(best: &BTreeMap<String, Value>, now: f64, fresh_s: f64) -> Vec<Va
             "ok".to_owned()
         };
         let pct = util.filter(|_| state == "ok").map(|u| (u * 1000.0).round() / 10.0);
-        // The 5h window and both resets, for the burn-to-reset mode (burnreset.rs) and the
-        // window_5h_pct rule metric (metric() gates it on a fresh, readable row).
+        // The 5h window and both resets, for the window_5h_pct rule metric (metric() gates it on a fresh, readable row).
         let five = row["gauges"].as_array().and_then(|g| g.iter().find(|g| g["label"] == "5h"));
         let five_pct = five.and_then(|g| num(&g["utilization"])).map(|u| (u * 1000.0).round() / 10.0);
         let five_reset = five.and_then(|g| num(&g["reset"]));
@@ -296,9 +295,9 @@ fn draws_claude(inputs: &crate::capacity::Inputs, seat: &str) -> bool {
     }
 }
 
-pub(crate) fn probe(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors) -> Value {
+pub(crate) fn probe(verb: &Verb, dry: bool) -> Value {
     let inputs = crate::capacity::Inputs::load(verb.state_root, verb.now);
-    probe_with_inputs(verb, dry, doors, &mut NativeHistory::default(), &inputs)
+    probe_with_inputs(verb, dry, &mut NativeHistory::default(), &inputs)
 }
 
 fn load_census<'a>(
@@ -311,7 +310,6 @@ fn load_census<'a>(
 fn probe_with_inputs(
     verb: &Verb,
     dry: bool,
-    doors: &crate::burnreset::Doors,
     history: &mut NativeHistory,
     inputs: &crate::capacity::Inputs,
 ) -> Value {
@@ -593,15 +591,6 @@ fn probe_with_inputs(
             push(&mut out, "unchanged", json!({"target": target, "detail": "clear; no probe word stands"}));
         }
     }
-    let (burn, burn_writes) = crate::burnreset::judge(verb, dry, inputs, &s, || cache.remove("native").unwrap_or_else(|| source("native", &s, verb.now, history, verb.state_root)), doors);
-    for w in burn_writes {
-        let u = w.cap.is_i64().then_some(until.as_str());
-        write(&mut out, &w.target, &w.cap, w.because, u, w.premise.as_deref(), Some("burn-to-reset"));
-    }
-    for e in burn["errors"].as_array().into_iter().flatten() {
-        push(&mut out, "errors", e.clone());
-    }
-    out["burn_to_reset"] = burn;
     if out["malformed"].as_array().is_some_and(Vec::is_empty) {
         // A malformed table stands the orphan sweep down: a word whose rule a typo broke must not be freed.
         let orphans: Vec<_> = inputs.words.iter().filter(|(n, w)| !by_target.contains_key(*n) && owned(w.premise.as_deref()))
@@ -651,7 +640,6 @@ fn lines(got: &Value) -> Vec<String> {
     out.extend(list("unknown").iter().map(|u| format!("  UNKNOWN {}: {}", t(u, "target"), t(u, "detail"))));
     out.extend(list("orphans").iter().map(|o| format!("  ORPHAN {}: removed {}", t(o, "target"), t(o, "word"))));
     out.extend(list("unchanged").iter().map(|u| format!("  unchanged {}: {}", t(u, "target"), t(u, "detail"))));
-    out.extend(crate::burnreset::lines(&got["burn_to_reset"]));
     out.extend(list("errors").iter().map(|e| format!("  ERROR {}", capverbs::plain(e))));
     out.extend(list("writes").iter().map(capverbs::plain));
     out
@@ -665,7 +653,7 @@ pub(crate) fn serve(verb: &Verb, rest: &[String]) -> CliAnswer {
     if let Some(bad) = rest.iter().find(|a| !["--dry", "--json"].contains(&a.as_str())) {
         return CliAnswer::refuse(2, format!("fleet capacity probe: unknown option {bad} (capacity probe [--dry] [--json])"));
     }
-    let got = probe(verb, rest.iter().any(|a| a == "--dry"), &crate::burnreset::Doors::default());
+    let got = probe(verb, rest.iter().any(|a| a == "--dry"));
     let rc = if got["errors"].as_array().is_some_and(|e| !e.is_empty()) { 1 } else { 0 };
     if rest.iter().any(|a| a == "--json") {
         return CliAnswer::out(rc, vec![String::from_utf8_lossy(&fleetd_infra::json::encode(&got).unwrap_or_default()).into_owned()]);
@@ -676,15 +664,15 @@ pub(crate) fn serve(verb: &Verb, rest: &[String]) -> CliAnswer {
 pub struct Pass {
     root: PathBuf,
     history: NativeHistory,
-    /// The tell and owner push the burn-to-reset mode delivers its wake rows and notice through.
-    doors: crate::burnreset::Doors,
+    /// The tell and owner push the cap-expiry pass delivers its notices through.
+    doors: crate::capexpiry::Doors,
     /// Duty 2's live census rows, so a rule that follows seats reads the account each seat is on now; unbound, no
     /// seat is followed and that rule reads UNKNOWN.
     rows: Option<crate::seatlive::RowsReader>,
 }
 
 impl Pass {
-    pub(crate) fn new(root: &Path, doors: crate::burnreset::Doors, rows: Option<crate::seatlive::RowsReader>) -> Pass {
+    pub(crate) fn new(root: &Path, doors: crate::capexpiry::Doors, rows: Option<crate::seatlive::RowsReader>) -> Pass {
         Pass { root: root.to_path_buf(), history: NativeHistory::default(), doors, rows }
     }
 
@@ -708,7 +696,7 @@ impl Body for Pass {
         let sources = crate::board::Sources { rows: self.rows.clone(), ..Default::default() };
         let caller = Caller { principal: "fleetd".into(), seat: None, name: Some(WHO.into()), capabilities: vec!["settings.set".into()] };
         let verb = Verb { state_root: &self.root, caller, stdin: None, now, sources: &sources, deadline: None };
-        let got = probe_with_inputs(&verb, false, &self.doors, &mut self.history, &inputs);
+        let got = probe_with_inputs(&verb, false, &mut self.history, &inputs);
         let mut errors: Vec<String> = got["errors"].as_array().into_iter().flatten().map(capverbs::plain).collect();
         let moved = got["applied"].as_array().is_some_and(|a| !a.is_empty());
         if moved {
@@ -858,11 +846,11 @@ mod tests {
         let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
         let verb = Verb { state_root: &root, caller, stdin: None, now, sources: &sources, deadline: None };
 
-        let dry = probe(&verb, true, &crate::burnreset::Doors::default());
+        let dry = probe(&verb, true);
         assert!(dry["evaluations"].as_array().unwrap().iter().any(|e| e["target"] == "seat-a" && e["verdict"] == "holds"), "{dry}");
         assert!(dry["applied"].as_array().unwrap().iter().any(|a| a["ceiling"] == true && a["cap"] == 0), "{dry}");
 
-        let live = probe(&verb, false, &crate::burnreset::Doors::default());
+        let live = probe(&verb, false);
         assert_eq!(live["errors"].as_array().unwrap().len(), 0, "{live}");
         let door = crate::capacity::Inputs::load(&root, now).door("seat-a").unwrap();
         assert_eq!(door.cap, crate::capacity::Limit::Lanes(0), "{door:?}");
@@ -871,7 +859,7 @@ mod tests {
 
         // The window resets: the next look clears the ceiling and the word answers again.
         std::fs::write(&history, format!("{}\n", history_row(acct, 0.0, now))).unwrap();
-        let cleared = probe(&verb, false, &crate::burnreset::Doors::default());
+        let cleared = probe(&verb, false);
         assert_eq!(cleared["errors"].as_array().unwrap().len(), 0, "{cleared}");
         let inputs = crate::capacity::Inputs::load(&root, now);
         assert!(inputs.ceilings.is_empty(), "the ceiling is removed: {:?}", inputs.ceilings);
@@ -885,7 +873,7 @@ mod tests {
         let sources2 = crate::board::Sources { rows: Some(Arc::new(move || rows2.clone())), ..Default::default() };
         let caller2 = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
         let verb2 = Verb { state_root: &root, caller: caller2, stdin: None, now, sources: &sources2, deadline: None };
-        let moved_out = probe(&verb2, false, &crate::burnreset::Doors::default());
+        let moved_out = probe(&verb2, false);
         assert_eq!(moved_out["errors"].as_array().unwrap().len(), 0, "{moved_out}");
         assert!(crate::capacity::Inputs::load(&root, now).ceilings.is_empty(), "the ceiling follows the seat off the hot account");
         let _ = std::fs::remove_dir_all(&root);
@@ -898,7 +886,7 @@ mod tests {
         let sources = crate::board::Sources::default();
         let run = |at| {
             let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
-            let got = probe(&Verb { state_root: &root, caller, stdin: None, now: at, sources: &sources, deadline: None }, false, &crate::burnreset::Doors::default());
+            let got = probe(&Verb { state_root: &root, caller, stdin: None, now: at, sources: &sources, deadline: None }, false);
             assert_eq!(got["errors"], json!([]), "{got}");
             crate::capacity::Inputs::load(&root, at).ceilings.remove("seat-a")
         };
@@ -925,7 +913,7 @@ mod tests {
         let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec![] };
         let verb = Verb { state_root: &root, caller, stdin: None, now, sources: &sources, deadline: None };
         let look = || {
-            let got = probe(&verb, true, &crate::burnreset::Doors::default());
+            let got = probe(&verb, true);
             got["evaluations"].as_array().unwrap().iter().find(|e| e["target"] == PROXY_SEATS).unwrap().clone()
         };
         let missing = look();
@@ -957,14 +945,14 @@ mod tests {
         let census = crate::board::Sources { rows: Some(Arc::new(move || rows.clone())), ..Default::default() };
         let caller = || Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
         let verb = Verb { state_root: &root, caller: caller(), stdin: None, now, sources: &census, deadline: None };
-        let first = probe(&verb, false, &crate::burnreset::Doors::default());
+        let first = probe(&verb, false);
         assert_eq!(first["errors"].as_array().unwrap().len(), 0, "{first}");
         assert!(crate::capacity::Inputs::load(&root, now).ceilings.contains_key("seat-a"), "the hot rule wrote the ceiling");
 
         // The rule stands, the census does not read: the ceiling stays (the seat may be down, not fresh).
         let unbound = crate::board::Sources::default();
         let verb_none = Verb { state_root: &root, caller: caller(), stdin: None, now, sources: &unbound, deadline: None };
-        let kept = probe(&verb_none, false, &crate::burnreset::Doors::default());
+        let kept = probe(&verb_none, false);
         assert_eq!(kept["errors"].as_array().unwrap().len(), 0, "{kept}");
         assert!(crate::capacity::Inputs::load(&root, now).ceilings.contains_key("seat-a"), "an unread census never frees a ceiling");
 
@@ -974,14 +962,14 @@ mod tests {
         write_rules(&both);
         let row = json!({"kind": "request", "seat": "seat-a", "at": now, "fail": {"status_code": 200}});
         std::fs::write(root.join(crate::proxy429::LEDGER), format!("{row}\n")).unwrap();
-        let mixed = probe(&verb_none, false, &crate::burnreset::Doors::default());
+        let mixed = probe(&verb_none, false);
         assert!(mixed["evaluations"].as_array().unwrap().iter().any(|e| e["rule"] == "proxy-step" && e["verdict"] == "clear"), "{mixed}");
         assert_eq!(crate::capacity::Inputs::load(&root, now).ceilings.get("seat-a").and_then(|w| w.cap), Some(0),
                    "a clear proxy reading must not lift a native ceiling on an unread census: {mixed}");
 
         // The rule is deleted: the next look sweeps its ceiling.
         write_rules(&[]);
-        let swept = probe(&verb, false, &crate::burnreset::Doors::default());
+        let swept = probe(&verb, false);
         assert_eq!(swept["errors"].as_array().unwrap().len(), 0, "{swept}");
         assert!(!swept["orphans"].as_array().unwrap().is_empty(), "{swept}");
         assert!(crate::capacity::Inputs::load(&root, now).ceilings.is_empty(), "a deleted rule sweeps its ceiling");
@@ -1022,7 +1010,7 @@ mod tests {
             let rows = self.rows.clone();
             let sources = crate::board::Sources { rows: Some(Arc::new(move || rows.clone())), ..Default::default() };
             let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
-            let got = probe(&Verb { state_root: &self.root, caller, stdin: None, now: at, sources: &sources, deadline: None }, false, &crate::burnreset::Doors::default());
+            let got = probe(&Verb { state_root: &self.root, caller, stdin: None, now: at, sources: &sources, deadline: None }, false);
             assert_eq!(got["errors"], json!([]), "{got}");
             got
         }
@@ -1130,7 +1118,7 @@ mod tests {
         let sources = crate::board::Sources { rows: Some(Arc::new(move || rows.clone())), ..Default::default() };
         let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
         let verb = Verb { state_root: &root, caller, stdin: None, now, sources: &sources, deadline: None };
-        let dry = probe(&verb, true, &crate::burnreset::Doors::default());
+        let dry = probe(&verb, true);
         assert!(dry["evaluations"].as_array().unwrap().iter().any(|e| e["target"] == "seat-a" && e["verdict"] == "unknown"), "{dry}");
         assert!(dry["applied"].as_array().unwrap().is_empty(), "nothing is written on an unread window: {dry}");
         let _ = std::fs::remove_dir_all(&root);
@@ -1153,7 +1141,7 @@ mod tests {
         };
         let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
         let verb = Verb { state_root: &root, caller, stdin: None, now, sources: &sources, deadline: None };
-        let got = probe(&verb, false, &crate::burnreset::Doors::default());
+        let got = probe(&verb, false);
         assert_eq!(got["errors"], json!([]), "{got}");
         assert_eq!(calls.load(Ordering::Relaxed), 0, "rows census must not run when no rule or ceiling needs it");
         let _ = std::fs::remove_dir_all(&root);

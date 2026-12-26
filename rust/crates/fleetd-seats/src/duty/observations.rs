@@ -15,7 +15,7 @@ pub(super) fn views(duty: &SeatsDuty) -> Result<Vec<SeatView>, String> {
 fn view_of(seat: String, res: Result<Option<super::BoundRecord>, crate::Error>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>) -> SeatView {
     match res {
         Ok(Some((bound, record))) => {
-            let (verdict, _) = verdict_facts_with_proc(&seat, &bound, &record, census, src, pass, false);
+            let verdict = shown_verdict(&seat, &bound, &record, census, src, pass);
             SeatView { seat, record, state: verdict.state, reason: verdict.reason }
         }
         Ok(None) => SeatView { seat, record: Map::new(), state: crate::state::UNKNOWN, reason: "no seat record".to_owned() },
@@ -34,7 +34,7 @@ pub(super) fn view_one(duty: &SeatsDuty, seat: &str) -> Result<Option<SeatView>,
             let census = duty.walk_census_cached();
             let live = crate::gather::LiveCache::default();
             let mut pass = FactPass::new(&duty.global_dir, &duty.state_root);
-            let (verdict, _) = verdict_facts_with_proc(seat, &bound, &record, &census, Sources { live: Some(&live), ..duty.sources() }, &mut pass, false);
+            let verdict = shown_verdict(seat, &bound, &record, &census, Sources { live: Some(&live), ..duty.sources() }, &mut pass);
             Ok(Some(SeatView { seat: seat.to_owned(), record, state: verdict.state, reason: verdict.reason }))
         }
         Err(err) => Ok(Some(SeatView {
@@ -474,6 +474,8 @@ pub(crate) struct FactPass<'a> {
     roster_quiet_s: Option<f64>,
     rearm_bound_s: Option<f64>,
     beacons: Option<crate::gather::BeaconIndex>,
+    /// The relaunch intents under the records folder, listed once a pass.
+    intents: Option<Vec<String>>,
     rearm_gaps: std::collections::HashMap<String, Result<Option<(f64, f64)>, String>>,
 }
 
@@ -491,6 +493,7 @@ impl<'a> FactPass<'a> {
             roster_quiet_s: None,
             rearm_bound_s: None,
             beacons: None,
+            intents: None,
             rearm_gaps: std::collections::HashMap::new(),
         }
     }
@@ -604,7 +607,35 @@ pub(super) fn named_seat_facts(duty: &SeatsDuty, seat: &str, bound: &str, record
     if let Some(why) = pane.and_then(|pane| unread_box(duty, record, &pane, &facts)) {
         facts.details.insert("unreachable".into(), format!("UNREACHABLE: no hook, and {why}, so no pane line reaches it and `fleet seat type` types nothing"));
     }
+    restart_fact(seat, record, &mut pass, &mut facts);
     facts
+}
+
+/// Fills [`crate::state::Facts::restart`] for a seat with no process here, from the queued record or the intent of the
+/// restart that ended it; true where it did. Called for the surfaces a person reads alone ([`named_seat_facts`], the seat
+/// views): the waker, the starter and the watchers keep reading the process. A seat somebody meant down — stopped on
+/// purpose or marked down — owes no restart: the stop is the newer word, and a queue or intent left standing is stale
+/// (the stop drops the queue; the waker's look drops one that outlives it).
+fn restart_fact(seat: &str, record: &Map<String, Value>, pass: &mut FactPass<'_>, facts: &mut crate::state::Facts) -> bool {
+    use crate::state::{NOT_RUNNING, RESTART_UNDER_WAY};
+    if facts.program != crate::Fact::word(NOT_RUNNING) { return false; }
+    if crate::wake::rest::stop_words(record).is_some() || crate::wake::rest::down_of(record).is_some() { return false; }
+    let records_dir = pass.state_root.join("seats");
+    let intents = pass.intents.get_or_insert_with(|| crate::wake::relaunch::intents(&records_dir));
+    let intent = crate::wake::relaunch::intent_of(&records_dir, intents, seat);
+    if intent.is_none() && !crate::relaunchqueue::path(&records_dir, seat).exists() { return false; }
+    let bound_s = read_setting(pass.global_dir, crate::relaunchqueue::PROMISE_S).and_then(|v| v.as_f64()).unwrap_or(600.0);
+    let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+    let Some((under_way, words)) = crate::relaunchqueue::owed_restart(&records_dir, seat, intent, bound_s, now) else { return false };
+    facts.restart = crate::Fact::word(if under_way { RESTART_UNDER_WAY } else { "not back" });
+    facts.details.insert("restart".into(), words);
+    true
+}
+
+/// [`verdict_facts_with_proc`]'s verdict as a person reads it: with the restart that ended its process ([`restart_fact`]).
+fn shown_verdict(seat: &str, bound: &str, record: &Map<String, Value>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>) -> crate::state::Verdict {
+    let (verdict, mut facts) = verdict_facts_with_proc(seat, bound, record, census, src, pass, false);
+    if restart_fact(seat, record, pass, &mut facts) { facts.classify() } else { verdict }
 }
 
 fn unread_box(duty: &SeatsDuty, record: &Map<String, Value>, pane: &crate::host::Pane, facts: &crate::state::Facts) -> Option<&'static str> {
@@ -1907,9 +1938,14 @@ impl SeatsDuty {
 
     /// Every registered seat's process fields read again from `census` ([`crate::wake::rebind::refresh_process`]), on the seat waker's live-set pass, and THE PANE FOLLOWS THE PROCESS too: a seat whose recorded pane the host no longer lists alive (orphaned and disconnected, or gone) is rebound ([`crate::wake::rebind::rebind_seat`], `fleet seat rebind --apply`'s own path) to the one live pane its process runs in.
     pub fn refresh_processes(&self, census: &crate::census::Census, held: &BTreeSet<String>) -> String {
-        use crate::wake::rebind::{note_pane_key, refresh_process, RebindOutcome, Refreshed};
+        let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+        self.refresh_processes_at(census, held, now)
+    }
+
+    pub(super) fn refresh_processes_at(&self, census: &crate::census::Census, held: &BTreeSet<String>, now: f64) -> String {
+        use crate::wake::rebind::{note_pane_key, refresh_process, refresh_process_with_record, RebindOutcome, Refreshed};
         let register = self.register();
-        let Ok(seats) = register.names() else { return "process refresh: the register did not read".to_owned() };
+        let Ok((records, seats)) = self.records_and_names_shared_at(now) else { return "process refresh: the register did not read".to_owned() };
         let panes = self.read_keyed_panes();
         // Whatever MOVES looks for itself: this census is a saved walk (the caller's live-set pass may answer from
         // the ten-second cache), so a row in it may name a process that has ended or a pid since reused. The rebind
@@ -1924,18 +1960,31 @@ impl SeatsDuty {
                 kept += 1;
                 continue;
             }
-            match refresh_process(&register, seat, census, &self.proc_root) {
-                Ok(Refreshed::Bound(_)) => bound += 1,
-                Ok(Refreshed::Cleared(_)) => cleared += 1,
+            let cached = records.get(seat);
+            let res = match cached {
+                Some(rec) => refresh_process_with_record(&register, seat, rec.as_ref(), census, &self.proc_root),
+                None => refresh_process(&register, seat, census, &self.proc_root),
+            };
+            let mut changed = false;
+            match res {
+                Ok(Refreshed::Bound(_)) => { bound += 1; changed = true; }
+                Ok(Refreshed::Cleared(_)) => { cleared += 1; changed = true; }
                 Ok(_) => {}
                 Err(_) => failed += 1,
             }
             let Ok((panes, keys)) = panes.as_ref() else { continue };
-            let Ok(Some(record)) = register.get_map(seat) else { continue };
+            let fresh;
+            let record: &Map<String, Value> = match cached {
+                Some(rec) if !changed => rec.as_ref(),
+                _ => match register.get_map(seat) {
+                    Ok(Some(rec)) => { fresh = rec; &fresh }
+                    _ => continue,
+                },
+            };
             let gone = ["retired", "archived"].iter().any(|k| record.get(*k).is_some_and(|v| !v.is_null() && v != &json!(false)));
             let lost = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()).is_some_and(|h| !panes.iter().any(|p| p.alive && p.handle == h));
             if !gone && !lost {
-                match note_pane_key(&register, seat, &record, keys) {
+                match note_pane_key(&register, seat, record, keys) {
                     Ok(wrote) => placed += usize::from(wrote),
                     Err(_) => failed += 1,
                 }
@@ -2127,6 +2176,49 @@ mod acting_reads_walk_now_tests {
         duty.invalidate_census_cache();
         let after = duty.verdicts(&names);
         assert_ne!(after.get("seat-00"), first.get("seat-00"), "invalidate_census_cache must clear verdict cache");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: live_set refresh_processes re-reads every seat record twice uncached from disk on every 5m tick
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_processes_reuses_cached_seat_records_with_bounded_warm_rchar() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-refresh-procs-rchar-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let mut duty = SeatsDuty::new(&root, &root, None);
+        duty.proc_root = proc_root.clone();
+        duty.panes_fn = Some(std::sync::Arc::new(|| Ok(Vec::new())));
+        let pad = "p".repeat(1800);
+        for i in 0..40u32 {
+            let seat = format!("seat-{i:02}");
+            let Value::Object(mut rec) = json!({"seat": seat, "harness": "claude-native", "note": pad}) else { unreachable!() };
+            record::put_map(&duty.register(), &seat, &mut rec).unwrap();
+        }
+        let settled_now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9) + 10.0;
+        let census = duty.walk_census();
+        let held = BTreeSet::new();
+        let first = duty.refresh_processes_at(&census, &held, settled_now);
+        assert!(first.contains("0 bound, 0 cleared"), "{first}");
+
+        let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..5 {
+            let line = duty.refresh_processes_at(&census, &held, settled_now);
+            assert!(line.contains("0 bound, 0 cleared"), "{line}");
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before);
+        assert!(
+            warm_rchar < 16 * 1024,
+            "5 warm refresh_processes passes over 40 settled seat records (~80 KiB) must read < 16 KiB, got {warm_rchar} B"
+        );
+
+        // When a seat process appears, refresh_processes must still bind it cleanly.
+        claude(&proc_root, 5100, "seat-00");
+        let census2 = duty.walk_census();
+        let bound = duty.refresh_processes_at(&census2, &held, settled_now);
+        assert!(bound.contains("1 bound, 0 cleared"), "{bound}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

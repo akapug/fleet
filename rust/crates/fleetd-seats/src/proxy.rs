@@ -84,10 +84,10 @@ pub fn proxy_port(record: &Map<String, Value>) -> Option<i64> {
 }
 
 /// The model ids the seat's proxy config routes: every `name` and `alias` of its `oauth-model-alias` rows and of
-/// the `models` rows of its `openai-compatibility` entries, read from the config [`proxy_port`] reads (the proxy it
-/// rides, `proxy_dir`, else its own `directory`). A claude-proxy seat's `.claude.json` model caches are filled only
-/// from Anthropic's own API, so they are empty behind a proxy; this list is what the seat may run. Only those two
-/// keys are kept from the file; Err says why none were read.
+/// the `models` rows of its `openai-compatibility` and `codex-api-key` entries, read from the config [`proxy_port`]
+/// reads (the proxy it rides, `proxy_dir`, else its own `directory`). A claude-proxy seat's `.claude.json` model
+/// caches are filled only from Anthropic's own API, so they are empty behind a proxy; this list is what the seat
+/// may run. Only those two keys are kept from the file; Err says why none were read.
 pub fn served_models(record: &Map<String, Value>) -> Result<std::collections::BTreeSet<String>, String> {
     let directory = text(record, "proxy_dir").filter(|d| !d.is_empty()).or_else(|| text(record, "directory").filter(|d| !d.is_empty()))
         .ok_or_else(|| "the seat has no directory, so no proxy config names the models it routes".to_owned())?;
@@ -100,7 +100,7 @@ pub fn served_models(record: &Map<String, Value>) -> Result<std::collections::BT
     Ok(served)
 }
 
-/// The `name`/`alias` values under `oauth-model-alias`, and under each `openai-compatibility` entry's `models` (a provider
+/// The `name`/`alias` values under `oauth-model-alias`, and under each `openai-compatibility` or `codex-api-key` entry's `models` (a provider
 /// entry's own `name` is not a model), in the block render the renderer writes (fleetd-store proxyconfig.rs `dump_yaml`).
 fn models_in_config(text: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
@@ -119,7 +119,7 @@ fn models_in_config(text: &str) -> std::collections::BTreeSet<String> {
         let column = line.len() - item.len();
         match section {
             "oauth-model-alias" => {}
-            "openai-compatibility" => {
+            "openai-compatibility" | "codex-api-key" => {
                 if models_at.is_some_and(|m| column <= m) { models_at = None; }
                 if item.starts_with("models:") { models_at = Some(column); continue; }
                 if models_at.is_none() { continue; }

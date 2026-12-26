@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 mod folders;
 mod model;
@@ -64,7 +64,7 @@ fn chars_eq_str(chars: &[char], target: &str) -> bool {
 }
 
 enum Stop {
-    Unfinished(&'static str),
+    Unfinished(&'static str, usize),
     Recursion,
     Cap,
 }
@@ -211,6 +211,14 @@ struct Reader<'o, 'e> {
     loop_frames: Vec<LoopFrame>,
     /// The simple command being read runs under an `xargs` that starts it once per input item (`xargs_each`).
     each_item: bool,
+    /// 1-based line number in the outer command where `self.s` starts.
+    base_line: usize,
+    /// Variables assigned by `mktemp -d` with a literal template in this shell scope: var name -> resolved template path.
+    mktemp_dirs: BTreeMap<String, String>,
+    /// Saved `mktemp_dirs` scopes across subshells `( ... )`.
+    mktemp_stack: Vec<BTreeMap<String, String>>,
+    /// Variable names dynamically assigned in this script (so `mktemp -d` does not fall back to stale `environ["TMPDIR"]`).
+    dynamic_vars: HashSet<String>,
 }
 
 impl<'o, 'e> Reader<'o, 'e> {
@@ -261,6 +269,21 @@ impl<'o, 'e> Reader<'o, 'e> {
             exec_fed: Vec::new(),
             loop_frames: Vec::new(),
             each_item: false,
+            base_line: 1,
+            mktemp_dirs: BTreeMap::new(),
+            mktemp_stack: Vec::new(),
+            dynamic_vars: HashSet::new(),
+        }
+    }
+
+    fn line_at(&self, pos: usize) -> usize {
+        self.base_line + self.s[..pos.min(self.n)].iter().filter(|&&c| c == '\n').count()
+    }
+
+    fn mark_unread(&mut self, why: &str, pos: usize) {
+        if self.out.unread.is_none() {
+            self.out.unread = Some(why.to_string());
+            self.out.unread_line = Some(self.line_at(pos));
         }
     }
 
@@ -319,14 +342,32 @@ impl<'o, 'e> Reader<'o, 'e> {
     fn place(&self, command: &mut Command) {
         command.cwd_unsettled = self.cwd_after_chain;
         command.cwds = Some(self.folders.here.may.to_vec());
+        command.cwd_unknown_cd = self.folders.here.unknown_cd.clone();
+        command.cwd_unknown_may_stay = self.folders.here.unknown_may_stay;
         if let (Some(dir), Some(tried)) = (self.folders.reached(), &self.out.cds) {
             command.cwd_reached.push(dir.to_string());
             command.cwd_reached.extend(tried.iter().filter(|t| *t != dir).cloned());
+            if command.cwd_reached.iter().any(|d| self.out.cd_needs.contains_key(d)) {
+                let mut need = Vec::new();
+                for d in &command.cwd_reached {
+                    let check = self.out.cd_needs.get(d).unwrap_or(d);
+                    if !need.contains(check) {
+                        need.push(check.clone());
+                    }
+                }
+                command.cwd_need = need;
+            }
         }
     }
 
-    fn cd(&mut self, target: Option<String>, sure: bool) {
-        for dir in self.folders.cd(target.as_deref(), sure, self.out.dirs_on_disk) {
+    fn cd(
+        &mut self,
+        target: Option<String>,
+        unknown_label: Option<&str>,
+        sure: bool,
+        probe: Option<&str>,
+    ) {
+        for dir in self.folders.cd(target.as_deref(), unknown_label, sure, self.out.dirs_on_disk, probe) {
             // `cds` is None once a target cannot be said, or past the folders worth checking.
             match (&mut self.out.cds, dir) {
                 (Some(tried), Some(dir)) if tried.len() < 16 => {
@@ -339,16 +380,223 @@ impl<'o, 'e> Reader<'o, 'e> {
         }
     }
 
+    /// Resolve a `mktemp -d` command substitution assigned to a variable (`d=$(mktemp -d ...)`).
+    /// Returns the normalized template path (e.g. `/tmp/pnc.XXXXXX` or `/tmp/tmp.XXXXXXXXXX`) when the substitution is a
+    /// single local `mktemp -d` call with a literal template (or default `$TMPDIR`/`/tmp`), no `-u`/`--dry-run`, no dynamic
+    /// or glob arguments, and no stdout redirect.
+    fn mktemp_dir_from_assign(&self, value_text: &str, subst_cmd: Option<usize>) -> Option<String> {
+        if self.folders.in_conditional() {
+            return None;
+        }
+        let cmd_idx = subst_cmd?;
+        let inner = if value_text.starts_with("$(") && value_text.ends_with(')') {
+            &value_text[2..value_text.len() - 1]
+        } else if value_text.starts_with('`') && value_text.ends_with('`') && value_text.len() >= 2 {
+            &value_text[1..value_text.len() - 1]
+        } else {
+            return None;
+        };
+        if inner.chars().any(|c| matches!(c, ';' | '&' | '|' | '\n')) {
+            return None;
+        }
+        let cmd = self.out.commands.get(cmd_idx)?;
+        if cmd.origin != "subst"
+            || cmd.program() != "mktemp"
+            || cmd.stdout_redirected
+            || !cmd.wrapped.iter().all(|w| matches!(w.as_str(), "command" | "builtin"))
+        {
+            return None;
+        }
+        let args = cmd.args();
+        let (mut has_d, mut dry_run, mut use_tmpdir, mut after_dd) = (false, false, false, false);
+        let mut explicit_tmpdir: Option<String> = None;
+        let mut suffix = String::new();
+        let mut template: Option<String> = None;
+        let mut k = 0;
+        while k < args.len() {
+            let w = &args[k];
+            if w.dynamic || w.glob {
+                return None;
+            }
+            let t = w.text.as_str();
+            if !after_dd && t == "--" {
+                after_dd = true;
+                k += 1;
+                continue;
+            }
+            if !after_dd && t.starts_with('-') && t.len() > 1 {
+                if t == "--directory" {
+                    has_d = true;
+                } else if t == "--dry-run" {
+                    dry_run = true;
+                } else if t == "--quiet" {
+                    // allowed
+                } else if t == "--tmpdir" {
+                    use_tmpdir = true;
+                } else if let Some(dir) = t.strip_prefix("--tmpdir=") {
+                    if dir.is_empty() {
+                        use_tmpdir = true;
+                    } else {
+                        explicit_tmpdir = Some(dir.to_string());
+                    }
+                } else if let Some(suf) = t.strip_prefix("--suffix=") {
+                    suffix = suf.to_string();
+                } else if t == "--suffix" {
+                    k += 1;
+                    let next = args.get(k)?;
+                    if next.dynamic || next.glob {
+                        return None;
+                    }
+                    suffix = next.text.clone();
+                } else if t.starts_with("--") {
+                    return None;
+                } else {
+                    let chars: Vec<char> = t[1..].chars().collect();
+                    let mut idx = 0;
+                    while idx < chars.len() {
+                        match chars[idx] {
+                            'd' => has_d = true,
+                            'u' => dry_run = true,
+                            'q' => {}
+                            't' => use_tmpdir = true,
+                            'p' => {
+                                let rest: String = chars[idx + 1..].iter().collect();
+                                if !rest.is_empty() {
+                                    explicit_tmpdir = Some(rest);
+                                } else {
+                                    k += 1;
+                                    let next = args.get(k)?;
+                                    if next.dynamic || next.glob {
+                                        return None;
+                                    }
+                                    explicit_tmpdir = Some(next.text.clone());
+                                }
+                                break;
+                            }
+                            _ => return None,
+                        }
+                        idx += 1;
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            if template.is_some() {
+                return None;
+            }
+            template = Some(t.to_string());
+            k += 1;
+        }
+        if !has_d || dry_run {
+            return None;
+        }
+        let resolve_tmpdir = || -> Option<String> {
+            if let Some(w) = cmd.assigns.get("TMPDIR") {
+                if w.dynamic || w.glob {
+                    return None;
+                }
+                if !w.text.is_empty() {
+                    return Some(w.text.clone());
+                }
+            }
+            if let Some(v) = self.out.bound.get("TMPDIR") {
+                if !v.is_empty() {
+                    return Some(v.clone());
+                }
+            }
+            if self.dynamic_vars.contains("TMPDIR") {
+                return None;
+            }
+            if let Some(v) = self.environ.get("TMPDIR") {
+                if !v.is_empty() {
+                    return Some(v.clone());
+                }
+            }
+            Some("/tmp".to_string())
+        };
+        let raw = if let Some(dir) = explicit_tmpdir {
+            if template.as_deref().is_some_and(|t| t.starts_with('/')) {
+                return None;
+            }
+            format!("{}{suffix}", join(&dir, template.as_deref().unwrap_or("tmp.XXXXXXXXXX")))
+        } else if use_tmpdir {
+            if template.as_deref().is_some_and(|t| t.contains('/')) {
+                return None;
+            }
+            let dir = resolve_tmpdir()?;
+            format!("{}{suffix}", join(&dir, template.as_deref().unwrap_or("tmp.XXXXXXXXXX")))
+        } else if let Some(t) = template {
+            format!("{t}{suffix}")
+        } else {
+            let dir = resolve_tmpdir()?;
+            format!("{}{suffix}", join(&dir, "tmp.XXXXXXXXXX"))
+        };
+        if raw.starts_with('/') {
+            Some(normpath(&raw))
+        } else if let [Some(cur)] = self.folders.here.may.as_slice() {
+            Some(normpath(&join(if cur.is_empty() { "/" } else { cur }, &raw)))
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a dynamic `cd` operand (`$d`, `${d}`, `$d/..`, `${d}/sub`) when `d` came from `mktemp -d`.
+    /// Returns `(resolved_path, mktemp_parent_to_stat)` where `mktemp_parent_to_stat` is `Some(parent)` when the resolved
+    /// path is the `mktemp -d` directory itself (created at runtime iff `parent` exists on disk).
+    fn resolve_mktemp_cd(&self, w: &Word) -> Option<(String, Option<String>)> {
+        if !w.dynamic || w.glob {
+            return None;
+        }
+        let rest = w.text.strip_prefix('$')?;
+        let (name, tail) = if let Some(braced) = rest.strip_prefix('{') {
+            let end = braced.find('}')?;
+            let name = &braced[..end];
+            if name.is_empty()
+                || !name.chars().next().is_some_and(ascii_name_start)
+                || !name.chars().all(ascii_name)
+            {
+                return None;
+            }
+            (name, &braced[end + 1..])
+        } else {
+            let mut end = 0;
+            for (idx, ch) in rest.char_indices() {
+                if (idx == 0 && ascii_name_start(ch)) || (idx > 0 && ascii_name(ch)) {
+                    end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end == 0 {
+                return None;
+            }
+            (&rest[..end], &rest[end..])
+        };
+        if !tail.is_empty() && (!tail.starts_with('/') || tail.contains(['$', '`'])) {
+            return None;
+        }
+        let dir = self.mktemp_dirs.get(name)?;
+        if tail.is_empty() {
+            return Some((dir.clone(), Some(parent_dir(dir))));
+        }
+        if self.out.cd_physical && tail.split('/').any(|p| p == "..") {
+            return None;
+        }
+        let resolved = normpath(&join(dir, tail.trim_start_matches('/')));
+        let parent = (resolved == *dir).then(|| parent_dir(&resolved));
+        Some((resolved, parent))
+    }
+
     fn at(&self, i: usize) -> Option<char> {
         self.s.get(i).copied()
     }
 
-    fn nested(&mut self, body: Vec<char>, origin: &'static str, host: Option<String>) -> Step<()> {
+    fn nested(&mut self, body: Vec<char>, origin: &'static str, host: Option<String>, base_line: usize) -> Step<()> {
         if self.local_routes && origin != "shell-c" {
             return Ok(());
         }
         if self.depth >= self.max_depth {
-            set_once(&mut self.out.unread, "too deep");
+            self.mark_unread("too deep", self.i);
             return Ok(());
         }
         let origin_of = if self.origin == "remote" {
@@ -373,9 +621,11 @@ impl<'o, 'e> Reader<'o, 'e> {
             self.max_paren_frames,
             host_of,
         );
+        nested.base_line = base_line;
         nested.local_routes = self.local_routes;
         nested.cwd_after_chain = after_chain;
         nested.folders = Folders::new(self.folders.here.clone());
+        nested.folders.own = origin == "shell-c";
         nested.frames = self.frames;
         nested.statements()
     }
@@ -396,6 +646,7 @@ impl<'o, 'e> Reader<'o, 'e> {
     }
 
     fn matching_paren_in(&mut self, at: usize) -> Step<usize> {
+        let open = at.saturating_sub(1);
         let (mut depth, mut i) = (1usize, at);
         while i < self.n {
             let c = self.s[i];
@@ -406,7 +657,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             if c == '\'' {
                 match find_char(&self.s, '\'', i + 1) {
                     Some(j) => i = j + 1,
-                    None => return Err(Stop::Unfinished("quote")),
+                    None => return Err(Stop::Unfinished("quote", self.line_at(i))),
                 }
                 continue;
             }
@@ -421,7 +672,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             if self.local_routes && starts(&self.s, i, "<<") {
                 // A delimiter in a heredoc body is not the end of a substitution.
-                return Err(Stop::Unfinished("heredoc in substitution"));
+                return Err(Stop::Unfinished("heredoc in substitution", self.line_at(i)));
             }
             if c == '(' {
                 depth += 1;
@@ -433,7 +684,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             i += 1;
         }
-        Err(Stop::Unfinished("substitution"))
+        Err(Stop::Unfinished("substitution", self.line_at(open)))
     }
 
     /// The index just past the `"` that closes a double-quoted region whose text starts at `i`, past the expansions
@@ -446,6 +697,7 @@ impl<'o, 'e> Reader<'o, 'e> {
     }
 
     fn dq_region_in(&mut self, mut i: usize, read: bool) -> Step<usize> {
+        let open = i.saturating_sub(1);
         while i < self.n {
             match self.s[i] {
                 '\\' => i += 2,
@@ -453,10 +705,11 @@ impl<'o, 'e> Reader<'o, 'e> {
                 _ => i = self.expansion(i, Ctx::Dq, read)?,
             }
         }
-        Err(Stop::Unfinished("quote"))
+        Err(Stop::Unfinished("quote", self.line_at(open)))
     }
 
     fn close_backtick(&self, mut i: usize) -> Step<usize> {
+        let open = i.saturating_sub(1);
         while i < self.n {
             if self.s[i] == '\\' {
                 i += 2;
@@ -467,7 +720,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             i += 1;
         }
-        Err(Stop::Unfinished("backtick"))
+        Err(Stop::Unfinished("backtick", self.line_at(open)))
     }
 
     /// The one bounded scanner for expansions: the expansion or substitution at `k` (`$(...)`, `$((...))`, `${...}`,
@@ -479,7 +732,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 let j = self.close_backtick(k + 1)?;
                 if read {
                     let inner = slice(&self.s, k + 1, j).replace("\\`", "`");
-                    self.nested(inner.chars().collect(), "subst", None)?;
+                    self.nested(inner.chars().collect(), "subst", None, self.line_at(k))?;
                 }
                 Ok(j + 1)
             }
@@ -487,11 +740,13 @@ impl<'o, 'e> Reader<'o, 'e> {
                 Some('(') => self.dollar_paren(k, read),
                 Some('{') => Ok(self.param_end(k + 2, ctx, read)? + 1),
                 Some('\'') if ctx == Ctx::Bare => {
-                    ansi_c(&self.s, k + 2).map(|(_, end)| end).ok_or(Stop::Unfinished("quote"))
+                    ansi_c(&self.s, k + 2)
+                        .map(|(_, end)| end)
+                        .ok_or_else(|| Stop::Unfinished("quote", self.line_at(k)))
                 }
                 Some('\'') => {
                     // Inside double quotes bash's reading of `$'` in an expansion is not pinned down here.
-                    set_once(&mut self.out.unread, "quote in expansion");
+                    self.mark_unread("quote in expansion", k);
                     Ok(k + 1)
                 }
                 _ => Ok(k + 1),
@@ -516,7 +771,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             self.arith(k + 3, end - 1)?;
         } else {
             let body = self.s[(k + 2).min(end)..end].to_vec();
-            self.nested(body, "subst", None)?;
+            self.nested(body, "subst", None, self.line_at(k))?;
         }
         Ok(end + 1)
     }
@@ -528,7 +783,7 @@ impl<'o, 'e> Reader<'o, 'e> {
         while k < to {
             k = match self.s[k] {
                 '\'' => {
-                    set_once(&mut self.out.unread, "quote in arithmetic");
+                    self.mark_unread("quote in arithmetic", k);
                     k + 1
                 }
                 '\\' => k + 2,
@@ -537,7 +792,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             };
         }
         if k > to {
-            return Err(Stop::Unfinished("expansion"));
+            return Err(Stop::Unfinished("expansion", self.line_at(from)));
         }
         Ok(())
     }
@@ -552,18 +807,21 @@ impl<'o, 'e> Reader<'o, 'e> {
     }
 
     fn param_end_in(&mut self, from: usize, ctx: Ctx, read: bool) -> Step<usize> {
+        let open = from.saturating_sub(2);
         let mut k = from;
         while k < self.n {
             k = match self.s[k] {
                 '}' => return Ok(k),
                 '\\' => k + 2,
-                '\'' if ctx == Ctx::Bare => find_char(&self.s, '\'', k + 1).ok_or(Stop::Unfinished("quote"))? + 1,
+                '\'' if ctx == Ctx::Bare => {
+                    find_char(&self.s, '\'', k + 1).ok_or_else(|| Stop::Unfinished("quote", self.line_at(k)))? + 1
+                }
                 '\'' => self.dq_single(k, read)?,
                 '"' => self.dq_region(k + 1, read)?,
                 _ => self.expansion(k, ctx, read)?,
             };
         }
-        Err(Stop::Unfinished("expansion"))
+        Err(Stop::Unfinished("expansion", self.line_at(open)))
     }
 
     /// A `'` at `k` in a double-quoted `${...}` body: bash reads it as itself for some operators and as a quote for
@@ -571,21 +829,21 @@ impl<'o, 'e> Reader<'o, 'e> {
     /// it ends inside it: those expansions are read (they run under the literal reading) and the scan goes on past
     /// the span. Otherwise the reading is marked unread and goes on as the quoting reading does.
     fn dq_single(&mut self, k: usize, read: bool) -> Step<usize> {
-        let q = find_char(&self.s, '\'', k + 1).ok_or(Stop::Unfinished("quote"))?;
+        let q = find_char(&self.s, '\'', k + 1).ok_or_else(|| Stop::Unfinished("quote", self.line_at(k)))?;
         let mut p = k + 1;
         while p < q {
             if one_of(self.s[p], "}\"\\") {
-                set_once(&mut self.out.unread, "quote in expansion");
+                self.mark_unread("quote in expansion", p);
                 break;
             }
             let next = match self.expansion(p, Ctx::Dq, false) {
                 Ok(next) => next,
                 // Under the literal reading it never closes: the readings part here.
-                Err(Stop::Unfinished(_)) => q + 1,
+                Err(Stop::Unfinished(_, _)) => q + 1,
                 Err(stop) => return Err(stop),
             };
             if next > q {
-                set_once(&mut self.out.unread, "quote in expansion");
+                self.mark_unread("quote in expansion", p);
                 break;
             }
             if read && next > p + 1 {
@@ -653,7 +911,7 @@ impl<'o, 'e> Reader<'o, 'e> {
 
     fn backticked(&mut self, j: usize) -> Step<()> {
         let inner = slice(&self.s, self.i + 1, j).replace("\\`", "`");
-        self.nested(inner.chars().collect(), "subst", None)
+        self.nested(inner.chars().collect(), "subst", None, self.line_at(self.i))
     }
 
     fn word(&mut self) -> Step<Word> {
@@ -668,7 +926,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 // word is a path to what it prints.
                 let j = self.matching_paren(self.i + 2)?;
                 let body = self.s[(self.i + 2).min(j)..j].to_vec();
-                self.nested(body, "subst", None)?;
+                self.nested(body, "subst", None, self.line_at(self.i))?;
                 push_slice(&mut parts, &self.s, self.i, j + 1);
                 (dynamic, subst) = (true, true);
                 self.i = j + 1;
@@ -678,14 +936,16 @@ impl<'o, 'e> Reader<'o, 'e> {
                 break;
             }
             if c == '\'' {
-                let j = find_char(&self.s, '\'', self.i + 1).ok_or(Stop::Unfinished("quote"))?;
+                let j = find_char(&self.s, '\'', self.i + 1)
+                    .ok_or_else(|| Stop::Unfinished("quote", self.line_at(self.i)))?;
                 push_slice(&mut parts, &self.s, self.i + 1, j);
                 self.i = j + 1;
             } else if c == '"' {
+                let open = self.i;
                 self.i += 1;
                 loop {
                     if self.i >= self.n {
-                        return Err(Stop::Unfinished("quote"));
+                        return Err(Stop::Unfinished("quote", self.line_at(open)));
                     }
                     let d = self.s[self.i];
                     if d == '"' {
@@ -731,7 +991,8 @@ impl<'o, 'e> Reader<'o, 'e> {
                 self.i += 2;
             } else if c == '$' && self.at(self.i + 1) == Some('\'') {
                 // ANSI-C quoting: `$'git' push` runs git, so the word is its decoded text.
-                let (text, end) = ansi_c(&self.s, self.i + 2).ok_or(Stop::Unfinished("quote"))?;
+                let (text, end) = ansi_c(&self.s, self.i + 2)
+                    .ok_or_else(|| Stop::Unfinished("quote", self.line_at(self.i)))?;
                 parts.push_str(&text);
                 self.i = end;
             } else if c == '$' && self.at(self.i + 1) == Some('"') {
@@ -823,7 +1084,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 }
                 match nl {
                     None => {
-                        set_once(&mut self.out.unread, "heredoc");
+                        self.mark_unread("heredoc", body_start.saturating_sub(1));
                         at = self.n;
                         break self.n;
                     }
@@ -839,6 +1100,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 push_slice(&mut body, &self.s, body_start, body_end);
                 self.charge(body.len())?;
                 self.out.commands[command].stdin_body = Some((body, literal));
+                self.out.commands[command].stdin_body_line = Some(self.line_at(body_start));
             }
         }
         Ok(())
@@ -846,16 +1108,18 @@ impl<'o, 'e> Reader<'o, 'e> {
 
     fn statements(&mut self) -> Step<()> {
         let mut words: Vec<Word> = Vec::new();
+        let mut word_substs: Vec<Option<usize>> = Vec::new();
         let mut redirects: Vec<(String, Word)> = Vec::new();
         let mut docs: Vec<Doc> = Vec::new();
         let mut groups = Vec::new();
         loop {
             if self.i >= self.n {
                 if self.local_routes && (!groups.is_empty() || !docs.is_empty()) {
-                    return Err(Stop::Unfinished("group or heredoc"));
+                    return Err(Stop::Unfinished("group or heredoc", self.line_at(self.i)));
                 }
                 self.finish(
                     std::mem::take(&mut words),
+                    std::mem::take(&mut word_substs),
                     std::mem::take(&mut redirects),
                     std::mem::take(&mut docs),
                     false,
@@ -875,6 +1139,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 self.i += 1;
                 let command = self.finish(
                     std::mem::take(&mut words),
+                    std::mem::take(&mut word_substs),
                     std::mem::take(&mut redirects),
                     std::mem::take(&mut docs),
                     false,
@@ -890,12 +1155,12 @@ impl<'o, 'e> Reader<'o, 'e> {
             } else if one_of(c, ";&|()") {
                 if self.local_routes && c == '(' {
                     if self.at(self.i + 1) == Some('(') || !words.iter().all(group_prefix) {
-                        return Err(Stop::Unfinished("unsupported group"));
+                        return Err(Stop::Unfinished("unsupported group", self.line_at(self.i)));
                     }
                     groups.push(')');
                 }
                 if self.local_routes && c == ')' && groups.pop() != Some(')') {
-                    return Err(Stop::Unfinished("unmatched parenthesis"));
+                    return Err(Stop::Unfinished("unmatched parenthesis", self.line_at(self.i)));
                 }
                 let pipe = c == '|' && !starts(&self.s, self.i, "||");
                 if one_of(c, "()")
@@ -912,6 +1177,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 let subshell = words.iter().all(loop_prefix) && self.at(self.i + 1) != Some('(');
                 let command = self.finish(
                     std::mem::take(&mut words),
+                    std::mem::take(&mut word_substs),
                     std::mem::take(&mut redirects),
                     std::mem::take(&mut docs),
                     pipe,
@@ -931,8 +1197,14 @@ impl<'o, 'e> Reader<'o, 'e> {
                     '&' if starts(&self.s, self.i, "&&") => self.folders.and(),
                     '&' => self.folders.background(),
                     ';' if !starts(&self.s, self.i, ";;") => self.folders.end(false),
-                    '(' if subshell => self.folders.open(Kind::Subshell, 0),
+                    '(' if subshell => {
+                        self.mktemp_stack.push(self.mktemp_dirs.clone());
+                        self.folders.open(Kind::Subshell, 0);
+                    }
                     ')' => {
+                        if let Some(saved) = self.mktemp_stack.pop() {
+                            self.mktemp_dirs = saved;
+                        }
                         self.folders.close(Kind::Subshell);
                     }
                     // A function's `()`, an array, an arithmetic command, a case's `;;`.
@@ -954,12 +1226,14 @@ impl<'o, 'e> Reader<'o, 'e> {
                 self.redirect(&mut redirects, &mut docs, None, None, Some(fd))?;
             } else {
                 let start = self.i;
+                let cmd_before = self.out.commands.len();
                 let word = self.word()?;
+                let subst = (self.out.commands.len() == cmd_before + 1).then_some(cmd_before);
                 if self.local_routes && words.iter().all(group_prefix) && self.i == start + 1 {
                     match self.s[start] {
                         '{' => groups.push('}'),
                         '}' if groups.pop() != Some('}') => {
-                            return Err(Stop::Unfinished("unmatched brace"));
+                            return Err(Stop::Unfinished("unmatched brace", self.line_at(start)));
                         }
                         _ => {}
                     }
@@ -972,6 +1246,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 }
                 self.note_word(&word)?;
                 words.push(word);
+                word_substs.push(subst);
             }
         }
     }
@@ -1158,6 +1433,7 @@ impl<'o, 'e> Reader<'o, 'e> {
     fn finish(
         &mut self,
         words: Vec<Word>,
+        word_substs: Vec<Option<usize>>,
         redirects: Vec<(String, Word)>,
         docs: Vec<Doc>,
         piped: bool,
@@ -1165,14 +1441,18 @@ impl<'o, 'e> Reader<'o, 'e> {
         let mut docs = docs;
         let mut heres = std::mem::take(&mut self.heres);
         let stdin = self.fd_get(0);
+        let stdout_redirected = self.fd_get(1) != Src::Inherited(1);
         let held = std::mem::take(&mut self.fds);
         let reserved = |w: &Word| !w.dynamic && KEYWORDS.contains(&w.text.as_str());
         let simple = !redirects.is_empty() || !words.iter().all(reserved);
         let command = if !words.is_empty() || !redirects.is_empty() {
-            self.command(words, redirects)?
+            self.command(words, word_substs, redirects)?
         } else {
             None
         };
+        if let Some(at) = command {
+            self.out.commands[at].stdout_redirected = stdout_redirected;
+        }
         if simple {
             self.folders.simple();
         }
@@ -1210,7 +1490,7 @@ impl<'o, 'e> Reader<'o, 'e> {
         let simple = command.filter(|&at| !self.out.commands[at].words.is_empty());
         let Some(at) = simple else {
             if matches!(stdin, Src::Doc(_) | Src::Here(_) | Src::Subst) && self.group_reads_stdin() {
-                set_once(&mut self.out.unread, "group stdin");
+                self.mark_unread("group stdin", self.i);
             }
             // `exec 3< <(cmd)`, `exec <<EOF`: what the descriptors hold now reaches every later command.
             if command.is_some_and(|at| self.out.commands[at].wrapped.iter().any(|w| w == "exec")) {
@@ -1219,20 +1499,24 @@ impl<'o, 'e> Reader<'o, 'e> {
             return Ok(());
         };
         let fed = fed.count() > 0;
-        let shell = &self.out.commands[at];
-        let program = shell.program();
-        let runs_script = SHELLS.contains(&program) || matches!(program, "source" | ".");
-        let reads = SHELLS.contains(&program) && shell_reads_stdin(shell.args());
-        let script_fd = runs_script && shell.args().iter().any(|w| !w.dynamic && fd_path(&w.text));
+        let (reads, script_fd, script_subst) = {
+            let shell = &self.out.commands[at];
+            let program = shell.program();
+            let runs_script = SHELLS.contains(&program) || matches!(program, "source" | ".");
+            let reads = SHELLS.contains(&program) && shell_reads_stdin(shell.args());
+            let script_fd = runs_script && shell.args().iter().any(|w| !w.dynamic && fd_path(&w.text));
+            // `bash <(cmd)`, `source /<(cmd)`: the script is what cmd prints. A dynamic operand may be an option, so any
+            // substitution after it counts.
+            let operand = if runs_script { script_operand(program, shell.args()) } else { None };
+            let script_subst = operand.is_some_and(|w| w.dynamic) && shell.args().iter().any(|w| w.subst);
+            (reads, script_fd, script_subst)
+        };
         if script_fd && (bodies || fed || !self.exec_fed.is_empty()) {
             // `bash /dev/stdin <<EOF`, `source /dev/fd/3 3< <(cmd)`: the script is a body read through a path.
-            set_once(&mut self.out.unread, "script from a descriptor");
+            self.mark_unread("script from a descriptor", self.i);
         }
-        // `bash <(cmd)`, `source /<(cmd)`: the script is what cmd prints. A dynamic operand may be an option, so any
-        // substitution after it counts.
-        let operand = if runs_script { script_operand(program, shell.args()) } else { None };
-        if operand.is_some_and(|w| w.dynamic) && shell.args().iter().any(|w| w.subst) {
-            set_once(&mut self.out.unread, "script from a substitution");
+        if script_subst {
+            self.mark_unread("script from a substitution", self.i);
         }
         match stdin {
             Src::Doc(k) => docs[k].3 = true,
@@ -1240,22 +1524,22 @@ impl<'o, 'e> Reader<'o, 'e> {
                 let word = std::mem::take(&mut heres[k]);
                 self.charge(word.text.len())?;
                 if word.dynamic && reads {
-                    set_once(&mut self.out.unread, "here-string");
+                    self.mark_unread("here-string", self.i);
                 }
                 self.out.commands[at].stdin_body = Some((word.text, !word.dynamic));
             }
             // `bash < <(cmd)`: the script is what cmd prints.
-            Src::Subst if reads => set_once(&mut self.out.unread, "stdin from a substitution"),
+            Src::Subst if reads => self.mark_unread("stdin from a substitution", self.i),
             // `cmd | bash`: the script is what cmd prints.
-            Src::Inherited(0) if reads && self.piped => set_once(&mut self.out.unread, "stdin from a pipe"),
+            Src::Inherited(0) if reads && self.piped => self.mark_unread("stdin from a pipe", self.i),
             // `exec < <(cmd); bash`: the script is what an earlier `exec` put on the descriptor.
             Src::Inherited(n) if reads && self.exec_fed.contains(&n) => {
-                set_once(&mut self.out.unread, "stdin from exec");
+                self.mark_unread("stdin from exec", self.i);
             }
             Src::Inherited(0) => {}
             Src::Inherited(_) | Src::Other | Src::Subst => {
                 if bodies && reads {
-                    set_once(&mut self.out.unread, "stdin redirect");
+                    self.mark_unread("stdin redirect", self.i);
                 }
             }
         }
@@ -1307,12 +1591,17 @@ impl<'o, 'e> Reader<'o, 'e> {
         Ok(())
     }
 
-    fn command(&mut self, words: Vec<Word>, redirects: Vec<(String, Word)>) -> Step<Option<usize>> {
+    fn command(
+        &mut self,
+        words: Vec<Word>,
+        word_substs: Vec<Option<usize>>,
+        redirects: Vec<(String, Word)>,
+    ) -> Step<Option<usize>> {
         let mut i = 0;
         while i < words.len() && !words[i].dynamic && KEYWORDS.contains(&words[i].text.as_str()) {
             let t = words[i].text.as_str();
             if self.local_routes && matches!(t, "case" | "function" | "coproc") {
-                return Err(Stop::Unfinished("unsupported shell form"));
+                return Err(Stop::Unfinished("unsupported shell form", self.line_at(self.i)));
             }
             if t == "function" && words[i + 1..].iter().any(|w| moves(&w.text)) {
                 // `function f { cd A; }` on one line: the cd is read as a word, never as a command.
@@ -1329,14 +1618,23 @@ impl<'o, 'e> Reader<'o, 'e> {
             if matches!(t, "while" | "until") {
                 self.out.loops += 1;
             }
+            if t == "time"
+                && i + 1 < words.len()
+                && !words[i + 1].dynamic
+                && matches!(words[i + 1].text.as_str(), "-p" | "--")
+            {
+                i += 1;
+            }
             i += 1;
         }
         let mut assigns = Assigns::default();
+        let mut assign_substs: Vec<(String, Option<usize>)> = Vec::new();
         while i < words.len() {
             let Some((name, end)) = assign_match(&words[i].text) else {
                 break;
             };
             let value = Word::plain(after(&words[i].text, end), words[i].dynamic, words[i].glob);
+            assign_substs.push((name.clone(), word_substs.get(i).copied().flatten()));
             assigns.set(name, value);
             i += 1;
         }
@@ -1345,18 +1643,24 @@ impl<'o, 'e> Reader<'o, 'e> {
             .assigned
             .extend(assigns.iter().map(|(_, w)| w.clone()));
         let mut head = words;
+        let mut head_substs = word_substs;
         if i > 0 {
             head.drain(..i);
+            head_substs.drain(..i.min(head_substs.len()));
         }
         if self.local_routes
             && head
                 .first()
                 .is_some_and(|w| !w.dynamic && matches!(w.text.as_str(), "for" | "select" | "[["))
         {
-            return Err(Stop::Unfinished("unsupported shell form"));
+            return Err(Stop::Unfinished("unsupported shell form", self.line_at(self.i)));
         }
         if head.first().is_some_and(|w| w.text == "for" && !w.dynamic) {
             self.out.cwd_control = true;
+            if let Some(var) = head.get(1) {
+                self.mktemp_dirs.remove(&var.text);
+                self.dynamic_vars.insert(var.text.clone());
+            }
             if let Some(frame) = self.loop_frames.last_mut() {
                 if frame.kind == "for" && frame.first.is_none() && frame.items.is_none() && head.len() >= 3 && head[2].text == "in" {
                     frame.items = Some(head[3..].to_vec());
@@ -1383,6 +1687,7 @@ impl<'o, 'e> Reader<'o, 'e> {
         }
         if head.is_empty() {
             for (name, value) in assigns.iter() {
+                let subst = assign_substs.iter().rev().find(|(n, _)| n == name).and_then(|(_, s)| *s);
                 if !value.dynamic {
                     let mut text = value.text.clone();
                     if text == "~" || text.starts_with("~/") {
@@ -1391,8 +1696,16 @@ impl<'o, 'e> Reader<'o, 'e> {
                         }
                     }
                     self.out.bound.insert(name.clone(), text);
+                    self.mktemp_dirs.remove(name);
+                    self.dynamic_vars.remove(name);
                 } else {
                     self.out.bound.remove(name);
+                    self.dynamic_vars.insert(name.clone());
+                    if let Some(dir) = self.mktemp_dir_from_assign(&value.text, subst) {
+                        self.mktemp_dirs.insert(name.clone(), dir);
+                    } else {
+                        self.mktemp_dirs.remove(name);
+                    }
                 }
             }
             if !redirects.is_empty() {
@@ -1415,14 +1728,25 @@ impl<'o, 'e> Reader<'o, 'e> {
                 "export" | "declare" | "local" | "readonly" | "typeset"
             )
         {
-            for w in &head[1..] {
+            for (idx, w) in head[1..].iter().enumerate() {
                 if let Some((name, end)) = assign_match(&w.text) {
                     let value = after(&w.text, end);
                     let word = Word::plain(value.clone(), w.dynamic, w.glob);
                     self.charge(word_floor(&word))?;
                     self.out.assigned.push(word);
                     if !w.dynamic {
-                        self.out.bound.insert(name, value);
+                        self.out.bound.insert(name.clone(), value);
+                        self.mktemp_dirs.remove(&name);
+                        self.dynamic_vars.remove(&name);
+                    } else {
+                        self.out.bound.remove(&name);
+                        self.dynamic_vars.insert(name.clone());
+                        let subst = head_substs.get(idx + 1).copied().flatten();
+                        if let Some(dir) = self.mktemp_dir_from_assign(&value, subst) {
+                            self.mktemp_dirs.insert(name, dir);
+                        } else {
+                            self.mktemp_dirs.remove(&name);
+                        }
                     }
                 }
             }
@@ -1456,8 +1780,21 @@ impl<'o, 'e> Reader<'o, 'e> {
             self.out.cwd_control = true;
             self.out.cwd_opaque = true;
         }
+        if command.program() == "read" {
+            for w in command.args() {
+                if !w.dynamic && !w.text.starts_with('-') {
+                    self.mktemp_dirs.remove(&w.text);
+                    self.dynamic_vars.insert(w.text.clone());
+                }
+            }
+        }
         if command.program() == "set" || SHELLS.contains(&command.program()) {
             self.out.cd_physical |= sets_physical(command.args());
+        }
+        if command.program() == "set"
+            && command.wrapped.iter().all(|w| matches!(w.as_str(), "command" | "builtin"))
+        {
+            update_errexit(&mut self.folders, command.args());
         }
         if command.program() == "cd" {
             self.out.cwd_change = true;
@@ -1480,6 +1817,8 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             if command.words.len() <= 3 {
                 let operand = command.words[1..].iter().find(|w| !w.text.starts_with('-'));
+                let dash_target = operand.is_none()
+                    && command.args().iter().any(|w| w.text == "-");
                 // The folder its words name is not where it lands, or not surely.
                 let astray = operand.is_some_and(|w| {
                     let first = w.text.split('/').next().unwrap_or("");
@@ -1491,6 +1830,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                     self.out.cwd_control = true;
                 }
                 self.cwd = match operand {
+                    None if dash_target => None,
                     None => self.environ.get("HOME").cloned(),
                     Some(w) if astray || w.dynamic || self.cwd.is_none() && !w.text.starts_with('/') => None,
                     Some(w) => {
@@ -1498,15 +1838,27 @@ impl<'o, 'e> Reader<'o, 'e> {
                         Some(normpath(&join(base, &w.text)))
                     }
                 };
-                let target = match operand {
-                    // A `~` still spelled is another user's home, or this one's with no HOME told.
-                    Some(w) if astray || w.dynamic || w.glob || w.text.starts_with('~') => None,
-                    None => self.cwd.clone(),
-                    Some(w) => Some(w.text.clone()),
-                };
-                self.cd(target, sure);
+                let mktemp_hit = operand.and_then(|w| self.resolve_mktemp_cd(w));
+                if let Some((resolved, probe_parent)) = mktemp_hit {
+                    if let Some(ref parent) = probe_parent {
+                        self.out.cd_needs.insert(resolved.clone(), parent.clone());
+                    }
+                    self.cd(Some(resolved), None, sure, probe_parent.as_deref());
+                } else {
+                    let (target, unknown_label) = match operand {
+                        None if dash_target => (None, Some("-")),
+                        // A `~` still spelled is another user's home, or this one's with no HOME told.
+                        Some(w) if astray || w.dynamic || w.glob || w.text.starts_with('~') => {
+                            (None, Some(w.text.as_str()))
+                        }
+                        None => (self.cwd.clone(), None),
+                        Some(w) => (Some(w.text.clone()), None),
+                    };
+                    self.cd(target, unknown_label, sure, None);
+                }
             } else {
-                self.cd(None, sure);
+                let label = command.args().iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                self.cd(None, (!label.is_empty()).then_some(label.as_str()), sure, None);
             }
         }
         let at = self.push(command)?;
@@ -1538,14 +1890,14 @@ impl<'o, 'e> Reader<'o, 'e> {
                 let t = w.text.as_str();
                 if self.local_routes {
                     if (w.dynamic || w.glob) && !(spec.assigns && assign_match(t).is_some()) {
-                        return Err(Stop::Unfinished("wrapper operand"));
+                        return Err(Stop::Unfinished("wrapper operand", self.line_at(self.i)));
                     }
                     if options
                         && name == "env"
                         && (wrapper_short_opt(&spec, t, 'S').is_some()
                             || t.split('=').next() == Some("--split-string"))
                     {
-                        return Err(Stop::Unfinished("env split string"));
+                        return Err(Stop::Unfinished("env split string", self.line_at(self.i)));
                     }
                 }
                 if options
@@ -1569,7 +1921,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                         // `env -S STRING` runs the words its string splits into: they take its place.
                         let (parts, exact) = env_split(&text, dynamic);
                         if !exact {
-                            set_once(&mut self.out.unread, "env split string");
+                            self.mark_unread("env split string", self.i);
                         }
                         let at = base + j;
                         all.splice(at..(at + used).min(all.len()), parts);
@@ -1631,7 +1983,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 let t = w.text.as_str();
                 if self.local_routes {
                     if w.dynamic || w.glob {
-                        return Err(Stop::Unfinished("shell option"));
+                        return Err(Stop::Unfinished("shell option", self.line_at(self.i)));
                     }
                     if t == "--" || t == "-" || t.len() < 2 || !t.starts_with(['-', '+']) {
                         break;
@@ -1654,10 +2006,14 @@ impl<'o, 'e> Reader<'o, 'e> {
                     }
                     match args.get(m) {
                         Some(text) if text.dynamic || (self.local_routes && text.glob) => {
-                            set_once(&mut self.out.unread, "shell text");
+                            self.mark_unread("shell text", self.i);
                         }
-                        Some(text) => self.nested(chars_exact(&text.text), "shell-c", None)?,
-                        None if self.local_routes => return Err(Stop::Unfinished("shell text")),
+                        Some(text) => {
+                            let nls = text.text.bytes().filter(|&b| b == b'\n').count();
+                            let start_line = self.line_at(self.i).saturating_sub(nls).max(self.base_line);
+                            self.nested(chars_exact(&text.text), "shell-c", None, start_line)?;
+                        }
+                        None if self.local_routes => return Err(Stop::Unfinished("shell text", self.line_at(self.i))),
                         None => {}
                     }
                     return Ok(());
@@ -1666,17 +2022,18 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
         } else if name == "ssh" {
             let local_commands = ssh_local_commands(&args, self.local_routes)
-                .ok_or(Stop::Unfinished("ssh local option"))?;
+                .ok_or_else(|| Stop::Unfinished("ssh local option", self.line_at(self.i)))?;
+            let line = self.line_at(self.i);
             for local in local_commands {
-                self.nested(local.chars().collect(), "shell-c", None)?;
+                self.nested(local.chars().collect(), "shell-c", None, line)?;
             }
             let rest = ssh_command(&args);
             if !rest.is_empty() {
-                self.nested(rest.chars().collect(), "remote", ssh_host(&args))?;
+                self.nested(rest.chars().collect(), "remote", ssh_host(&args), line)?;
             }
         } else if name == "eval" {
             if args.iter().any(|w| w.dynamic) {
-                set_once(&mut self.out.unread, "eval");
+                self.mark_unread("eval", self.i);
             }
             // `eval -- TEXT`: the `--` ends eval's options and is no part of the text it runs.
             let skip = usize::from(args.first().is_some_and(|w| !w.dynamic && w.text == "--"));
@@ -1685,7 +2042,9 @@ impl<'o, 'e> Reader<'o, 'e> {
                 .map(|w| w.text.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.nested(text.chars().collect(), "shell-c", None)?;
+            let nls = text.bytes().filter(|&b| b == b'\n').count();
+            let start_line = self.line_at(self.i).saturating_sub(nls).max(self.base_line);
+            self.nested(text.chars().collect(), "shell-c", None, start_line)?;
         }
         Ok(())
     }
@@ -1712,6 +2071,81 @@ fn env_split_operand(spec: &Wrapper, words: &[Word], j: usize) -> Option<(String
         Some((value.text.clone(), value.dynamic, 2))
     } else {
         Some((rest.to_string(), w.dynamic, 1))
+    }
+}
+
+/// Parent directory of a normalized absolute path (`"/tmp/pnc.XXXXXX"` -> `"/tmp"`, `"/x"` -> `"/"`).
+fn parent_dir(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some(("", _)) | None => "/".to_string(),
+        Some((parent, _)) => parent.to_string(),
+    }
+}
+
+/// Update `folders.errexit` from a `set` builtin's arguments up to `--`.
+fn update_errexit(folders: &mut Folders, args: &[Word]) {
+    let mut k = 0;
+    while let Some(w) = args.get(k) {
+        if w.dynamic {
+            folders.set_errexit(false);
+            return;
+        }
+        let t = w.text.as_str();
+        if t == "--" {
+            break;
+        }
+        if t == "-o" {
+            if let Some(opt) = args.get(k + 1) {
+                if opt.dynamic {
+                    folders.set_errexit(false);
+                    return;
+                }
+                if opt.text == "errexit" {
+                    folders.set_errexit(true);
+                }
+                k += 2;
+                continue;
+            }
+        } else if t == "+o" {
+            if let Some(opt) = args.get(k + 1) {
+                if opt.dynamic || opt.text == "errexit" {
+                    folders.set_errexit(false);
+                }
+                k += 2;
+                continue;
+            }
+        } else if t.starts_with('-') && !t.starts_with("--") && t.len() > 1 {
+            if t[1..].contains('e') {
+                folders.set_errexit(true);
+            }
+            if t[1..].contains('o') {
+                if let Some(opt) = args.get(k + 1) {
+                    if opt.dynamic {
+                        folders.set_errexit(false);
+                        return;
+                    }
+                    if opt.text == "errexit" {
+                        folders.set_errexit(true);
+                    }
+                    k += 2;
+                    continue;
+                }
+            }
+        } else if t.starts_with('+') && !t.starts_with("++") && t.len() > 1 {
+            if t[1..].contains('e') {
+                folders.set_errexit(false);
+            }
+            if t[1..].contains('o') {
+                if let Some(opt) = args.get(k + 1) {
+                    if opt.dynamic || opt.text == "errexit" {
+                        folders.set_errexit(false);
+                    }
+                    k += 2;
+                    continue;
+                }
+            }
+        }
+        k += 1;
     }
 }
 
@@ -1772,11 +2206,12 @@ fn docs_settle(out: &mut Read, max_depth: usize, max_paren_frames: usize) -> Ste
             } else {
                 "heredoc"
             };
-            let (text, cwd, host, after_chain) = (
+            let (text, cwd, host, after_chain, body_line) = (
                 chars_exact(body),
                 command.cwd.clone(),
                 command.host.clone(),
                 command.cwd_unsettled,
+                command.stdin_body_line.unwrap_or(1),
             );
             let cwds = command
                 .cwds
@@ -1794,8 +2229,10 @@ fn docs_settle(out: &mut Read, max_depth: usize, max_paren_frames: usize) -> Ste
                 max_paren_frames,
                 host,
             );
+            nested.base_line = body_line;
             nested.cwd_after_chain = after_chain;
             nested.folders = Folders::new(Dirs::of(cwds));
+            nested.folders.own = true;
             nested.statements()?;
         } else if INTERPRETERS.contains(&name) {
             out.scripts.push((name.to_string(), body.clone()));
@@ -1950,7 +2387,12 @@ fn read_inner(
     match got {
         Ok(()) => {}
         // The earliest reason is the true cause: a stop at the end never overwrites one the reading met first.
-        Err(Stop::Unfinished(what)) => set_once(&mut out.unread, what),
+        Err(Stop::Unfinished(what, line)) => {
+            if out.unread.is_none() {
+                out.unread = Some(what.to_string());
+                out.unread_line = Some(line);
+            }
+        }
         Err(Stop::Recursion) => set_once(&mut out.unread, "RecursionError"),
         Err(Stop::Cap) => {
             return Err(OverCap {
@@ -1965,9 +2407,13 @@ fn read_inner(
     for command in &mut out.commands {
         if lost || command.cwds.as_ref().is_some_and(|cwds| cwds.contains(&None)) {
             command.cwds = Some(Vec::new());
+        } else {
+            command.cwd_unknown_cd = None;
+            command.cwd_unknown_may_stay = false;
         }
         if lost {
             command.cwd_reached.clear();
+            command.cwd_need.clear();
         }
     }
     let mut scripts = Vec::new();
@@ -2064,6 +2510,28 @@ mod tests {
         };
         let err = read_with_config(&big, None, &env, cfg).expect_err("must stop past cap");
         assert!(err.counted > 1024);
+    }
+
+    #[test]
+    fn unread_line_tracks_opening_line_across_multiline_and_nested_commands() {
+        let env = BTreeMap::new();
+        let r = read("cd /tmp\necho ok\ngit push origin 'unterminated\nline 4", None, &env, 8);
+        assert_eq!(r.unread.as_deref(), Some("quote"));
+        assert_eq!(r.unread_line, Some(3));
+        assert_eq!(r.to_json_with_loops_within(usize::MAX).unwrap()["unread_line"], 3);
+        assert!(r.to_json().get("unread_line").is_none(), "prior parity JSON keeps exact schema");
+
+        let r2 = read("cd /tmp\necho \"open on line 2\nstill open\nline 4", None, &env, 8);
+        assert_eq!(r2.unread.as_deref(), Some("quote"));
+        assert_eq!(r2.unread_line, Some(2));
+
+        let r3 = read("cd /tmp\nfab task comment task/1 --stdin <<'EOF'\nbody line 3", None, &env, 8);
+        assert_eq!(r3.unread.as_deref(), Some("heredoc"));
+        assert_eq!(r3.unread_line, Some(2));
+
+        let r4 = read("cd /tmp\nbash <<'EOF'\necho ok\ngit push 'unterminated\nEOF", None, &env, 8);
+        assert_eq!(r4.unread.as_deref(), Some("quote"));
+        assert_eq!(r4.unread_line, Some(4));
     }
 
 }

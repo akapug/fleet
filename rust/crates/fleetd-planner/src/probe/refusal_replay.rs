@@ -57,7 +57,7 @@ fn a_seat_refused_for_its_rate_steps_down_once_and_comes_back_after_the_quiet_wi
     let mut at = start;
     while at <= start + minutes * 60.0 {
         let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
-        let got = probe(&Verb { state_root: &root, caller, stdin: None, now: at, sources: &sources, deadline: None }, false, &crate::burnreset::Doors::default());
+        let got = probe(&Verb { state_root: &root, caller, stdin: None, now: at, sources: &sources, deadline: None }, false);
         assert_eq!(got["errors"], json!([]), "{got}");
         let lanes = match crate::capacity::Inputs::load(&root, at).door(SEAT).unwrap().cap {
             crate::capacity::Limit::Lanes(n) => n as i64,

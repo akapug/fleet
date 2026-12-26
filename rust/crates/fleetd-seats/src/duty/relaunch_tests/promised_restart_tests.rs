@@ -61,12 +61,19 @@ fn a_queued_restart_past_its_deadline_takes_its_word_back_once_and_still_cuts_no
     head(&con, 2, "assistant", 60);
     helpers.store(1, Ordering::SeqCst);
     let said = env.duty.queued_relaunches_as_kernel();
-    assert!(said.iter().any(|l| l.contains("live subagent")), "{said:?}");
+    assert!(said.iter().any(|l| l.contains("waits for 1 helper") || l.contains("live subagent")), "{said:?}");
     assert!(q::promised(&records, "me") && told.lock().unwrap().is_empty(), "inside the bound the word stands");
     let mut doc = q::read(&records, "me").expect("queued");
     let quiet = doc.get(q::QUIET_AT).and_then(Value::as_f64).expect("the quiet turn is stamped");
     doc.insert(q::QUIET_AT.into(), json!(quiet - 601.0));
     q::write(&records, "me", &doc).unwrap();
+    let door_path = crate::helperdoor::path(&records, "me");
+    if let Ok(bytes) = fs::read(&door_path) {
+        let mut door: Value = serde_json::from_slice(&bytes).unwrap();
+        door["phase"] = json!("cut");
+        door["until"] = json!(quiet - 601.0);
+        fs::write(&door_path, door.to_string()).unwrap();
+    }
     let said = env.duty.queued_relaunches_as_kernel();
     assert!(said.iter().any(|l| l.contains("took back its word")), "{said:?}");
     env.duty.queued_relaunches_as_kernel();

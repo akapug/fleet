@@ -400,6 +400,37 @@ pub fn thread_read_delta(_mark: Option<(u64, u64)>) -> Option<u64> {
     None
 }
 
+/// One `/proc/thread-self/io` read: the calling thread's rchar and wchar, plus the read's own size in bytes
+/// (the kernel charges that read to the NEXT snapshot's rchar, see [`thread_read_mark`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadIo {
+    rchar: u64,
+    wchar: u64,
+    own: u64,
+}
+
+/// [`thread_read_mark`] with the write counter beside the read one, from the same single file read: no extra syscall.
+/// `None` where procfs cannot say (never a zero).
+#[cfg(target_os = "linux")]
+pub fn thread_io_mark() -> Option<ThreadIo> {
+    let text = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+    Some(ThreadIo { rchar: io_counter(&text, "rchar:")?, wchar: io_counter(&text, "wchar:")?, own: text.len() as u64 })
+}
+
+/// No per-thread io counters off Linux: unknown is `None`, never 0.
+#[cfg(not(target_os = "linux"))]
+pub fn thread_io_mark() -> Option<ThreadIo> {
+    None
+}
+
+/// The `(rchar, wchar)` delta since `mark` ([`thread_io_mark`]), saturating, the mark's own read left out of the
+/// rchar; `None` when either end could not read. A `/proc` read adds nothing to wchar.
+pub fn thread_io_delta(mark: Option<ThreadIo>) -> Option<(u64, u64)> {
+    let before = mark?;
+    let after = thread_io_mark()?;
+    Some((after.rchar.saturating_sub(before.rchar.saturating_add(before.own)), after.wchar.saturating_sub(before.wchar)))
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn io_counter(text: &str, field: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(field))?.trim().parse().ok()

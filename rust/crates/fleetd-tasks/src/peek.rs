@@ -58,10 +58,11 @@ pub fn run(st: &Settings, state: &Path, args: &[String], cwd: &str, panes: Panes
         Ok(room) => {
             let mut notes = String::new();
             if let (Some(reused), false) = (&room.reused, json) {
-                let occupancy = match &reused.occupants {
-                    None => "occupancy UNKNOWN".to_owned(),
-                    Some(pids) if pids.is_empty() => "cwd processes: none; this is not proof the room is yours".to_owned(),
-                    Some(pids) => format!("cwd processes: {}", pids.join(", ")),
+                let occupancy = match &reused.occupancy {
+                    Occupancy::Unread => "occupancy UNKNOWN".to_owned(),
+                    // The census read and found nobody; the census's own answer names pid and unit when there is one.
+                    Occupancy::Empty => "occupancy: none; this is not proof the room is yours".to_owned(),
+                    Occupancy::Held(held) => format!("occupancy: {held}; this is not proof the room is yours"),
                 };
                 notes = format!("fab work: this peek room ALREADY EXISTED — you are a GUEST; no lease, branch or lock protects it.\nfab work: {occupancy}{}",
                     if reused.dirty { "; DIRTY or unreadable checkout" } else { "" });
@@ -82,8 +83,17 @@ fn say(out: &str, err: &str) -> Say {
 }
 
 struct Reused {
-    occupants: Option<Vec<String>>,
+    occupancy: Occupancy,
     dirty: bool,
+}
+
+/// What the census said about a reused room.
+enum Occupancy {
+    /// The census did not read.
+    Unread,
+    /// The census read the room and found nobody in it.
+    Empty,
+    Held(String),
 }
 
 struct Room {
@@ -96,9 +106,13 @@ impl Room {
     fn json(&self) -> PyJson {
         let mut doc = PyJson::obj([("path", PyJson::str(&self.path.to_string_lossy())), ("sha", PyJson::str(&self.sha)), ("reused", PyJson::Bool(self.reused.is_some()))]);
         if let Some(r) = &self.reused {
-            let occupants = r.occupants.as_ref().map_or(PyJson::Null, |o| PyJson::Array(o.iter().map(|p| PyJson::str(p)).collect()));
+            let occupants = match &r.occupancy {
+                Occupancy::Unread => PyJson::Null,
+                Occupancy::Empty => PyJson::Array(vec![]),
+                Occupancy::Held(held) => PyJson::Array(vec![PyJson::str(held)]),
+            };
             doc.set("occupants", occupants);
-            doc.set("occupancy", PyJson::str(if r.occupants.is_some() { "measured" } else { "unmeasured" }));
+            doc.set("occupancy", PyJson::str(match r.occupancy { Occupancy::Unread => "unmeasured", _ => "measured" }));
             doc.set("dirty", PyJson::Bool(r.dirty));
         }
         doc
@@ -165,13 +179,57 @@ fn peek(cx: &Cx, root: &Path, word: &str) -> Result<Room, String> {
         return Err(format!("fab work: peek room {} exists but {issue} — inspect it, or `fab work peek --drop {}` first", path.display(), &sha[..12]));
     }
     touch(&path).map_err(|e| format!("fab work: cannot refresh peek activity {} — {e}", path.display()))?;
-    let occupants = retire::occupants(&path).ok();
+    let occupancy = match retire::occupants(&path) {
+        Ok(Some(held)) => Occupancy::Held(held),
+        Ok(None) => Occupancy::Empty,
+        Err(_) => Occupancy::Unread,
+    };
     let status = cx.git.run(&path, &["status", "--porcelain"]);
     let dirty = !status.ok() || !status.out.is_empty();
-    Ok(Room { path, sha, reused: Some(Reused { occupants, dirty }) })
+    Ok(Room { path, sha, reused: Some(Reused { occupancy, dirty }) })
+}
+
+/// Read only the 12-byte DIRC header of `<gitdir>/index` to obtain its entry count without reading the full index.
+fn index_entry_count(room: &Path) -> Option<u32> {
+    use std::io::Read;
+    let (gitdir, _) = crate::vcs::common_of(room)?;
+    // fail-open-allow: missing/unreadable/exotic index header falls back to `git ls-files` below.
+    let mut file = fleetd_infra::fs::open_no_follow(&gitdir.join("index"), std::fs::OpenOptions::new().read(true), true).ok()?;
+    let mut hdr = [0u8; 12];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[..4] != b"DIRC" {
+        return None;
+    }
+    let ver = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if !(2..=4).contains(&ver) {
+        return None;
+    }
+    Some(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]))
 }
 
 pub fn index_issue(git: &crate::git::Git, room: &Path) -> Option<String> {
+    if !crate::git::has_git_bin_override() {
+        // `git ls-files --unmerged` loads and validates the full index just like `git ls-files` while printing 0 B
+        // on healthy rooms (avoiding ~680 KiB of tracked filename stdout per `work.claim` / `work.peek`).
+        let check = git.run(room, &["ls-files", "--unmerged"]);
+        if !check.ok() {
+            return Some(format!("the room's index will not read ({})", if check.err.is_empty() { check.code.to_string() } else { check.err }));
+        }
+        if !check.out.is_empty() {
+            return None;
+        }
+        match index_entry_count(room) {
+            Some(n) if n > 0 => return None,
+            Some(0) => {
+                let head = git.run(room, &["ls-tree", "--name-only", "HEAD"]);
+                if !head.ok() || !head.out.is_empty() {
+                    return Some("the room has no index (0 files)".into());
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
     let listed = git.run(room, &["ls-files"]);
     if !listed.ok() {
         return Some(format!("the room's index will not read ({})", if listed.err.is_empty() { listed.code.to_string() } else { listed.err }));
@@ -244,9 +302,9 @@ fn checks(cx: &Cx, root: &Path, path: &Path, panes: Panes) -> Result<(), Keep> {
     }
     match retire::occupants(path) {
         Err(_) => Err(Keep::Unknown(format!("fab work: occupancy of {} is UNKNOWN (process census unreadable) — kept; drop again once the census reads", path.display()))),
-        Ok(pids) if !pids.is_empty() => {
-            let mut lines = vec![format!("fab work: {} is OCCUPIED — kept. Each process below is live work, and its line says who acts on it; drop again once the room is empty:", path.display())];
-            lines.extend(pids.iter().map(|p| format!("  pid {p} — live work; its owner must move out of the room")));
+        Ok(Some(why)) => {
+            let mut lines = vec![format!("fab work: {} is OCCUPIED ({why}) — kept. Each process below is live work, and its line says who acts on it; drop again once the room is empty:", path.display())];
+            lines.extend(crate::board::occupants(&[&path.to_string_lossy()]).pids(&path.to_string_lossy()).iter().map(|p| format!("  pid {p} — live work; its owner must move out of the room")));
             Err(Keep::Refused("live-work", lines.join("; ")))
         }
         Ok(_) => match panes().map(|census| census.at(path)) {
@@ -263,7 +321,7 @@ fn custody(path: &Path, phantom: bool) -> Result<(), Keep> {
     }
     match retire::occupants(path) {
         Err(_) => Err(Keep::Unknown("occupancy UNKNOWN".into())),
-        Ok(pids) if !pids.is_empty() => Err(Keep::Unknown(format!("OCCUPIED by pid(s) {}", pids.join(",")))),
+        Ok(Some(why)) => Err(Keep::Unknown(format!("OCCUPIED ({why})"))),
         Ok(_) => Ok(()),
     }
 }

@@ -182,7 +182,7 @@ pub struct Lineage {
 }
 
 /// The seat's memory profile's days, else the setting's.
-fn days(settings: &BTreeMap<String, Value>, global_dir: &Path, seat: Option<&str>) -> i64 {
+pub(super) fn carry_days(settings: &BTreeMap<String, Value>, global_dir: &Path, seat: Option<&str>) -> i64 {
     fleetd_seats::profiles::int(settings, None, global_dir, seat, DAYS_SETTING)
         .or_else(|| settings.get(DAYS_SETTING).or_else(|| crate::facts::catalog_default(DAYS_SETTING)).and_then(Value::as_i64))
         .unwrap_or(DAYS_DEFAULT)
@@ -230,7 +230,7 @@ pub fn session_words(global_dir: &Path, settings: &BTreeMap<String, Value>, sess
 /// `own` (this session's words, newest first) with what the owner said to `seat` in its other sessions over the last
 /// `compaction.carry_days` days. This session's own words are never dropped for their age.
 pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<&str>, session: &str, own: Vec<OwnerWord>, now: f64) -> Lineage {
-    let days = days(settings, global_dir, seat);
+    let days = carry_days(settings, global_dir, seat);
     // What the last publish of this session found: whose session it is where a call names no seat, and whether the record
     // held earlier words then.
     let last = fleetd_infra::fs::read_regular(&heard_path(global_dir, session)).ok().and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok()).unwrap_or(Value::Null); // fail-open-allow: no earlier publish says nothing about this one
@@ -284,7 +284,7 @@ fn answered_earlier(global_dir: &Path, settings: &BTreeMap<String, Value>, words
         .get(super::replies::MARKS_SETTING)
         .or_else(|| crate::facts::catalog_default(super::replies::MARKS_SETTING))
         .and_then(Value::as_i64)
-        .map_or(10, |n| n.max(0) as usize);
+        .map_or(64, |n| n.max(0) as usize);
     let reader = OwnerReader::new(global_dir);
     let mut read: BTreeMap<&str, BTreeMap<String, Reply>> = BTreeMap::new();
     for word in words.iter_mut().take(marked) {

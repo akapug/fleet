@@ -55,6 +55,22 @@ impl JobEngine {
         Some(MemOperands { slice_budget, base_avail, effective_avail, need, floor })
     }
 
+    /// The jobs on `node` that count for the next RAM tmp by the memory they have shown (`crate::job_tmp::Shown`).
+    pub(super) fn shown_memory(&self, snap: &StoreSnapshot, node: &NodeRecord, now: u64) -> crate::job_tmp::Shown {
+        use crate::job_tmp::{Shown, DEFAULT_SHOWN_PCT, DEFAULT_SHOWN_S, SHOWN_PCT, SHOWN_S};
+        let n = |key: &str, default: u64| self.live_setting(snap, key).and_then(Value::as_u64).unwrap_or(default);
+        let (after_ms, pct) = (n(SHOWN_S, DEFAULT_SHOWN_S).saturating_mul(1000), n(SHOWN_PCT, DEFAULT_SHOWN_PCT));
+        if after_ms == 0 { return Shown::default(); }
+        // fail-open-allow: a poisoned book knows no kind's peak; each job then counts its whole claim, as a young one does.
+        let Ok(book) = self.scratch_book.lock() else { return Shown::default() };
+        let hosts: Vec<&str> = snap.nodes.keys().map(String::as_str).collect();
+        let peaks = self.live_job_ids(snap).iter(snap)
+            .filter(|j| j.state == JobState::Running && j.assigned_host.as_deref() == Some(node.host.as_str()))
+            .filter(|j| j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).is_some_and(|a| a.started_ms > 0 && now.saturating_sub(a.started_ms) >= after_ms))
+            .map(|j| (j.job_id.clone(), book.memory_peak_on(&Self::kind_key(j), &hosts).map_or(0, |(_, peak)| peak))).collect();
+        Shown { pct, peaks }
+    }
+
     /// The hot-disk operands of `needs` (as `node` sees them, PlacementNeeds::on_host) on a node that reported its hot disk.
     pub(super) fn disk_operands(&self, store: &dyn FabStore, node: &NodeRecord, needs: &PlacementNeeds<'_>, is_reserve: bool, now: u64) -> DiskOperands {
         let disk_free = node.disk_total_bytes.saturating_sub(node.disk_used_bytes);
@@ -68,7 +84,7 @@ impl JobEngine {
         // overflow is judged after the hot verdict refuses (evaluate_node_with_needs, overflow_spill).
         let (live_disk_claims, reserve_disk_claims, disk_claimers) = self.disk_claims_summary(store, &node.host, needs.exclude_key, now, ScratchVolume::Hot);
         // Only work that does not take the reserve is held back by it (land_disk_reserve_on sizes it).
-        let land_reserve = if is_reserve { LandDiskReserve::default() } else { self.land_disk_reserve_on(&node.host, node.disk_total_bytes, disk_keep) };
+        let land_reserve = if is_reserve { LandDiskReserve::default() } else { self.land_disk_reserve_on(store.snapshot(), &node.host, node.disk_total_bytes, disk_keep) };
         let effective_disk_reserve = land_reserve.bytes.saturating_sub(reserve_disk_claims);
         let base_required = needs.scratch_need.saturating_add(live_disk_claims).saturating_add(disk_keep);
         DiskOperands {

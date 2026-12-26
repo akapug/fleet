@@ -40,10 +40,14 @@ const SOURCE_WORD = /[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u20
 const SOURCE_LINE = /(?:[0-9a-fA-F]{7,40}:)?[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000:`<>]+:[1-9][0-9]*(?=$|[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000`),;|'"\]-]|[.:][)'"\]]*$|:[0-9])/u;
 const EMPTY_SWEEP = /^none-found(?:[ \t]*[;,][ \t]*|[ \t]+)([^\n]+)(?=\n?$)/iu;
 const ANGLES = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?ANGLES`?[ \t]*:[ \t]*([^\n]*)/giu;
+const ANGLES_INLINE = /(?<![A-Za-z0-9_-])ANGLES`?[ \t]*:[ \t]*((?:(?!(?<=[ \t])(?!ANGLES)[A-Z][A-Z-]{2,}:)[^\n])*)/gu;
 const TARGET = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?TARGET`?[ \t]*:[ \t]*([^\n]*)/giu;
+const TARGET_INLINE = /(?<![A-Za-z0-9_-])TARGET`?[ \t]*:[ \t]*((?:(?!(?<=[ \t])(?!TARGET)[A-Z][A-Z-]{2,}:)[^\n])*)/gu;
 const BENCH = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?BENCH`?[ \t]*:[ \t]*([^\n]*)/giu;
+const BENCH_INLINE = /(?<![A-Za-z0-9_-])BENCH`?[ \t]*:[ \t]*((?:(?!(?<=[ \t])(?!BENCH)[A-Z][A-Z-]{2,}:)[^\n])*)/gu;
 const DIAGNOSIS = /^[ \t]*(?:[\p{L}\p{N}_./#-]+:[ \t]*)?(?:d[iI\u0130\u0131]agnos(?:e|es|[iI\u0130\u0131]ng)|[iI\u0130\u0131]nvest[iI\u0130\u0131]gat(?:e|es|[iI\u0130\u0131]ng)|root[- ]caus(?:e|es|[iI\u0130\u0131]ng)|debug(?:s|g[iI\u0130\u0131]ng)?)(?![\p{L}\p{N}_])/iu;
 const OPS_LINE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?OPS`?[ \t]*:[ \t]*([^\n]*)/giu;
+const OPS_INLINE = /(?<![A-Za-z0-9_-])OPS`?[ \t]*:[ \t]*((?:(?!(?<=[ \t])(?!OPS|ROLLBACK)[A-Z][A-Z-]{2,}:)[^\n])*)/gu;
 const ROLLBACK = /(?<![\p{L}\p{N}_])rollback(?![\p{L}\p{N}_])[ \t:=,-]*([^|\n]*)/iu;
 const COMMIT_ID = /(?<![A-Za-z0-9_./-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}(?![A-Za-z0-9_-])/u;
 /** A commit id that stands by itself, not the head of a malformed `sha:path:line`. */
@@ -56,7 +60,7 @@ const ANGLES_RULE = "heuristic:diagnosis-is-a-portfolio-of-angles-not-one-slow-i
 
 const CLASS_LINE: MissingLine = {
   check: "class-brief",
-  paste: "CLASS: <name> | CURE: deletes <path or mechanism> | guard: <the existing test that now covers it, or new: why none could>",
+  paste: "CLASS: <name> | CURE: deletes <path or mechanism> | guard: <the test that covers it | new, danger: WORD | none, shown live by COMMAND>",
   why: "CLASS names the class before an instance patch (store " + RULES[0] + "); `INSTANCE-BRIDGE: <why> -> <the class row>` also answers.",
 };
 const PRIOR_ART_LINE: MissingLine = {
@@ -68,29 +72,34 @@ const HISTORY_LINE: MissingLine = {
   check: "prior-art-history",
   paste: "PRIOR-ART: <path:line> | earlier attempts: <sha what-it-tried, ...>",
   why: "A path:line is today's code, not the attempts that failed before it. Name their commits " +
-    "(`git log origin/main --since=14.days -i -E --grep='<symptom words>'`, `git log -S<name>`), or " +
-    "`PRIOR-ART: none-found git log ... --grep=<symptom>; <the code sweep>`.",
+    "(`git log origin/main --since=14.days -i -E --grep='<symptom words>'`, `git log -S<name>`).",
 };
 const ANGLES_LINE: MissingLine = {
   check: "angles",
   paste: "ANGLES: <three or more of read, history, upstream, other-family, cheap-probe, each with its target>",
   why: "Run the cheap angles in parallel beside any slow probe, never one slow instrument in series (store " +
-    ANGLES_RULE + ").",
+    ANGLES_RULE + "). The ANGLES: label may stand anywhere in the brief, as its own word.",
 };
 const TARGET_LINE: MissingLine = {
   check: "brief-TARGET",
   paste: "TARGET: <the exact artifact this build must make, and the check that reads it>",
   why: "A build or fix hand-off names what it makes and how that artifact is proven, so the door can note a brief " +
-    "that only names an activity (fleet ambition line from the Theo harvest B, DECISIONS 12-05; classbrief.mode=target).",
+    "that only names an activity (fleet ambition line from the Theo harvest B, DECISIONS 12-05; classbrief.mode=target). " +
+    "The TARGET: label may stand anywhere in the brief, as its own word.",
 };
 const BENCH_LINE: MissingLine = {
   check: "brief-BENCH",
   paste: "BENCH: <the command a later reader runs to measure the result, and where its output is kept>",
   why: "A build or fix hand-off names the command that measures its result, so a green claim has a run behind it " +
-    "(fleet ambition line from the Theo harvest B, DECISIONS 12-05; classbrief.mode=target).",
+    "(fleet ambition line from the Theo harvest B, DECISIONS 12-05; classbrief.mode=target). " +
+    "The BENCH: label may stand anywhere in the brief, as its own word.",
 };
 const OPS_ALSO = "No repository edit (box setup, a measurement): `OPS: <which box> | <what changes> | rollback: <how it is undone>` " +
   "replaces CLASS and PRIOR-ART; read, explore and review hand-offs owe neither.";
+const GUARD = /(?<![A-Za-z0-9_-])guard:[ \t]*([^\n]*)/gu;
+const GUARD_NONE = /^[`'"]*none(?![\p{L}\p{N}_-])/iu;
+const SHOWN_LIVE = /(?<![\p{L}\p{N}_])shown live by(?![\p{L}\p{N}_])[ \t:]*([^|\n]*)/iu;
+const GUARD_HINT = "[fleet class-brief] NOTE (guard): `guard: none` names no command; write: guard: none, shown live by COMMAND";
 const SWITCHES: readonly string[] = ["classbrief.mode", "classbrief.prior_art_mode", "classbrief.prior_art_history"];
 
 type Inputs = { readonly [key: string]: Json };
@@ -213,7 +222,7 @@ function namesItsClass(text: string): boolean {
 }
 
 function namesOpsWork(text: string): boolean {
-  for (const m of all(OPS_LINE, text)) {
+  for (const m of [...all(OPS_LINE, text), ...all(OPS_INLINE, text)]) {
     const answer = strip(m[1]);
     const head = answer.split("|")[0];
     const undo = ROLLBACK.exec(answer);
@@ -246,20 +255,19 @@ function namesPriorArt(text: string): boolean {
   return priorAnswers(text).filter((a) => field(a)).some(answersSource);
 }
 
-/** True when the brief carries a `TARGET:` (or `BENCH:`) line with a concrete answer, not a placeholder. */
-function namesLine(pattern: RegExp, text: string): boolean {
-  for (const m of all(pattern, text)) {
+function namesLine(start: RegExp, inline: RegExp, text: string): boolean {
+  for (const m of [...all(start, text), ...all(inline, text)]) {
     if (field(strip(m[1]))) return true;
   }
   return false;
 }
 
 function namesTarget(text: string): boolean {
-  return namesLine(TARGET, text);
+  return namesLine(TARGET, TARGET_INLINE, text);
 }
 
 function namesBench(text: string): boolean {
-  return namesLine(BENCH, text);
+  return namesLine(BENCH, BENCH_INLINE, text);
 }
 
 /** The TARGET/BENCH lines a brief lacks, in the door's order (both are owed by the CLASS kinds). */
@@ -272,7 +280,7 @@ function targetBenchLines(text: string): MissingLine[] {
 
 function namesAngles(host: Host, text: string): number {
   const found: Set<string> = new Set();
-  for (const m of all(ANGLES, text)) {
+  for (const m of [...all(ANGLES, text), ...all(ANGLES_INLINE, text)]) {
     for (const angle of host.fact("angles.named", m[1])) found.add(angle);
   }
   return found.size;
@@ -355,12 +363,24 @@ function targetBenchNote(host: Host, inputs: Inputs): string[] {
   return targetBenchLines(text).map((line) => "[fleet class-brief] NOTE (" + line.check + "): " + line.paste + " \u2014 " + line.why);
 }
 
+/** The one line a build or fix brief gets for a `guard: none` with no command to show it by; never a refusal. */
+function guardNote(host: Host, inputs: Inputs): string[] {
+  const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
+  const bare = all(GUARD, text).some((m) => {
+    const answer = strip(m[1]);
+    const shown = SHOWN_LIVE.exec(answer);
+    return GUARD_NONE.test(answer) && !(shown && field(shown[1]));
+  });
+  if (!bare || said(host.fact("setting", "classbrief.mode")) === "off") return [];
+  return member(said(inputs["subagent_type"]), host.fact("setting", "classbrief.agent_types")) ? [GUARD_HINT] : [];
+}
+
 export function judge(_facts: Facts, host: Host): Verdict {
   const raw = host.fact("payload", "tool_input");
   const inputs: Inputs = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Inputs) : {};
   const missing = missingLines(host, inputs);
   if (missing !== null) return missing;
-  const notes: string[] = [...targetBenchNote(host, inputs)];
+  const notes: string[] = [...targetBenchNote(host, inputs), ...guardNote(host, inputs)];
   const angles = anglesNote(host, inputs);
   if (angles) {
     // The friction row's own input (NOT EXPRESSED above): Python reads it as it records the note.

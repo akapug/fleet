@@ -27,10 +27,9 @@ pub struct Door {
 
 const SETTLE: &str = "a MEASURED `helped` or `ignored` label from calibrate (a `how: MEASURED` row for this rule), or a demotion; a rule that changes behaviour rather than text can only ever draw INFERRED labels, so the blind rows are the whisper rules whose effect calibrate cannot observe: an `act-did-not-name-the-rule` is a non-observation, never a verdict";
 const RECORD_DOC: &str = "rules the heal classifier cannot see (unmeasured(), never unearned()): a suspension of judgement, NOT a conviction. An entry leaves when the rule is measured, demoted, gone from the code, or its fires age out.";
-const TAILS: [&str; 3] = [
+const TAILS: [&str; 2] = [
     "timer:kernel:tail:labels",
     "timer:kernel:tail:inject",
-    "timer:kernel:tail:land-cost",
 ];
 /// Upper bound on `Heal::posted` entries retained across discharged obligations.
 const MAX_POSTED: usize = 256;

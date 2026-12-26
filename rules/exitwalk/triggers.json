@@ -815,6 +815,23 @@
       },
       "cwd": "/tmp/exitwalk",
       "facts": {
+        "setting:judge.credential_paths": [],
+        "setting:judge.credential_read_verbs": [
+          "cat",
+          "head",
+          "tail",
+          "less",
+          "more",
+          "grep",
+          "awk",
+          "sed"
+        ],
+        "setting:judge.credential_file_options": [
+          "-f",
+          "--file"
+        ],
+        "setting:judge.secret_file_names": [],
+        "setting:judge.secret_value_patterns": [],
         "setting:judge.secret_send_programs": [
           "curl",
           "wget",
@@ -827,7 +844,79 @@
           "https",
           "xh"
         ]
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=printenv HOME",
+          "how": "command",
+          "command": "printenv HOME"
+        },
+        {
+          "match": "=env | grep '^PREFIX_'",
+          "how": "command",
+          "command": "env | grep '^PREFIX_'",
+          "facts": {
+            "shell.parse": {
+              "commands": [
+                {
+                  "program": "env",
+                  "origin": "top",
+                  "host": null,
+                  "words": [
+                    {
+                      "text": "env",
+                      "dynamic": false
+                    }
+                  ],
+                  "args": [],
+                  "wrapped": [],
+                  "assigns": {},
+                  "redirects": [],
+                  "piped_from": null
+                },
+                {
+                  "program": "grep",
+                  "origin": "top",
+                  "host": null,
+                  "words": [
+                    {
+                      "text": "grep",
+                      "dynamic": false
+                    },
+                    {
+                      "text": "^PREFIX_",
+                      "dynamic": false
+                    }
+                  ],
+                  "args": [
+                    {
+                      "text": "^PREFIX_",
+                      "dynamic": false
+                    }
+                  ],
+                  "wrapped": [],
+                  "assigns": {},
+                  "redirects": [],
+                  "piped_from": 0
+                }
+              ],
+              "scripts": [],
+              "unread": null,
+              "bound": {},
+              "assigned": [],
+              "loops": 0,
+              "loop_bodies": [],
+              "cwd_unsettled": false
+            },
+            "env.grep": {
+              "opaque": false,
+              "names": [
+                "PREFIX_MODE"
+              ]
+            }
+          }
+        }
+      ]
     },
     "pkill_pattern": {
       "event": "PreToolUse",

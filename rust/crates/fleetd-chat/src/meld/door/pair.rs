@@ -90,8 +90,8 @@ impl Door<'_> {
 
     /// `_standing`: `standing <peer> [topic...] [--say TEXT]`.
     pub(super) fn standing(&self, args: &[String], body: Option<&str>) -> R<Answer> {
-        let cut = args.iter().position(|a| a == "--say").unwrap_or(args.len());
-        let (peer, topic) = (args[0].clone(), args[1..cut].join(" "));
+        let cut = super::ahead(args).iter().position(|a| a == "--say").unwrap_or(args.len());
+        let (peer, topic) = (args[0].clone(), super::text_of(&args[1..cut]));
         let said = if cut < args.len() {
             let said = crate::postop::one_body(args[cut + 1..].join(" "), body, &format!("{} standing", self.via))?;
             if said.trim_matches(py_space).is_empty() {

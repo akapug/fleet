@@ -1,5 +1,5 @@
 
-use crate::capacity::{Cap, Inputs, Limit};
+use crate::capacity::{Cap, Door, Inputs, Limit};
 use crate::settings;
 use crate::words::{self, State};
 use crate::Verb;
@@ -28,6 +28,27 @@ ledger's live folds instead: the board's opencode-go usage and api-credit lines 
 and `fleet q cost-plan` for what tokens cost";
 const SHARE_LEVERS: &str = "the family share binds, so raising this word changes nothing; the levers are that budget's N or its split weights (subagent_cap.family_lanes, a settings.set holder's write)";
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
+
+fn ceiling_levers(inputs: &Inputs, door: &Door, asked: i64) -> Option<String> {
+    let held = door.evidence["ceiling_word"].as_str()?;
+    let word = held.strip_prefix("ceiling ")?;
+    let name = word.split_once('=')?.0;
+    let standing = inputs.ceilings.get(name);
+    // The end the standing ceiling carries, so the moved word ends with it; today's day when it carries none.
+    let today = inputs.clock.today();
+    let end = standing
+        .and_then(|w| w.valid_until.as_deref())
+        .unwrap_or(today.as_str());
+    let holds = match door.cap {
+        Limit::Lanes(n) => format!("cap {n}"),
+        Limit::Uncapped => "uncapped".to_owned(),
+        Limit::Unknown => "cap UNKNOWN".to_owned(),
+    };
+    Some(format!(
+        "  holds at {holds}: {held}; move it with fleet settings set {} --drop '{word}' --add '{name}={asked}:valid_until={end}' --because TEXT",
+        crate::capacity::CEILING_KEY,
+    ))
+}
 
 pub fn serve(call: &Verb, args: &[String]) -> CliAnswer {
     serve_in(call, args, None)
@@ -491,10 +512,15 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
             let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
             out.push(format!("    its width words: {}", words.join("; ")));
         }
-        if let Ok(door) = door {
-            if let Some(sh) = after.cap_share(&seat, &door).filter(|s| s.binds) {
+        if let Ok(door) = &door {
+            if let Some(sh) = after.cap_share(&seat, door).filter(|s| s.binds) {
                 let wins = sh.override_by.as_ref().map(|who| format!("; the setting that wins is its override={who}")).unwrap_or_default();
                 out.push(format!("  {SHARE_LEVERS}{wins}"));
+            }
+            if let Some(n) = n {
+                if let Some(line) = ceiling_levers(&after, door, n) {
+                    out.push(line);
+                }
             }
         }
     }
@@ -558,6 +584,9 @@ fn repeat_lines(name: &str, n: Option<i64>, inputs: &Inputs) -> Vec<String> {
     if let Some(sh) = inputs.cap_share(name, &door).filter(|s| s.binds) {
         let wins = sh.override_by.as_ref().map(|who| format!("; the setting that wins is its override={who}")).unwrap_or_default();
         out.push(format!("  {SHARE_LEVERS}{wins}"));
+    }
+    if let Some(line) = ceiling_levers(inputs, &door, asked) {
+        out.push(line);
     }
     out
 }

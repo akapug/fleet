@@ -9,6 +9,7 @@
 //! The pages of a RAM tmp are charged to the job's own cgroup, whose limits are raised by its size (`node_runner::memory_props`).
 //! A RAM tmp is a comfort and a job's own memory a need: a job is admitted on its own memory alone, and its tmp gets what is
 //! left over past every claim, the floor and what the other RAM tmps have yet to write (`NodeRunnerClaims::tmp_room_bytes`),
+//! a job that has run a while counting there by the memory it has shown (`Shown`),
 //! NODE_PCT of the node at most. If a node's jobs and tmps all fill together, the compute slice's MemoryMax holds them
 //! (`node_runner` MEM_HOLD_SH), which counts tmpfs pages. A RAM tmp that filled is named in the job's log by the node's
 //! runner; the job runs once more with its tmp on disk (`mark_filled`), as do its kind's next runs (FULL_HOLD_S).
@@ -21,26 +22,34 @@ use std::collections::BTreeMap;
 /// job.tmp_ram_max_gb: the most RAM one job's tmp may take. 0 puts every job's tmp on disk.
 pub const MAX_GB: &str = "job.tmp_ram_max_gb";
 pub const DEFAULT_MAX_GB: u64 = 16;
-/// job.tmp_ram_node_pct: the share of a node's RAM the RAM tmps of all its live jobs may take together. 0 puts every tmp on disk.
+/// job.tmp_ram_node_pct: the share of a node's RAM that may be left to the RAM tmps of all its live jobs together (`JobTmp::hold_mb`). 0 puts every tmp on disk.
 pub const NODE_PCT: &str = "job.tmp_ram_node_pct";
 pub const DEFAULT_NODE_PCT: u64 = 25;
 /// job.tmp_ram_full_hold_s: how long a kind that filled a RAM tmp gets its tmp on disk before RAM is tried again.
 pub const FULL_HOLD_S: &str = "job.tmp_ram_full_hold_s";
 pub const DEFAULT_FULL_HOLD_S: u64 = 7 * 24 * 3600;
+/// job.tmp_ram_shown_s: how long a job runs before it counts, for the room left for the next RAM tmps, by the memory it has shown
+/// (`Shown`) and no more by all it may take. 0: always by all it may take.
+pub const SHOWN_S: &str = "job.tmp_ram_shown_s";
+pub const DEFAULT_SHOWN_S: u64 = 180;
+/// job.tmp_ram_shown_pct: what such a job counts, in percent of the most it was read to hold.
+pub const SHOWN_PCT: &str = "job.tmp_ram_shown_pct";
+pub const DEFAULT_SHOWN_PCT: u64 = 200;
 
 const STAMP: &str = "job_tmp";
 const FILLED: &str = "job_tmp_full";
 const MIB: u64 = 1 << 20;
 
-/// Why `value` is no value of `key`; None for a key that is none of these three.
+/// Why `value` is no value of `key`; None for a key that is none of these.
 pub fn validate(key: &str, value: &Value) -> Option<Result<(), String>> {
     let words = match key {
         MAX_GB => "a whole number of GiB (0: every job's tmp on disk)",
         NODE_PCT => "a whole percent from 0 to 100",
-        FULL_HOLD_S => "a whole number of seconds",
+        FULL_HOLD_S | SHOWN_S => "a whole number of seconds",
+        SHOWN_PCT => "a whole percent of 100 or more",
         _ => return None,
     };
-    Some(value.as_u64().filter(|&n| key != NODE_PCT || n <= 100).map(|_| ()).ok_or_else(|| format!("policy.{key} must be {words}")))
+    Some(value.as_u64().filter(|&n| (key != NODE_PCT || n <= 100) && (key != SHOWN_PCT || n >= 100)).map(|_| ()).ok_or_else(|| format!("policy.{key} must be {words}")))
 }
 
 /// The settings one placement round reads. `min_mb`: the least RAM tmp a job of unknown need gets (placement.job_tmp_min_mb).
@@ -53,6 +62,13 @@ impl Rules {
         Self { max_mb: n(MAX_GB, DEFAULT_MAX_GB).saturating_mul(1024), node_pct: n(NODE_PCT, DEFAULT_NODE_PCT).min(100), min_mb, headroom_pct }
     }
 }
+
+/// The jobs of a node that ran long enough to show what memory they take (`SHOWN_S`), each with its kind's measured
+/// peak (0: none): one counts `pct` of the most it was read to hold, no less than that peak and no more than its
+/// claim. File cache is in neither. Of 113 jobs read past 3 minutes one in ten later held over 1.9 times what it
+/// had.
+#[derive(Debug, Clone, Default)]
+pub struct Shown { pub pct: u64, pub peaks: BTreeMap<String, u64> }
 
 /// What a kind's finished runs say of its tmp (`ScratchBook::tmp_learned`): the most its RAM tmps held, and the size of one
 /// it filled within the hold.
@@ -74,7 +90,7 @@ pub struct Ask { pub stated_bytes: u64, pub grant_bytes: u64, pub learned: Learn
 pub struct Room { pub declared_mb: Option<u64>, pub ram_bytes: u64, pub held_mb: u64, pub free_bytes: Option<u64>, pub limit_bytes: Option<u64> }
 
 /// Where one job's tmp lives: `ram_mb` 0 is its scratch on disk; `why` says what decided it. `hold_mb`: what of it the next
-/// RAM tmps on the node leave for it, its kind's measured need, or the whole for a kind nothing measured.
+/// RAM tmps on the node leave for it, its kind's measured need, or for a kind nothing measured UNSEEN_HOLD_MB, or the scratch it stated when that is more.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobTmp { pub ram_mb: u64, pub hold_mb: u64, pub why: String }
 
@@ -106,6 +122,9 @@ pub fn filled(extra: &BTreeMap<String, Value>) -> Option<(&str, TmpUse)> {
     Some((doc.get("attempt")?.as_str()?, TmpUse::deserialize(doc.get("tmp")?).ok()?))
 }
 
+/// What the next tmps leave for one whose kind was never measured and that stated no scratch.
+const UNSEEN_HOLD_MB: u64 = 2_048;
+
 /// The job's tmp on this node: RAM of its memory grant's size (never under its known need or `min_mb`, never over `max_mb`;
 /// the node's declared size where it declares one), less when the node has only less to give, and disk when what is left
 /// does not hold the need.
@@ -117,7 +136,7 @@ pub fn choose(rules: &Rules, ask: &Ask, room: &Room) -> JobTmp {
     if let Some(mb) = ask.learned.filled_mb { return JobTmp::disk(format!("its kind filled a RAM tmp of {mb} MB within {FULL_HOLD_S}")); }
     let learned = ask.learned.peak_bytes.map_or(0, |p| p.saturating_add(p / 100 * rules.headroom_pct));
     let need_mb = ask.stated_bytes.max(learned).div_ceil(MIB);
-    let ram = |mb: u64, why: String| JobTmp { ram_mb: mb, hold_mb: if learned > 0 { learned.div_ceil(MIB).min(mb) } else { mb }, why };
+    let ram = |mb: u64, why: String| JobTmp { ram_mb: mb, hold_mb: ask.learned.peak_bytes.map_or(UNSEEN_HOLD_MB.max(ask.stated_bytes.div_ceil(MIB)), |_| learned.div_ceil(MIB).max(128)).min(mb), why };
     let need_words = if ask.stated_bytes >= learned { "the scratch it asked" } else { "its kind's measured tmp with headroom" };
     let (most, most_words) = match room.declared_mb {
         Some(mb) => (mb, "capabilities.tmp_tmpfs_mb"),
@@ -125,7 +144,8 @@ pub fn choose(rules: &Rules, ask: &Ask, room: &Room) -> JobTmp {
     };
     if need_mb > most { return JobTmp::disk(format!("{need_mb} MB ({need_words}) is over the {most} MB a RAM tmp may be ({most_words})")); }
     let want = match room.declared_mb { Some(mb) => mb, None => (ask.grant_bytes / MIB).max(rules.min_mb).max(need_mb).min(most) };
-    let least = need_mb.max(rules.min_mb.min(want)).max(1);
+    // Sized for 4 GiB where there is room; taken with what nearly all hold where there is less.
+    let least = need_mb.max(UNSEEN_HOLD_MB.min(rules.min_mb).min(want)).max(1);
     if room.ram_bytes == 0 {
         // Only a node that says itself what each job gets is taken at its word unread.
         return match room.declared_mb {
@@ -167,10 +187,11 @@ mod tests {
         // A known need raises it, and past the most it is disk.
         let learned = |gib: u64| Ask { learned: Learned { peak_bytes: Some(gib * GIB), filled_mb: None }, ..Ask::default() };
         assert_eq!(at(learned(8), roomy()).ram_mb, 10_240);
-        // The next tmps leave a measured kind what it was measured to hold, and an unmeasured one its whole size.
+        // The next tmps leave a measured kind what it was measured to hold, and an unmeasured one what nearly all hold.
         let one = at(Ask { grant_bytes: 8 * GIB, ..learned(1) }, roomy());
         assert_eq!((one.ram_mb, one.hold_mb), (8_192, 1_280));
-        assert_eq!(at(Ask::default(), roomy()).hold_mb, 4_096);
+        assert_eq!(at(Ask::default(), roomy()).hold_mb, 2_048);
+        assert_eq!(at(Ask { stated_bytes: 6 * GIB, ..Ask::default() }, roomy()).hold_mb, 6_144, "what it said it writes is kept for it");
         let big = at(learned(14), roomy());
         assert!(big.ram_mb == 0 && big.why.contains("measured tmp"), "{big:?}");
     }
@@ -180,10 +201,10 @@ mod tests {
         let ask = Ask { grant_bytes: 12 * GIB, ..Ask::default() };
         // 25 % of 128 GiB less 24 GiB held: 8 GiB left of the 12 wanted.
         assert_eq!(at(ask, Room { held_mb: 24 * 1024, ..roomy() }).ram_mb, 8_192);
-        assert_eq!(at(ask, Room { held_mb: 29 * 1024, ..roomy() }).ram_mb, 0);
+        assert_eq!(at(ask, Room { held_mb: 31 * 1024, ..roomy() }).ram_mb, 0);
         // Free memory past the claims.
         assert_eq!(at(ask, Room { free_bytes: Some(6 * GIB), held_mb: 4_096, ..roomy() }).ram_mb, 6_144);
-        assert_eq!(at(ask, Room { free_bytes: Some(3 * GIB), ..roomy() }).ram_mb, 0);
+        assert_eq!([3, 1].map(|gib| at(ask, Room { free_bytes: Some(gib * GIB), ..roomy() }).ram_mb), [3_072, 0], "no less than what nearly all tmps hold");
         // Its own limit holds the grant and the tmp.
         assert_eq!(at(ask, Room { limit_bytes: Some(13 * GIB), ..roomy() }).ram_mb, 0);
         assert_eq!(at(Ask { stated_bytes: 9 * GIB, ..ask }, Room { held_mb: 24 * 1024, ..roomy() }).ram_mb, 0, "a stated 9 GiB is never cut to 8");

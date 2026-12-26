@@ -29,11 +29,22 @@ RECLAIM="${3:-0}"
 RIMG="${4:-}"
 ME_U=$(id -u 2>/dev/null)
 ME_G=$(id -g 2>/dev/null)
+# Is anything mounted inside directory $1? It would move with it, and a removal or a chown would go on in what is mounted
+# there; a bind from the same disk has the same device, so --one-file-system does not see it. An unread table is a yes.
+holds_mount(){ local RP TABLE AT
+  RP=$(realpath -e -- "$1" 2>/dev/null) && TABLE=$(cat /proc/self/mountinfo 2>/dev/null) && [ -n "$TABLE" ] || { echo "  left $1: the mount table does not read"; return 0; }
+  while read -r _ _ _ _ AT _; do
+    printf -v AT '%b' "$AT"
+    case "$AT" in "$RP"/*) echo "  left $1: $AT is mounted inside it"; return 0;; esac
+  done <<< "$TABLE"
+  return 1
+}
 # Both removal routes use one same-mount claim. No size probe, recursive removal, or Docker bind
 # uses the mutable original pathname. If the claim or a recheck fails, leave the entry in custody.
 claim_dir() {
   local QN="$R/gc-quarantine" QR MOUNT ROOT_MOUNT
   case "$DI" in *[0-9]:[0-9]*) ;; *) LEFT="no dev:inode was read for it when judged"; return 1;; esac
+  ! holds_mount "$D" || { LEFT="a mount inside it, or none that reads"; return 1; }
   if [ "$C" = out ]; then
     out_root_ok || { LEFT="$OUT_WHY"; return 1; }
     out_key_ok "$B" || { LEFT="not a valid job key"; return 1; }
@@ -46,7 +57,6 @@ claim_dir() {
     # The jobs parent is where the login can remove entries, even on a read-only hot parent.
     # Its ordinary glob skips this hidden custody; the native dry inventory excludes it too.
     QN="${D%/*}/.gc-quarantine"
-    LOCAL_ONLY=1
   fi
   [ -e "$QN" ] || [ -L "$QN" ] || mkdir -m 0700 -- "$QN" 2>/dev/null
   if [ -L "$QN" ] || [ ! -d "$QN" ] || [ "$(stat -c '%u %a' -- "$QN" 2>/dev/null)" != "$ME_U 700" ]; then
@@ -91,6 +101,7 @@ claimed_eligible() {
   if [ "$(stat -c %d:%i -- "$Q" 2>/dev/null)" != "$DI" ]; then
     LEFT="the entry at the judged name is not the judged dir (dev:inode $DI)"; return 1
   fi
+  ! holds_mount "$Q" || { LEFT="a mount inside it, or none that reads"; return 1; }
   MT=$(stat -c '%Y' -- "$Q" 2>/dev/null) || { LEFT="the claimed directory age did not read"; return 1; }
   if ! class_due "$C" "$Q" "$MT" || [ -e "$D" ] || [ -L "$D" ] || [ -e "$Q/.fab-keep" ] || [ -L "$Q/.fab-keep" ] ||
     { [ "$C" = out ] && { [ -e "$Q/.fab-gate-authority" ] || [ -L "$Q/.fab-gate-authority" ] || socket_retained "$B"; }; } ||
@@ -172,33 +183,32 @@ rm_children() {
 unlock_owned() {
   unlock_tree "$Q" || return 1
   claimed_eligible || return 1
-  rm -rf -- "$Q" 2>/dev/null || { LEFT="still not removable after making $UNLOCKED read-only directories writable"; return 1; }
+  rm -rf --one-file-system -- "$Q" 2>/dev/null || { LEFT="still not removable after making $UNLOCKED read-only directories writable"; return 1; }
 }
 
 reclaim_claimed() {
   [ -n "$ME_G" ] && [ -n "$(find "$Q" ! -user "$ME_U" -print -quit 2>/dev/null)" ] || return 1
   if [ "$RECLAIM" != 1 ]; then LEFT="entries not owned by uid $ME_U; node.gc_docker_reclaim off"
-  elif [ "$LOCAL_ONLY" = 1 ]; then LEFT="Docker reclaim is not available on the separate hot mount"
   elif ! command -v docker >/dev/null 2>&1; then LEFT="entries not owned by uid $ME_U; no docker on this node"
   elif case "$Q" in *[,:\"]*) true;; *) false;; esac; then LEFT="a path with , : or a quote cannot be bound"
   elif case "$RIMG" in ?*@sha256:????????????????????????????????????????????????????????????????) false;; *) true;; esac; then LEFT="entries not owned by uid $ME_U; node.gc_docker_reclaim_image '$RIMG' is not pinned as name@sha256:digest"
   elif ! docker image inspect "$RIMG" >/dev/null 2>&1; then LEFT="entries not owned by uid $ME_U; reclaim image $RIMG not present locally, not pulled"
   elif ! claimed_eligible; then return 1
-  elif ! docker run --rm --pull never --network none --mount "type=bind,src=$Q,dst=/x" "$RIMG" chown -R -h -P "$ME_U:$ME_G" /x >/dev/null 2>&1; then
+  elif ! docker run --rm --pull never --network none --mount "type=bind,src=$Q,dst=/x,bind-recursive=disabled" "$RIMG" chown -R -h -P "$ME_U:$ME_G" /x >/dev/null 2>&1; then
     LEFT="docker reclaim through $RIMG failed"
   elif ! claimed_eligible; then return 1
-  elif ! rm -rf -- "$Q" 2>/dev/null && ! unlock_owned; then LEFT="still not removable after the docker reclaim through $RIMG"
+  elif ! rm -rf --one-file-system -- "$Q" 2>/dev/null && ! unlock_owned; then LEFT="still not removable after the docker reclaim through $RIMG"
   else return 0
   fi
   return 1
 }
 
 reap_dir() {
-  local C=$1 D=$2 DI=$3 B=${2##*/} SZ WHY LEFT="" Q="" QROOT_ID="" CLAIMED=0 LOCAL_ONLY=0 DONE=0 UNLOCKED=0
+  local C=$1 D=$2 DI=$3 B=${2##*/} SZ WHY LEFT="" Q="" QROOT_ID="" CLAIMED=0 DONE=0 UNLOCKED=0
   if claim_dir && claimed_eligible; then
     SZ=$(du -sb -- "$Q" 2>/dev/null | awk '{print $1}')
     if claimed_eligible; then
-      if rm -rf -- "$Q" 2>/dev/null; then DONE=1
+      if rm -rf --one-file-system -- "$Q" 2>/dev/null; then DONE=1
       elif claimed_eligible && unlock_owned; then
         echo "class $C: removed $B after making $UNLOCKED read-only directories writable (in quarantine, links not followed)"
         DONE=1
@@ -343,6 +353,37 @@ if [ -d "$L" ]; then
     fi
   done
   [ "$LOG_N" = 0 ] || took age "$LOG_B" "logs of $LOG_N attempt(s)" "older than $DAYS days"
+fi
+DEAD_END=$((NOW - DGRACE)); [ "$CUTOFF" -ge "$DEAD_END" ] || DEAD_END=$CUTOFF
+DEAD_B=0; DEAD_N=0
+if [ "$NOW" -gt 0 ] && [ -d "$L" ]; then
+  for KI in "$L/"att_*.kill-intent; do
+    [ -e "$KI" ] && [ -r "$R/claims" ] && [ -x "$R/claims" ] || continue
+    K=${KI##*/}; K=${K%.kill-intent}
+    [ -e "$L/$K.exit" ] && continue
+    att_live "$K" && continue
+    socket_retained "$K" && continue
+    P=; read -r P < "$L/$K.pid" 2>/dev/null
+    case "$P" in ''|*[!0-9]*) ;; *) kill -0 "$P" 2>/dev/null && continue;; esac
+    NEW=0; SZ=0
+    for F in "$L/$K."*; do
+      MT=$(stat -c %Y -- "$F" 2>/dev/null) && [ "$MT" -lt "$DEAD_END" ] || NEW=1
+    done
+    [ "$NEW" = 0 ] || continue
+    for F in "$L/$K."*; do
+      FSZ=$(stat -c %s -- "$F" 2>/dev/null || echo 0)
+      if rm -f -- "$F" 2>/dev/null; then SZ=$((SZ + FSZ))
+      else FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="logs: failed to remove $F"; fi
+    done
+    FREED_ALL=$((FREED_ALL + SZ)); DEAD_B=$((DEAD_B + SZ)); DEAD_N=$((DEAD_N + 1))
+  done
+  [ "$DEAD_N" = 0 ] || took age "$DEAD_B" "records of $DEAD_N killed attempt(s) with no exit" "older than $DAYS days"
+  FPD="$HOME/fab/step-fingerprints"
+  if [ -d "$FPD" ] && [ ! -L "$FPD" ]; then
+    read -r N SZ < <(find "$FPD" -maxdepth 1 -type f ! -newermt "@$DEAD_END" -printf '%s\n' -delete 2>/dev/null | awk '{ n++; b += $1 } END { print n + 0, b + 0 }')
+    FREED_ALL=$((FREED_ALL + SZ))
+    [ "$N" = 0 ] || took age "$SZ" "$N step fingerprint(s)" "older than $DAYS days, nothing writes or reads them"
+  fi
 fi
 # The out root is reaped only while it is a real directory that resolves inside the node root, and an entry only under a
 # valid job key (fleetd_fab::path_segment), as node_gc_classes::worker_inventory reads them; claim_dir rechecks the root
@@ -1224,21 +1265,12 @@ home_back(){ local D=$1 T=$2 X  # what $2 holds goes back into home $1; 1 when a
   done
   mv --no-copy -nT -- "$T" "$Q/open-home.${T##*/open-home-part.}" 2>/dev/null
 }
-# Is anything mounted inside home $1? It would leave with its directory and be busy in the quarantine. An unread table is a yes.
-home_mounted(){ local RP TABLE AT
-  RP=$(realpath -e -- "$1" 2>/dev/null) && TABLE=$(cat /proc/self/mountinfo 2>/dev/null) && [ -n "$TABLE" ] || { echo "  left $1: the mount table does not read"; return 0; }
-  while read -r _ _ _ _ AT _; do
-    printf -v AT '%b' "$AT"
-    case "$AT" in "$RP"/*) echo "  left $1: $AT is mounted inside it"; return 0;; esac
-  done <<< "$TABLE"
-  return 1
-}
 home_empty(){ local D=$1 T=$2 AT CUT_H E M S N=0 OK=1
   [ ! -L "$D" ] && [ -d "$D" ] && [ ! -e "$D/.fab-keep" ] && [ ! -L "$D/.fab-keep" ] || return 1
   AT=$(date +%s) || return 1
   CUT_H=$((AT - DAYS * 86400)); [ $((AT - IDLE_S)) -ge "$CUT_H" ] || CUT_H=$((AT - IDLE_S))
   S=$(find "$D" -xdev \( -newermt "@$CUT_H" -o ! -type d -newerat "@$CUT_H" \) -print -quit 2>/dev/null) && [ -z "$S" ] || return 1
-  ! home_mounted "$D" || return 1
+  ! holds_mount "$D" || return 1
   for E in "$D"/* "$D"/.[!.]* "$D"/..?*; do
     [ -e "$E" ] || [ -L "$E" ] || continue
     [ "$N" -gt 0 ] || mkdir -m 0700 -- "$T" 2>/dev/null || { FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="open-home: cannot create aside dir $T"; return 1; }

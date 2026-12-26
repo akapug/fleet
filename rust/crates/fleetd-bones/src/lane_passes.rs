@@ -361,7 +361,7 @@ pub fn owing_action_text(recipient: &str, seat: &str, row: &WidthRow, oid: &str)
         .as_ref()
         .map_or(("?", 0.0), |o| (o.id.as_str(), o.ts));
     format!(
-        "{tag} @{recipient} a lane deficit is measured at {seat} ({}): {oid_row} is the oldest not-running held row (since {}). {must}dispatch it or record a proven block with its reason (`fab task comment {oid_row} \"BLOCKED: <why>\"`, or `fab task standdown {oid_row} REASON --until WHEN`). {oid}",
+        "{tag} @{recipient} a lane deficit is measured at {seat} ({}): {oid_row} is the oldest not-running held row (since {}). {must}dispatch it or record a proven block with its reason (`fab task comment {oid_row} \"BLOCKED: <why>\"`, or `fab task standdown {oid_row} REASON --until WHEN`; a full house / own helper cap is no block). {oid}",
         row.width.as_deref().unwrap_or("UNKNOWN"),
         clock_day_hm(ts)
     )
@@ -778,7 +778,7 @@ impl LaneEndState {
 pub fn laneend_wake_text(seat: &str, row: &str, label: Option<&str>, lane: &str) -> String {
     let shown = label.filter(|s| !s.is_empty()).unwrap_or(lane);
     format!(
-        "[ACT] @{seat} your lane {shown} ended with {row} still open: nothing dispatched it and no block is named on it. Dispatch it (`fab dispatch send <seat> <lane> ... --task {row}`), or name the proven block on the row (`fab task comment {row} 'BLOCKED: <what you measured>'`). `fleet q lane-end` names every such lane."
+        "[ACT] @{seat} your lane {shown} ended with {row} still open: nothing dispatched it and no block is named on it. Dispatch it (`fab dispatch send <seat> <lane> ... --task {row}`), or name the proven block on the row (`fab task comment {row} 'BLOCKED: <what you measured>'`; a full house / own helper cap is no block). `fleet q lane-end` names every such lane."
     )
 }
 
@@ -792,6 +792,14 @@ pub enum LaneFillDecision {
     Page(Vec<String>),
     Start(String),
     Skip(String),
+}
+
+/// What a lane-fill or under-cap nudge is meant to change: `[running, queued_set or sorted unique rows]`.
+pub fn lanefill_seat_state(running: Option<i64>, queued_set: Option<&str>, rows: &[String]) -> Value {
+    let mut named: Vec<&String> = rows.iter().collect();
+    named.sort();
+    named.dedup();
+    json!([running, queued_set.map_or_else(|| json!(named), |q| json!(q))])
 }
 
 /// Pure lane-fill policy (`lanefill.decide`).
@@ -941,13 +949,15 @@ pub struct LaneFillRow {
     pub rows: Vec<String>,
     /// How many owned rows are queued in all; a sample without it reads the count of `rows`.
     pub queued_n: usize,
-    /// When the running count last fell between two looks: a helper ended and its place is empty.
-    pub ended_at: Option<f64>,
+    pub owed_at: Option<f64>,
     /// How long after a telling a look finds it unanswered (`bones.lanefill.answer_looks`); 0 never does.
     pub answer_s: f64,
     pub cap: Option<i64>,
+    /// The places its helpers take; one that only waits for a machine takes none.
     pub running: Option<i64>,
-    /// How many of `running` are helpers fleet itself started; a sample without it reads none.
+    /// Its living helpers, waiting ones too: only a start or an end moves it. A sample without it reads `running`.
+    pub alive: Option<i64>,
+    /// How many of `alive` are helpers fleet itself started; a sample without it reads none.
     pub helpers: i64,
     pub why: Option<String>,
     pub queued_set: Option<String>,
@@ -968,7 +978,7 @@ pub struct LaneFillRow {
 #[derive(Clone, Debug, Default)]
 pub struct LaneFillState {
     pub seats: BTreeMap<String, LaneFillRow>,
-    /// Every sampled seat's last running count that read, at its full width too.
+    /// Every sampled seat's last living count that read, at its full width too.
     pub running: BTreeMap<String, i64>,
 }
 
@@ -980,10 +990,11 @@ impl LaneFillState {
         let under = data.get("under").and_then(Value::as_bool).unwrap_or(false);
         let queued = data.get("queued").and_then(Value::as_bool).unwrap_or(false);
         let running = data.get("running").and_then(Value::as_i64);
-        let was = running.and_then(|n| self.running.insert(seat.to_string(), n));
+        let alive = running.and_then(|taken| data.get("alive").and_then(Value::as_i64).or(Some(taken)));
+        let was = alive.and_then(|n| self.running.insert(seat.to_string(), n));
         if under && queued {
             let since = self.seats.get(seat).map_or(ev_at, |h| h.since);
-            let ended_at = if was > running { Some(ev_at) } else { self.seats.get(seat).and_then(|h| h.ended_at) };
+            let owed_at = if was > alive || data["freed"] == true { Some(ev_at) } else { self.seats.get(seat).and_then(|h| h.owed_at) };
             let words = |key: &str| -> Vec<String> {
                 data.get(key)
                     .and_then(Value::as_array)
@@ -998,7 +1009,7 @@ impl LaneFillState {
                     at: ev_at,
                     queued_n: data.get("queued_n").and_then(Value::as_u64).map_or(rows.len(), |n| n as usize),
                     rows,
-                    ended_at,
+                    owed_at,
                     answer_s: data.get("answer_s").and_then(Value::as_f64).unwrap_or(0.0),
                     free: data.get("free").and_then(Value::as_i64),
                     headless_per_look: data.get("headless_per_look").and_then(Value::as_u64).map_or(1, |n| n.max(1) as usize),
@@ -1008,6 +1019,7 @@ impl LaneFillState {
                     headless_fail_stop: data.get("headless_fail_stop").and_then(Value::as_u64).unwrap_or(3),
                     cap: data.get("cap").and_then(Value::as_i64),
                     running,
+                    alive,
                     helpers: data.get("helpers").and_then(Value::as_i64).unwrap_or(0),
                     why: data.get("why").and_then(Value::as_str).map(String::from),
                     queued_set: data.get("queued_set").and_then(Value::as_str).map(String::from),

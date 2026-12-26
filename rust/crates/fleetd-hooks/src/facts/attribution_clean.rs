@@ -238,7 +238,7 @@ pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str
     let srcs = push_sources(ctx, at, target)?;
     // remote.<name>.push maps a named refspec's destination: a push under it takes the live read.
     let name = target?;
-    match remote_has_push_refspec_no_spawn(at, name) {
+    match remote_has_push_refspec_no_spawn(Some(ctx), at, name) {
         Some(false) => {}
         Some(true) => return None,
         None => match run_attr_git_budget(at, &["config", "--get-all", &format!("remote.{name}.push")], None, budget) {

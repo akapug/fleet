@@ -67,6 +67,10 @@ const BOOK_DELTA_COMPACT_AGE_S: f64 = 3600.0;
 /// Steady-state compaction headroom divisor (10% above `book_max_shapes`) after at least one compaction so a full
 /// book does not rewrite `hub-cost.book.json` on every single new shape while still bounding growth tightly.
 const BOOK_OVER_CAP_SLACK_DIVISOR: usize = 10;
+pub const MAX_REPO_CELLS_PER_SHAPE: usize = 32;
+/// Backstop age (seconds) past which any orphaned `StagedReplace` `.tmp` file beside the book is unlinked even if its
+/// PID was recycled by another process (dead-PID `.tmp` files are unlinked immediately).
+const STALE_TMP_AGE_S: u64 = 3600;
 
 pub(crate) fn book_delta_path(path: &Path) -> PathBuf {
     let name = path
@@ -217,6 +221,9 @@ pub struct BookConf {
     /// `hub_cost.named_paths_max`: the most files a git call may name and still be priced apart from the whole tree.
     pub named_paths_max: usize,
     pub tree_bucket_doublings: u32,
+    pub stale_s: f64,
+    /// Max per-shape `r:<repo>` (and `n:r:<repo>`) cells kept during compaction; 0 disables per-shape repo cap.
+    pub max_repo_cells: usize,
 }
 
 impl Default for BookConf {
@@ -278,6 +285,8 @@ impl BookConf {
             command_groups,
             named_paths_max: int("hub_cost.named_paths_max", 9).max(0) as usize,
             tree_bucket_doublings: int("hub_cost.tree_bucket_doublings", 1).clamp(1, 8) as u32,
+            stale_s: num("hub_cost.stale_s", 604_800.0).max(0.0),
+            max_repo_cells: MAX_REPO_CELLS_PER_SHAPE,
         }
     }
 }
@@ -546,8 +555,10 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
             continue;
         }
         // `--help` before `--` (and never after `python -c <code>`) prints and exits: its own shape, never priced by
-        // the work the command does without it (rules/hub_cost.ts). So is a `fab` call that sends and does not wait.
-        let tok = if !dashed && (t == "--help" || (fab && t == "--detach")) {
+        // the work the command does without it (rules/hub_cost.ts). Same for documented `<group> <tool> help` (sole
+        // trailing word with no intervening flags) and a `fab` call that sends and does not wait.
+        let is_group_tool_help = !dashed && !python && kept > plain && kept == want && t == "help" && i == at + 1 + kept && i + 1 == words.len();
+        let tok = if !dashed && (t == "--help" || (fab && t == "--detach") || is_group_tool_help) {
             Some(t.to_owned())
         } else {
             cost_token(t)
@@ -996,6 +1007,14 @@ pub struct Shape {
     pub cells: Vec<(String, Cell)>,
 }
 
+impl Shape {
+    /// One cell more, and room for no other: most of the 50,000 shapes have two cells, and a grown list holds four.
+    fn add(&mut self, cell: (String, Cell)) {
+        self.cells.reserve_exact(1);
+        self.cells.push(cell);
+    }
+}
+
 impl HeapSize for Shape {
     fn heap_bytes(&self) -> usize {
         self.cells.heap_bytes()
@@ -1014,6 +1033,94 @@ impl Shape {
     /// Whether the shape is published: has any node cell or notable cell.
     pub fn published(&self) -> bool {
         self.cells.iter().any(|(k, c)| k.starts_with(NODE) || cell_notable(c))
+    }
+
+    /// Whether either per-repo bucket class (`r:` or `n:r:`) exceeds `max_repo_cells`.
+    fn repo_cells_over(&self, max_repo_cells: usize) -> bool {
+        if max_repo_cells == 0 {
+            return false;
+        }
+        let mut local = 0usize;
+        let mut node = 0usize;
+        for (k, _) in &self.cells {
+            if k.starts_with("r:") {
+                local += 1;
+                if local > max_repo_cells {
+                    return true;
+                }
+            } else if k.starts_with("n:r:") {
+                node += 1;
+                if node > max_repo_cells {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Prune cells older than `stale_s` (`SEEN > 0`) and bound per-shape `r:` / `n:r:` cells to `max_repo_cells`
+/// (keeping heavy/long cells and the most-recently-seen repositories). Returns the count of cells removed.
+fn prune_shape_cells(shape: &mut Shape, now: f64, stale_s: f64, max_repo_cells: usize) -> usize {
+    let before = shape.cells.len();
+    if stale_s > 0.0 && now > 0.0 {
+        shape.cells.retain(|(_, c)| !(c[SEEN] > 0.0 && now - c[SEEN] > stale_s));
+    }
+    if max_repo_cells > 0 {
+        for prefix in ["r:", "n:r:"] {
+            let mut idxs: Vec<usize> = shape
+                .cells
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (k, _))| k.starts_with(prefix).then_some(i))
+                .collect();
+            if idxs.len() > max_repo_cells {
+                // Keep active heavy/long cells first, then most-recently-seen repos.
+                idxs.sort_by(|&a, &b| {
+                    let ca = &shape.cells[a].1;
+                    let cb = &shape.cells[b].1;
+                    let ha = ca[H] > 0.0 || ca[L] > 0.0;
+                    let hb = cb[H] > 0.0 || cb[L] > 0.0;
+                    hb.cmp(&ha)
+                        .then_with(|| cb[SEEN].total_cmp(&ca[SEEN]))
+                        .then_with(|| shape.cells[a].0.cmp(&shape.cells[b].0))
+                });
+                let drop_set: HashSet<usize> = idxs.into_iter().skip(max_repo_cells).collect();
+                let mut pos = 0usize;
+                shape.cells.retain(|_| {
+                    let keep = !drop_set.contains(&pos);
+                    pos += 1;
+                    keep
+                });
+            }
+        }
+    }
+    before.saturating_sub(shape.cells.len())
+}
+
+pub(crate) fn prune_stale_staged_tmps(path: &Path) {
+    let Some(target) = path.file_name().and_then(|n| n.to_str()) else { return };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let Ok(files) = fleetd_infra::fs::regular_files(parent) else { return };
+    let prefix = format!("{target}.");
+    let self_pid = std::process::id();
+    for file in files {
+        let Some(name) = file.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(mid) = name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".tmp")) else { continue };
+        let Some((pid_s, hex)) = mid.split_once('.') else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dead_pid = pid != self_pid && !Path::new(&format!("/proc/{pid}")).exists();
+        let old_mtime = fs::symlink_metadata(&file)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() >= STALE_TMP_AGE_S);
+        if dead_pid || old_mtime {
+            let _ = fs::remove_file(&file);
+        }
     }
 }
 
@@ -1062,23 +1169,43 @@ pub fn has_backing_files(root: &Path) -> bool {
 
 /// Build the published JSON object for one shape (`{ bucket: [12 rounded floats] }`), or `None` if quiet.
 pub fn publish_entry_json(shape: &Shape) -> Option<Value> {
-    entry_json(shape, None)
-}
-
-/// [`publish_entry_json`] with only the cells a verdict in the trees `own` reads ([`cell_of_own`]).
-fn entry_json(shape: &Shape, own: Option<&[String]>) -> Option<Value> {
     if !shape.published() {
         return None;
     }
-    let kept = shape.cells.iter().filter(|(k, _)| cell_of_own(k, own));
-    Some(Value::Object(kept.map(|(k, c)| (k.clone(), cell_json(c, Some(4)))).collect()))
+    Some(Value::Object(shape.cells.iter().map(|(k, c)| (k.clone(), cell_json(c, Some(4)))).collect()))
 }
 
-/// Whether a verdict in the trees `own` can read the cell `bucket`: the cell of one tree (`r:<tree>`, on a node
-/// `n:r:<tree>`) is read for that tree alone, a cell by tree size (at most 17, log2 of the file count) by any. None: all.
-pub(crate) fn cell_of_own(bucket: &str, own: Option<&[String]>) -> bool {
-    let tree = bucket.strip_prefix("n:").unwrap_or(bucket).strip_prefix("r:");
-    own.zip(tree).is_none_or(|(own, tree)| own.iter().any(|t| t == tree))
+/// One `[shape, tree size bucket, tree]` a verdict asks the book about.
+pub(crate) type Asked<'a> = (&'a str, i64, Option<&'a str>);
+
+/// Adds to `rows` the cells of one shape that `rules/hub_cost.ts` `judgedBucket` reads for one key, here and on a
+/// node (`n:`): the tree's own cell, else the cell of its size, else of the next smaller size, each only with a run
+/// counted. `cells` are (bucket, published run count). The book has a cell for every tree and size it has seen, so
+/// an answer of every cell grew with its age and passed the fact's cap; this one grows only with the keys asked.
+pub(crate) fn add_judged(
+    rows: &mut Map<String, Value>,
+    (shape, b, tree): Asked<'_>,
+    cells: &[(&str, f64)],
+    cell: impl Fn(&str) -> Option<Value>,
+) {
+    let own = tree.filter(|t| !t.is_empty()).map(|t| format!("r:{t}"));
+    let size = b.to_string();
+    for on in ["", NODE] {
+        let read = || cells.iter().filter(|(_, runs)| *runs > 0.0).filter_map(|(k, _)| Some((*k, k.strip_prefix(on)?)));
+        let named = |want: &str| read().find(|(_, rest)| *rest == want).map(|(k, _)| k);
+        let smaller = || {
+            read()
+                .filter_map(|(k, rest)| Some((rest.parse::<i64>().ok()?, k)))
+                .filter(|(at, _)| *at < b)
+                .max_by_key(|(at, _)| *at)
+                .map(|(_, k)| k)
+        };
+        let Some(bucket) = own.as_deref().and_then(named).or_else(|| named(&size)).or_else(smaller) else { continue };
+        let Some(value) = cell(bucket) else { continue };
+        if let Value::Object(held) = rows.entry(shape).or_insert_with(|| Value::Object(Map::new())) {
+            held.insert(bucket.to_owned(), value);
+        }
+    }
 }
 
 type KeySet = HashSet<Arc<str>>;
@@ -1141,15 +1268,31 @@ impl Book {
     }
 
     fn over_cap(&self, max_shapes: usize) -> bool {
-        if max_shapes == 0 {
-            return false;
+        self.over_cap_with_repos(max_shapes, MAX_REPO_CELLS_PER_SHAPE)
+    }
+
+    fn over_cap_with_repos(&self, max_shapes: usize, max_repo_cells: usize) -> bool {
+        if max_shapes > 0 {
+            let limit = if self.compacted_once {
+                max_shapes.saturating_add(max_shapes / BOOK_OVER_CAP_SLACK_DIVISOR)
+            } else {
+                max_shapes
+            };
+            if self.shapes.len() > limit || self.programs.len() > limit {
+                return true;
+            }
         }
-        let limit = if self.compacted_once {
-            max_shapes.saturating_add(max_shapes / BOOK_OVER_CAP_SLACK_DIVISOR)
-        } else {
-            max_shapes
-        };
-        self.shapes.len() > limit || self.programs.len() > limit
+        if max_repo_cells > 0 {
+            let repo_limit = if self.compacted_once {
+                max_repo_cells.saturating_mul(2)
+            } else {
+                max_repo_cells
+            };
+            if self.shapes.values().any(|s| s.repo_cells_over(repo_limit)) {
+                return true;
+            }
+        }
+        false
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -1168,22 +1311,20 @@ impl Book {
         self.has_data || self.shape_count() > 0 || self.program_count() > 0 || has_backing_files(&self.root)
     }
 
-    /// O(|shapes| + |families|) lookup of published v1 entries directly from the live book
-    /// (`py_round(x, 4)` cells, `shape.published()`, `cell_notable(cell)`).
+    /// O(|keys| + |families|) lookup of published v1 entries directly from the live book
+    /// (`py_round(x, 4)` cells, `shape.published()`, `cell_notable(cell)`): per key the cells [`add_judged`] picks.
     pub(crate) fn read_published_entries(
         &self,
-        shapes: &[&str],
+        keys: &[Asked<'_>],
         families: &[&str],
-        own: Option<&[String]>,
     ) -> (Map<String, Value>, Map<String, Value>) {
         let mut rows = Map::new();
-        for &name in shapes {
-            if rows.contains_key(name) {
-                continue;
-            }
-            if let Some(entry) = self.shapes.get(name).and_then(|s| entry_json(s, own)) {
-                rows.insert(name.to_owned(), entry);
-            }
+        for &key in keys {
+            let Some(shape) = self.shapes.get(key.0).filter(|s| s.published()) else { continue };
+            let cells: Vec<(&str, f64)> = shape.cells.iter().map(|(k, c)| (k.as_str(), if c[N_H] >= 1.0 { c[N_H] } else { py_round(c[N_H], 4) })).collect();
+            add_judged(&mut rows, key, &cells, |bucket| {
+                shape.cells.iter().find(|(k, _)| k == bucket).map(|(_, c)| cell_json(c, Some(4)))
+            });
         }
         let mut programs = Map::new();
         for &fam in families {
@@ -1332,7 +1473,7 @@ impl Book {
                         let shape = self.shape_mut(shape_text);
                         match shape.cells.iter_mut().find(|(have, _)| *have == key) {
                             Some((_, have)) => *have = cell,
-                            None => shape.cells.push((key, cell)),
+                            None => shape.add((key, cell)),
                         }
                     }
                 }
@@ -1371,7 +1512,7 @@ impl Book {
     fn own(&mut self, text: &Arc<str>, key: String) -> Id {
         let shape = self.shapes.get_mut(text).expect("made by shape_key");
         if !shape.cells.iter().any(|(k, _)| *k == key) {
-            shape.cells.push((key.clone(), [0.0; WIDTH]));
+            shape.add((key.clone(), [0.0; WIDTH]));
         }
         Id::Own(Arc::clone(text), key)
     }
@@ -1687,7 +1828,7 @@ impl Book {
     /// load before the first compaction, or past steady-state headroom thereafter).
     pub fn fold_due(&self, conf: &BookConf) -> bool {
         (conf.ledger_max_bytes > 0 && self.pending > conf.ledger_max_bytes)
-            || self.over_cap(conf.book_max_shapes)
+            || self.over_cap_with_repos(conf.book_max_shapes, conf.max_repo_cells)
     }
 
     /// Tail `conf.fab_cost_journal` past `self.cursor` (`[ino, offset]`, following `.1` rotation),
@@ -1863,7 +2004,9 @@ fn write_snapshot_v2(
         serde_json::to_writer(&mut w, &snap).map_err(json_io)?;
         w.flush()?;
     }
-    staged.commit_unsynced()
+    staged.commit_unsynced()?;
+    prune_stale_staged_tmps(path);
+    Ok(())
 }
 
 /// Metrics returned by [`SharedBook::compact_batched`].
@@ -2096,22 +2239,37 @@ impl SharedBook {
             max_shapes_per_hold = max_shapes_per_hold.max(chunk.len());
         }
 
-        // Out-of-lock: sort by (seen(), seq) and find excess shapes and unnamed families.
+        // Out-of-lock: prune stale cells (> stale_s) and excess per-shape repo cells, then sort by (seen(), seq).
         hook(CompactHook::BeforeSort);
+        let mut pruned_shapes: Vec<Arc<str>> = Vec::new();
+        let mut drop_shapes: Vec<Arc<str>> = Vec::new();
+        for (name, shape) in &mut cells {
+            if prune_shape_cells(shape, now, conf.stale_s, conf.max_repo_cells) > 0 {
+                if shape.cells.is_empty() {
+                    drop_shapes.push(Arc::clone(name));
+                } else {
+                    pruned_shapes.push(Arc::clone(name));
+                }
+            }
+        }
         let keep = conf.book_max_shapes;
-        let drop_shapes: Vec<Arc<str>> = if keep > 0 && cells.len() > keep {
-            let mut order: Vec<(f64, u64, Arc<str>)> =
-                cells.iter().map(|(t, s)| (s.seen(), s.seq, Arc::clone(t))).collect();
+        let emptied: HashSet<&str> = drop_shapes.iter().map(AsRef::<str>::as_ref).collect();
+        let remaining = cells.len().saturating_sub(drop_shapes.len());
+        if keep > 0 && remaining > keep {
+            let mut order: Vec<(f64, u64, Arc<str>)> = cells
+                .iter()
+                .filter(|(t, _)| !emptied.contains::<str>(*t))
+                .map(|(t, s)| (s.seen(), s.seq, Arc::clone(t)))
+                .collect();
             order.sort_by(|a, b| {
                 a.0.partial_cmp(&b.0)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then(a.1.cmp(&b.1))
             });
-            order.into_iter().take(cells.len() - keep).map(|(_, _, t)| t).collect()
-        } else {
-            Vec::new()
-        };
+            drop_shapes.extend(order.into_iter().take(remaining - keep).map(|(_, _, t)| t));
+        }
         let gone: HashSet<&str> = drop_shapes.iter().map(AsRef::<str>::as_ref).collect();
+        pruned_shapes.retain(|k| !gone.contains::<str>(k));
         let named: HashSet<String> = cells
             .keys()
             .filter(|k| !gone.contains::<str>(*k))
@@ -2124,6 +2282,22 @@ impl SharedBook {
             .collect();
 
         // Trim loop in chunks of PUBLISH_BATCH (50), preserving anything credited mid-fold.
+        for chunk in pruned_shapes.chunks(PUBLISH_BATCH) {
+            let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
+            for text in chunk {
+                if b.folding.as_ref().is_some_and(|(s, _)| s.contains(text)) {
+                    continue;
+                }
+                if let Some(shape) = b.shapes.get_mut(text) {
+                    if prune_shape_cells(shape, now, conf.stale_s, conf.max_repo_cells) > 0 {
+                        b.changed = true;
+                        b.dirty_shapes.insert(Arc::clone(text));
+                    }
+                }
+            }
+            lock_holds += 1;
+            max_shapes_per_hold = max_shapes_per_hold.max(chunk.len());
+        }
         let mut dropped_shapes = 0usize;
         for (batch_idx, chunk) in drop_shapes.chunks(PUBLISH_BATCH).enumerate() {
             {
@@ -2523,7 +2697,10 @@ impl SharedBook {
         let sig = {
             let _write = crate::published::write_guard();
             staged.commit_unsynced()?;
-            let _ = fs::remove_file(book_delta_path(path));
+            let delta = book_delta_path(path);
+            let _ = fs::remove_file(&delta);
+            prune_stale_staged_tmps(path);
+            prune_stale_staged_tmps(&delta);
             crate::published::note_book(path, pub_at, Arc::clone(&self.book))
         };
         state.initialized = true;

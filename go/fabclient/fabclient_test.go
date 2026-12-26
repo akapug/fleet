@@ -173,6 +173,9 @@ func TestExitForAndB64Decode(t *testing.T) {
 	if got := ExitFor(map[string]any{"state": "FAILED", "exit_code": json.Number("7")}); got != 7 {
 		t.Fatalf("FAILED(7) exit = %d", got)
 	}
+	if got := ExitFor(map[string]any{"state": "FAILED", "exit_code": nil, "failure_class": "infra"}); got != ExitUnknown {
+		t.Fatalf("a job that never had an exit reads %d, want %d", got, ExitUnknown)
+	}
 	if got := ExitFor(map[string]any{"state": "CANCELLED"}); got != 130 {
 		t.Fatalf("CANCELLED exit = %d", got)
 	}

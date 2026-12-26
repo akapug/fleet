@@ -344,7 +344,9 @@ fn cached_seat_lead_info(path: &Path) -> Option<SeatLeadInfo> {
         project: obj.get("project").and_then(Value::as_str).map(str::to_owned),
         is_lead: role_is_lead(obj.get("role")),
         room: obj.get("room").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-        inactive: record_marks_inactive(&obj),
+        // Seat records carry no `attendance` (only roster rows do — the beacon pass writes it there), so the
+        // live listener has nothing to answer here and the record's own words decide, cached by its stamp.
+        inactive: record_static_inactive(&obj),
     };
     if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(path)) {
         if pre_stamp == post_stamp && post_stamp.settled() {
@@ -382,17 +384,24 @@ fn is_inactive_state(word: &str) -> bool {
     matches!(word.trim().to_ascii_lowercase().as_str(), "resting" | "archived" | "retired" | "gone")
 }
 
-fn record_marks_inactive(obj: &Map<String, Value>) -> bool {
+fn record_static_inactive(obj: &Map<String, Value>) -> bool {
     if obj.get("resting").and_then(Value::as_bool) == Some(true) {
         return true;
     }
     let fields = [
         obj.get("state").and_then(Value::as_str),
         obj.get("verdict").and_then(Value::as_str),
-        obj.get("attendance").and_then(|a| a.get("state")).and_then(Value::as_str),
         obj.get("beacon").and_then(|b| b.get("verdict")).and_then(Value::as_str),
     ];
     fields.into_iter().flatten().any(is_inactive_state)
+}
+
+fn record_marks_inactive(store: &fleetd_chat::store::ChatStore, seat: &str, obj: &Map<String, Value>, now: f64) -> bool {
+    if record_static_inactive(obj) {
+        return true;
+    }
+    fleetd_chat::beacons::listens(store, seat, obj.get("attendance"), now)
+        .is_some_and(|l| is_inactive_state(&l.word))
 }
 
 /// True when `seat` has an active or unreadable rest record, an active archive record, or an
@@ -421,11 +430,13 @@ fn seat_resting(fleet_home: &Path, fleet_settings: &Map<String, Value>, roster_d
         Ok(Some(Value::Object(_))) => {}
         Ok(Some(_)) => return true,
     }
+    // The listener reads the beacon registry under the fleet global and its settings; the chat dir is unused by it.
+    let chat_store = fleetd_chat::store::ChatStore::new(fleet_home.join("_global").join("chat"), fleet_home.join("_global"));
     for doc in roster_docs {
         for (name, val) in doc {
             if name.eq_ignore_ascii_case(seat) {
                 if let Some(obj) = val.as_object() {
-                    if record_marks_inactive(obj) {
+                    if record_marks_inactive(&chat_store, seat, obj, at) {
                         return true;
                     }
                 }
@@ -561,6 +572,13 @@ pub fn land_lead(fleet_home: &Path, fab_home: &Path, root: &Path, at: f64) -> Op
     answers.then(|| (fallback_lead.to_owned(), None))
 }
 
+/// Who is told what the landing of `root` needs a person for: the keeper of the landing where `root` holds its code, else
+/// the lead of the project.
+pub(in crate::land) fn land_told(fleet_home: &Path, fab_home: &Path, root: &Path) -> Option<String> {
+    fleetd_tasks::keeper_of(&fleet_home.join("_global"), Some(root), &[concat!("rust/", file!())])
+        .or_else(|| land_lead(fleet_home, fab_home, root, now()).map(|(seat, _)| seat))
+}
+
 /// Whether `seat` leads the land project of `root`: any lead of its roster, at work or not, or the one told of its lands.
 pub(in crate::land) fn leads(fleet_home: &Path, fab_home: &Path, root: &Path, seat: &str) -> bool {
     let named = |(lead, _): (String, Option<String>)| lead.eq_ignore_ascii_case(seat);
@@ -618,6 +636,41 @@ mod live_register_tests {
         assert_eq!(land_lead(&home, &home, &root, 1.0), None);
         std::fs::write(global.join("fleetd-front/seats/livealone.json"), r#"{"seat":"livealone","project":"shop","role":"lead"}"#).unwrap();
         assert_eq!(land_lead(&home, &home, &root, 1.0), Some(("livealone".to_owned(), None)));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// danger: reached-people: a RESTING the pass still holds over a watch armed since would skip the seat that woke, so the land's lead and its pages reach nobody who should hear them.
+    #[test]
+    fn a_resting_word_the_pass_still_holds_yields_to_a_watch_armed_since() {
+        let home = std::env::temp_dir().join(format!(
+            "listens-lead-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let (global, root) = (home.join("_global"), home.join("shop"));
+        for dir in [&global.join("fleetd-front/seats"), &global.join("chat"), &root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(global.join("registry.json"), serde_json::json!({"projects": {"shop": {"path": root}}}).to_string()).unwrap();
+        // The chat roster names the seat the project's lead; the beacon pass's attendance still says RESTING.
+        std::fs::write(
+            global.join("chat/.roster.json"),
+            serde_json::json!({"woken-lead": {"project": "shop", "role": "lead", "attendance": {"state": "RESTING", "at": 900.0, "since": 800.0}}}).to_string(),
+        )
+        .unwrap();
+        // No watch armed after the judgment: the pass's RESTING stands and the seat is skipped.
+        assert_eq!(land_lead(&home, &home, &root, 1_000.0), None);
+        // A watch armed after the pass's judgment, alive now (this test's own pid): the seat listens and leads.
+        let beacons = global.join(".state/beacons");
+        std::fs::create_dir_all(&beacons).unwrap();
+        let pid = std::process::id();
+        std::fs::write(
+            beacons.join(format!("woken-lead.{pid}.json")),
+            serde_json::json!({"seat": "woken-lead", "pid": pid, "phase": "waiting", "armed": 950.0, "waiter": {"follow": true}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(land_lead(&home, &home, &root, 1_000.0), Some(("woken-lead".to_owned(), None)));
         let _ = std::fs::remove_dir_all(&home);
     }
 

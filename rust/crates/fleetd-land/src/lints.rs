@@ -5,7 +5,7 @@
 //! for them. A red is told once, to those whose changes landed since the lints last passed.
 
 use crate::joined::Builds;
-use crate::kinds::{Answer, Check, Landed, Oid};
+use crate::kinds::{Answer, ChangeId, Check, Landed, Oid};
 use crate::log::{Entry, Event, LandedRef};
 use std::collections::BTreeMap;
 
@@ -21,9 +21,10 @@ pub struct Lints {
 struct Said {
     passed: u32,
     failed: u32,
-    /// The job of the last failure, and when the first one ended.
+    /// The job of the last failure, and when the first and last ones ended.
     job: String,
     since_ms: u64,
+    last_failed_ms: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +35,23 @@ pub struct Red<'a> {
     pub since_ms: u64,
     /// What landed after the head where they passed last, up to that one. Empty: they have never passed here.
     pub since: &'a [LandedRef],
+    /// The newest failed answer's commit and job, when the red stretch has more than one.
+    /// `first` is where the red began; this is where it stands now.
+    pub newest_commit: &'a Oid,
+    pub newest_job: &'a str,
+}
+
+/// Owned snapshot of [`Red`], for watchers sharing [`crate::heads`] incremental state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedOwned {
+    pub first: Oid,
+    pub job: String,
+    pub since_ms: u64,
+    /// `(change_id, author)` of what landed since the lints last passed.
+    pub since: Vec<(ChangeId, String)>,
+    /// The newest failed answer's commit and job.
+    pub newest_commit: Oid,
+    pub newest_job: String,
 }
 
 impl Lints {
@@ -52,6 +70,7 @@ impl Lints {
                         said.since_ms = e.at_ms;
                     }
                     said.failed += 1;
+                    said.last_failed_ms = said.last_failed_ms.max(e.at_ms);
                     said.job.clone_from(&p.job);
                 }
                 Answer::NotAnswered(_) => {}
@@ -74,14 +93,20 @@ impl Lints {
         self.answered().next_back().is_none_or(|(last, ..)| last < n).then_some(&**head)
     }
 
+    /// When the newest answer failed, if the newest answer is a red.
+    pub fn last_red_ms(&self) -> Option<u64> {
+        self.answered().next_back().filter(|(_, _, red, _)| *red).map(|(_, _, _, said)| said.last_failed_ms)
+    }
+
     /// Whether their newest answer is a red.
     pub fn is_red(&self) -> bool {
-        self.answered().next_back().is_some_and(|(_, _, red, _)| red)
+        self.last_red_ms().is_some()
     }
 
     /// The red that stands now, once two answers since the last pass failed: of one head or of two.
     pub fn red(&self) -> Option<Red<'_>> {
         let mut first = None;
+        let mut newest = None;
         let mut from = None;
         let mut failed = 0;
         for (n, l, red, said) in self.answered().rev() {
@@ -89,12 +114,39 @@ impl Lints {
                 from = Some(n + 1);
                 break;
             }
+            if newest.is_none() {
+                newest = Some((l, said));
+            }
             first = Some((n, l, said));
             failed += said.failed;
         }
         let (n, l, said) = first.filter(|_| failed > 1)?;
         let since = from.and_then(|from| self.builds.line.get(from..=n)).unwrap_or_default();
-        Some(Red { first: &l.place.commit, job: &said.job, since_ms: said.since_ms, since })
+        // The walk is reversed, so `newest` holds the newest failed answer: where the red
+        // STANDS now. `first` is where it BEGAN, which is not the same commit once the
+        // check has gone red twice on different code.
+        let newest = newest.take().expect("first is set, so newest is set");
+        Some(Red { first: &l.place.commit, job: &said.job, since_ms: said.since_ms, since,
+                   newest_commit: &newest.0.place.commit, newest_job: &newest.1.job })
+    }
+
+    /// Owned copy of [`Self::red`].
+    pub fn red_owned(&self) -> Option<RedOwned> {
+        let red = self.red()?;
+        Some(RedOwned {
+            first: red.first.clone(),
+            job: red.job.to_owned(),
+            since_ms: red.since_ms,
+            since: red.since.iter().map(|l| (l.change.clone(), l.author.clone())).collect(),
+            newest_commit: red.newest_commit.clone(),
+            newest_job: red.newest_job.to_owned(),
+        })
+    }
+
+    pub(crate) fn approx_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>()
+            + self.builds.line.capacity() * std::mem::size_of::<LandedRef>()
+            + self.said.len() * std::mem::size_of::<(Oid, Said)>()) as u64
     }
 }
 
@@ -108,7 +160,7 @@ mod tests {
     fn a_red_names_what_landed_since_the_lints_passed_and_only_when_it_is_red_twice() {
         let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
         let place = |c: char| Place { commit: oid(c), tree: oid(c), parent: oid('f') };
-        let landed = |c: char, author: &str| Event::Landed(Landed { change: ChangeId(c.into()), author: author.into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false });
+        let landed = |c: char, author: &str| Event::Landed(Landed { change: ChangeId(c.into()), author: author.into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None });
         let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Lints, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0 });
         let mut lints = Lints::default();
         let mut seq = 0;

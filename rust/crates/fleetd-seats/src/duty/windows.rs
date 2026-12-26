@@ -83,7 +83,7 @@ impl SeatsDuty {
         let mut out = Vec::new();
         if key == "runnext.move_seats" {
             let unheard: Vec<&str> = crate::profiles::list(smap.get(key)).into_iter()
-                .filter(|w| !records.contains_key(*w)).collect();
+                .filter(|w| *w != "measured" && !records.contains_key(*w)).collect();
             if !unheard.is_empty() {
                 out.push(format!("  {key}: {} names no seat fleet knows (it reads bare seat names; `fleet seat list` has them)", unheard.join(", ")));
             }

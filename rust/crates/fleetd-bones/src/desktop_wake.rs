@@ -72,7 +72,8 @@ pub struct DesktopWakeSettings {
     /// Wait for the throwaway pane's program to say ready (the pane's start), apart from the per-key bar.
     pub echo_ready_s: f64,
     pub orca_runtime_file: String,
-    /// The folder the throwaway pane is opened in: the one Orca files fleet's own panes under.
+    /// The folder the throwaway pane is opened in: `bones.desktop_wake.pane_folder`, and while that is empty the one Orca
+    /// files fleet's own panes under.
     pub orca_pane_folder: String,
     pub max_runs_kept: usize,
     pub stall_receipt_file: String,
@@ -104,7 +105,10 @@ impl DesktopWakeSettings {
             echo_timeout_s: num("bones.desktop_wake.echo_timeout_s")?,
             echo_ready_s: num("bones.desktop_wake.echo_ready_s")?,
             orca_runtime_file: text("bones.desktop_wake.orca_runtime_file")?,
-            orca_pane_folder: values.get("seats.orca_pane_folder").and_then(Value::as_str).unwrap_or("~/.fleet/orca-panes").to_owned(),
+            orca_pane_folder: match text("bones.desktop_wake.pane_folder")? {
+                own if own.trim().is_empty() => values.get("seats.orca_pane_folder").and_then(Value::as_str).unwrap_or("~/.fleet/orca-panes").to_owned(),
+                own => own,
+            },
             max_runs_kept: cnt("bones.desktop_wake.max_runs_kept")? as usize,
             stall_receipt_file,
         })
@@ -916,6 +920,33 @@ fn judge_echo(driver: &Placement, shape: Option<&Value>, pane_error: Option<&str
     judge_echo_metrics(driver.in_app_slice, &driver.cgroup, driver.nice, shape, pane_error, min_trips)
 }
 
+const ECHO_SWEEP_MAX: usize = 8;
+
+/// The title of the probe's throwaway tab, as it is opened and as a later run knows it again.
+fn echo_title(pid: u32) -> String {
+    format!("hub-usable echo probe {pid} (throwaway)")
+}
+
+/// Close the throwaway tabs of probes that died before closing their own (fleetd replaced mid-probe): only a tab whose
+/// title is exactly [`echo_title`] of a process that is not this one and no longer lives. It asks on a connection of its
+/// own, so a list that does not answer leaves no late reply in the probe's.
+fn close_dead_probe_tabs(meta_path: &Path, proc_root: &Path, timeout: Duration) {
+    let Ok(mut client) = OrcaRuntimeClient::connect(meta_path, timeout) else { return };
+    let Ok(listed) = client.call("terminal.list", json!({}), timeout) else { return };
+    let Some(rows) = listed.get("terminals").and_then(Value::as_array) else { return };
+    let dead = rows.iter().filter_map(|row| {
+        let title = row.get("title")?.as_str()?;
+        let pid: u32 = title.split(' ').nth(3)?.parse().ok()?;
+        let gone = title == echo_title(pid)
+            && pid != std::process::id()
+            && matches!(proc_root.join(pid.to_string()).try_exists(), Ok(false));
+        gone.then(|| row.get("handle")?.as_str()).flatten()
+    });
+    for handle in dead.take(ECHO_SWEEP_MAX) {
+        let _ = client.call("terminal.close", json!({"terminal": handle}), timeout);
+    }
+}
+
 fn measure_echo(
     roots: &Roots,
     state_root: &Path,
@@ -935,10 +966,11 @@ fn measure_echo(
     } else {
         let timeout = safe_duration_secs(s.echo_timeout_s).max(Duration::from_millis(50));
         resolve_configured_path(&s.orca_runtime_file, state_root, None).and_then(|meta_path| {
+            close_dead_probe_tabs(&meta_path, &roots.proc, timeout);
             let mut client = OrcaRuntimeClient::connect(&meta_path, timeout)?;
             let created_at = Instant::now();
             let ask = json!({
-                "title": format!("hub-usable echo probe {} (throwaway)", std::process::id()),
+                "title": echo_title(std::process::id()),
                 "command": ECHO_PANE_CMD,
             });
             // With no folder named, Orca's window opens the pane itself in the folder on screen, and the handle it answers can

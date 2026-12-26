@@ -16,6 +16,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use fleetd_infra::json::truthy_opt as truthy;
 
+pub mod replay;
+
 /// Collector usage field -> the provider's per-minute limit field. Cached input never substitutes for uncached input.
 const AXES: [(&str, &str, &str); 2] = [
     ("in_uncached", "uncached_input_tokens", "uncached input tokens"),
@@ -329,6 +331,31 @@ struct Limits {
     known: Vec<(String, Option<String>)>,
     axes: BTreeMap<String, BTreeMap<&'static str, Option<f64>>>,
     key: Option<f64>,
+}
+
+impl Limits {
+    /// The limits a key is judged by: this record when every seat of the key names its provider (and for a record that
+    /// names none), else NO limit. A limit is a vendor's word about its own keys; held against the seats of another
+    /// vendor it would slow or refuse a seat for a number nobody set it, and a key of seats that name no provider is
+    /// UNKNOWN rather than someone else's number.
+    fn of_key(&self, seats: &BTreeMap<String, Value>) -> Limits {
+        let own = |r: &Value| r.get("provider").and_then(Value::as_str) == self.provider.as_deref();
+        if self.provider.is_none() || seats.values().all(own) {
+            return self.clone();
+        }
+        Limits { provider: self.provider.clone(), known: self.known.clone(), ..Limits::default() }
+    }
+}
+
+/// The seats by the key each draws on, with their records: a seat whose record names no key is a key of its own.
+fn keys_of<'a>(names: impl Iterator<Item = &'a String>, members: &BTreeMap<String, Value>, k: &Knobs) -> BTreeMap<String, BTreeMap<String, Value>> {
+    let mut keys: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    for seat in names.collect::<BTreeSet<_>>() {
+        let record = members.get(seat);
+        let label = key_of(record, &k.key_fields).map_or_else(|| seat.clone(), |v| v.join("/"));
+        keys.entry(label).or_default().insert(seat.clone(), record.cloned().unwrap_or_else(|| json!({})));
+    }
+    keys
 }
 
 fn positive(v: Option<&Value>) -> Option<f64> {
@@ -789,13 +816,7 @@ impl Pace {
             Err(why) => return Reading::unread(now, format!("kept targets unreadable ({why})")),
         };
         held["provider"] = json!(limits.provider);
-        let mut keys: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
-        let names: BTreeSet<&String> = self.shelf.seats.iter().chain(members.keys()).collect();
-        for seat in names {
-            let record = members.get(seat);
-            let label = key_of(record, &k.key_fields).map_or_else(|| seat.clone(), |v| v.join("/"));
-            keys.entry(label).or_default().insert(seat.clone(), record.cloned().unwrap_or_else(|| json!({})));
-        }
+        let keys = keys_of(self.shelf.seats.iter().chain(members.keys()), members, k);
         let mut moved = false;
         for (label, seats) in &keys {
             let Value::Object(kept) = targets.entry(label.clone()).or_insert_with(|| json!({})) else {
@@ -844,6 +865,7 @@ struct Judging<'a> {
 
 fn judge(shelf: &Shelf, label: &str, seats: &BTreeMap<String, Value>, limits: &Limits, now: f64, k: &Knobs,
          j: &mut Judging) -> Value {
+    let limits = &limits.of_key(seats);
     let window = k.window_s;
     let ours = |r: &&Row| seats.contains_key(&r.seat);
     let rows: Vec<&Row> = shelf.rows.iter().filter(ours).filter(|r| now - r.at <= window).collect();
@@ -1403,6 +1425,46 @@ mod tests {
             std::fs::write(memo_path(&root, "s1"), json!({"v": v, "seat": "s1", "at": 990.0, "running": 2}).to_string()).unwrap();
             assert_eq!(census.fresh("s1", 1000.0, &k).is_some(), fresh, "v {v}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The limits record names one provider; a seat on another provider (or on none its record names) is not under it, and a
+    /// model name that merely contains one of its families' names lends it nothing.
+    #[test]
+    fn a_limits_record_binds_only_the_keys_of_the_provider_it_names() {
+        let base = std::env::var_os("FRONT_TEST_TMP").map_or_else(std::env::temp_dir, PathBuf::from);
+        let root = base.join(format!("pace-scope-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let k = Knobs::of(&root, &Settings::empty());
+        std::fs::create_dir_all(k.limits_file.parent().unwrap()).unwrap();
+        std::fs::write(&k.limits_file, json!({"provider": "vendor", "limits": {"per_minute": {
+            "total_tokens_all_models_including_cached": 10_000_000,
+            "flash": {"uncached_input_tokens": 700_000, "output_tokens": 70_000}}}}).to_string()).unwrap();
+        std::fs::create_dir_all(&k.usage_dir).unwrap();
+        // A whole minute: both seats draw 12M a minute on a model whose name holds the word "flash".
+        let now: f64 = 1_796_400_120.0;
+        let rows: String = ["own", "other", "unnamed"].iter().flat_map(|seat| [90.0, 30.0].map(|ago| {
+            let (day, s) = (((now - ago) / 86400.0).floor() as i64, (now - ago).rem_euclid(86400.0) as i64);
+            let (y, m, d) = fleetd_infra::time::civil_from_days(day);
+            json!({"timestamp": format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60), "seat": seat,
+                   "model": "any-flash", "status": 200, "in_total": 24_000_000, "in_uncached": 900_000, "out_total": 1000,
+                   "latency_ms": 2000}).to_string() + "\n"
+        })).collect();
+        let (y, m, d) = fleetd_infra::time::civil_from_days((now / 86400.0).floor() as i64);
+        std::fs::write(k.usage_dir.join(format!("{y:04}-{m:02}-{d:02}.jsonl")), rows).unwrap();
+        let record = |provider: &str| json!({"provider": provider, "plan": "p"});
+        let records: Records = Ok(BTreeMap::from([("own".to_owned(), record("vendor")), ("other".to_owned(), record("elsewhere")),
+                                                  ("unnamed".to_owned(), json!({}))]));
+        let census = Census { dir: root.join("no-memos"), max_bytes: 0, stopped: BTreeSet::new() };
+        let held = Pace::default().refresh(now, &k, &records, &census).held;
+        assert_eq!(held["error"], Value::Null, "{held}");
+        assert!(pace(&held, "own", now, &k).is_object(), "the provider's own key is over its limit: {held}");
+        for (key, seat) in [("elsewhere/p", "other"), ("unnamed", "unnamed")] {
+            assert!(pace(&held, seat, now, &k).is_null(), "{seat} is paced by a limit that is not its key's: {held}");
+            let axis = &held["keys"][key]["families"]["flash"]["tokens"]["axes"]["in_uncached"];
+            assert!(axis["max"].is_number() && axis["limit"].is_null(), "{seat}: {axis}");
+        }
+        assert_eq!(seat_shares(&held, now, &k).keys().collect::<Vec<_>>(), ["own"], "no lane reading for the other two");
         let _ = std::fs::remove_dir_all(&root);
     }
 

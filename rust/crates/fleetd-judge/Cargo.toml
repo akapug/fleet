@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 autotests = false
-description = "Duty 4's Judge, its snapshot runner, the land queue and the coordinator fab's land RPCs call."
+description = "The Judge evaluator and its snapshot runner."
 
 [dependencies]
 # Infra alone: a normal dependency on another duty would put that duty's changes back into fab's reach.

@@ -411,6 +411,8 @@ pub struct GuardFactOver {
     pub last_bytes: usize,
     pub cap: usize,
     pub last_at: f64,
+    /// Whose guard it is, where a seat's record claims it; None: the stack's lead hears of it.
+    pub keeper: Option<String>,
 }
 
 /// Amber, not broken: work goes on, a guard is blind, and a broken hub would hold every spawn. It counts from the
@@ -421,12 +423,15 @@ fn guard_facts_over(r: &HubReading) -> Option<StackItem> {
     if over.is_empty() {
         return Some(StackItem::new(name, LayerState::Ok, "none since the hook host started", bar));
     }
-    let said: Vec<String> = over.iter().map(|o| {
-        let at = fleetd_infra::time::UtcTimestamp::from_unix_parts(o.last_at.floor() as i64, 0)
-            .map_or_else(|| "at an unread time".to_owned(), |t| t.format_utc_seconds());
-        format!("{} judged nothing {} time(s), last {} of {} bytes {at}", o.fact, o.times, o.last_bytes, o.cap)
-    }).collect();
+    let said: Vec<String> = over.iter().map(over_said).collect();
     Some(StackItem::new(name, LayerState::Amber, join_few(&said), bar))
+}
+
+/// The item's words for one fact, which its keeper's page says too.
+pub(super) fn over_said(o: &GuardFactOver) -> String {
+    let at = fleetd_infra::time::UtcTimestamp::from_unix_parts(o.last_at.floor() as i64, 0)
+        .map_or_else(|| "at an unread time".to_owned(), |t| t.format_utc_seconds());
+    format!("{} judged nothing {} time(s), last {} of {} bytes {at}", o.fact, o.times, o.last_bytes, o.cap)
 }
 
 /// The dead-trigger guard's item: OK when every enabled trigger's target is live (or ignored via
@@ -1130,6 +1135,7 @@ const CULTURE_KINDS: [&str; 8] = [
     "settings",
 ];
 
+/// Selected-culture skills coverage reading.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SkillsHealth {
     pub culture: String,
@@ -1222,8 +1228,8 @@ fn manifest_faults(dir: &Path, doc: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-/// The selected culture's shipped skills, each name with its folder, sorted by name (`skillhub.py:shipped`): the
-/// culture's directory in `culturepaths.py:culture_dir` order, its manifest checked, then each
+/// The selected culture's shipped skills, each name with its folder, sorted by name: the
+/// culture's directory in its usual order, its manifest checked, then each
 /// `<skills part>/<name>/SKILL.md`. Shallow directory read + stat only. One reader for the hub's coverage item and the
 /// release follower, which links each one the hub lacks, so what the follower links is what the coverage expects.
 pub fn culture_skills(
@@ -1240,6 +1246,7 @@ pub fn culture_skills(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !matches!(*s, "." | "..") && !s.contains(['/', '\\']))
         .unwrap_or("cultures");
+    // The order: <release>/culture/<c>, then <global>/<installed>/<c>, then <release>/contrib/cultures/<c>.
     let dir = release_root
         .map(|r| r.join("culture").join(culture))
         .filter(|p| p.is_dir())
@@ -1257,8 +1264,8 @@ pub fn culture_skills(
         return Err(format!("culture manifest is missing: {culture}"));
     };
     let manifest_path = dir.join("culture.json");
-    let raw = match fleetd_infra::fs::read_no_follow(&manifest_path, 256 << 10, false) {
-        Ok((bytes, _)) => bytes,
+    let raw = match fleetd_infra::filecache::read_bounded(&manifest_path, 256 << 10) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!("culture manifest is missing: {}", dir.display()));
         }
@@ -1305,6 +1312,8 @@ pub fn culture_skills(
     Ok(expected)
 }
 
+/// Measure selected-culture skills coverage against `skills_hub`:
+/// shallow directory read + stat only (never reads `SKILL.md` contents), fail-closed on missing/invalid manifest or hub.
 pub fn sample_skills_health(
     culture: &str,
     global_dir: &Path,

@@ -170,8 +170,27 @@ struct Lru<T> {
 }
 
 impl<T> Lru<T> {
-    fn new() -> Lru<T> {
-        Lru { items: HashMap::new(), tick: 0, limit: u64::MAX }
+    fn new(limit: u64) -> Lru<T> {
+        Lru { items: HashMap::new(), tick: 0, limit }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        let tracked = self.items.values().fold(0u64, |acc, v| acc.saturating_add(v.1));
+        let keys: usize = self.items.keys().map(|k| k.as_os_str().len()).sum();
+        let table = self.items.capacity().saturating_mul(std::mem::size_of::<(PathBuf, (Arc<Mutex<T>>, u64, u64))>() + 1);
+        tracked.saturating_add((keys + table) as u64)
+    }
+
+    fn census(slot: &Mutex<Lru<T>>, owner: &str, source_field: &str, bound_kind: &str) -> fleetd_infra::heap::Reading {
+        use fleetd_infra::heap::{peek, Reading};
+        let reading = Reading::new(owner, source_field, bound_kind);
+        match peek(slot) {
+            Ok(cache) => {
+                let r = reading.entries(cache.items.len()).bytes(cache.total_bytes());
+                if cache.limit < u64::MAX { r.bound_bytes(cache.limit) } else { r }
+            }
+            Err(why) => reading.skipped(why),
+        }
     }
 
     fn get(&mut self, key: &Path, make: impl FnOnce() -> T) -> Arc<Mutex<T>> {
@@ -205,7 +224,21 @@ pub struct Notary {
 
 impl Default for Notary {
     fn default() -> Notary {
-        Notary { windows: Mutex::new(Lru::new()), checkers: Mutex::new(Lru::new()), witnesses: Witnesses::default() }
+        Notary {
+            windows: Mutex::new(Lru::new(256 << 20)),
+            checkers: Mutex::new(Lru::new(512 << 20)),
+            witnesses: Witnesses::default(),
+        }
+    }
+}
+
+impl Notary {
+    pub(crate) fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        vec![
+            Lru::census(&self.windows, "front.notary.windows", "notary/mod.rs:Notary::windows", "notary.window_cache_max_bytes"),
+            Lru::census(&self.checkers, "front.notary.checkers", "notary/mod.rs:Notary::checkers", "notary.checker_cache_max_bytes"),
+            self.witnesses.census(),
+        ]
     }
 }
 
@@ -916,6 +949,10 @@ impl Duty for NotaryDuty {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+
+    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        self.notary.census()
+    }
 }
 
 pub fn cold_main(args: &[String]) -> i32 {
@@ -1052,5 +1089,48 @@ mod hardening_tests {
         let limits = Limits::read(&lookup, Path::new("/tmp"));
         assert_eq!(limits.witness_budget, Duration::from_secs(4));
         assert_eq!(limits.embedder_timeout, Duration::from_secs(30));
+    }
+
+    // danger: release: prevents unnamed notary Window/Checker/Witnesses caches and retained Vec slack from blowing box_fleetd_mb
+    #[test]
+    fn notary_duty_census_names_caches_and_window_shrinks_after_retain() {
+        let base = std::env::temp_dir().join(format!("g5notarymem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let duty = NotaryDuty::new(&base, &base);
+        let readings = Duty::census(&duty);
+        for want in ["front.notary.windows", "front.notary.checkers", "front.notary.witnesses"] {
+            let r = readings
+                .iter()
+                .find(|r| r.owner == want)
+                .unwrap_or_else(|| panic!("missing census reading {want} in {readings:?}"));
+            if want != "front.notary.witnesses" {
+                assert!(r.bound_bytes.is_some(), "{want} must declare bound_bytes: {r:?}");
+            }
+        }
+
+        // Window that grew to 4096 entries and then slid forward to 8 entries must shrink its Vec capacity.
+        let log = base.join("notary.jsonl");
+        let mut text = format!("{}\n", serde_json::json!({"k": "g", "seq": 0, "log": "l1", "pk": "00", "t": 10.0}));
+        for i in 1..=4096u64 {
+            let input = serde_json::json!({"file_path": format!("f{i}")}).to_string();
+            text.push_str(&format!(
+                "{}\n",
+                serde_json::json!({"k": "e", "seq": i, "t": i as f64, "body": {"tool": "Read", "call": format!("c{i}"), "input": input}})
+            ));
+        }
+        std::fs::write(&log, text).unwrap();
+        let limits = Limits::read(&|_| None, &base);
+        let mut w = Window::new(None);
+        assert!(w.read(&log, Some(1.0), &limits).unwrap());
+        assert_eq!(w.entries.len(), 4096);
+        assert!(w.read(&log, Some(4089.0), &limits).unwrap());
+        assert_eq!(w.entries.len(), 8);
+        assert!(
+            w.entries.capacity() <= 512,
+            "slid notary Window must shrink Vec capacity after retain (cap={})",
+            w.entries.capacity()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

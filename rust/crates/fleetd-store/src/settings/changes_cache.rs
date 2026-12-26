@@ -12,8 +12,10 @@ use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use fleetd_infra::crypto::sha256;
 use fleetd_infra::filecache::{meta_stamp, FileStamp};
 use fleetd_infra::fs::open_no_follow;
+use fleetd_infra::text::repr;
 use fleetd_infra::time::UtcTimestamp;
 
 use super::timed;
@@ -64,6 +66,70 @@ pub(super) struct LatestWrite {
     pub why: String,
 }
 
+/// Canonical `val::py_eq`-equivalent 32-byte fingerprint for swing detection without keeping raw JSON lines.
+pub(super) fn py_eq_fingerprint(v: &Value) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(64);
+    encode_py_eq(v, &mut buf);
+    sha256(&[&buf])
+}
+
+fn encode_py_eq(v: &Value, buf: &mut Vec<u8>) {
+    match v {
+        Value::Null => buf.push(0),
+        Value::Bool(b) => {
+            buf.push(1);
+            buf.push(u8::from(*b));
+        }
+        Value::Int(s) => {
+            // Integers exact in IEEE-754 f64 (|i| <= 2^53) share tag 2 with Value::Float so Int("5") == Float(5.0).
+            if let Ok(i) = s.parse::<i64>() {
+                if (-9_007_199_254_740_992..=9_007_199_254_740_992).contains(&i) && i.to_string() == *s {
+                    let f = if i == 0 { 0.0f64 } else { i as f64 };
+                    buf.push(2);
+                    buf.extend_from_slice(&f.to_bits().to_le_bytes());
+                    return;
+                }
+            }
+            buf.push(3);
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        Value::Float(f) => {
+            if f.is_finite() {
+                let norm = if *f == 0.0 { 0.0f64 } else { *f };
+                buf.push(2);
+                buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+            } else {
+                buf.push(4);
+                buf.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+        }
+        Value::Str(s) => {
+            buf.push(5);
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        Value::Array(items) => {
+            buf.push(6);
+            buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                encode_py_eq(item, buf);
+            }
+        }
+        Value::Object(pairs) => {
+            buf.push(7);
+            let mut sorted: Vec<(&str, &Value)> = pairs.iter().map(|(k, val)| (k.as_str(), val)).collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            buf.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+            for (k, val) in sorted {
+                buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                encode_py_eq(val, buf);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct HistoryItem {
     pub key: String,
@@ -74,20 +140,47 @@ pub(super) struct HistoryItem {
     pub who: String,
     pub why: String,
     pub until: String,
-    pub change_str: String,
+    pub change_from: String,
+    pub change_to: String,
+    /// The project a row names when it is one project's own change; none for the fleet and fab rows.
+    pub project: Option<String>,
+    pub change: Option<(Value, Value)>,
 }
 
 impl HistoryItem {
     pub(super) fn format_line(&self, default_prod: &str) -> String {
         let prod = self.product.as_deref().unwrap_or(default_prod);
-        if self.change_str.is_empty() {
-            format!("{}  {prod}  {} {}{} by {}: {}", self.ts, self.op, self.key, self.until, self.who, self.why)
+        let project = self.project.as_deref().map(|p| format!(" project={p}")).unwrap_or_default();
+        if self.change_from.is_empty() {
+            format!("{}  {prod}  {} {}{}{} by {}: {}", self.ts, self.op, self.key, project, self.until, self.who, self.why)
         } else {
-            format!(
-                "{}  {prod}  {} {}: {}{} by {}: {}",
-                self.ts, self.op, self.key, self.change_str, self.until, self.who, self.why
-            )
+            let change = short_change(self);
+            format!("{}  {prod}  {} {}: {}{}{} by {}: {}", self.ts, self.op, self.key, change, project, self.until, self.who, self.why)
         }
+    }
+
+    /// Structured JSON object for `fleet settings history ... --json`, preserving whole change values.
+    pub(super) fn to_json(&self, default_prod: &str) -> Value {
+        let prod = self.product.as_deref().unwrap_or(default_prod);
+        let until = self.until.strip_prefix(" until ").filter(|s| !s.is_empty());
+        let mut fields = vec![
+            ("ts", Value::Str(self.ts.clone())),
+            ("product", Value::Str(prod.to_string())),
+            ("op", Value::Str(self.op.clone())),
+            ("key", Value::Str(self.key.clone())),
+            ("who", Value::Str(self.who.clone())),
+            ("why", Value::Str(self.why.clone())),
+        ];
+        if let Some((from, to)) = &self.change {
+            fields.push(("change", Value::Array(vec![from.clone(), to.clone()])));
+        }
+        if let Some(u) = until {
+            fields.push(("until", Value::Str(u.to_string())));
+        }
+        if let Some(p) = self.project.as_deref().filter(|p| !p.is_empty()) {
+            fields.push(("project", Value::Str(p.to_string())));
+        }
+        val::map(fields)
     }
 
     fn approx_bytes(&self) -> usize {
@@ -98,8 +191,195 @@ impl HistoryItem {
             + self.who.len()
             + self.why.len()
             + self.until.len()
-            + self.change_str.len()
+            + self.change_from.len()
+            + self.change_to.len()
     }
+}
+
+fn short_change(item: &HistoryItem) -> String {
+    let Some((from, to)) = item.change.as_ref() else {
+        return format!("{} -> {}", item.change_from, item.change_to);
+    };
+    match (from, to) {
+        (Value::Array(xs), Value::Array(ys)) => {
+            let (old_rows, new_rows) = (keyed_rows(xs), keyed_rows(ys));
+            // Not a keyed list when no row on either side reads as one: a plain word list keeps its words.
+            if old_rows.is_empty() && new_rows.is_empty() {
+                return words_change(xs, ys);
+            }
+            let mut out = Vec::new();
+            let mut names: Vec<String> = old_rows.iter().map(|(n, _)| n.clone()).collect();
+            for (n, _) in &new_rows {
+                if !names.contains(n) {
+                    names.push(n.clone());
+                }
+            }
+            let mut named = 0;
+            for n in &names {
+                let old = old_rows.iter().find(|(m, _)| m == n).map(|(_, v)| v);
+                let new = new_rows.iter().find(|(m, _)| m == n).map(|(_, v)| v);
+                match (old, new) {
+                    (Some(ov), Some(nv)) => match object_change(ov, nv) {
+                        // A project whose object stands the same says nothing: only what changed is named.
+                        None => {}
+                        Some(d) => {
+                            out.push(format!("{n}: {d}"));
+                            named += 1;
+                        }
+                    },
+                    (Some(ov), None) => {
+                        out.push(format!("-{n}: {}", field_names(ov)));
+                        named += 1;
+                    }
+                    (None, Some(nv)) => {
+                        out.push(format!("+{n}: {}", field_names(nv)));
+                        named += 1;
+                    }
+                    (None, None) => {}
+                }
+            }
+            // Rows that are not `<name>=<json object>` keep today's +/-: the words in and out among them.
+            let plain = |rows: &[(String, Value)], all: &[Value]| -> Vec<String> {
+                let named: std::collections::HashSet<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
+                all.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|w| w.split_once('=').is_none_or(|(n, _)| !named.contains(n.trim())))
+                    .map(str::to_string)
+                    .collect()
+            };
+            let old_plain = plain(&old_rows, xs);
+            let new_plain = plain(&new_rows, ys);
+            let had: std::collections::HashSet<&str> = old_plain.iter().map(String::as_str).collect();
+            let has: std::collections::HashSet<&str> = new_plain.iter().map(String::as_str).collect();
+            let in_words: Vec<&str> = new_plain.iter().map(String::as_str).filter(|w| !had.contains(w)).collect();
+            let out_words: Vec<&str> = old_plain.iter().map(String::as_str).filter(|w| !has.contains(w)).collect();
+            if !in_words.is_empty() {
+                out.push(format!("+{}", list_of(in_words.iter().copied())));
+            }
+            if !out_words.is_empty() {
+                out.push(format!("-{}", list_of(out_words.iter().copied())));
+            }
+            if out.is_empty() {
+                format!("{named} projects, none changed")
+            } else {
+                out.join(" ")
+            }
+        }
+        (Value::Object(_), Value::Object(_)) => object_change(from, to).unwrap_or_else(|| "same fields".to_string()),
+        _ => format!("{} -> {}", val::repr_py(from), val::repr_py(to)),
+    }
+}
+
+fn words_change(xs: &[Value], ys: &[Value]) -> String {
+    let mut out = Vec::new();
+    let had: std::collections::HashSet<&str> = xs.iter().filter_map(Value::as_str).collect();
+    let has: std::collections::HashSet<&str> = ys.iter().filter_map(Value::as_str).collect();
+    let in_words: Vec<&str> = ys.iter().filter_map(Value::as_str).filter(|w| !had.contains(w)).collect();
+    let out_words: Vec<&str> = xs.iter().filter_map(Value::as_str).filter(|w| !has.contains(w)).collect();
+    if !in_words.is_empty() {
+        out.push(format!("+{}", list_of(in_words.iter().copied())));
+    }
+    if !out_words.is_empty() {
+        out.push(format!("-{}", list_of(out_words.iter().copied())));
+    }
+    if out.is_empty() {
+        format!("{} words, none changed", xs.len())
+    } else {
+        out.join(" ")
+    }
+}
+
+fn keyed_rows(list: &[Value]) -> Vec<(String, Value)> {
+    list.iter()
+        .filter_map(Value::as_str)
+        .filter_map(|w| w.split_once('='))
+        .filter_map(|(name, rest)| {
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let obj = val::loads_strict(rest.trim()).ok()?;
+            if !matches!(obj, Value::Object(_)) {
+                return None;
+            }
+            Some((name.to_string(), obj))
+        })
+        .collect()
+}
+
+fn object_change(old: &Value, new: &Value) -> Option<String> {
+    let (x, y) = (val::as_map(old)?, val::as_map(new)?);
+    let mut out = Vec::new();
+    let mut added = Vec::new();
+    let mut dropped = Vec::new();
+    let mut changed = Vec::new();
+    for (k, xv) in x.iter() {
+        match y.iter().find(|(yk, _)| yk == k) {
+            Some((_, yv)) if !val::py_eq(xv, yv) => changed.push(format!("{}: {} -> {}", repr(k), val::dumps_compact(xv), val::dumps_compact(yv))),
+            Some((_, _)) => {}
+            None => dropped.push(repr(k).to_string()),
+        }
+    }
+    for (k, yv) in y.iter() {
+        if !x.iter().any(|(kx, _)| kx == k) {
+            added.push(format!("{}: {}", repr(k), val::dumps_compact(yv)));
+        }
+    }
+    if !added.is_empty() {
+        out.push(format!("+{}", added.join(", ")));
+    }
+    if !dropped.is_empty() {
+        out.push(format!("-{}", dropped.join(", ")));
+    }
+    if !changed.is_empty() {
+        out.push(changed.join(", "));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join(" "))
+    }
+}
+
+fn field_names(obj: &Value) -> String {
+    val::as_map(obj)
+        .map(|pairs| pairs.iter().map(|(k, _)| repr(k).to_string()).collect::<Vec<_>>().join(", "))
+        .unwrap_or_default()
+}
+
+/// `['a', 'b']`: Python's repr of a list of strings.
+fn list_of<'a, I: Iterator<Item = &'a str>>(xs: I) -> String {
+    format!("[{}]", xs.map(repr).collect::<Vec<_>>().join(", "))
+}
+
+/// Extract words newly added between two list values (`new \ was`), matching `words::word_writers`.
+pub(super) fn words_added(was: &Value, new: &Value) -> Vec<String> {
+    let Some(new_list) = val::as_list(new) else {
+        return Vec::new();
+    };
+    let had: std::collections::HashSet<&str> = val::as_list(was)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    new_list
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| !had.contains(*w))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[derive(Clone)]
+pub(super) struct CachedSwingRow {
+    pub history_idx: usize,
+    pub op: String,
+    pub project: Option<String>,
+    pub who: Option<String>,
+    pub was_fp: [u8; 32],
+    pub new_fp: [u8; 32],
+    pub words_added: Vec<String>,
+    pub paused_end: bool,
 }
 
 #[derive(Clone)]
@@ -117,7 +397,7 @@ pub(super) struct CachedChanges {
     approx_bytes: usize,
     pub latest_writes: HashMap<String, LatestWrite>,
     pub history: Vec<HistoryItem>,
-    pub change_rows_by_key: HashMap<String, Vec<(String, String)>>,
+    pub change_rows_by_key: HashMap<String, Vec<CachedSwingRow>>,
     pub readbacks_by_key: HashMap<String, Vec<CachedReadback>>,
 }
 
@@ -149,11 +429,12 @@ impl CachedChanges {
         let why = str_of("why", "because").unwrap_or("");
         let until = format_until(obj.get("until"));
         let change_pair = obj.get("change").and_then(val::as_list);
-        let change_str = match change_pair {
-            Some([old_v, new_v]) => format!("{} -> {}", val::repr_py(old_v), val::repr_py(new_v)),
-            _ => String::new(),
+        let (change_from, change_to) = match change_pair {
+            Some([old_v, new_v]) => (val::repr_py(old_v), val::repr_py(new_v)),
+            _ => (String::new(), String::new()),
         };
 
+        let history_idx = self.history.len();
         let item = HistoryItem {
             key: rkey.to_string(),
             ts: ts.to_string(),
@@ -163,7 +444,13 @@ impl CachedChanges {
             who: who.to_string(),
             why: why.to_string(),
             until,
-            change_str,
+            change_from,
+            change_to,
+            project: obj.get("project").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string),
+            change: change_pair.and_then(|pair| match pair {
+                [old_v, new_v] => Some((old_v.clone(), new_v.clone())),
+                _ => None,
+            }),
         };
         self.approx_bytes = self.approx_bytes.saturating_add(item.approx_bytes());
         self.history.push(item);
@@ -190,13 +477,34 @@ impl CachedChanges {
             }
         }
 
-        // `swings::read_rows`: rows carrying a `change` list, grouped by `key`.
-        if !rkey.is_empty() && change_pair.is_some() {
-            self.approx_bytes = self.approx_bytes.saturating_add(64 + ts.len() + trimmed.len());
-            self.change_rows_by_key
-                .entry(rkey.to_string())
-                .or_default()
-                .push((ts.to_string(), trimmed.to_string()));
+        // `swings::read_rows`: compact per-key index referencing `history[history_idx]` with canonical `py_eq` hashes.
+        if !rkey.is_empty() {
+            if let Some([was, new]) = change_pair {
+                let raw_op = op_raw.unwrap_or("");
+                let raw_who = str_of("who", "by").map(str::to_string);
+                let project = obj.get("project").and_then(Value::as_str).map(str::to_string);
+                let added = words_added(was, new);
+                let added_bytes: usize = added.iter().map(|w| 24 + w.len()).sum();
+                self.approx_bytes = self.approx_bytes.saturating_add(
+                    136 + raw_op.len()
+                        + raw_who.as_ref().map_or(0, String::len)
+                        + project.as_ref().map_or(0, String::len)
+                        + added_bytes,
+                );
+                self.change_rows_by_key
+                    .entry(rkey.to_string())
+                    .or_default()
+                    .push(CachedSwingRow {
+                        history_idx,
+                        op: raw_op.to_string(),
+                        project,
+                        who: raw_who,
+                        was_fp: py_eq_fingerprint(was),
+                        new_fp: py_eq_fingerprint(new),
+                        words_added: added,
+                        paused_end: super::swings::paused_end(raw_op, obj.get("ended_until").is_some()),
+                    });
+            }
         }
 
         // `products_write::read_readback_rows`: readback rows carrying `phase` and `[was, new]`.
@@ -540,6 +848,63 @@ mod tests {
         let after_trunc = product.history_lines(Some("console.chat_rooms_shown"), None);
         assert_eq!(after_trunc.len(), 1, "truncated ledger must show 0 rows: {after_trunc:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: live 6 MB settings-changes.jsonl overflows 12 MiB changes_cache via duplicate raw JSON rows in change_rows_by_key, making every settings write and read stream the ledger twice
+    #[test]
+    fn large_six_mib_changes_ledger_stays_cached_and_preserves_py_eq_swings() {
+        let dir = std::env::temp_dir().join(format!("g5-changes-cache-6mb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), serde_json::json!({"console.chat_rooms_shown": 17}).to_string()).unwrap();
+
+        let ledger = dir.join("settings-changes.jsonl");
+        let big_a = format!("a-{}", "x".repeat(900));
+        let big_b = format!("b-{}", "y".repeat(900));
+        {
+            let mut f = std::fs::File::create(&ledger).unwrap();
+            for i in 0..3100i64 {
+                let ts = format!("2026-12-01T10:{:02}:{:02}Z", (i / 60) % 60, i % 60);
+                let row = serde_json::json!({
+                    "ts": ts, "product": "fleet", "op": "set", "key": format!("other.key.{i}"),
+                    "change": [&big_a, &big_b], "who": "tester", "why": "bulk change payload",
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+            for (ts, old_v, new_v) in [
+                ("2026-12-01T12:00:00Z", serde_json::json!(5), serde_json::json!(6)),
+                ("2026-12-01T12:01:00Z", serde_json::json!(6), serde_json::json!(5.0)),
+                ("2026-12-01T12:02:00Z", serde_json::json!({"a": 1, "b": 2}), serde_json::json!({"b": 2, "a": 1})),
+                ("2026-12-01T12:03:00Z", serde_json::json!(true), serde_json::json!(1)),
+                ("2026-12-01T12:04:00Z", serde_json::json!(1), serde_json::json!(true)),
+            ] {
+                let row = serde_json::json!({
+                    "ts": ts, "product": "fleet", "op": "set", "key": "console.chat_rooms_shown",
+                    "change": [old_v, new_v], "who": "tester", "why": "py_eq check",
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+        }
+        let file_len = std::fs::metadata(&ledger).unwrap().len();
+        assert!(file_len > 6_000_000, "fixture must exceed 6 MiB (got {file_len})");
+
+        let product = Product::fleet(&dir, None, Catalog::shipped_fleet());
+        let cold_swings = swings::returns(&product, "console.chat_rooms_shown");
+        // 5 -> 6 (no), 6 -> 5.0 (return #1: Int 5 == Float 5.0), {a:1,b:2} -> {b:2,a:1} (non-change py_eq),
+        // true -> 1 (no: Bool != Int), 1 -> true (return #2: Bool true held).
+        assert_eq!(cold_swings.len(), 2, "expected 2 py_eq returns: {cold_swings:?}");
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..3 {
+            assert_eq!(swings::returns(&product, "console.chat_rooms_shown").len(), 2);
+            assert_eq!(product.history_lines(Some("console.chat_rooms_shown"), None).len(), 6);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(
+            warm_rchar < 128 * 1024,
+            "6 warm calls over {file_len}-byte ledger read {warm_rchar} B (expected < 128 KiB)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

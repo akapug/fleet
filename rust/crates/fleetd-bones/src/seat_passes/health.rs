@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 // 1. Seat Health & Health Reader (`seathealth.py` + `seathealthread.py`)
 // ============================================================================
 
-pub const SENSORS: [&str; 6] = ["api", "pane", "fold", "hang", "write", "windows"];
+pub const SENSORS: [&str; 7] = ["api", "pane", "fold", "hang", "write", "windows", "folder"];
 pub const SPINNER_SAYS: &str = "its pane shows a busy spinner: ";
 pub const OVERSIZE_CLASS: &str = "request over its cap";
 
@@ -312,6 +312,9 @@ pub struct SeatHealthState {
     pub held: BTreeMap<String, GateHeld>,
     pub rested: BTreeMap<String, RestedEntry>,
     pub dialog: BTreeMap<String, DialogDebt>,
+    /// {seat: (at, for how long, since, reading)}: a pane in another project's folder that has not stood there long enough to
+    /// fire the `folder` sensor.
+    pub misplaced: BTreeMap<String, (f64, Option<f64>, f64, String)>,
 }
 
 impl SeatHealthState {
@@ -369,6 +372,12 @@ impl SeatHealthState {
             }
         }
         let firing = data.get("firing").and_then(Value::as_bool).unwrap_or(false);
+        if sensor == "folder" {
+            match (data.get("reading").and_then(Value::as_str), data.get("since").and_then(Value::as_f64)) {
+                (Some(reading), Some(since)) if !firing => { self.misplaced.insert(seat.to_string(), (ev_at, fresh_s, since, reading.to_string())); }
+                _ => { self.misplaced.remove(seat); }
+            }
+        }
         if firing {
             let mut since = data.get("since").and_then(Value::as_f64).unwrap_or(ev_at);
             if sensor == "api" {
@@ -408,11 +417,11 @@ impl SeatHealthState {
     }
 
     /// Why `seat` does not answer, as it was read last: each sensor that fires, but `write` (it says what a seat costs the
-    /// disk) and `windows` (a seat in two windows answers in both). Empty: read, and nothing fires. None: no reading of it is still fresh, so nothing is known.
+    /// disk), `windows` (a seat in two windows answers in both) and `folder` (where its pane stands stops no answer). Empty: read, and nothing fires. None: no reading of it is still fresh, so nothing is known.
     pub fn broken(&self, seat: &str, now: f64) -> Option<Vec<String>> {
         let fresh = |at: f64, fresh_s: Option<f64>| fresh_s.is_none_or(|w| now - at < w);
         self.read.get(seat).filter(|(at, fresh_s)| fresh(*at, *fresh_s))?;
-        let firing = self.seats.get(seat).into_iter().flatten().filter(|(sensor, r)| !matches!(sensor.as_str(), "write" | "windows") && fresh(r.at, r.fresh_s));
+        let firing = self.seats.get(seat).into_iter().flatten().filter(|(sensor, r)| !matches!(sensor.as_str(), "write" | "windows" | "folder") && fresh(r.at, r.fresh_s));
         Some(firing.map(|(sensor, r)| format!("{sensor}: {}", r.reading.as_deref().unwrap_or("?"))).collect())
     }
 
@@ -420,6 +429,7 @@ impl SeatHealthState {
         let mut gated = self.held_lines(now);
         gated.extend(self.rested_lines(now));
         gated.extend(self.dialog_lines(now));
+        gated.extend(self.misplaced_lines(now));
         if self.seats.is_empty() {
             let mut out = vec![NONE_BROKEN.into()];
             out.extend(gated);
@@ -516,6 +526,15 @@ impl SeatHealthState {
         out
     }
 
+    fn misplaced_lines(&self, now: f64) -> Vec<String> {
+        let mut out: Vec<String> = self.misplaced.iter().filter(|(_, m)| !m.1.is_some_and(|w| now - m.0 >= w))
+            .map(|(seat, m)| format!("  {seat:<20} folder     since {}: {}", clock_day_hm(m.2), m.3)).collect();
+        if !out.is_empty() {
+            out.insert(0, format!("seat-health: {} pane(s) in another project's folder, not yet for seats.pane_folder_alarm_days (not red)", out.len()));
+        }
+        out
+    }
+
     fn rested_lines(&self, now: f64) -> Vec<String> {
         let (mut names, mut live) = (Vec::new(), Vec::new());
         for (seat, r) in &self.rested {
@@ -592,6 +611,12 @@ pub fn seathealth_page_text(
         "[ACT] @{seat} is broken: {sensor} since {} ({which}). {reading}",
         clock_hm(since_us as f64 / 1e6)
     );
+    if sensor == "folder" {
+        return format!(
+            "[ACT] @{seat}'s pane has stood in another project's folder since {} ({which}): {reading}. Fleet moved nothing: a start files it right, so {put_back}. `fleet q seat-health` names every one.",
+            clock_day_hm(since_us as f64 / 1e6)
+        );
+    }
     if sensor == "fold" {
         return format!("{head} {undo}");
     }
@@ -692,7 +717,7 @@ mod tests {
     fn seathealth_page_text_agy_signin_refusal_tells_person_and_advises_no_fold_or_relaunch() {
         let reading = "needs a sign-in: Error: Please sign in to view account usage.";
         for sensor in ["pane", "api"] {
-            let msg = seathealth_page_text("fleet-demobc", sensor, reading, 900_000_000, "its lead", "", None, Some(0));
+            let msg = seathealth_page_text("fleet-demodc", sensor, reading, 900_000_000, "its lead", "", None, Some(0));
             assert!(msg.contains("needs a sign-in"), "{msg}");
             assert!(msg.contains("Google sign-in was refused by agy"), "{msg}");
             assert!(!msg.contains("fleet seat relaunch"), "must not advise relaunch: {msg}");

@@ -2363,7 +2363,8 @@ mod hardening_w3_tests {
             );
         });
         let got = rx
-            .recv_timeout(Duration::from_secs(2))
+            // The event is the answer arriving; `crate::testwait::patience` is that one limit, never a guess at 2 s.
+            .recv_timeout(crate::testwait::patience())
             .expect("drain_inotify must not spin on EOF");
         let _ = handle.join();
         assert_eq!(got, Ok(Vec::new()));

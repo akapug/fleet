@@ -24,7 +24,7 @@ git clone https://github.com/akapug/fleet.git && cd fleet
 **By hand instead:** from the same checkout, run:
 
 ```sh
-( cd rust && cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+( cd rust && cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
 ```
 
 The first build downloads Rust packages from crates.io. It takes two to four minutes on a large machine and longer on a laptop. The Go command line needs no downloads.

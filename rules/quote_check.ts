@@ -50,6 +50,7 @@ export const descriptor: RungDescriptor = {
     "ownerwords.nearest",
     "ownerwords.asked",
     "ownerwords.names",
+    "seat.names",
     "quote.key",
     "door.said",
   ],
@@ -289,6 +290,17 @@ function reports(word: string, lead: string, tail: string, speech: Speech): bool
   return /^\s*(?:were|was|are|is|of|:)(?![\p{L}\p{N}_])/iu.test(tail.slice(noun.length)) || /^\s*:/u.test(tail.slice(noun.length));
 }
 
+/** End offset of the last regex match in `s`, or `-1` when none matches. */
+function lastMatchEnd(re: RegExp, s: string): number {
+  re.lastIndex = 0;
+  let end = -1;
+  for (let hit = re.exec(s); hit !== null; hit = re.exec(s)) {
+    end = hit.index + hit[0].length;
+  }
+  re.lastIndex = 0;
+  return end;
+}
+
 /** `attributions(text, worker_directed)` with the settings read from `host`. Returns [] when the text names no owner. */
 function attributions(host: Host, text: string, workerDirected: boolean): Attribution[] {
   let subject = settingWords(host, "quote_check.subject_words");
@@ -325,18 +337,56 @@ function attributions(host: Host, text: string, workerDirected: boolean): Attrib
   const speech = speechWords(subject);
   const spans: string[] = [];
   // "He" is him only where the text names him.
-  const him = new RegExp("(?<![" + W + "\\-])(?:" + alternation(["owner", "owner's", ...names]) + ")(?![" + W + "\\-])", "iu").test(text);
+  const escapeU = (s: string): string => s.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&").replace(/ /g, "\\s+");
+  const ownerNames = ["owner", "owner's", "owner’s", ...names].sort((a, b) => b.length - a.length);
+  const ownerRe = new RegExp("(?<![" + W + "\\-])(?:" + ownerNames.map(escapeU).join("|") + ")(?![" + W + "\\-])", "giu");
+  const him = ownerRe.test(text);
+  ownerRe.lastIndex = 0;
+  const ownerSet = new Set(["owner", ...names.map((n: string) => n.toLowerCase())]);
+  let seatReLoaded = false;
+  let seatRe: RegExp | null = null;
+  const loadSeatRe = (): RegExp | null => {
+    if (!seatReLoaded) {
+      seatReLoaded = true;
+      const rawSeats = host.fact("seat.names");
+      const seatList = Array.isArray(rawSeats)
+        ? rawSeats
+            .filter((s: unknown): s is string => typeof s === "string" && s !== "" && !ownerSet.has(s.toLowerCase()))
+            .sort((a, b) => b.length - a.length)
+        : [];
+      seatRe = seatList.length > 0
+        ? new RegExp("(?<![" + W + "\\-])@?(?:" + seatList.map(escapeU).join("|") + ")(?![" + W + "\\-])", "giu")
+        : null;
+    }
+    return seatRe;
+  };
+
+  const CODE_PAREN = /(?:[A-Za-z0-9_.-]+\.(?:rs|ts|tsx|js|mjs|py|go|c|h|sh|json|toml|yaml|yml)(?::\d+(?:-\d+)?)?|::|=>|==|!=|\{)/;
+  const codeFree = text
+    .replace(/`[^`\n]*`/g, (m) => {
+      const inner = m.slice(1, -1);
+      const keepSeat = /^@?[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/i.test(inner) && !subj.test(inner);
+      subj.lastIndex = 0;
+      return keepSeat ? " " + inner + " " : " ".repeat(m.length);
+    })
+    .replace(/\([^()\n]*\)/g, (m, off, s) => {
+      if (!CODE_PAREN.test(m)) return m;
+      const line = s.slice(s.lastIndexOf("\n", off) + 1, off);
+      if (((line.match(/"/g) ?? []).length & 1) === 1) return m;
+      return " ".repeat(m.length);
+    });
 
   // Mask each quoted span with a NUL placeholder, as Python does, so a sentence split does not cut a quote.
   const hold = (m: RegExpExecArray): string => {
     spans.push(m[1]);
     return "\x00" + (spans.length - 1) + "\x00";
   };
-  let masked = text.replace(QUOTE_DOUBLE, (...args) => hold([args[0], args[1]] as unknown as RegExpExecArray));
+  let masked = codeFree.replace(QUOTE_DOUBLE, (...args) => hold([args[0], args[1]] as unknown as RegExpExecArray));
   masked = masked.replace(QUOTE_CURLY, (...args) => hold([args[0], args[1]] as unknown as RegExpExecArray));
   masked = masked.replace(QUOTE_SINGLE, (...args) => hold([args[0], args[1]] as unknown as RegExpExecArray));
 
   const out: Attribution[] = [];
+  let priorContext = "";
   for (const sentence of splitSentences(masked)) {
     // Mask only the assignment for subject matching. Another subject in this very sentence still speaks, and the
     // original sentence below supplies its quotes, numbers and displayed text.
@@ -373,6 +423,17 @@ function attributions(host: Host, text: string, workerDirected: boolean): Attrib
       if (!negated && bareSubject && (ROLE_LEAD.test(lead) && !(BY_LEAD.test(lead) && QUOTE_NEXT.test(tail)) || (!QUOTE_NEXT.test(tail) && ROLE_SEAT.test(tail)))) negated = true;
       if (!negated && (bareSubject || names.includes(m[0].toLowerCase())) && TO_HIM.test(lead.replace(/\bthe\s*$/iu, "")) && !POSSESSIVE_HEAD.test(tail) &&
         !(tail.match(/[A-Za-z]+/g) ?? []).slice(0, 2).some((w) => speech.verbs.has(w.toLowerCase()))) negated = true;
+      const first = splitWords(m[0].toLowerCase())[0];
+      if (!negated && (first === "he" || first === "his" || first === "him")) {
+        const seats = loadSeatRe();
+        if (seats !== null) {
+          const prefix = priorContext ? priorContext + " " + undated.slice(0, m.index) : undated.slice(0, m.index);
+          const seatEnd = lastMatchEnd(seats, prefix);
+          if (seatEnd >= 0 && seatEnd > lastMatchEnd(ownerRe, prefix)) {
+            negated = true;
+          }
+        }
+      }
       // A quote right at him is given to him without a verb; his name is nobody else's, so a colon before the quote or his name
       // after it will do.
       const gap = tail.slice(0, Math.max(0, tail.indexOf("\x00")));
@@ -380,13 +441,13 @@ function attributions(host: Host, text: string, workerDirected: boolean): Attrib
       if (negated || (bareSubject && !beside && !speaks(lead, tail, speech))) continue;
       const verbed = [splitWords(m[0]).pop() ?? "", ...(tail.match(/[A-Za-z]+/g) ?? []).slice(0, 2)].some((w) => speech.verbs.has(w.toLowerCase()));
       for (const n of given(undated, m.index, m.index + m[0].length, verbed)) his.add(n);
-      const first = splitWords(m[0].toLowerCase())[0];
       if (!names.includes(m[0].toLowerCase()) && (him || (first !== "he" && first !== "his")) && reports(m[0], lead, tail, speech)) {
         reported = true;
         direct ||= !bareSubject || /^\s*:/u.test(tail) || POSSESSIVE_HEAD.test(tail) || !LABEL_COLON.test(tail) ||
           (tail.match(/[A-Za-z]+/g) ?? []).slice(0, 2).some((w) => speech.verbs.has(w.toLowerCase()) || speech.nouns.has(w.toLowerCase()));
       }
     }
+    priorContext = priorContext ? priorContext + " " + undated : undated;
     if (his.size === 0 && !reported) continue;
     let quoted = Array.from(his).sort((a, b) => a - b).map((n) => spans[n]);
     quoted = quoted.filter((q) => splitWords(q).join(" ").length >= least);

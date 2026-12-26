@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,9 @@ pub struct Conf {
     /// The next check that waits starts it again, and what the rooms built is still there. None: the job stays.
     #[serde(default)]
     pub idle_ms: Option<u64>,
+    /// Warm stale idle rooms in the background after a check finishes. Off by default so idle rooms never spend cores until opted in.
+    #[serde(default)]
+    pub prewarm: bool,
 }
 
 /// So many rooms of one box are asked at once: `lowest` at first, one more (to `highest`) each time that a room there says it
@@ -111,8 +114,12 @@ pub struct Far {
     now: Mutex<BTreeMap<Oid, String>>,
     /// Main's own head, asked again since the first word that it does not build. Whoever asks that next gets this answer.
     second: Mutex<Option<Second>>,
+    /// Held by the one try at work.
+    trying: Mutex<()>,
     shared: Arc<Shared>,
     n: AtomicU64,
+    /// Whether an idle stale room warms itself in the background to the newest passed type-check commit.
+    prewarm: bool,
 }
 
 struct Second {
@@ -171,13 +178,69 @@ struct Shared {
     over: Arc<AtomicBool>,
 }
 
+/// Which room a check prefers when more than one is free.
+#[derive(Clone)]
+enum Want {
+    /// Type-checking `commit` (parent `parent`): exact commit, then exact parent, then warmest, then coldest FIFO.
+    Types { commit: Oid, parent: Oid },
+    /// Reserving a room before `place` is known (`Far::room`): warmest room, then coldest FIFO.
+    Warm,
+    /// Non-type check (e.g. a secret scan): coldest room so warm build caches are not disturbed.
+    Cold,
+}
+
+impl Want {
+    /// Smaller tuple is preferred; `pos` preserves FIFO within equal warmth.
+    fn rank(&self, line: &Line, pos: usize) -> (u8, u64, usize) {
+        match self {
+            Self::Types { commit, parent } => {
+                if line.built.as_ref() == Some(commit) {
+                    (0, u64::MAX - line.warm_seq, pos)
+                } else if line.built.as_ref() == Some(parent) {
+                    (1, u64::MAX - line.warm_seq, pos)
+                } else if line.warm_seq > 0 {
+                    (2, u64::MAX - line.warm_seq, pos)
+                } else {
+                    (3, 0, pos)
+                }
+            }
+            Self::Warm => {
+                if line.warm_seq > 0 {
+                    (0, u64::MAX - line.warm_seq, pos)
+                } else {
+                    (1, 0, pos)
+                }
+            }
+            Self::Cold => (0, line.warm_seq, pos),
+        }
+    }
+}
+
+struct Waiter {
+    not_on: BTreeSet<String>,
+    want: Want,
+}
+
+struct LatestTypes {
+    place: Place,
+    check: Check,
+    /// Boxes already warmed or attempted for `place.commit`, so a failing box is never retried in a loop.
+    tried: BTreeSet<String>,
+}
+
 /// The free rooms, and who waits for one: by `turn`, and of the same turn by arrival.
 #[derive(Default)]
 struct Rooms {
     lines: VecDeque<Line>,
-    /// And the boxes none of whose rooms will do.
-    wait: BTreeMap<(u8, u64), BTreeSet<String>>,
+    /// And the boxes none of whose rooms will do, plus which room each waiter prefers.
+    wait: BTreeMap<(u8, u64), Waiter>,
     came: u64,
+    /// Monotonic counter bumped each time a room passes a type check; larger means fresher build cache.
+    warm_seq: u64,
+    /// How many background prewarm tasks are currently in flight.
+    prewarming: usize,
+    /// Newest commit that passed a type check in a room, used to warm idle stale rooms in the background.
+    latest_types: Option<LatestTypes>,
     /// The boxes a room ever called from.
     boxes: BTreeMap<String, Site>,
     /// When the job was started, a check last waited here or a room last came back.
@@ -215,12 +278,17 @@ impl Rooms {
         conf.idle_ms.is_some_and(|ms| self.wait.is_empty() && !at_work() && time.now_ms().saturating_sub(self.wanted_ms) >= ms)
     }
 
-    /// Which free room this one takes now: the longest free one of those that will do and that nobody before it takes.
+    /// Which free room this one takes now: the best-matching free room of those that will do and that nobody before it takes.
     fn of(&self, me: &(u8, u64)) -> Option<usize> {
         let mut left: Vec<usize> = (0..self.lines.len()).collect();
         let mut more: BTreeMap<&str, usize> = self.boxes.iter().map(|(on, site)| (on.as_str(), site.open.saturating_sub(self.busy(on)))).collect();
-        for (who, not_on) in &self.wait {
-            let at = left.iter().position(|n| !not_on.contains(&self.lines[*n].on) && more.get(self.lines[*n].on.as_str()).is_some_and(|more| *more > 0));
+        for (who, waiter) in &self.wait {
+            let at = left
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| !waiter.not_on.contains(&self.lines[**n].on) && more.get(self.lines[**n].on.as_str()).is_some_and(|more| *more > 0))
+                .min_by_key(|(_, n)| waiter.want.rank(&self.lines[**n], **n))
+                .map(|(at, _)| at);
             if who == me {
                 return at.map(|at| left[at]);
             }
@@ -243,15 +311,18 @@ fn turn(why: For) -> u8 {
         For::Main => 1,
         For::Door | For::Guarded => 2,
         For::Chosen | For::Behind | For::Blame => 3,
+        For::Try => 4,
     }
 }
 
-/// One room: the box it is on, what is said to it and heard from it, and the newest commit it has.
+/// One room: the box it is on, what is said to it and heard from it, the newest commit it has, and its last built type-check commit.
 struct Line {
     on: String,
     say: TcpStream,
     hear: BufReader<TcpStream>,
     has: Oid,
+    built: Option<Oid>,
+    warm_seq: u64,
     _open: Arc<()>,
 }
 
@@ -266,6 +337,8 @@ struct Told<'a> {
     early: bool,
 }
 
+/// Why a check the project's row has no command for gets no answer.
+pub(crate) const NO_COMMAND: &str = "the project has no command for this check";
 /// The line of a room whose check goes on and has said already that it fails.
 const RED: &str = "\"red\"";
 
@@ -347,6 +420,8 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// How often the watch over the job looks.
 const LOOK: Duration = Duration::from_millis(200);
+/// How long a try waits for a room to spare.
+const SPARE_MS: u64 = 20_000;
 /// How long a job gets after SIGTERM before SIGKILL ends its process group.
 const KILL_AFTER: Duration = Duration::from_millis(10_000);
 /// The longest word a caller may say.
@@ -432,7 +507,8 @@ impl Far {
                 }
             });
         }
-        Ok(Arc::new(Self { conf, project, git, time, jobs, tell, stands, usual, now: Mutex::default(), second: Mutex::default(), shared, n: AtomicU64::new(0) }))
+        let prewarm = conf.prewarm;
+        Ok(Arc::new(Self { conf, project, git, time, jobs, tell, stands, usual, now: Mutex::default(), second: Mutex::default(), trying: Mutex::default(), shared, n: AtomicU64::new(0), prewarm }))
     }
 
     fn stopped(&self, stop: Option<&AtomicBool>) -> bool {
@@ -441,12 +517,12 @@ impl Far {
 
     /// The next free room when it is this one's turn, or None when there was none by then.
     /// `until_ms: None` takes a room only when one is free at once and never waits.
-    fn line(&self, until_ms: Option<u64>, turn: u8, not_on: &BTreeSet<String>, stop: Option<&AtomicBool>) -> Option<Line> {
+    fn line(&self, until_ms: Option<u64>, turn: u8, not_on: &BTreeSet<String>, stop: Option<&AtomicBool>, want: Want) -> Option<Line> {
         let mut free = held(&self.shared.free);
         self.age(&mut free);
         free.came += 1;
         let me = (turn, free.came);
-        free.wait.insert(me, not_on.clone());
+        free.wait.insert(me, Waiter { not_on: not_on.clone(), want });
         let line = loop {
             if self.stopped(stop) {
                 break None;
@@ -476,6 +552,37 @@ impl Far {
         line
     }
 
+    /// Swaps a room reserved before `place` was known for a strictly better-matching free room when nobody waits.
+    fn swap_better(&self, line: Line, want: &Want, not_on: &BTreeSet<String>) -> Line {
+        let mut free = held(&self.shared.free);
+        self.age(&mut free);
+        if !free.wait.is_empty() {
+            return line;
+        }
+        let cur = want.rank(&line, usize::MAX);
+        let best = free
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, cand)| {
+                !not_on.contains(&cand.on)
+                    && (cand.on == line.on || free.boxes.get(&cand.on).is_some_and(|site| free.busy(&cand.on) < site.open))
+            })
+            .min_by_key(|(pos, cand)| want.rank(cand, *pos));
+        let Some((idx, cand)) = best else {
+            return line;
+        };
+        let cand_rank = want.rank(cand, 0);
+        if (cand_rank.0, cand_rank.1) >= (cur.0, cur.1) {
+            return line;
+        }
+        let better = free.lines.remove(idx).expect("index came from free.lines");
+        free.lines.push_back(line);
+        drop(free);
+        self.shared.back.notify_all();
+        better
+    }
+
     /// Asks one room, once; what it says comes by `tell`. The other end of its line, to end the wait for it, since when it is
     /// asked, and its box.
     fn ask(&self, place: &Place, checks: Vec<Vec<String>>, asks: &[&Ask], not_on: &BTreeSet<String>, mode: &mut Mode, tell: Sender<Heard>) -> Said<(TcpStream, u64, String)> {
@@ -485,13 +592,20 @@ impl Far {
         let wall_ms = asks.iter().map(|ask| ask.wall_ms).max().unwrap_or(0);
         let free_ms = self.conf.free_ms.min(wall_ms);
         let turn = if is_second(asks, not_on) { 0 } else { asks.iter().map(|ask| turn(ask.why)).min().unwrap_or(0) };
+        let want = if asks.iter().any(|ask| matches!(ask.check, Check::Types(_))) {
+            Want::Types { commit: place.commit.clone(), parent: place.parent.clone() }
+        } else {
+            Want::Cold
+        };
         if mode.track_now && mode.wait_room {
             held(&self.now).insert(place.commit.clone(), "waits for a box".into());
         }
         let until_ms = mode.wait_room.then(|| from_ms.saturating_add(free_ms));
         let mut line = match kept {
-            Some(kept) => kept.line()?,
-            None => self.line(until_ms, turn, not_on, stop).ok_or_else(|| if mode.wait_room { none_free(free_ms) } else { "no room was free at once".into() })?,
+            // A try keeps the room it was given: the better one is the next change's.
+            Some(kept) if asks.iter().all(|ask| ask.why == For::Try) => kept.line()?,
+            Some(kept) => self.swap_better(kept.line()?, &want, not_on),
+            None => self.line(until_ms, turn, not_on, stop, want).ok_or_else(|| if mode.wait_room { none_free(free_ms) } else { "no room was free at once".into() })?,
         };
         if self.stopped(stop) {
             self.back(line);
@@ -592,9 +706,160 @@ impl Far {
         self.shared.back.notify_all();
     }
 
+    /// Returns a room without refreshing `wanted_ms`, so background prewarming never delays idle shutdown.
+    fn back_quiet(&self, line: Line) {
+        let mut free = held(&self.shared.free);
+        if !free.shut {
+            free.lines.push_back(line);
+        }
+        drop(free);
+        self.shared.back.notify_all();
+    }
+
+    /// Returns a room that just passed a type check, marking it warm at `place.commit` and recording the latest target.
+    fn back_built(&self, mut line: Line, place: &Place, check: Check) {
+        let mut free = held(&self.shared.free);
+        if self.conf.idle_ms.is_some() {
+            free.wanted_ms = self.time.now_ms();
+        }
+        free.warm_seq = free.warm_seq.saturating_add(1);
+        line.built = Some(place.commit.clone());
+        line.warm_seq = free.warm_seq;
+        match free.latest_types.as_mut() {
+            Some(latest) if latest.place.commit == place.commit => {
+                latest.tried.insert(line.on.clone());
+            }
+            _ => {
+                free.latest_types = Some(LatestTypes {
+                    place: place.clone(),
+                    check,
+                    tried: BTreeSet::from([line.on.clone()]),
+                });
+            }
+        }
+        free.lines.push_back(line);
+        drop(free);
+        self.shared.back.notify_all();
+    }
+
+    /// Silently warms one idle stale room to the newest passed type-check commit while keeping at least one hot room free.
+    fn maybe_prewarm(self: &Arc<Self>) {
+        if !self.prewarm || self.stopped(None) || (self.stands)() {
+            return;
+        }
+        let project = (self.project)();
+        let (mut line, target, cmd) = {
+            let mut free = held(&self.shared.free);
+            self.age(&mut free);
+            if free.shut || free.idle(&self.conf, &*self.time) || !free.wait.is_empty() || free.prewarming > 0 || free.lines.len() < 2 {
+                return;
+            }
+            let Some(latest) = free.latest_types.as_ref() else {
+                return;
+            };
+            let target = latest.place.clone();
+            let check = latest.check.clone();
+            if !free.lines.iter().any(|l| l.built.as_ref() == Some(&target.commit)) {
+                return;
+            }
+            let Some(cmd) = project::command(&project, &check, &target) else {
+                return;
+            };
+            let pick = free
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    l.built.as_ref() != Some(&target.commit)
+                        && !latest.tried.contains(&l.on)
+                        && free.boxes.get(&l.on).is_some_and(|site| free.busy(&l.on) < site.open)
+                })
+                .filter(|(idx, l)| {
+                    free.lines.iter().enumerate().any(|(other_idx, other)| {
+                        other_idx != *idx
+                            && free.boxes.get(&other.on).is_some_and(|site| {
+                                let extra = usize::from(other.on == l.on);
+                                free.busy(&other.on) + extra < site.open
+                            })
+                    })
+                })
+                .min_by_key(|(pos, l)| (l.warm_seq, *pos))
+                .map(|(pos, _)| pos);
+            let Some(idx) = pick else {
+                return;
+            };
+            let line = free.lines.remove(idx).expect("index came from free.lines");
+            if let Some(latest) = free.latest_types.as_mut() {
+                latest.tried.insert(line.on.clone());
+            }
+            free.prewarming += 1;
+            (line, target, cmd)
+        };
+        let far = Arc::clone(self);
+        std::thread::spawn(move || {
+            struct PrewarmGuard(Arc<Far>);
+            impl Drop for PrewarmGuard {
+                fn drop(&mut self) {
+                    let mut free = held(&self.0.shared.free);
+                    free.prewarming = free.prewarming.saturating_sub(1);
+                    drop(free);
+                    self.0.shared.back.notify_all();
+                }
+            }
+            let guard = PrewarmGuard(Arc::clone(&far));
+            if far.stopped(None) {
+                far.back_quiet(line);
+                return;
+            }
+            let new = format!("{}\n^{}\n", target.commit, line.has);
+            let Ok(pack) = far.git.run(far.git.command(&["pack-objects", "--quiet", "--revs", "--thin", "--stdout"]), Some(new.as_bytes())) else {
+                far.back_quiet(line);
+                return;
+            };
+            if far.stopped(None) {
+                far.back_quiet(line);
+                return;
+            }
+            let left = Duration::from_millis(far.conf.silent_ms.min(600_000));
+            if let Ok(said) = talk(&mut line, &target, &[cmd], &pack, left, None) {
+                if let Some(one) = said.first() {
+                    match one.code {
+                        Some(0) => {
+                            line.has = target.commit.clone();
+                            line.built = Some(target.commit.clone());
+                            let mut free = held(&far.shared.free);
+                            if !free.shut {
+                                if free.latest_types.as_ref().is_some_and(|l| l.place.commit == target.commit) {
+                                    free.warm_seq = free.warm_seq.saturating_add(1);
+                                    line.warm_seq = free.warm_seq;
+                                } else {
+                                    line.warm_seq = free.warm_seq.saturating_sub(1).max(1);
+                                }
+                                free.lines.push_back(line);
+                            }
+                            drop(free);
+                            far.shared.back.notify_all();
+                            drop(guard);
+                            far.maybe_prewarm();
+                        }
+                        Some(code) if code > 0 && !matches!(code, 125..=127 | 129..) => {
+                            line.has = target.commit.clone();
+                            line.built = None;
+                            line.warm_seq = 0;
+                            far.back_quiet(line);
+                            drop(guard);
+                            far.maybe_prewarm();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+
     /// The proofs of what a room said, one for each check, or why that is no answer. Then its line closes, and it calls again by itself.
     /// Each check began when the room was asked: what it took to bring the room from an old commit to this one counts for all.
-    fn proofs(&self, place: &Place, asks: &[&Ask], asked_ms: u64, mut line: Line, said: Said<Vec<Said1>>) -> Said<Vec<Proof>> {
+    fn proofs(self: &Arc<Self>, place: &Place, asks: &[&Ask], asked_ms: u64, mut line: Line, said: Said<Vec<Said1>>) -> Said<Vec<Proof>> {
         let said = said?;
         if said.len() != asks.len() {
             return Err(format!("{} answers to {} checks", said.len(), asks.len()));
@@ -620,12 +885,36 @@ impl Far {
             let ended_ms = now.saturating_sub(longest - said.ms).max(asked_ms);
             proofs.push(Proof { check: ask.check.clone(), place: place.clone(), answer, inputs: None, runner: format!("{}:{}", self.conf.runner, line.on), job, started_ms: asked_ms, ended_ms, core_ms: said.core_ms });
         }
+        line.has = place.commit.clone();
+        self.read_cores(&line.on, free);
+        if asks.iter().all(|ask| ask.why == For::Try) {
+            // Warm for whoever comes, but built for nothing on main: neither the newest check nor a usual time.
+            line.warm_seq = if proofs.iter().all(|p| p.answer == Answer::Passed) { line.warm_seq.max(1) } else { 0 };
+            line.built = None;
+            self.back(line);
+            return Ok(proofs);
+        }
         for p in &proofs {
             held(&self.usual).took(&p.check, p.ended_ms - p.started_ms);
         }
-        line.has = place.commit.clone();
-        self.read_cores(&line.on, free);
-        self.back(line);
+        match proofs.iter().find(|p| matches!(p.check, Check::Types(_))) {
+            Some(p) if p.answer == Answer::Passed => {
+                self.back_built(line, place, p.check.clone());
+                self.maybe_prewarm();
+            }
+            Some(_) => {
+                line.built = None;
+                line.warm_seq = 0;
+                self.back(line);
+            }
+            None => {
+                if line.built.as_ref() != Some(&place.commit) {
+                    line.built = None;
+                    line.warm_seq = 0;
+                }
+                self.back(line);
+            }
+        }
         Ok(proofs)
     }
 
@@ -763,6 +1052,70 @@ impl Far {
         finish(none, looked)
     }
 
+    /// A free room for a try, taken only while nobody waits and another one stays free, where there is more than one. The room
+    /// that is warm for main's newest head is the last it takes.
+    fn to_spare(&self, place: &Place) -> Option<Line> {
+        if (self.stands)() {
+            return None;
+        }
+        let mut free = held(&self.shared.free);
+        self.age(&mut free);
+        if free.shut || !free.wait.is_empty() {
+            return None;
+        }
+        let opens = |on: &str, taken: usize| free.boxes.get(on).is_some_and(|site| free.busy(on) + taken < site.open);
+        let only = free.boxes.values().map(|site| site.lines().min(site.open)).sum::<usize>() == 1;
+        let another = |n: usize, on: &str| free.lines.iter().enumerate().any(|(m, l)| m != n && opens(&l.on, usize::from(l.on == on)));
+        let newest = free.latest_types.as_ref().map(|l| &l.place.commit);
+        let hot = |l: &Line| l.built.as_ref().is_some_and(|built| *built == place.parent || Some(built) == newest);
+        let at = free.lines.iter().enumerate()
+            .filter(|(n, l)| opens(&l.on, 0) && (only || another(*n, &l.on)))
+            .min_by_key(|(n, l)| (hot(l), u64::MAX - l.warm_seq, *n))
+            .map(|(n, _)| n)?;
+        free.lines.remove(at)
+    }
+
+    /// Asks one room by itself, once there is one to spare. What began runs to its end, whoever comes.
+    fn try_it(self: &Arc<Self>, ask: &Ask) -> Said<Proof> {
+        let checks = vec![project::command(&(self.project)(), &ask.check, &ask.place).ok_or(NO_COMMAND)?];
+        let until = self.time.now_ms().saturating_add(SPARE_MS);
+        let mut alone = None;
+        let line = loop {
+            if alone.is_none() {
+                alone = match self.trying.try_lock() {
+                    Ok(one) => Some(one),
+                    Err(TryLockError::Poisoned(one)) => Some(one.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                };
+            }
+            if let Some(line) = alone.as_ref().and_then(|_| self.to_spare(&ask.place)) {
+                break line;
+            }
+            if self.stopped(None) || self.time.now_ms() >= until {
+                return Err(format!("no room was to spare in {SPARE_MS} ms"));
+            }
+            std::thread::sleep(LOOK);
+        };
+        let kept = Kept { far: self.clone(), line: Some(line), free_ms: 0 };
+        let mut mode = Mode { wait_room: false, track_now: false, early: false, stop: None, kept: Some(kept) };
+        let (tell, hear) = channel();
+        let (line, asked_ms, _) = self.ask(&ask.place, checks, &[ask], &BTreeSet::new(), &mut mode, tell)?;
+        loop {
+            match hear.recv_timeout(LOOK) {
+                Ok(Heard::Room(answered, said)) => {
+                    drop(line); // else a room whose answer is none could not call again
+                    return self.proofs(&ask.place, &[ask], asked_ms, answered, said).map(|mut all| all.remove(0));
+                }
+                _ if self.stopped(None) => {
+                    let _ = line.shutdown(Shutdown::Both); // fail-open-allow: it is gone already
+                    return Err("the rooms are ending".into());
+                }
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("a room is gone".into()),
+            }
+        }
+    }
+
     /// All checks of one place, side by side in one room.
     fn together(self: &Arc<Self>, place: &Place, asks: &[(usize, &Ask)], not_on: &BTreeSet<String>, wait_room: bool, kept: Option<Kept>) -> Vec<(usize, Proof)> {
         let (mut all, mut known, mut checks) = (Vec::new(), Vec::new(), Vec::new());
@@ -773,7 +1126,7 @@ impl Far {
                 checks.push(command);
             } else {
                 let now = self.time.now_ms();
-                all.push((*n, Proof { check: ask.check.clone(), place: place.clone(), answer: Answer::NotAnswered("the project has no command for this check".into()), inputs: None, runner: self.conf.runner.clone(), job: String::new(), started_ms: now, ended_ms: now, core_ms: 0 }));
+                all.push((*n, Proof { check: ask.check.clone(), place: place.clone(), answer: Answer::NotAnswered(NO_COMMAND.into()), inputs: None, runner: self.conf.runner.clone(), job: String::new(), started_ms: now, ended_ms: now, core_ms: 0 }));
             }
         }
         if !known.is_empty() {
@@ -835,7 +1188,7 @@ impl Run for Arc<Far> {
     fn room(&self, why: For, wall_ms: u64) -> Option<Box<dyn Room>> {
         Run::at_once(self)?;
         let free_ms = self.conf.free_ms.min(wall_ms);
-        let line = self.line(Some(self.time.now_ms().saturating_add(free_ms)), turn(why), &BTreeSet::new(), None);
+        let line = self.line(Some(self.time.now_ms().saturating_add(free_ms)), turn(why), &BTreeSet::new(), None, Want::Warm);
         Some(Box::new(Kept { far: self.clone(), line, free_ms }))
     }
     /// Never while no room is there: the ordinary jobs hold up nobody.
@@ -847,6 +1200,9 @@ impl Run for Arc<Far> {
     }
     fn usual_ms(&self, check: &Check) -> Option<u64> {
         held(&self.usual).ms(check)
+    }
+    fn spare(&self, ask: &Ask) -> Option<Proof> {
+        Some(self.try_it(ask).unwrap_or_else(|why| self.no_answer(&ask.place, &[ask], &why).remove(0)))
     }
     /// Neither in a room on such a box nor in a job there.
     fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
@@ -893,7 +1249,7 @@ fn greet(call: TcpStream, word: &str, has: &Oid, open: impl FnOnce(&str) -> Arc<
     let mut said = said.split_whitespace();
     let ok = said.next() == Some(word);
     let on = said.next().and_then(crate::take_out::box_of)?;
-    (ok && said.next().is_none()).then(|| Line { on: on.to_owned(), say: call, hear, has: has.clone(), _open: open(on) })
+    (ok && said.next().is_none()).then(|| Line { on: on.to_owned(), say: call, hear, has: has.clone(), built: None, warm_seq: 0, _open: open(on) })
 }
 
 /// Runs the job until it ends by itself or the rooms are not wanted any more. True: it was ended for want of work.
@@ -1006,7 +1362,7 @@ mod tests {
         let told: Arc<Mutex<Vec<String>>> = Arc::default();
         let tell = told.clone();
         let far = Arc::new(Far {
-            conf: Conf { start: Vec::new(), dir: dir.clone(), runner: "rooms".into(), again_ms: 1, free_ms: FREE_MS, silent_ms: 2 * FREE_MS, follow: None, idle_ms: None },
+            conf: Conf { start: Vec::new(), dir: dir.clone(), runner: "rooms".into(), again_ms: 1, free_ms: FREE_MS, silent_ms: 2 * FREE_MS, follow: None, idle_ms: None, prewarm: false },
             project: project::fixed(project),
             git: Arc::new(Merger::new(repo)),
             time: clock,
@@ -1016,8 +1372,10 @@ mod tests {
             usual: Mutex::default(),
             now: Mutex::default(),
             second: Mutex::default(),
+            trying: Mutex::default(),
             shared: Arc::default(),
             n: AtomicU64::new(0),
+            prewarm: false,
         });
         Toy { dir, far, jobs, told, head }
     }
@@ -1440,8 +1798,8 @@ FAB_CACHE_HOME="$3/cache" exec python3 -I "$4" "$1" "$2" 1 1 one"#;
         // Box-excluded, stopped, and zero-time checks must not wake the idle job.
         let excluded = far.run_but(&toy.asks(), &BTreeSet::from(["one".into()]));
         assert!(excluded.iter().all(|p| p.runner == "a job"), "{excluded:?}");
-        assert!(far.line(Some(2 * FREE_MS), 0, &BTreeSet::new(), Some(&AtomicBool::new(true))).is_none());
-        assert!(far.line(Some(FREE_MS), 0, &BTreeSet::new(), None).is_none());
+        assert!(far.line(Some(2 * FREE_MS), 0, &BTreeSet::new(), Some(&AtomicBool::new(true)), Want::Warm).is_none());
+        assert!(far.line(Some(FREE_MS), 0, &BTreeSet::new(), None, Want::Warm).is_none());
         assert_eq!(held(&far.shared.free).wanted_ms, wanted0, "non-waiting checks must not refresh wanted_ms");
         let asks = toy.asks();
         let said1 = std::thread::scope(|s| {
@@ -1739,5 +2097,266 @@ cd "$3" && echo $$ >> pids && echo up >> starts && FAB_CACHE_HOME="$3/cache" exe
             early.join().unwrap()
         });
         assert_eq!(early, Some(false), "retry with non-empty not_on must never arm early red");
+    }
+
+    fn commit_on(toy: &Toy, msg: &str) -> Place {
+        let parent = Oid::try_from(git(&toy.dir, &["rev-parse", "HEAD"])).unwrap();
+        git(&toy.dir, &["commit", "-q", "--allow-empty", "-m", msg]);
+        let commit = Oid::try_from(git(&toy.dir, &["rev-parse", "HEAD"])).unwrap();
+        let tree = Oid::try_from(git(&toy.dir, &["rev-parse", "HEAD^{tree}"])).unwrap();
+        Place { commit, tree, parent }
+    }
+
+    #[test]
+    fn types_picks_exact_parent_warm_room_over_colder_fifo_room() {
+        let toy = toy("warm_parent", 0);
+        let p1 = commit_on(&toy, "c1");
+        let p2 = commit_on(&toy, "c2");
+        let (room1, room2) = (toy.room_on("one"), toy.room_on("two"));
+        let [_, tpl] = toy.asks();
+        let ask1 = Ask { place: p1.clone(), ..tpl.clone() };
+        let ask2 = Ask { place: p2.clone(), ..tpl };
+        let (r1, r2) = std::thread::scope(|s| {
+            for room in [room1, room2] {
+                s.spawn(move || {
+                    let mut room = BufReader::new(room);
+                    while !room.fill_buf().unwrap().is_empty() {
+                        question(&mut room);
+                        pass_one(&mut room);
+                    }
+                });
+            }
+            let r1 = toy.far.run(std::slice::from_ref(&ask1)).pop().unwrap().runner;
+            let r2 = toy.far.run(std::slice::from_ref(&ask2)).pop().unwrap().runner;
+            held(&toy.far.shared.free).lines.clear();
+            (r1, r2)
+        });
+        assert_eq!(r1, "rooms:one");
+        assert_eq!(r2, "rooms:one", "c2 whose parent is c1 must reuse the warm room already built at c1, not rotate to cold room two");
+    }
+
+    #[test]
+    fn types_picks_exact_commit_warm_room_over_parent_room() {
+        let toy = toy("warm_exact", 0);
+        let p1 = commit_on(&toy, "c1");
+        let p2 = commit_on(&toy, "c2");
+        let (room1, room2) = (toy.room_on("one"), toy.room_on("two"));
+        let [_, tpl] = toy.asks();
+        let ask1 = Ask { place: p1.clone(), ..tpl.clone() };
+        let ask2 = Ask { place: p2.clone(), ..tpl };
+        let runner = std::thread::scope(|s| {
+            for room in [room1, room2] {
+                s.spawn(move || {
+                    let mut room = BufReader::new(room);
+                    while !room.fill_buf().unwrap().is_empty() {
+                        question(&mut room);
+                        pass_one(&mut room);
+                    }
+                });
+            }
+            // Warm room "one" on c1, and force room "two" onto c2 via not_on=["one"].
+            assert_eq!(toy.far.run(std::slice::from_ref(&ask1))[0].runner, "rooms:one");
+            assert_eq!(toy.far.run_but(std::slice::from_ref(&ask2), &BTreeSet::from(["one".into()]))[0].runner, "rooms:two");
+            // Re-checking c2 must prefer "two" (exact commit built) over "one" (only parent built).
+            let got = toy.far.run(std::slice::from_ref(&ask2)).pop().unwrap().runner;
+            held(&toy.far.shared.free).lines.clear();
+            got
+        });
+        assert_eq!(runner, "rooms:two", "exact commit match must beat parent match");
+    }
+
+    #[test]
+    fn lone_secrets_picks_coldest_room_preserving_warm_type_cache() {
+        let toy = toy("cold_secrets", 0);
+        let p0 = commit_on(&toy, "c0");
+        let p1 = commit_on(&toy, "c1");
+        let p2 = commit_on(&toy, "c2");
+        let (room1, room2) = (toy.room_on("one"), toy.room_on("two"));
+        let [scan_tpl, types_tpl] = toy.asks();
+        let types1 = Ask { place: p1.clone(), ..types_tpl.clone() };
+        let scan0 = Ask { place: p0, ..scan_tpl.clone() };
+        let scan2 = Ask { place: p2.clone(), ..scan_tpl };
+        let types2 = Ask { place: p2, ..types_tpl };
+        let (scan_runner, types2_runner) = std::thread::scope(|s| {
+            for room in [room1, room2] {
+                s.spawn(move || {
+                    let mut room = BufReader::new(room);
+                    while !room.fill_buf().unwrap().is_empty() {
+                        question(&mut room);
+                        pass_one(&mut room);
+                    }
+                });
+            }
+            assert_eq!(toy.far.run(std::slice::from_ref(&types1))[0].runner, "rooms:one");
+            // Run a scan on "two" so warm room "one" sits at the FRONT of free.lines (FIFO would clobber "one").
+            assert_eq!(toy.far.run_but(std::slice::from_ref(&scan0), &BTreeSet::from(["one".into()]))[0].runner, "rooms:two");
+            let scan_runner = toy.far.run(std::slice::from_ref(&scan2))[0].runner.clone();
+            let types2_runner = toy.far.run(std::slice::from_ref(&types2))[0].runner.clone();
+            held(&toy.far.shared.free).lines.clear();
+            (scan_runner, types2_runner)
+        });
+        assert_eq!(scan_runner, "rooms:two", "lone secrets must take cold room instead of clobbering warm type room at front of queue");
+        assert_eq!(types2_runner, "rooms:one", "warm room at parent c1 must stay intact for next type check");
+    }
+
+    #[test]
+    fn kept_room_swaps_to_warmer_exact_parent_room_when_place_is_known() {
+        let toy = toy("kept_swap", 0);
+        let p1 = commit_on(&toy, "c1");
+        let p2 = commit_on(&toy, "c2");
+        let (room1, room2) = (toy.room_on("one"), toy.room_on("two"));
+        let [_, tpl] = toy.asks();
+        let ask1 = Ask { place: p1.clone(), ..tpl.clone() };
+        let ask2 = Ask { place: p2.clone(), ..tpl };
+        let (warm_started_tx, warm_started_rx) = channel();
+        let (warm_go_tx, warm_go_rx) = channel();
+        let runner = std::thread::scope(|s| {
+            let far = &toy.far;
+            s.spawn(move || {
+                let mut r1 = BufReader::new(room1);
+                let mut first = true;
+                while !r1.fill_buf().unwrap().is_empty() {
+                    question(&mut r1);
+                    if first {
+                        first = false;
+                        warm_started_tx.send(()).unwrap();
+                        warm_go_rx.recv().unwrap();
+                    }
+                    pass_one(&mut r1);
+                }
+            });
+            s.spawn(move || {
+                let mut r2 = BufReader::new(room2);
+                while !r2.fill_buf().unwrap().is_empty() {
+                    question(&mut r2);
+                    pass_one(&mut r2);
+                }
+            });
+            // Start c1 on room "one" and hold it busy while reserving a Kept room (gets cold room "two").
+            let h1 = s.spawn(move || far.run(std::slice::from_ref(&ask1)));
+            warm_started_rx.recv_timeout(PATIENCE).unwrap();
+            let kept = far.room(For::Door, WALL_MS).expect("reserved room two");
+            warm_go_tx.send(()).unwrap();
+            assert_eq!(h1.join().unwrap()[0].runner, "rooms:one");
+            // Now room "one" is free and warm at c1 (parent of c2), while Kept holds cold room "two".
+            let got = kept.run(std::slice::from_ref(&ask2)).pop().unwrap().runner;
+            held(&toy.far.shared.free).lines.clear();
+            got
+        });
+        assert_eq!(runner, "rooms:one", "Kept room must swap to free exact-parent room once place is known");
+    }
+
+    /// danger: stuck: a try takes the last room, or the one that is warm for main's newest head, and the next change waits for it
+    #[test]
+    fn a_try_has_only_a_room_to_spare_and_leaves_no_trace() {
+        let toy = toy("try", 5_000);
+        let (head, tried) = (commit_on(&toy, "head"), commit_on(&toy, "tried"));
+        let rooms = [toy.room_on("one"), toy.room_on("two")];
+        let [_, tpl] = toy.asks();
+        let on_main = Ask { place: head.clone(), ..tpl.clone() };
+        let ask = Ask { place: tried, why: For::Try, change: None, ..tpl };
+        std::thread::scope(|s| {
+            for room in rooms {
+                s.spawn(move || {
+                    let mut room = BufReader::new(room);
+                    while !room.fill_buf().unwrap().is_empty() {
+                        question(&mut room);
+                        pass_one(&mut room);
+                    }
+                });
+            }
+            let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_eq!(toy.far.run(std::slice::from_ref(&on_main))[0].runner, "rooms:one");
+                let known = || held(&toy.far.usual).0["types"].len();
+                assert_eq!(known(), 1);
+                let said = toy.far.spare(&ask).unwrap();
+                assert!(said.answer == Answer::Passed && said.runner == "rooms:two", "never the one that main's head was built in: {said:?}");
+                assert_eq!(known(), 1, "no usual time");
+                assert_eq!(held(&toy.far.shared.free).latest_types.as_ref().unwrap().place, head, "nothing is made warm for it");
+                assert!(held(&toy.far.shared.free).lines.iter().all(|l| l.built.as_ref() != Some(&ask.place.commit)));
+
+                held(&toy.far.shared.free).wait.insert((2, 99), Waiter { not_on: BTreeSet::new(), want: Want::Warm });
+                assert!(toy.far.to_spare(&ask.place).is_none(), "somebody waits");
+                held(&toy.far.shared.free).wait.clear();
+                let one = toy.far.trying.lock().unwrap();
+                let not = |said: Proof| matches!(said.answer, Answer::NotAnswered(why) if why.contains("no room was to spare"));
+                assert!(not(toy.far.spare(&ask).unwrap()), "one at a time");
+                drop(one);
+                let at_work = toy.far.line(None, 2, &BTreeSet::new(), None, Want::Warm).unwrap();
+                assert!(not(toy.far.spare(&ask).unwrap()), "the last free room is the next change's");
+                toy.far.back(at_work);
+                assert!(held(&toy.jobs.1).is_empty(), "it is no ordinary job");
+            }));
+            held(&toy.far.shared.free).lines.clear();
+            seen.unwrap_or_else(|why| std::panic::resume_unwind(why));
+        });
+    }
+
+    #[test]
+    fn stale_idle_room_prewarms_in_background_without_delaying_idle_or_retrying_failures() {
+        let mut toy = toy("prewarm", 0);
+        {
+            let far = Arc::get_mut(&mut toy.far).unwrap();
+            far.prewarm = true;
+            far.conf.idle_ms = Some(FREE_MS);
+        }
+        let p1 = commit_on(&toy, "c1");
+        let (room1, room2, room3) = (toy.room_on("one"), toy.room_on("two"), toy.room_on("three"));
+        let [_, tpl] = toy.asks();
+        let ask1 = Ask { place: p1.clone(), ..tpl };
+        let (r2_tx, r2_rx) = channel();
+        let (r3_tx, r3_rx) = channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut r1 = BufReader::new(room1);
+                while !r1.fill_buf().unwrap().is_empty() {
+                    question(&mut r1);
+                    pass_one(&mut r1);
+                }
+            });
+            s.spawn(move || {
+                let mut r2 = BufReader::new(room2);
+                while !r2.fill_buf().unwrap().is_empty() {
+                    let (commit, objs) = question(&mut r2);
+                    let _ = r2_tx.send((commit, objs));
+                    pass_one(&mut r2);
+                }
+            });
+            s.spawn(move || {
+                let mut r3 = BufReader::new(room3);
+                while !r3.fill_buf().unwrap().is_empty() {
+                    let (commit, _) = question(&mut r3);
+                    let _ = r3_tx.send(commit);
+                    // Simulate a transient compile failure on box three: must not retry in a loop.
+                    let one = serde_json::json!([{"code": 1, "ms": 1, "core_ms": 1, "said": "fail"}]);
+                    r3.get_mut().write_all(format!("{one}\n").as_bytes()).unwrap();
+                }
+            });
+            let wanted_before = {
+                toy.jobs.0 .0.store(1_000, Ordering::SeqCst);
+                let said = toy.far.run(std::slice::from_ref(&ask1));
+                assert_eq!(said[0].runner, "rooms:one");
+                held(&toy.far.shared.free).wanted_ms
+            };
+            // Advance clock slightly while prewarm runs on two (succeeds) and three (fails once, no retry).
+            toy.jobs.0 .0.store(5_000, Ordering::SeqCst);
+            let (warmed_commit, _) = r2_rx.recv_timeout(PATIENCE).expect("room two received background prewarm");
+            assert_eq!(warmed_commit, p1.commit.as_str());
+            let failed_commit = r3_rx.recv_timeout(PATIENCE).expect("room three received background prewarm");
+            assert_eq!(failed_commit, p1.commit.as_str());
+            crate::testwait::until("both prewarms finished and rooms returned", || {
+                let free = held(&toy.far.shared.free);
+                free.prewarming == 0 && free.lines.len() == 3
+            });
+            assert_eq!(held(&toy.far.shared.free).wanted_ms, wanted_before, "prewarm must not refresh wanted_ms");
+            assert!(r3_rx.try_recv().is_err(), "failed box three must not be prewarmed again for the same commit");
+            // Asking c1 excluding box one now hits prewarmed room two with 0 new git objects!
+            let said2 = toy.far.run_but(std::slice::from_ref(&ask1), &BTreeSet::from(["one".into()]));
+            assert_eq!(said2[0].runner, "rooms:two");
+            let (reused_commit, reused_objs) = r2_rx.recv_timeout(PATIENCE).unwrap();
+            assert_eq!(reused_commit, p1.commit.as_str());
+            assert_eq!(reused_objs, 0, "prewarmed room two already has commit c1");
+            held(&toy.far.shared.free).lines.clear();
+        });
     }
 }

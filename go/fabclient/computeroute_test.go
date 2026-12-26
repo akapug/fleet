@@ -189,9 +189,31 @@ func TestComputeRouteColdUnboundCalls(t *testing.T) {
 	}
 
 	// Unregistered workflow verb refuses with exit 2.
-	unregBook := ResolveCall([]string{"book", "list"}, RouteOptions{})
-	if unregBook.ExitCode != 2 || !strings.Contains(unregBook.Refusal, "is no registered project's checkout") {
-		t.Fatalf("unregistered book: exit=%d refusal=%q", unregBook.ExitCode, unregBook.Refusal)
+	unregLand := ResolveCall([]string{"land", "--", "true"}, RouteOptions{})
+	if unregLand.ExitCode != 2 || !strings.Contains(unregLand.Refusal, "is no registered project's checkout") {
+		t.Fatalf("unregistered land: exit=%d refusal=%q", unregLand.ExitCode, unregLand.Refusal)
+	}
+
+	book := ResolveCall([]string{"book", "list"}, RouteOptions{})
+	if book.ExitCode != 0 || book.Refusal != "" || book.Root != box {
+		t.Fatalf("unregistered book: exit=%d root=%q refusal=%q, want exit=0 root=%q", book.ExitCode, book.Root, book.Refusal, box)
+	}
+	if book.Env["FABD_CLIENT_ROOT"] != box {
+		t.Fatalf("unregistered book FABD_CLIENT_ROOT=%q, want %q", book.Env["FABD_CLIENT_ROOT"], box)
+	}
+	if v := book.Env["FABD_PROJECT"]; v != "" {
+		t.Fatalf("unregistered book binds FABD_PROJECT=%q; a booking is a box's, not a project's", v)
+	}
+
+	// With no enrolled root anywhere, the booking says why instead of silently booking nothing.
+	bare := t.TempDir()
+	clearFabdEnv(t, bare)
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	noRoot := ResolveCall([]string{"book", "list"}, RouteOptions{})
+	if noRoot.ExitCode != 2 || !strings.Contains(noRoot.Refusal, "holds no fabd-client.json") {
+		t.Fatalf("book with no box root: exit=%d refusal=%q", noRoot.ExitCode, noRoot.Refusal)
 	}
 }
 

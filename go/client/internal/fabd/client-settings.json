@@ -6,6 +6,7 @@
   "client.ssh_master_unit_s": 3,
   "client.wait_carrier_s": 30,
   "client.follow_patience_s": 1800,
+  "client.job_silent_min": 5,
   "client.keep_on_loss": 1,
   "client.door_probe_s": 2,
   "client.door_remember_s": 60,

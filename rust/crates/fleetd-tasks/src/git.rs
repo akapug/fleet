@@ -65,14 +65,20 @@ pub struct How<'a> {
     pub unset: &'a [&'a str], pub env: &'a [(&'a str, &'a str)],
 }
 
+/// Default per-file read cap for direct `Git::run` / `Git::call` in-process answers (`work.git_file_bytes` default).
+const DEFAULT_GIT_FILE_BYTES: usize = 64 << 20;
+
 impl Git {
     pub fn run(&self, dir: &Path, args: &[&str]) -> Ran { self.run_with(dir, args, false) }
 
     pub fn run_remote(&self, dir: &Path, args: &[&str]) -> Ran { self.run_with(dir, args, true) }
 
     fn run_with(&self, dir: &Path, args: &[&str], remote: bool) -> Ran {
-        if !remote {
-            if let Some(ran) = crate::gitfiles::answer_config_get(dir, args, 1 << 20) {
+        if !remote && !has_git_bin_override() {
+            let how = How::default();
+            if let Some(ran) = crate::gitfiles::answer(dir, args, how, DEFAULT_GIT_FILE_BYTES)
+                .or_else(|| crate::gitfiles::answer_config_get(dir, args, how, DEFAULT_GIT_FILE_BYTES))
+            {
                 return ran;
             }
         }
@@ -81,6 +87,19 @@ impl Git {
 
     /// A call shaped by `how`.
     pub fn call(&self, dir: &Path, args: &[&str], how: How) -> Ran {
+        if !has_git_bin_override() {
+            if let Some(ran) = crate::gitfiles::answer(dir, args, how, DEFAULT_GIT_FILE_BYTES)
+                .or_else(|| crate::gitfiles::answer_config_get(dir, args, how, DEFAULT_GIT_FILE_BYTES))
+            {
+                return ran;
+            }
+        }
+        self.call_exec(dir, args, how)
+    }
+
+    /// Spawn `git` directly without re-checking `crate::gitfiles` (used by callers that already checked
+    /// `gitfiles::answer` under their own `work.git_file_bytes` setting, including rollback `0`).
+    pub(crate) fn call_exec(&self, dir: &Path, args: &[&str], how: How) -> Ran {
         let mut cmd = command(dir, args, false, std::env::var_os("GIT_CONFIG_GLOBAL").as_deref());
         if how.read { cmd.env("GIT_OPTIONAL_LOCKS", "0"); }
         for name in how.unset { cmd.env_remove(name); }

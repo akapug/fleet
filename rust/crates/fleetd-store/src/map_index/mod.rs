@@ -75,8 +75,10 @@ pub(super) fn canon(v: &JsonValue) -> String {
 
 pub struct MapTaskRow {
     pub rid: String,
-    /// The row's whole JSON object: the task fold's own, never a copy of it.
+    /// The row's JSON object: full for open rows, hot headers for cold-slimmed closed rows (never copied).
     pub whole: Arc<JsonMap<String, JsonValue>>,
+    /// On-disk `(ledger_path, byte_offset, byte_len)` when `whole` is cold-slimmed; read on demand when indexing new/changed rows.
+    pub cold: Option<(Arc<PathBuf>, u64, u32)>,
 }
 
 pub struct TaskUnion {
@@ -329,23 +331,15 @@ pub fn room_project(room: &str, names: &[String]) -> Option<String> {
     best.map(str::to_string)
 }
 
-/// `pk.slug(s)`: lowercase ASCII alphanumerics + `-` collapsed.
+/// Chat room slug matching `fleetd_chat::store::slug` (lowercase `[a-z0-9_-]`, leading/trailing `-`
+/// trimmed, capped at 60 chars) so MapIndex's rooms fold agrees with Home and `/chat`.
 pub(super) fn pk_slug(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = true;
-    for ch in raw.trim().to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
+    let mut out = String::with_capacity(raw.len().min(60));
+    for ch in raw.chars() {
+        out.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '-' });
     }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
+    let out = out.trim_matches('-').to_lowercase();
+    out.chars().take(60).collect()
 }
 
 /// Read at most `max_bytes` from `path`.

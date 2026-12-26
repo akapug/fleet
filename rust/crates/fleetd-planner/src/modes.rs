@@ -665,7 +665,9 @@ fn meter_draws(seat: &RosterSeat, pool: &Pool) -> Option<bool> {
 /// The meter catalog's pool word for a free meter (meters.json `"pool": "free"`).
 pub const FREE_METER: &str = "free";
 
-const FREE_SHARE_WINDOW_S: f64 = 24.0 * HOUR;
+const FREE_WALL_WINDOW_S: f64 = 24.0 * HOUR;
+
+const FREE_WORKED_WINDOW_S: f64 = HOUR;
 
 pub const AGY_UNBOUND_WHY: &str =
     "Antigravity ceiling UNKNOWN: no one pool the seat is proven to draw (its model group, account or a pool naming it)";
@@ -1250,10 +1252,12 @@ impl FreeShare {
 ///
 /// A record that will not read is None — UNKNOWN, never a wall and never a clean hour. `dir` is the rest folder itself
 /// (`fleetd_seats::lifecycle::rest_dir_at`), not the root it lies under.
-pub fn free_meter_share(dir: &std::path::Path, seats: &[String], end: f64, win_s: f64) -> Option<FreeShare> {
-    if !(win_s > 0.0 && win_s.is_finite() && end.is_finite()) { return None; }
-    let start = end - win_s;
-    // Each wall the record names, clamped to the window: a wall that began before it and let go inside counts its part.
+pub fn free_meter_share(dir: &std::path::Path, seats: &[String], end: f64, worked_s: f64, wall_s: f64) -> Option<FreeShare> {
+    if !(worked_s > 0.0 && worked_s.is_finite() && wall_s.is_finite() && wall_s >= worked_s && end.is_finite()) { return None; }
+    let wall_start = end - wall_s;
+    let worked_start = end - worked_s;
+    // Each wall the record names over the wall window: a wall that began before it still stands on the line, clamped to
+    // the window; a wall that let go before the worked window leaves no minute of it out of the count below.
     let mut spans: Vec<(f64, f64)> = Vec::new();
     for seat in seats {
         match fleetd_seats::wake::read::rest_record_in(dir, seat) {
@@ -1262,8 +1266,8 @@ pub fn free_meter_share(dir: &std::path::Path, seats: &[String], end: f64, win_s
                 if rec.by != fleetd_seats::walldoor::BY || rec.role.as_deref() != Some(fleetd_seats::walldoor::ROLE) { continue; }
                 if !rec.at.is_finite() || rec.at > end { continue; }
                 let ended = rec.ended.as_ref().map(|e| e.at).filter(|t| t.is_finite()).unwrap_or(end);
-                if ended <= start { continue; }
-                spans.push((rec.at.max(start), ended.min(end)));
+                if ended <= wall_start { continue; }
+                spans.push((rec.at.max(wall_start), ended.min(end)));
             }
             // A seat with no rest record at all has never been walled: that is a clean seat, not an unread one. Only a
             // record that EXISTS and will not read leaves the share UNKNOWN.
@@ -1272,24 +1276,27 @@ pub fn free_meter_share(dir: &std::path::Path, seats: &[String], end: f64, win_s
         }
     }
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // What the window holds: the walls' own span, clamped to `[start, end]` and merged where they touch.
+    // What the worked window holds: each wall's span OVERLAPPING it, clamped to `[worked_start, end]` and merged where
+    // they touch. A wall wholly outside the worked window stands on the line but walled no minute of the hour.
     let mut walled = 0.0;
     let mut held: Option<(f64, f64)> = None;
-    for (from, to) in &spans {
+    for &(from, to) in spans.iter().filter(|&&(from, to)| to > worked_start && from < end) {
+        let (from, to) = (from.max(worked_start), to.min(end));
         held = match held {
-            Some((a, b)) if *from <= b => Some((a, b.max(*to))),
-            Some((a, b)) => { walled += b - a; Some(((*from).max(a), (*to).max(*from))) }
-            None => Some((*from, *to)),
+            Some((a, b)) if from <= b => Some((a, b.max(to))),
+            Some((a, b)) => { walled += b - a; Some((from.max(a), to.max(from))) }
+            None => Some((from, to)),
         };
     }
     if let Some((a, b)) = held { walled += b - a; }
-    let worked = (win_s - walled.max(0.0)).clamp(0.0, win_s);
-    // Each wall's own start, `HH:MM` UTC: a wall that began before the window still says when it began.
+    let worked = (worked_s - walled.max(0.0)).clamp(0.0, worked_s);
+    // Each wall's own start, `HH:MM` UTC, oldest first, over the wall window: a wall that began before the window still
+    // says when it began.
     let walls = spans.iter()
         .map(|(from, _)| stamp(*from).get(11..16).unwrap_or_default().to_owned())
         .collect();
     let walls_at = spans.iter().map(|(from, _)| *from).collect();
-    Some(FreeShare { worked_min: (worked / 60.0).round() as i64, win_s, walls, walls_at })
+    Some(FreeShare { worked_min: (worked / 60.0).round() as i64, win_s: worked_s, walls, walls_at })
 }
 
 /// ONE MECHANISM, not two counters: a wall of the last hour takes a lane, and as each wall ages past the hour it leaves
@@ -1574,6 +1581,8 @@ pub struct Mode {
     /// other end from `dry_at`: a pool paced too slow wastes this at that refill, as one paced too fast walls; near that
     /// refill it lifts the lanes toward spending it (`refill_waste`).
     pub waste: Option<(f64, f64, String)>,
+    /// What the pool's accounts lost held against what we ran on them (`crate::looptest`); None with the setting off.
+    pub loop_test: Option<crate::looptest::LoopTest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -1986,7 +1995,15 @@ impl Mode {
     /// Every line the family prints: its own line, then one per meter of a several-pool family ([`Mode::pool_lines`]). The
     /// board and `fleet creds` both render this, so a meter shown on one shows on the other.
     pub fn lines(&self) -> Vec<String> {
-        std::iter::once(self.line()).chain(self.pool_lines()).collect()
+        std::iter::once(self.line()).chain(self.pool_lines()).chain(self.loop_line()).collect()
+    }
+
+    /// The loop test's line where its verdict holds the family's size, or would: silent on a closed loop, and on a family
+    /// with no size to hold.
+    fn loop_line(&self) -> Option<String> {
+        let t = self.loop_test.as_ref().filter(|t| t.verdict != "closed")?;
+        (self.lanes.is_some() && self.mode != "UNKNOWN" && !LOUD.contains(&self.mode.as_str()))
+            .then(|| format!("    loop {} {}", self.family, t.said()))
     }
 
     /// One line per meter of a several-pool family (`by_pool`), each with its own verdict, lanes and the seats proven to
@@ -2048,6 +2065,7 @@ impl Mode {
                "read_pct": self.read_pct, "promised_pct": self.promised_pct, "promised_notes": self.promised_notes,
                "aged_drawn_pct": self.aged_drawn_pct, "aged_drawn_why": self.aged_drawn_why, "lead_model": self.lead_model,
                "events": self.events.iter().map(|(k, w)| json!({"kind": k, "why": w})).collect::<Vec<_>>(),
+               "loop_test": self.loop_test,
                "by_pool": self.by_pool.iter().map(|(n, v)| (n.clone(), v.to_json())).collect::<Map<String, Value>>(),
                "free_share": self.free_share.as_ref().map(|f| json!({"worked_min": f.worked_min, "win_s": f.win_s, "walls": f.walls, "walls_at": f.walls_at})),
                "unproven": self.unproven,
@@ -2992,8 +3010,14 @@ impl Ctx<'_> {
             || row.lanes_why.starts_with("family budget")
             // A mode word moves the lanes at once where it moved the mode; while it stands, its lanes step as any other's.
             || (!row.auto && last["mode"].as_str() != Some(row.mode.as_str()));
+        // The size moves only on a reading that agrees with what we ran (crate::looptest), once its setting is on.
+        let stopped = row.loop_test.as_ref().filter(|t| t.stops()).map(|t| t.said());
         if let (false, Some(had)) = (exempt, had) {
             match row.lanes {
+                Some(n) if n != had && stopped.is_some() => {
+                    row.lanes_why = format!("{had} held, not {n}: {}; {}", stopped.unwrap_or_default(), row.lanes_why);
+                    row.lanes = Some(had);
+                }
                 None => {
                     row.lanes_why = format!("{had} held: the reading names no count ({}); capacity.lane_step_max", row.lanes_why);
                     row.lanes = Some(had);
@@ -3326,18 +3350,36 @@ fn judge(root: &std::path::Path, pools: &[Pool], seats: &[Spender], roster: Opti
     judge_with_lanes(root, pools, seats, roster, prev, budgets, None, s, now, unread)
 }
 
-/// A free meter's measured share of an hour for a family's pools, or None: a pool whose meter is paid has a speed and
+/// A free meter's measured share of the hour for a family's pools, or None: a pool whose meter is paid has a speed and
 /// needs no wall reading, and a seat whose rest record did not read leaves the share UNKNOWN (never a clean hour).
+///
+/// The seats whose walls count are the pool's own — `declared_seats` the board names on the line, else the pool's
+/// members, else the family's spenders (`mine`). Reading only `mine` read no wall at all on the live free devin meter:
+/// its room names `fleet-devin-demovb` in `declared_seats` while the memos carry no spender under that name, so the
+/// walls listed "none" though the record held one.
 fn free_share_of(rooms: &[&Pool], mine: &[&Spender], root: &std::path::Path, s: &Settings, now: f64) -> Option<FreeShare> {
     let mut free = rooms.iter().filter(|p| p.room.get("meter").and_then(Value::as_str) == Some(FREE_METER)).peekable();
     // Every family is judged on every tick: one with no free meter reads nothing, and the folder's setting is the held one.
     free.peek()?;
     let dir = fleetd_seats::lifecycle::rest_dir_at(root, s.get(fleetd_seats::lifecycle::REST_DIR_KEY).as_str());
-    let seats: Vec<String> = mine.iter().map(|x| x.name.to_owned()).collect();
     free.find_map(|p| {
-        let (win_s, _) = burn_window_spec(p, s);
-        free_meter_share(&dir, &seats, now, win_s.min(FREE_SHARE_WINDOW_S))
+        let seats: Vec<String> = p.room.get("declared_seats").and_then(Value::as_array).map_or_else(
+            || p.members.clone(),
+            |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+            .into_iter().chain(mine.iter().map(|x| x.name.to_owned())).collect::<BTreeSet<_>>().into_iter().collect();
+        free_meter_share(&dir, &seats, now, FREE_WORKED_WINDOW_S, FREE_WALL_WINDOW_S)
     })
+}
+
+/// Whose tokens a family's pool pays for (`looptest::Scope`): a homed pool its project's and its seats', the shared pool
+/// everybody's but the homed projects'.
+fn loop_scope(root: &std::path::Path, project: Option<&str>, not_projects: &[String], seats: &[Spender], roster: Option<&[RosterSeat]>) -> crate::looptest::Scope {
+    let projects: Vec<String> = project.map_or_else(|| not_projects.to_vec(), |own| vec![own.to_owned()]);
+    let homed = |p: Option<&str>| p.is_some_and(|p| projects.iter().any(|n| n == p));
+    let seats = seats.iter().filter(|x| homed(x.project)).map(|x| x.name.to_owned())
+        .chain(roster.into_iter().flatten().filter(|x| homed(x.project.as_deref())).map(|x| x.name.clone())).collect();
+    let paths = if projects.is_empty() { Default::default() } else { crate::looptest::project_paths(root) };
+    crate::looptest::Scope { projects, seats, paths, homed: project.is_some() }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3526,7 +3568,9 @@ pub(crate) fn judge_with_lanes(root: &std::path::Path, pools: &[Pool], seats: &[
                          reset_at: room.reset_h.or(room.pace_reset_h).map(|h| now + h * HOUR), by_pool, unproven, paces, pool_view: None,
                          pending_since: None, lanes_since: None, lanes_asking: None, lanes_asking_since: None,
                          free_share,
-                         waste: soonest_waste(&seen.pool) };
+                         waste: soonest_waste(&seen.pool),
+                         loop_test: crate::looptest::of(root, base, accounts, &loop_scope(root, project.as_deref(), &not_projects, seats, roster),
+                                                            &fam_samples, &last_row["loop_test"], s, now) };
         let waste = cx.refill_waste(&row, &seen.pool);
         let last = match prev {
             Ok(prev) => prev.get(family).cloned().unwrap_or(Value::Null),
@@ -3615,13 +3659,19 @@ pub(crate) fn judge_with_lanes(root: &std::path::Path, pools: &[Pool], seats: &[
             // pace that swings across a threshold hour to hour moves the mode at most once a dwell. A wall, an empty pool and
             // a reserve never wait the dwell, nor does leaving one, nor a move to or from UNKNOWN (its own holds,
             // capacity.mode.unknown_hold_s, floor_hold_s and the hard-reserve hold, already time it — never
-            // capacity.mode.min_hold_s or a fictional drain to 0%); a room that jumped (a refill, a reset) waits neither
-            // clock, said. An explicit override word (`capacity.mode_words`, `auto == false`) is an operator decision, not a
-            // reading swing, so entering or leaving one skips both hold clocks; pure automatic transitions keep both.
+            // capacity.mode.min_hold_s or a fictional drain to 0%); leaving WALLED when this pass finds no refusal skips
+            // capacity.mode.min_hold_s too (a wall's end is a dated fact, not a borderline reading); a room that jumped (a
+            // refill, a reset) waits neither clock, said. An explicit override word (`capacity.mode_words`, `auto == false`)
+            // is an operator decision, not a reading swing, so entering or leaving one skips both hold clocks; pure automatic
+            // transitions keep both.
             let word_edge = !auto || last["auto"].as_bool() == Some(false);
             if m != mode && escaped.is_none() && !word_edge {
                 let from = last["pending_since"].as_f64().filter(|_| last["pending_mode"].as_str() == Some(mode.as_str())).unwrap_or(now);
-                let hold_until = if mode == "RESERVED" || involves_unknown { f64::NEG_INFINITY } else { since + min_hold };
+                let hold_until = if mode == "RESERVED" || involves_unknown || (m == "WALLED" && refused.is_empty()) {
+                    f64::NEG_INFINITY
+                } else {
+                    since + min_hold
+                };
                 let dwells = [m, mode.as_str()].iter().all(|x| !LOUD.contains(x) && *x != "UNKNOWN");
                 let dwell_until = if dwells { from + dwell } else { f64::NEG_INFINITY };
                 let until = hold_until.max(dwell_until);
@@ -3803,6 +3853,26 @@ mod reserve_unread_holds {
         // And a fresh reading still under the line keeps it RESERVED by the reading itself.
         let low = zai(json!({"state": "AHEAD", "quota_known": true, "remaining_pct": 15.4, "next_reset_at": NOW + 37.0 * 3600.0}));
         assert_eq!(judged(low, None).mode, "RESERVED");
+        let s = Settings::empty();
+        let full = zai(json!({"state": "AHEAD", "quota_known": true, "remaining_pct": 100.0, "next_reset_at": NOW + 37.0 * 3600.0}));
+        for (was, refused, want_mode, want_held) in [
+            ("WALLED", None, "MIDDLE", false),
+            ("SIP", None, "SIP", true),
+            ("EMPTY", None, "EMPTY", true),
+            ("WALLED", Some("429"), "WALLED", true),
+        ] {
+            let prev = BTreeMap::from([("zai".to_owned(), json!({
+                "mode": was, "since": NOW - 13.0 * 60.0, "auto": true, "lanes": 0,
+                "read_pct": 100.0, "hold_room": 100.0, "why": "prior edge"
+            }))]);
+            let seats = [
+                Spender { name: "demo-glm", family: Some("zai"), project: Some("fleet-main"), running: Some(0), refused },
+                Spender { name: "demo-glm-2", family: Some("zai"), project: Some("fleet-main"), running: Some(0), refused: None },
+            ];
+            let out = judge(std::path::Path::new(""), std::slice::from_ref(&full), &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, None);
+            let got = out.get("zai").expect("zai judged");
+            assert_eq!((got.mode.as_str(), got.held), (want_mode, want_held), "was={was} refused={refused:?}: {got:?}");
+        }
     }
 
     #[test]
@@ -4161,7 +4231,7 @@ mod spend_override_width {
             "lanes": 6, "lanes_since": NOW - 7200.0, "read_pct": 20.0, "pool": "codex pool",
             "why": "override until 2026-12-28T04:00:00Z", "basis": "measured over 2 running"
         }))]);
-        let seats = [Spender { name: "fleet-demorb-codex", family: Some("codex"), project: Some("fleet-main"), running: Some(2), refused: None }];
+        let seats = [Spender { name: "fleet-demotb-codex", family: Some("codex"), project: Some("fleet-main"), running: Some(2), refused: None }];
         let empty = Pool::of(&json!({
             "name": "codex pool", "pool_id": "codex pool", "family": "codex", "scope": "shared", "capacity_pct": 100.0,
             "state": "WALL", "quota_known": true, "remaining_pct": 0.0, "burn_pct_h": 4.0,

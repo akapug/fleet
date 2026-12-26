@@ -31,8 +31,6 @@ pub struct UnitsSettings {
     #[serde(default = "UnitsSettings::def_bed_settle")] pub bed_settle_ms: u64,
     #[serde(default = "UnitsSettings::def_resident_stop_timeout", alias = "servicetier.resident_stop_timeout_s")]
     pub resident_stop_timeout_s: u64,
-    #[serde(default = "UnitsSettings::def_restart_front_only_on_change")]
-    pub(crate) restart_front_only_on_change: bool,
 }
 
 impl UnitsSettings {
@@ -54,12 +52,10 @@ impl UnitsSettings {
     pub const RESIDENT_STOP_TIMEOUT_KEY: &'static str = "servicetier.resident_stop_timeout_s";
     pub const MIN_RESIDENT_STOP_TIMEOUT_S: u64 = 1;
     pub const MAX_RESIDENT_STOP_TIMEOUT_S: u64 = 3600;
-    const RESTART_FRONT_ONLY_ON_CHANGE_KEY: &'static str = "deploy.restart_front_only_on_change";
     fn def_replace_batch() -> usize { Self::DEFAULT_FAB_RESTART_REPLACE_BATCH_SIZE }
     fn def_replace_interval() -> u64 { Self::DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS }
     fn def_bed_settle() -> u64 { Self::DEFAULT_BED_SETTLE_MS }
     fn def_resident_stop_timeout() -> u64 { Self::DEFAULT_RESIDENT_STOP_TIMEOUT_S }
-    fn def_restart_front_only_on_change() -> bool { true }
 
     /// Overlay `servicetier.resident_stop_timeout_s` from a fleet `settings.json` object (honouring
     /// `_settings_until` deadlines via `fleetd_infra::settings_until::over`). A missing/unreadable file or an
@@ -77,11 +73,6 @@ impl UnitsSettings {
             .filter(|v| (Self::MIN_RESIDENT_STOP_TIMEOUT_S..=Self::MAX_RESIDENT_STOP_TIMEOUT_S).contains(v))
         {
             out.resident_stop_timeout_s = secs;
-        }
-        if let Some(only_on_change) = fleetd_infra::settings_until::over(&doc, Self::RESTART_FRONT_ONLY_ON_CHANGE_KEY, at)
-            .and_then(serde_json::Value::as_bool)
-        {
-            out.restart_front_only_on_change = only_on_change;
         }
         out
     }
@@ -104,7 +95,6 @@ impl Default for UnitsSettings {
             fab_restart_replace_interval_secs: Self::DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS,
             bed_settle_ms: Self::DEFAULT_BED_SETTLE_MS,
             resident_stop_timeout_s: Self::DEFAULT_RESIDENT_STOP_TIMEOUT_S,
-            restart_front_only_on_change: true,
         }
     }
 }
@@ -670,15 +660,6 @@ pub fn plan_restart_residents_with_texts(
     let (mut selected, mut skipped, mut reasons, mut seen) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeSet::new());
     for unit in units {
         if unit.trim().is_empty() || !seen.insert(unit.clone()) { continue; }
-        if settings.restart_front_only_on_change {
-            if let Some((was, now)) = text_diffs.get(unit) {
-                if was == now {
-                    skipped.push(unit.clone());
-                    reasons.insert(unit.clone(), "front unchanged, not restarted".to_owned());
-                    continue;
-                }
-            }
-        }
         if selected.len() < settings.resident_restart_batch_limit {
             if let Some((was, now)) = text_diffs.get(unit) {
                 if let Some(line) = restart_leg_text_line(unit, was, now) { reasons.insert(unit.clone(), line); }
@@ -1848,42 +1829,6 @@ mod failopen_hardening_tests {
             victim.exists(),
             "remove_bed_scope_files followed symlinked default.target.wants and deleted outside file"
         );
-    }
-
-    #[test]
-    fn restart_front_only_on_change_skips_unchanged_units_when_true_and_restarts_when_false() {
-        let dir = std::env::temp_dir().join(format!("g5-units-restart-change-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let cfg = dir.join("settings.json");
-        fs::write(&cfg, r#"{"deploy.restart_front_only_on_change": true}"#).unwrap();
-        let on = UnitsSettings::default().with_fleet_settings(&cfg, 1_700_000_000.0);
-        let diffs = BTreeMap::from([(
-            "fleet-front-resident.service".to_owned(),
-            ("[Service]\nMemoryMax=1G\n".to_owned(), "[Service]\nMemoryMax=1G\n".to_owned()),
-        )]);
-        let plan_on = plan_restart_residents_with_texts(
-            &["fleet-front-resident.service".to_owned()],
-            &diffs,
-            &on,
-        );
-        assert!(plan_on.units.is_empty());
-        assert_eq!(plan_on.skipped, vec!["fleet-front-resident.service".to_owned()]);
-        assert_eq!(
-            plan_on.reasons.get("fleet-front-resident.service").map(String::as_str),
-            Some("front unchanged, not restarted")
-        );
-
-        fs::write(&cfg, r#"{"deploy.restart_front_only_on_change": false}"#).unwrap();
-        let off = UnitsSettings::default().with_fleet_settings(&cfg, 1_700_000_000.0);
-        let plan_off = plan_restart_residents_with_texts(
-            &["fleet-front-resident.service".to_owned()],
-            &diffs,
-            &off,
-        );
-        assert_eq!(plan_off.units, vec!["fleet-front-resident.service".to_owned()]);
-        assert!(plan_off.skipped.is_empty());
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 

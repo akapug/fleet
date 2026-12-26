@@ -50,7 +50,11 @@ pub struct Ceiling {
     pub fallback: bool,
     /// For a seat with its own word: what the split that follows the work would give it.
     pub would: Option<i64>,
-    /// When the pool that gives no more refills, where its mode is a wall, empty or its reserve and its reset read.
+    /// True when this seat's 0 ceiling came only from being parked/resting while its pool admits lanes.
+    pub parked_on_admitting: bool,
+    /// What this parked seat's pool share would be if unparked on an admitting pool (never 0 on an admitting pool).
+    pub parked_would: Option<i64>,
+    /// When the pool that gives no more refills, where its mode is a wall, empty or its reset read.
     pub until: Option<f64>,
 }
 
@@ -73,52 +77,24 @@ impl Ceiling {
         if let Some(would) = self.would {
             out["planner_would_give"] = json!(would);
         }
+        if self.parked_on_admitting {
+            out["parked_on_admitting"] = json!(true);
+        }
+        if let Some(would) = self.parked_would {
+            out["parked_would_give"] = json!(would);
+        }
         out
     }
 }
 
+pub use fleetd_infra::helperplaces::{alive_limit, free_of, taken_of};
+
 /// How many times its width a seat's working and parked helpers may reach together (`subagent_cap.waiting_ceiling_x`); 1 where a
 /// parked one holds a lane (`subagent_cap.waiting_holds_lane`). Accepts the shipped keyed words list
-/// (`["*=2", "qwen4=1", "fleet-demofc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
+/// (`["*=2", "qwen4=1", "fleet-demohc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
 pub fn parked_x(s: &crate::settings::Settings, seat: Option<&str>, family: Option<&str>) -> f64 {
-    if s.flag("subagent_cap.waiting_holds_lane") {
-        return 1.0;
-    }
     let raw = s.get("subagent_cap.waiting_ceiling_x");
-    if let Some(n) = raw.as_f64().filter(|n| n.is_finite()) {
-        return n.max(1.0);
-    }
-    let Some(items) = raw.as_array() else {
-        return fleetd_infra::scoped_words::DEFAULT_WAITING_CEILING_X;
-    };
-    let is = |name: Option<&str>, word: &str| name.is_some_and(|n| !n.is_empty() && n == word);
-    let raw_fam = family.filter(|f| !f.is_empty());
-    let canon_fam = raw_fam.map(|f| family_word(f, s));
-    let mut best: Option<(u8, f64)> = None;
-    for word in items.iter().filter_map(Value::as_str).map(str::trim) {
-        let (rank, val_str) = match word.split_once('=') {
-            Some((name, value)) => {
-                let name = name.trim();
-                let rank = match name.strip_prefix('@') {
-                    Some(n) if is(seat, n) => 5,
-                    Some(_) => continue,
-                    None if name == "*" => 1,
-                    None if is(seat, name) => 4,
-                    None if is(raw_fam, name) || canon_fam.as_deref().is_some_and(|cf| family_word(name, s) == cf) => 3,
-                    None => continue,
-                };
-                (rank, value.trim())
-            }
-            None => (0, word),
-        };
-        if best.as_ref().is_some_and(|(held, _)| *held > rank) {
-            continue;
-        }
-        if let Some(v) = fleetd_infra::scoped_words::waiting_ceiling_x(val_str) {
-            best = Some((rank, v));
-        }
-    }
-    best.map_or(fleetd_infra::scoped_words::DEFAULT_WAITING_CEILING_X, |(_, v)| v)
+    fleetd_infra::helperplaces::parked_x(s.flag("subagent_cap.waiting_holds_lane"), &raw, seat, family, |f| family_word(f, s))
 }
 
 /// Whether a published ceiling's source (`mode <family> <MODE>: <n> lanes ...`, written below) is a SIP mode's: the pace
@@ -127,29 +103,13 @@ pub(crate) fn is_pace_source(source: &str) -> bool {
     source.strip_prefix("mode ").and_then(|rest| rest.split_once(' ')).is_some_and(|(_, rest)| rest.starts_with("SIP:"))
 }
 
-/// The most helpers a seat of `effective` lanes may have alive, parked ones with the working (rules/subagent_cap.ts `over`).
-pub fn alive_limit(effective: i64, parked_x: f64) -> i64 {
-    effective.max((effective as f64 * parked_x) as i64)
-}
-
-/// AVAILABLE: the ceiling less the helpers that work, as the spawn door counts them, and never past the limit on all alive. A
-/// parked helper, one that only waits for a machine, fills no lane. None when the ceiling or the count did not read.
-pub fn free_of(effective: Option<i64>, running: Option<i64>, parked: Option<i64>, parked_x: f64) -> Option<i64> {
-    let (effective, running) = (effective?, running?);
-    let working = running - parked.unwrap_or(0);
-    Some((effective - working).min(alive_limit(effective, parked_x) - running).max(0))
-}
-
-/// The places a seat's helpers take of `effective`, the other side of [`free_of`]: every one that works, and the parked ones
-/// only as far as the limit on all alive leaves no place. THE judge of a helper's place for whoever counts places taken.
-pub fn taken_of(effective: i64, running: i64, parked: Option<i64>, parked_x: f64) -> i64 {
-    let running = running.max(0);
-    if parked_x <= 1.0 {
-        return running;
+/// [`taken_of`] for a seat whose limit may be none: with no limit every helper that works takes a place.
+pub fn places_taken(effective: Option<i64>, running: i64, parked: Option<i64>, parked_x: f64) -> i64 {
+    match effective {
+        Some(effective) => taken_of(effective, running, parked, parked_x),
+        None if parked_x <= 1.0 => running.max(0),
+        None => (running - parked.unwrap_or(0).clamp(0, running.max(0))).max(0),
     }
-    let parked = parked.unwrap_or(0).clamp(0, running);
-    let free = free_of(Some(effective), Some(running), Some(parked), parked_x).unwrap_or(0);
-    (running - parked).max(effective - free).max(0)
 }
 
 pub fn over_of(effective: Option<i64>, running: Option<i64>, parked: Option<i64>, parked_x: f64) -> Option<i64> {
@@ -262,8 +222,19 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
                 // takes every share at once, so no step bounds it.
                 let step = number("capacity.lane_step_max").filter(|n| *n >= 1.0).map(|n| n as i64);
                 let split = |words_stand: bool| {
+                    let owned_unworded: Vec<Seat<'_>> = live
+                        .iter()
+                        .map(|x| {
+                            if !words_stand && x.word {
+                                Seat { cap: None, ..(*x).clone() }
+                            } else {
+                                (*x).clone()
+                            }
+                        })
+                        .collect();
+                    let pool_live: Vec<&Seat<'_>> = owned_unworded.iter().collect();
                     let idle = |x: &Seat<'_>| x.need == Some(0) && x.running == Some(0) && !(words_stand && x.word) && floor_of(x) > 0;
-                    let (spare, working): (Vec<&Seat<'_>>, Vec<&Seat<'_>>) = live.iter().copied().partition(|x| idle(x));
+                    let (spare, working): (Vec<&Seat<'_>>, Vec<&Seat<'_>>) = pool_live.iter().copied().partition(|x| idle(x));
                     let mut even = water_fill(&working, lanes, |_| 0, burst);
                     for x in &working {
                         let got = even.entry(x.name).or_default();
@@ -277,7 +248,8 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
                     for x in &spare {
                         alloc.insert(x.name, floor_of(x).min(1));
                     }
-                    (alloc, spare)
+                    let spare_names: Vec<&str> = spare.iter().map(|x| x.name).collect();
+                    (alloc, spare_names)
                 };
                 let (alloc, spare) = split(true);
                 let would = live.iter().any(|x| x.word).then(|| split(false).0);
@@ -285,10 +257,18 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
                     let mut c = ev.clone();
                     c.cap = Some(alloc.get(x.name).copied().unwrap_or(0));
                     c.would = would.as_ref().filter(|_| x.word).map(|w| w.get(x.name).copied().unwrap_or(0));
+                    if x.parked && admits && lanes > 0 {
+                        let unparked_floor = seat_floor
+                            .max(lead_floor.filter(|_| x.role == Some("lead")).unwrap_or(0))
+                            .max(1);
+                        let share_if_active = (lanes / (live.len() as i64 + 1)).max(unparked_floor);
+                        c.parked_on_admitting = true;
+                        c.parked_would = Some(share_if_active);
+                    }
                     if let (Some(need), false, true) = (x.need, x.word, x.takes_lanes()) {
                         c.source = c.source.map(|said| format!("{said}; its share follows its work: need {need}"));
                     }
-                    if spare.iter().any(|y| y.name == x.name) {
+                    if spare.contains(&x.name) {
                         c.source = c.source.map(|said| format!("{said}; idle, so its 1 is beside the count, not taken from it"));
                     }
                     out.insert(x.name.to_owned(), c);
@@ -847,22 +827,22 @@ mod tests {
     #[test]
     fn parked_x_resolves_seat_over_family_over_star_and_honors_waiting_holds_lane() {
         let mut doc = serde_json::Map::new();
-        doc.insert("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "qwen4=1", "claude=1.5", "fleet-demodc-qwen-3=1.25", "@qwen4=3"]));
+        doc.insert("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "qwen4=1", "claude=1.5", "fleet-demogc-qwen-3=1.25", "@qwen4=3"]));
         let s = Settings::from_doc(doc);
-        assert_eq!(parked_x(&s, Some("fleet-demofc-qwen-2"), Some("qwen4")), 1.0);
-        assert_eq!(parked_x(&s, Some("fleet-demodc-qwen-3"), Some("qwen4")), 1.25);
+        assert_eq!(parked_x(&s, Some("fleet-demohc-qwen-2"), Some("qwen4")), 1.0);
+        assert_eq!(parked_x(&s, Some("fleet-demogc-qwen-3"), Some("qwen4")), 1.25);
         assert_eq!(parked_x(&s, Some("qwen4"), Some("qwen4")), 3.0);
         // Memo provider word `anthropic` canonicalizes to `claude` via capacity.provider_families.
-        assert_eq!(parked_x(&s, Some("fleet-demoqb-claude"), Some("anthropic")), 1.5);
+        assert_eq!(parked_x(&s, Some("fleet-demorb-claude"), Some("anthropic")), 1.5);
         assert_eq!(parked_x(&s, Some("fleet-devin"), Some("devin")), 2.0);
         // Legacy scalar and waiting_holds_lane rollback switch.
         let legacy = Settings::from_doc(serde_json::Map::from_iter([("subagent_cap.waiting_ceiling_x".into(), json!(3.0))]));
-        assert_eq!(parked_x(&legacy, Some("fleet-demofc-qwen-2"), Some("qwen4")), 3.0);
+        assert_eq!(parked_x(&legacy, Some("fleet-demohc-qwen-2"), Some("qwen4")), 3.0);
         let holds = Settings::from_doc(serde_json::Map::from_iter([
             ("subagent_cap.waiting_holds_lane".into(), json!(true)),
-            ("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "fleet-demofc-qwen-2=4"])),
+            ("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "fleet-demohc-qwen-2=4"])),
         ]));
-        assert_eq!(parked_x(&holds, Some("fleet-demofc-qwen-2"), Some("qwen4")), 1.0);
+        assert_eq!(parked_x(&holds, Some("fleet-demohc-qwen-2"), Some("qwen4")), 1.0);
     }
 
     fn morph_reading(builders: Value, uncached: Value, output: Value, key_total: Value) -> Value {

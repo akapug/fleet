@@ -102,15 +102,6 @@ impl Inputs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
             Err(e) => return Err(format!("{}: {e}", settings_path.display())),
         };
-        if settings
-            .get("release.follow_enabled")
-            .is_some_and(|v| v.as_bool() != Some(false))
-        {
-            return Err(
-                "legacy release.follow_enabled is not off; route timer ownership is not transferred"
-                    .into(),
-            );
-        }
         Ok(Self {
             routes,
             keys,
@@ -430,11 +421,10 @@ impl Refresh {
 /// Units whose release pin is intentionally managed by their own verified switcher rather than `<estate>/live`:
 /// the front (`s.front_unit`, via `scripts/front-swap` drop-in), the follower's own timers (`write_units`),
 /// and `fleet-fabd.service` (`fabd_node`, which pins each release only after `fabd check-schema` preflight).
-pub(crate) const INTENTIONALLY_PINNED_RESIDENTS: [&str; 3] = [
-    "fleet-release-follow.service",
-    "fleet-release-lag.service",
-    "fleet-fabd.service",
-];
+pub(crate) fn intentionally_pinned(channel: &str) -> [String; 3] {
+    use crate::release_follower::{lag_unit_base, unit_base};
+    [format!("{}.service", unit_base(channel)), format!("{}.service", lag_unit_base(channel)), "fleet-fabd.service".to_owned()]
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedReleaseUnit {
@@ -572,7 +562,7 @@ pub(crate) fn refresh_resident_units(
 
     let mut pending: Vec<(String, PathBuf, Vec<u8>, String, u32)> = Vec::new();
     for name in names {
-        if name == s.front_unit || INTENTIONALLY_PINNED_RESIDENTS.contains(&name.as_str()) {
+        if name == s.front_unit || intentionally_pinned(&s.channel).contains(&name) {
             continue;
         }
         let path = s.unit_dir.join(&name);

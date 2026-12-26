@@ -90,6 +90,10 @@ func NodeBook(b *Binding, host, action string, callerFields map[string]any) (map
 	if action != "" {
 		fields["action"] = action
 	}
+	// One seat signs as another principal in each project's folder: its bookings stay its own across them.
+	if from := caller(); len(from) > 0 {
+		fields["from"] = from
+	}
 	return Call(b, Request{Op: "node.book", Fields: fields}, "", 0)
 }
 
@@ -207,8 +211,13 @@ func FormatBookLine(node string, until, moment int64, book map[string]any) strin
 	if NumInt(book["started"]) > 0 {
 		shape += " started"
 	}
-	if _, yielded := book["yielded"].(map[string]any); yielded {
+	if gave, yielded := book["yielded"].(map[string]any); yielded {
 		shape += " yielded"
+		if at := NumInt(gave["at"]); at > 0 {
+			purpose += "  lent to queued fab work since " + whenSaidUTC(at) + "; a job that names it takes it back"
+		}
+	} else if lent, ok := book["lent"].(map[string]any); ok {
+		purpose += fmt.Sprintf("  lent %d times, last at %s", NumInt(lent["times"]), whenSaidUTC(NumInt(lent["last_at"])))
 	}
 	return fmt.Sprintf("BOOKED %-10s %-8s holder=%s until %s (in %s) prio=%s book=%s%s%s",
 		node, Str(book["state"]), Str(book["holder"]), whenSaidUTC(until), HoursLeft(until, moment),

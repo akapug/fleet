@@ -371,8 +371,8 @@ pub(super) fn run(place: &Place, who: &str, ask: &Ask) -> Got {
         match answer {
             Ok(found) => for (at, hit) in found.into_iter().enumerate() {
                 let Some(id) = hit["id"].as_str().map(str::to_owned) else { continue };
-                // Helpers' sessions alone: a seat's holds its talk with a person.
-                if hit["agent_id"].is_string() && !id.contains(who) {
+                // Helpers' sessions alone: a seat's holds its talk with a person, and is never its own answer.
+                if hit["agent_id"].is_string() && !id.contains(who) && !id.contains(who.trim_start_matches("seat-")) {
                     hits.entry(id).or_insert((0.0, hit)).0 += 1.0 / (20 + at) as f64;
                 }
             },
@@ -446,8 +446,8 @@ pub(super) struct First {
     pub(super) at: f64,
 }
 
-fn said(row: &Value) -> String {
-    match &row["message"]["content"] {
+pub(super) fn said(content: &Value) -> String {
+    match content {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(" "),
         _ => String::new(),
@@ -455,12 +455,12 @@ fn said(row: &Value) -> String {
 }
 
 /// Where fleet's own lines start at the end of a brief (rules/spawn_lastgood.ts MARK): none of them is the caller's words.
-const FLEET_MARK: &str = "\n\n[fleet wrote the lines below, not your caller]";
+pub(super) const FLEET_MARK: &str = "\n\n[fleet wrote the lines below, not your caller]";
 
 fn first_in(text: impl BufRead) -> Option<First> {
     // fail-open-allow: a line that does not read is not the brief
     let row = text.lines().take(8).map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok()).find(|r| r["type"] == "user")?;
-    let mut said = said(&row);
+    let mut said = said(&row["message"]["content"]);
     said.truncate(said.find(FLEET_MARK).unwrap_or(said.len()));
     Some(First { text: said, at: fleetd_infra::time::strptime_head_epoch(row["timestamp"].as_str()?)? as f64 })
 }
@@ -484,7 +484,7 @@ pub(super) fn order(path: &Path) -> Result<String, String> {
         if !line.contains(r#""type":"user""#) { continue; }
         // fail-open-allow: a line that does not read is not the order
         let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
-        let said = said(&row);
+        let said = said(&row["message"]["content"]);
         if row["type"] == "user" && row["isMeta"] != true && row["isCompactSummary"] != true && !said.trim().is_empty() && said.trim() != fleetd_seats::recipe::BEFORE_ORDER {
             return Ok(said);
         }
@@ -729,7 +729,7 @@ fn last_answer(tail: &[u8]) -> String {
     let mut longest = String::new();
     // fail-open-allow: a cut or foreign line holds no answer
     let rows = tail.rsplit(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()).filter(|r| r["type"] == "assistant");
-    for text in rows.map(|r| said(&r)).filter(|t| !t.trim().is_empty() && !HARNESS.iter().any(|h| t.starts_with(h))).take(12) {
+    for text in rows.map(|r| said(&r["message"]["content"])).filter(|t| !t.trim().is_empty() && !HARNESS.iter().any(|h| t.starts_with(h))).take(12) {
         if text.len() >= REPORT_CHARS {
             return text;
         }

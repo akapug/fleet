@@ -1,6 +1,6 @@
-//! Complete 82-op (+ worktree/scratch) RPC dispatcher with idempotency receipts,
-//! tamper-evident `audit_outbox` recording, `_credential_stands` checks, read-only
-//! `status.read`/`capacity.read` guarantees, and Duty 4 `LandBridge` delegation.
+//! Complete RPC dispatcher with idempotency receipts,
+//! tamper-evident `audit_outbox` recording, `_credential_stands` checks, and read-only
+//! `status.read`/`capacity.read` guarantees.
 
 use crate::engine::{node_stalled_text, JobEngine, SubmitRequest};
 use crate::policy::{canonical_payload_hash, extract_idempotency_key, PolicyEngine};
@@ -12,14 +12,17 @@ use crate::store::{
     NodeRecord, NodeStatus, Principal, PrincipalKey, PrincipalToken, Project, ReceiptMatch, Repo,
     FAILURE_CLASS_KEY,
 };
-use crate::{base64_encode, now_ms, FabConfig, FabError, LandBridge};
+use crate::{base64_encode, now_ms, FabConfig, FabError};
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-pub const LAND_BRIDGE_OPS: &[&str] = &[
+/// The one plain sentence an installed older client hears when it still asks fabd for `fab land --tip` or any of its RPCs.
+pub const GONE_LAND_MESSAGE: &str = "gone: use fleet land enter";
+
+const GONE_LAND_OPS: &[&str] = &[
     "agreement.publish",
     "admin.agreement.catalog.approve",
     "admin.agreement.signer.add",
@@ -37,22 +40,6 @@ pub const LAND_BRIDGE_OPS: &[&str] = &[
     "patch.preview",
 ];
 
-#[derive(Debug, Default, Clone)]
-struct AuthorizedLandBinding {
-    project: Option<String>,
-    repo: Option<String>,
-    declaration_version: Option<u64>,
-}
-
-impl AuthorizedLandBinding {
-    fn scope(&self) -> Option<(String, String)> {
-        match (&self.project, &self.repo) {
-            (Some(p), Some(r)) => Some((p.clone(), r.clone())),
-            _ => None,
-        }
-    }
-}
-
 pub struct RpcContext<'a> {
     pub config: &'a FabConfig,
     pub store: &'a Arc<Mutex<Box<dyn FabStore>>>,
@@ -60,7 +47,6 @@ pub struct RpcContext<'a> {
     pub engine: &'a Arc<JobEngine>,
     pub sources: &'a Arc<SourceStore>,
     pub storage: &'a Arc<StorageManager>,
-    pub land_bridge: Option<&'a Arc<dyn LandBridge>>,
     pub(crate) conn_accounting: &'a Arc<Mutex<crate::ConnAccounting>>,
     /// Held from a keyed write's receipt check to its receipt record, so one idempotency key admits one execution
     /// however many callers race it. Coarse (every keyed write), and unkeyed calls never take it.
@@ -129,7 +115,7 @@ impl Drop for WriteUnderWay<'_> {
 
 pub struct RpcDispatcher;
 
-/// The settings a placement reader takes live, but for those a policy group answers for (RpcDispatcher::reads_live).
+/// The settings a reader takes live, but for those a policy group answers for (RpcDispatcher::reads_live).
 const READ_LIVE: &[&str] = &[
     "placement.pack_first", "placement.preferred_pin_respects_calm", crate::engine::VERB_PIN_IS_PREFERENCE, "placement.admit_io_pressure_max_pct", crate::node_runner::CACHE_CREDIT_PRESSURE,
     crate::engine::IDLE_FLOOR_PCTS, crate::engine::IDLE_FLOOR_PCT, crate::engine::OVERCOMMIT_MAX, crate::engine::PIN_HOLD_OVERCOMMIT, "placement.gate_preempt_max", "placement.io_settle_s", "placement.leased_slot_net_of_existing", "placement.preempt_max_age_s", crate::engine::PREGATE_BUMP_MAX_AGE,
@@ -138,11 +124,23 @@ const READ_LIVE: &[&str] = &[
     crate::compiler_use::NET_PERCENTILE, crate::compiler_use::NET_MARGIN, crate::compiler_use::NET_FAMILY_RUNS, crate::compiler_use::NET_REPO_RUNS,
     crate::compiler_use::MEMORY_OWN_RUNS, crate::compiler_use::MEMORY_OWN_HEADROOM, "placement.learned_memory", "placement.disk_claims", "placement.learned_scratch", "placement.disk_claims_written",
     "placement.job_tmp_min_mb", "job.disk_full_requeue", crate::engine::LEARNED_CLAIMS, crate::engine::LEARNED_CLAIMS_LAND, crate::run_history::RUN_HISTORY_MAX_BYTES, crate::engine::MEASURED_CLAIM,
-    crate::engine::CLAIM_SETTLE, crate::engine::CLAIM_GROWTH, crate::engine::CLAIM_GROWTH_MAX_GB, crate::engine::CREDITS_WRITTEN, crate::engine::CREDITS_LEASES, crate::engine::REFUSE_UNPLACEABLE, crate::engine::REQUIRE_REPO_TOOLCHAIN, crate::engine::FLOOR_READS_MEASURED,
-    crate::engine::REQUIRE_TEST_NEEDS, crate::job_tmp::MAX_GB, crate::job_tmp::NODE_PCT, crate::job_tmp::FULL_HOLD_S, crate::node_runner::DOCKER_LEAST_CPUS,
-    crate::start_use::LEARNED, crate::start_use::PCT, crate::start_use::RUNS, crate::start_use::KEPT, crate::start_use::QUIET_PCT,
+    crate::engine::CLAIM_SETTLE, crate::engine::CLAIM_GROWTH, crate::engine::CLAIM_GROWTH_MAX_GB, crate::engine::CREDITS_WRITTEN, crate::engine::CREDITS_LEASES, crate::engine::CLAIM_POOLED, crate::engine::REFUSE_UNPLACEABLE, crate::engine::REQUIRE_REPO_TOOLCHAIN, crate::engine::FLOOR_READS_MEASURED,
+    crate::engine::REQUIRE_TEST_NEEDS, crate::job_tmp::MAX_GB, crate::job_tmp::NODE_PCT, crate::job_tmp::FULL_HOLD_S, crate::job_tmp::SHOWN_S, crate::job_tmp::SHOWN_PCT, crate::node_runner::DOCKER_LEAST_CPUS,
+    crate::engine::idle_claims::AFTER_S, crate::start_use::LEARNED, crate::start_use::PCT, crate::start_use::RUNS, crate::start_use::KEPT, crate::start_use::QUIET_PCT,
     crate::engine::DISK_OVERFLOW, crate::engine::DISK_OVERFLOW_KEEP_GB, crate::engine::DISK_OVERFLOW_KEEPS, crate::node_gc::GC_CACHE_HOLD, crate::engine::SPILL_WARM_WAIT_S, crate::engine::SPILL_IDLE_WARM, crate::engine::SPILL_FREES_SLOT, crate::engine::SLOT_PICK_WARM,
     crate::engine::OVERFLOW_MAX_FSYNC_MS, crate::engine::OVERFLOW_MAX_IO_FULL_PCT, crate::engine::OVERFLOW_HEALTH_FILE, crate::engine::OVERFLOW_HEALTH_MAX_AGE_S,
+    "fab.land_reserve", "fab.land_disk_reserve_gb", "fab.shares", "fab.share_alarm_min",
+    "artifact.error_exit", "client.lost_grace_s", "disk.work_path", "disk.work_refuse_pct", "disk.work_warn_pct", "ci.shell_compiler_use", "ci.compiler_use_default",
+    crate::engine::overtaken::OVERTAKEN_AFTER, crate::engine::UNASKED_MAX_CORES, crate::engine::round_share::LOCK_HOLD_MAX, crate::engine::round_share::LOCK_REST_PCT, crate::engine::round_share::LOCK_WAIT_ALARM,
+    crate::incremental::SETTING, crate::engine::RUSTC_RAM_TEMPS, "job.checkout_mount", "job.sccache_mount", "job.sccache_cache_size",
+    "job.sandbox", "job.sandbox_network", "job.sandbox_hide", "job.sandbox_home_keep", "job.silence_s", "job.silence_busy_cpu_s", "job.silence_declared_max_s", "job.silent_snapshot_bytes",
+    "node.pin_patience_s", "node.pinned_drain_enabled", "node.pinned_drain_max_hold_s", crate::engine::idle_claims::PIN_BACKFILL_S, "node.link_jobs", "node.link_slots", "node.link_slot_wait_max_s", "node.link_slot_poll_ms",
+    "placement.admit_by_measured", "placement.finish_runs_min", "placement.finish_wait_max_s", "placement.gate_min_cores", "placement.pack_sleepable_last", "placement.rank_by_finish_all", "placement.rank_tie_margin",
+    "placement.learned_claim_runs", crate::engine::LEARN_BY_TESTS, crate::engine::LEARNED_CLAIM_MARGIN_CORES, crate::engine::LEARNED_CLAIM_PRIOR_RUNS, crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S,
+    "placement.leased_slot_fresh_s", "placement.meter_queue_max_s", crate::resource_meter::METER_FILE, crate::engine::PLACE_ASK_LEASE_KEY, crate::engine::SCRATCH_SEED_FILE, crate::write_rate::LIGHT_IO,
+    crate::compiler_use::BASH_COLD_KINDS, crate::compiler_use::BASH_COLD_SCOPE, crate::pass_overs::ROWS_MAX, crate::pass_overs::KEEP_S, crate::pass_overs::GAP_S, crate::pass_overs::NOTE_S,
+    "node.reboot_check_s", "node.reboot_retry_s", "node.reboot_command", "node.reboot_modules",
+    "read.history_rows", "read.status_limit", "read.waits_window_s", "read.waits_window_max_s",
 ];
 
 impl RpcDispatcher {
@@ -291,6 +289,9 @@ impl RpcDispatcher {
         if op != "ping" {
             let guard = ctx.lock_store()?;
             ctx.policy.ensure_credential_stands(guard.as_ref(), actor)?;
+            if GONE_LAND_OPS.contains(&op) {
+                return Err(FabError::bad_request(GONE_LAND_MESSAGE));
+            }
             if matches!(op, "job.cancel" | "job.resize") {
                 Self::validate_cancel(ctx, &params)?;
             }
@@ -298,7 +299,6 @@ impl RpcDispatcher {
                 match Self::authorized_receipt(
                     guard.as_ref(),
                     ctx.policy,
-                    ctx.land_bridge,
                     actor,
                     op,
                     &params,
@@ -326,40 +326,7 @@ impl RpcDispatcher {
             }
         }
 
-        // 2. Duty 4 LandBridge delegation (missing bridge refuses by name; scoped auth enforced first).
-        if LAND_BRIDGE_OPS.contains(&op) {
-            if op == "land.propose" && ctx.admission_closed.load(Ordering::SeqCst) {
-                return Err(Self::admission_closed_error(ctx, op));
-            }
-            let bridge = ctx.land_bridge.ok_or_else(|| {
-                FabError::with_details(
-                    crate::ErrorCode::Unavailable,
-                    format!("missing_land_bridge: no Duty 4 LandBridge attached for op '{op}'"),
-                    json!({ "missing_component": "missing_land_bridge", "op": op }),
-                )
-            })?;
-            let binding = Self::authorize_land_op(ctx, actor, op, &params, bridge.as_ref())?;
-            let result = bridge.handle_bound(
-                op,
-                actor,
-                &params,
-                binding.declaration_version,
-                binding.scope(),
-            )?;
-            if mutating {
-                Self::finalize_mutation(
-                    ctx,
-                    actor,
-                    op,
-                    idempotency_key.as_deref(),
-                    &payload_hash,
-                    &result,
-                )?;
-            }
-            return Ok(result);
-        }
-
-        // 3. Dispatch op.
+        // 2. Dispatch op.
         let result = match op {
             // --- Core / Identity / Config ---
             "ping" => Ok(json!({
@@ -512,11 +479,10 @@ impl RpcDispatcher {
     /// A receipt suppresses duplicate effects, not current authorization. Keep
     /// the replay and conflict decisions inside the same store snapshot as the
     /// authority check, and never call the operation handler from here.
-    #[allow(clippy::too_many_arguments)] // receipt check binds store, policy, bridge, actor, op, params, key, hash
+    #[allow(clippy::too_many_arguments)] // receipt check binds store, policy, actor, op, params, key, hash
     fn authorized_receipt(
         store: &dyn FabStore,
         policy: &PolicyEngine,
-        land_bridge: Option<&Arc<dyn LandBridge>>,
         actor: &str,
         op: &str,
         params: &Value,
@@ -539,42 +505,11 @@ impl RpcDispatcher {
             }
         }
         if !matches!(held, ReceiptMatch::New) {
-            if LAND_BRIDGE_OPS.contains(&op) {
-                let bridge = land_bridge.ok_or_else(|| {
-                    FabError::with_details(
-                        crate::ErrorCode::Unavailable,
-                        format!("missing_land_bridge: no Duty 4 LandBridge attached for op '{op}'"),
-                        json!({ "missing_component": "missing_land_bridge", "op": op }),
-                    )
-                })?;
-                Self::authorize_land_op_with_store(
-                    store,
-                    policy,
-                    actor,
-                    op,
-                    params,
-                    bridge.as_ref(),
-                )?;
-                return Ok(held);
-            }
             match op {
                 "job.submit" => {
                     let project = req_str(params, "project")?;
                     let repo = req_str(params, "repo")?;
                     policy.authorize(store, actor, op, Some(project), Some(repo))?;
-                    if params.get("kind").and_then(Value::as_str) == Some("LAND") {
-                        if let Some(bridge) = land_bridge {
-                            let _ = Self::resolve_land_scope(params, bridge.as_ref())?;
-                        }
-                        Self::authorize_any_cap(
-                            store,
-                            policy,
-                            actor,
-                            &["job.land", "land.write"],
-                            Some(project),
-                            Some(repo),
-                        )?;
-                    }
                 }
                 // A replayed project config.set answers only a caller who may still write that project's config.
                 "config.set" if crate::policy::sets_project_config(params) => {
@@ -660,7 +595,9 @@ impl RpcDispatcher {
             let file = crate::policy_file::value(ctx.config, key);
             // At fabd's default with nothing setting it: a key put back to its default (put_back), so fabd holds none.
             let value = live.filter(|v| site || file.is_some() || crate::daemon::built_in(key).as_ref() != Some(v)).or(file);
-            let mut got = json!({ "key": key, "value": value, "source": value.as_ref().map(|_| source) });
+            let mut got = json!({ "key": key, "value": value, "source": value.as_ref().map(|_| source), "counts": Self::counts(key) });
+            // What fabd goes by until then (null: its default).
+            if got["counts"] != "now" && value.as_ref() != ctx.config.policy_read.get(key) { got["in_force"] = json!(ctx.config.policy_read.get(key)); }
             // The value names only the rows an admin changed: what jobs are read by is the whole table.
             if key == crate::job_kinds::TABLE_KEY { got["effective"] = crate::job_kinds::Table::read(value.as_ref()).map_err(FabError::bad_request)?.doc_rows(); }
             return Ok(got);
@@ -832,7 +769,7 @@ impl RpcDispatcher {
                     .ok_or_else(|| FabError::bad_request(format!("policy.{key} must be true or false")))?;
                 toggle_update = Some((key, b));
             }
-            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CLAIM_GROWTH_MAX_GB | crate::engine::CREDITS_WRITTEN | crate::engine::CREDITS_LEASES => {
+            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CLAIM_GROWTH_MAX_GB | crate::engine::CREDITS_WRITTEN | crate::engine::CREDITS_LEASES | crate::engine::CLAIM_POOLED => {
                 crate::engine::validate_claim_setting(key, &value).map_err(FabError::bad_request)?;
             }
             crate::engine::OVERCOMMIT_MAX | crate::engine::IDLE_FLOOR_PCT | crate::engine::PIN_HOLD_OVERCOMMIT => {
@@ -843,7 +780,8 @@ impl RpcDispatcher {
             | crate::engine::LEARNED_CLAIM_PRIOR_RUNS | crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S => {
                 crate::engine::validate_learned_claim_setting(key, &value).map_err(FabError::bad_request)?;
             }
-            crate::job_tmp::MAX_GB | crate::job_tmp::NODE_PCT | crate::job_tmp::FULL_HOLD_S => {
+            crate::job_view::MODE_KEY | crate::job_view::PATHS_KEY => crate::job_view::validate(key, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
+            crate::job_tmp::MAX_GB | crate::job_tmp::NODE_PCT | crate::job_tmp::FULL_HOLD_S | crate::job_tmp::SHOWN_S | crate::job_tmp::SHOWN_PCT => {
                 crate::job_tmp::validate(key, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?;
             }
             crate::start_use::LEARNED | crate::start_use::PCT | crate::start_use::RUNS | crate::start_use::KEPT | crate::start_use::QUIET_PCT => {
@@ -925,7 +863,7 @@ impl RpcDispatcher {
             crate::engine::VERB_PIN_IS_PREFERENCE if !value.is_boolean() => return Err(FabError::bad_request(format!("policy.{key} must be true or false"))),
             crate::engine::REQUIRE_TEST_NEEDS if !value.is_boolean() => return Err(FabError::bad_request(format!("{key} must be true or false"))),
             "client.lost_grace_s" if !value.is_u64() => return Err(FabError::bad_request("client.lost_grace_s must be a nonnegative whole number of seconds (0: never end a job for a lost client)")),
-            "node.pin_patience_s" | "node.pinned_drain_max_hold_s" | crate::engine::PLACE_ASK_LEASE_KEY if !value.is_u64() => return Err(FabError::bad_request(format!("{key} must be a nonnegative whole number"))),
+            "node.pin_patience_s" | "node.pinned_drain_max_hold_s" | crate::engine::idle_claims::PIN_BACKFILL_S | crate::engine::idle_claims::AFTER_S | crate::engine::PLACE_ASK_LEASE_KEY if !value.is_u64() => return Err(FabError::bad_request(format!("{key} must be a nonnegative whole number"))),
             "placement.preempt_max_age_s" | "placement.gate_preempt_max" | crate::engine::PREGATE_BUMP_MAX_AGE if !value.is_u64() => return Err(FabError::bad_request(format!("{key} must be a nonnegative whole number (gate_preempt_max 0: unlimited; pregate_bump_max_age_s 0: no bump)"))),
             k if crate::reserves::retired(k) => return Err(FabError::bad_request(format!("{k} is retired: reserves lend and land work takes the land reserve first (placement.reserves, placement.land.min_core_speed)"))),
             k if crate::job_feed::retired(k) => return Err(FabError::bad_request(format!("{k} is retired: a wait sleeps until its job changes (job_feed.rs)"))),
@@ -936,14 +874,17 @@ impl RpcDispatcher {
             k if crate::engine::overtaken::validate(k, &value).is_some() => crate::engine::overtaken::validate(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
             k if crate::engine::round_share::validate(k, &value).is_some() => crate::engine::round_share::validate(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
             k if crate::engine::validate_link_setting(k, &value).is_some() => crate::engine::validate_link_setting(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
-            k if k.starts_with("placement.write_") => crate::write_rate::validate(k, &value).map_err(FabError::bad_request)?,
+            crate::write_rate::LIGHT_IO => crate::write_rate::validate(&value).map_err(FabError::bad_request)?,
             "placement.io_settle_s" if !value.is_u64() => return Err(FabError::bad_request("placement.io_settle_s must be a nonnegative whole number of seconds (0: off)")),
-            "job.sandbox" if !matches!(value.as_str(), Some("none" | "bwrap")) => return Err(FabError::bad_request("job.sandbox must be none or bwrap")),
-            "job.sandbox_network" if !matches!(value.as_str(), Some("shared" | "none")) => return Err(FabError::bad_request("job.sandbox_network must be shared or none")),
-            "placement.admit_io_pressure_max_pct" if !value.as_f64().is_some_and(|f| f.is_finite() && (0.0..=100.0).contains(&f)) => return Err(FabError::bad_request("placement.admit_io_pressure_max_pct must be 0..=100")),
+            k if k == fleetd_infra::settings_spec::fab::JOB_SANDBOX.key && !fleetd_infra::settings_spec::fab::JOB_SANDBOX.kind.admissible(&value) => return Err(FabError::bad_request("job.sandbox must be none or bwrap")),
+            k if k == fleetd_infra::settings_spec::fab::JOB_SANDBOX_NETWORK.key && !fleetd_infra::settings_spec::fab::JOB_SANDBOX_NETWORK.kind.admissible(&value) => return Err(FabError::bad_request("job.sandbox_network must be shared or none")),
+            k if k == fleetd_infra::settings_spec::fab::PLACEMENT_ADMIT_IO_PRESSURE_MAX_PCT.key && !fleetd_infra::settings_spec::fab::PLACEMENT_ADMIT_IO_PRESSURE_MAX_PCT.kind.admissible(&value) => return Err(FabError::bad_request("placement.admit_io_pressure_max_pct must be 0..=100")),
+            k if k == fleetd_infra::settings_spec::fab::READ_PAGE_ROWS.key && !fleetd_infra::settings_spec::fab::READ_PAGE_ROWS.kind.admissible(&value) => return Err(FabError::bad_request("read.page_rows must be an integer in 1..=100000")),
             crate::node_runner::CACHE_CREDIT_PRESSURE if crate::node_runner::cache_credit_pressure(Some(&value)).is_none() => return Err(FabError::bad_request(format!("{key} must be 0..=100"))),
             k if crate::door_bridge::validate(k, &value).is_some() => crate::door_bridge::validate(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
             crate::node_runner::DOCKER_LEAST_CPUS if !value.is_u64() => return Err(FabError::bad_request(format!("{key} must be a whole number of CPUs >= 0 (0: no limit)"))),
+            "fab.land_reserve" => { crate::daemon::parse_reserve_words::<u32>(key, &value).map_err(FabError::bad_request)?; }
+            "fab.land_disk_reserve_gb" => { crate::daemon::parse_reserve_words::<u64>(key, &value).map_err(FabError::bad_request)?; }
             "disk.work_path" if !value.is_string() => return Err(FabError::bad_request("disk.work_path must be a string")),
             "disk.work_warn_pct" | "disk.work_refuse_pct" if !value.as_u64().is_some_and(|n| n <= 100) => return Err(FabError::bad_request(format!("{key} must be an integer in 0..=100"))),
             "placement.rank_tie_margin" if !value.as_f64().is_some_and(|f| f.is_finite() && (0.0..1.0).contains(&f)) => return Err(FabError::bad_request("policy.placement.rank_tie_margin must be a fraction from 0 to under 1 (0: measured work alone decides)")),
@@ -1001,7 +942,7 @@ impl RpcDispatcher {
         if let Some(mb) = job_tmp_min_mb_update { ctx.engine.set_job_tmp_min_mb(mb); }
         if let Some(enabled) = disk_full_requeue_update { ctx.engine.set_disk_full_requeue(enabled); }
         let Some(written) = written else { return Ok(json!({ "key": key, "value": value })) };
-        Ok(json!({ "key": key, "value": value, "was": written.old, "file": written.file.display().to_string(),
+        Ok(json!({ "key": key, "value": value, "counts": Self::counts(key), "was": written.old, "file": written.file.display().to_string(),
             "ledger": written.ledger.map(|p| p.display().to_string()) }))
     }
 
@@ -1424,181 +1365,6 @@ impl RpcDispatcher {
         }))
     }
 
-    fn resolve_land_scope(
-        params: &Value,
-        bridge: &dyn LandBridge,
-    ) -> Result<AuthorizedLandBinding, FabError> {
-        let param_project = params
-            .get("project")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        let param_repo = params
-            .get("repo")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        if let Some(trunk) = params
-            .get("trunk")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            if let Some((t_proj, t_repo, version)) = bridge.trunk_scope_version(trunk) {
-                if let Some(ref p) = param_project {
-                    if p != &t_proj {
-                        return Err(FabError::forbidden(format!(
-                            "project claim '{p}' does not match trunk '{trunk}' scope '{t_proj}'"
-                        )));
-                    }
-                }
-                if let Some(ref r) = param_repo {
-                    if r != &t_repo {
-                        return Err(FabError::forbidden(format!(
-                            "repo claim '{r}' does not match trunk '{trunk}' scope '{t_repo}'"
-                        )));
-                    }
-                }
-                return Ok(AuthorizedLandBinding {
-                    project: Some(t_proj),
-                    repo: Some(t_repo),
-                    declaration_version: (version > 0).then_some(version),
-                });
-            }
-        }
-        Ok(AuthorizedLandBinding {
-            project: param_project,
-            repo: param_repo,
-            declaration_version: None,
-        })
-    }
-
-    fn authorize_land_op(
-        ctx: &RpcContext<'_>,
-        actor: &str,
-        op: &str,
-        params: &Value,
-        bridge: &dyn LandBridge,
-    ) -> Result<AuthorizedLandBinding, FabError> {
-        let guard = ctx.lock_store()?;
-        Self::authorize_land_op_with_store(guard.as_ref(), ctx.policy, actor, op, params, bridge)
-    }
-
-    fn authorize_land_op_with_store(
-        store: &dyn FabStore,
-        policy: &PolicyEngine,
-        actor: &str,
-        op: &str,
-        params: &Value,
-        bridge: &dyn LandBridge,
-    ) -> Result<AuthorizedLandBinding, FabError> {
-        match op {
-            "admin.agreement.catalog.approve"
-            | "admin.agreement.signer.add"
-            | "admin.agreement.signer.revoke"
-            | "trunk.declare" => {
-                policy.ensure_domain_admin(store, actor)?;
-                Ok(AuthorizedLandBinding::default())
-            }
-            "agreement.publish" => {
-                let binding = Self::resolve_land_scope(params, bridge)?;
-                Self::authorize_any_cap(
-                    store,
-                    policy,
-                    actor,
-                    &["agreement.publish", "land.write"],
-                    binding.project.as_deref(),
-                    binding.repo.as_deref(),
-                )?;
-                Ok(binding)
-            }
-            "land.propose" | "land.resume" | "pr.open" | "pr.merge" => {
-                let binding = Self::resolve_land_scope(params, bridge)?;
-                Self::authorize_any_cap(
-                    store,
-                    policy,
-                    actor,
-                    &["job.land", "land.write"],
-                    binding.project.as_deref(),
-                    binding.repo.as_deref(),
-                )?;
-                Ok(binding)
-            }
-            "pr.reviews" => {
-                let binding = Self::resolve_land_scope(params, bridge)?;
-                if params.get("verdict").is_some() {
-                    Self::authorize_any_cap(
-                        store,
-                        policy,
-                        actor,
-                        &["job.land", "land.write"],
-                        binding.project.as_deref(),
-                        binding.repo.as_deref(),
-                    )?;
-                } else {
-                    Self::authorize_any_cap(
-                        store,
-                        policy,
-                        actor,
-                        &["land.read", "job.land", "land.write"],
-                        binding.project.as_deref(),
-                        binding.repo.as_deref(),
-                    )?;
-                }
-                Ok(binding)
-            }
-            "land.status" | "select.inspect" | "patch.preview" => {
-                let binding = Self::resolve_land_scope(params, bridge)?;
-                Self::authorize_any_cap(
-                    store,
-                    policy,
-                    actor,
-                    &["land.read", "job.land", "land.write"],
-                    binding.project.as_deref(),
-                    binding.repo.as_deref(),
-                )?;
-                Ok(binding)
-            }
-            "land.log" => {
-                let binding = Self::resolve_land_scope(params, bridge)?;
-                if binding.project.is_some() {
-                    Self::authorize_any_cap(
-                        store,
-                        policy,
-                        actor,
-                        &["land.read", "job.land", "land.write"],
-                        binding.project.as_deref(),
-                        binding.repo.as_deref(),
-                    )?;
-                } else {
-                    Self::authorize_any_cap(
-                        store,
-                        policy,
-                        actor,
-                        &["records.read", "status.read"],
-                        None,
-                        None,
-                    )?;
-                }
-                Ok(binding)
-            }
-            "modules.list" => {
-                Self::authorize_any_cap(
-                    store,
-                    policy,
-                    actor,
-                    &["status.read", "land.read"],
-                    None,
-                    None,
-                )?;
-                Ok(AuthorizedLandBinding::default())
-            }
-            _ => {
-                policy.ensure_domain_admin(store, actor)?;
-                Ok(AuthorizedLandBinding::default())
-            }
-        }
-    }
-
     fn validate_submit_custody(params: &Value) -> Result<(), FabError> {
         if let Some(v) = params.get("keep_on_loss") {
             if !v.is_boolean() {
@@ -1847,6 +1613,13 @@ impl RpcDispatcher {
     ) -> Result<(bool, bool), FabError> {
         let declared_reqs = crate::requirements::declared_list(req)?;
         let unsandboxed_req = crate::requirements::unsandboxed_ask(&declared_reqs);
+        if unsandboxed_req == Some(crate::requirements::USERNS_ASK) {
+            return Err(FabError::bad_request(format!(
+                "{}. {WAY}.",
+                crate::requirements::UNSANDBOXED_USERNS_WHY,
+                WAY = crate::requirements::UNSANDBOXED_USERNS_WAY
+            )));
+        }
         let user_manager = crate::requirements::has_user_manager_ask(&declared_reqs)
             || params.get("user_manager").and_then(Value::as_bool).unwrap_or(false);
         let unsandboxed = unsandboxed_req.is_some()
@@ -1861,8 +1634,8 @@ impl RpcDispatcher {
             )
         {
             return Err(FabError::forbidden(format!(
-                "--require {} hands the job the node login's user bus, outside the sandbox: it needs the explicit grant job.user_manager on this repo, which `*` does not carry",
-                crate::requirements::USER_MANAGER_ASK
+                "--require {} hands the job the node login's user bus, outside the sandbox: it needs the explicit grant job.user_manager on this repo, which `*` does not carry: {}",
+                crate::requirements::USER_MANAGER_ASK, crate::requirements::GRANT_GIVEN_BY
             )));
         }
         if unsandboxed
@@ -1876,8 +1649,23 @@ impl RpcDispatcher {
         {
             let ask = unsandboxed_req.unwrap_or("unsandboxed");
             return Err(FabError::forbidden(format!(
-                "--require {ask} runs the job with no sandbox around it, so it can start its own: it needs the explicit grant job.unsandboxed on this repo, which `*` does not carry"
+                "--require {ask} runs the job with no sandbox around it, so it can start its own: it needs the explicit grant job.unsandboxed on this repo, which `*` does not carry: {}",
+                crate::requirements::GRANT_GIVEN_BY
             )));
+        }
+        if declared_reqs.iter().any(|r| r == crate::requirements::USERNS_SANDBOXED_ASK)
+            || params.get("userns").and_then(Value::as_bool).unwrap_or(false)
+        {
+            if !ctx.policy.holds_grant(store, actor, "job.userns", Some(&req.project), Some(&req.repo)) {
+                return Err(FabError::forbidden(format!(
+                    "--require {} lets the job start a sandbox of its own inside fabd's, as a browser does, with capabilities in its own user namespace: it needs the explicit grant job.userns on this repo, which `*` does not carry: {}",
+                    crate::requirements::USERNS_SANDBOXED_ASK, crate::requirements::GRANT_GIVEN_BY
+                )));
+            }
+            req.extra.insert("userns".to_owned(), json!(true));
+            crate::requirements::require(req, crate::requirements::USERNS_SANDBOXED_ASK)?;
+        } else {
+            req.extra.remove("userns");
         }
         if unsandboxed {
             req.extra.insert("unsandboxed".to_owned(), json!(true));
@@ -1953,8 +1741,15 @@ impl RpcDispatcher {
         if ctx.admission_closed.load(Ordering::SeqCst) {
             return Err(Self::admission_closed_error(ctx, "job.submit"));
         }
+        if params.get("kind").and_then(Value::as_str) == Some("LAND")
+            && params.get("source").is_none()
+            && params.get("isolated_network").is_none()
+        {
+            return Err(FabError::bad_request(GONE_LAND_MESSAGE));
+        }
         let mut req = Self::parse_submit_request(params)?;
         req.keyed = keyed;
+        crate::visit::route(ctx.config, &mut req)?;
         let is_land;
         let (sandbox, sandbox_net, exec_id, work_path, work_warn_pct, work_refuse_pct, unsandboxed, user_manager) = {
             let guard = ctx.lock_store()?;
@@ -1988,22 +1783,21 @@ impl RpcDispatcher {
             } else { guard };
             let (unsandboxed, user_manager) =
                 Self::resolve_and_authorize_sandbox_caps(ctx, guard.as_ref(), actor, &mut req, params)?;
-            if is_land {
-                if let Some(bridge) = ctx.land_bridge {
-                    let _ = Self::resolve_land_scope(params, bridge.as_ref())?;
-                }
-                Self::authorize_any_cap(
-                    guard.as_ref(),
-                    ctx.policy,
-                    actor,
-                    &["job.land", "land.write"],
-                    Some(&req.project),
-                    Some(&req.repo),
-                )?;
-            }
             let snap = guard.snapshot();
-            let s = snap.settings.get("job.sandbox").and_then(Value::as_str).unwrap_or(&ctx.config.job_sandbox).to_owned();
-            let n = snap.settings.get("job.sandbox_network").and_then(Value::as_str).unwrap_or(&ctx.config.job_sandbox_network).to_owned();
+            let s = snap
+                .settings
+                .get(fleetd_infra::settings_spec::fab::JOB_SANDBOX.key)
+                .filter(|v| fleetd_infra::settings_spec::fab::JOB_SANDBOX.kind.admissible(v))
+                .and_then(Value::as_str)
+                .unwrap_or(&ctx.config.job_sandbox)
+                .to_owned();
+            let n = snap
+                .settings
+                .get(fleetd_infra::settings_spec::fab::JOB_SANDBOX_NETWORK.key)
+                .filter(|v| fleetd_infra::settings_spec::fab::JOB_SANDBOX_NETWORK.kind.admissible(v))
+                .and_then(Value::as_str)
+                .unwrap_or(&ctx.config.job_sandbox_network)
+                .to_owned();
             let wp = snap.settings.get("disk.work_path").and_then(Value::as_str).unwrap_or(&ctx.config.disk_work_path).to_owned();
             let ww = snap.settings.get("disk.work_warn_pct").and_then(Value::as_u64).unwrap_or(ctx.config.disk_work_warn_pct);
             let wr = snap.settings.get("disk.work_refuse_pct").and_then(Value::as_u64).unwrap_or(ctx.config.disk_work_refuse_pct);
@@ -2038,12 +1832,18 @@ impl RpcDispatcher {
             return Err(FabError::bad_request("hub ports require a direct node job with shared loopback networking"));
         }
         if is_land {
-            return Self::op_job_submit_land(ctx, actor, req, params);
+            return Err(FabError::bad_request(GONE_LAND_MESSAGE));
         }
         if req.command.is_empty() {
             return Err(FabError::bad_request("job command cannot be empty"));
         }
         if req.verified_tree.is_none() { Self::bind_job_source(ctx, &mut req)?; }
+        // job.fabtest_trial (fabtest_trial.rs): a covered lane'd fab test is stamped for arm (a)'s hint, and on the
+        // trial's ON side arm (b) may answer it with an earlier green job's instead of admitting a run.
+        let trial_stamp = match crate::fabtest_trial::at_submit(ctx, actor, &mut req)? {
+            crate::fabtest_trial::AtSubmit::Answer(answer) => return Ok(answer),
+            crate::fabtest_trial::AtSubmit::Proceed(stamp) => stamp,
+        };
         // Keep the hold through either engine call, which publishes the live job before returning.
         let _input_hold = req.extra.get("input").and_then(Value::as_str).filter(|d| !d.is_empty())
             .map(|input| ctx.sources.hold_input_for_submit(&req.project, input)).transpose()?;
@@ -2055,6 +1855,9 @@ impl RpcDispatcher {
         } else {
             ctx.engine.submit_job(actor, req)
         }?;
+        if let Some(stamp) = &trial_stamp {
+            crate::fabtest_trial::note_run(ctx.config, stamp, answer.get("job").and_then(Value::as_str).unwrap_or_default());
+        }
         if let Some(note) = ctx.engine.tell_unread(&project, params)? {
             answer["ask_note"] = json!(match answer.get("ask_note").and_then(Value::as_str) { Some(waits) => format!("{waits}. {note}"), None => note });
         }
@@ -2104,146 +1907,6 @@ impl RpcDispatcher {
             }
         }
         Ok(())
-    }
-
-    fn op_job_submit_land(
-        ctx: &RpcContext<'_>,
-        actor: &str,
-        req: SubmitRequest,
-        params: &Value,
-    ) -> Result<Value, FabError> {
-        let bridge = ctx.land_bridge.ok_or_else(|| {
-            FabError::with_details(
-                crate::ErrorCode::Unavailable,
-                "missing_land_bridge: no Duty 4 LandBridge attached for job.submit kind=LAND",
-                json!({ "missing_component": "missing_land_bridge", "op": "job.submit" }),
-            )
-        })?;
-        let tip = req
-            .tip
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| FabError::bad_request("LAND job.submit requires non-empty 'tip'"))?
-            .to_owned();
-        // The land is its job's attempt, and the coordinator keeps its receipt from before the trunk moves. A keyed submit
-        // sent again names the same job, so one whose record this store never kept finds that receipt, not a second land.
-        let of_key = req.keyed.as_ref().map(|(key, hash)| format!("job_{}", &sha256_hex(format!("{actor}\0{key}\0{hash}").as_bytes())[..24]));
-        let of_key = match of_key {
-            Some(id) => {
-                let guard = ctx.lock_store()?;
-                let held = guard.snapshot().jobs.contains_key(&id) || guard.job_beyond_snapshot(&id)?.is_some();
-                (!held).then_some(id)
-            }
-            None => None,
-        };
-        let job_id = match of_key {
-            Some(id) => id,
-            None => format!("job_{}", hex_encode(&random_bytes::<12>().map_err(|e| FabError::internal(format!("rng: {e}")))?)),
-        };
-        let source_bare_path = ctx.sources.bare_repo_dir(&req.project, &req.repo).ok();
-        // Held until the land has read it: no round takes the store of a project idle until now from under its land.
-        let _used = source_bare_path.as_ref().map(|_| ctx.sources.use_repos(&req.project)).transpose()?;
-        let now = now_ms();
-
-        let (state, exit_code, land_val, reason) = match bridge.submit_land_job(
-            actor,
-            &req.project,
-            &req.repo,
-            &tip,
-            &job_id,
-            source_bare_path,
-            params,
-        ) {
-            Ok(outcome) => (JobState::Succeeded, Some(0), Some(outcome), None),
-            Err(err)
-                if err
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("gate_refusal"))
-                    .is_some() =>
-            {
-                (JobState::Failed, Some(1), None, Some(err.message))
-            }
-            Err(err) => return Err(err),
-        };
-
-        let mut extra = BTreeMap::new();
-        extra.insert("kind".to_owned(), json!("LAND"));
-        extra.insert("tip".to_owned(), json!(tip));
-        if let Some(ref land) = land_val {
-            extra.insert("land".to_owned(), land.clone());
-        }
-        if let Some(ref r) = reason {
-            extra.insert("reason".to_owned(), json!(r));
-        }
-        if state == JobState::Failed {
-            extra.insert(FAILURE_CLASS_KEY.to_owned(), json!(FailureClass::Test.as_str()));
-        }
-        if req.extra.get("keep_on_loss").and_then(Value::as_bool) == Some(true) {
-            extra.insert("keep_on_loss".to_owned(), json!(true));
-        }
-
-        let record = JobRecord {
-            job_id: job_id.clone(),
-            project: req.project.clone(),
-            repo: req.repo.clone(),
-            submitted_by: actor.to_owned(),
-            command: Vec::new(),
-            workdir: None,
-            env: BTreeMap::new(),
-            state,
-            min_cores: 1,
-            max_cores: 1,
-            allocated_cores: 0,
-            pin_host: None,
-            strict: false,
-            exclude_hosts: Vec::new(),
-            land_priority: true,
-            priority: if req.priority.trim().is_empty() {
-                crate::DEFAULT_JOB_PRIORITY.to_owned()
-            } else {
-                req.priority.trim().to_owned()
-            },
-            scratch_bytes: req.scratch_bytes,
-            assigned_host: None,
-            current_attempt_id: None,
-            attempt_count: 1,
-            exit_code,
-            log_path: None,
-            artifacts: Vec::new(),
-            created_ms: now,
-            queued_ms: now,
-            deadline_ms: Some(now),
-            timeout_secs: ctx.config.default_job_timeout_secs,
-            requeue_count: 0,
-            reserved_cpus: Vec::new(),
-            updated_ms: now,
-            finished_ms: Some(now),
-            displaced_by: None,
-            expected_wall_ms: None,
-            revision: 1,
-            extra,
-        };
-        let mut reply = json!({
-            "job": job_id,
-            "project_id": req.project,
-            "state": state,
-            "tip": tip,
-        });
-        if let Some(land) = land_val {
-            reply["land"] = land;
-        }
-        if let Some(r) = reason {
-            reply["reason"] = json!(r);
-        }
-        let mut guard = ctx.lock_store()?;
-        let was_new = guard.snapshot_mut().jobs.insert(job_id.clone(), record).is_none();
-        ctx.engine.sync_active_job(guard.snapshot(), &job_id, was_new);
-        if let Err(err) = crate::engine::commit_admitted(guard.as_mut(), actor, req.keyed.as_ref(), &reply) {
-            ctx.engine.mark_active_jobs_dirty();
-            return Err(err);
-        }
-        Ok(reply)
     }
 
     /// The request names `job_id`'s own project (DENIED when it names none or another) and `actor` holds `capability`
@@ -2496,10 +2159,17 @@ impl RpcDispatcher {
         ordered.sort_by(|a, b| a.created_ms.cmp(&b.created_ms).then_with(|| a.job_id.cmp(&b.job_id)));
         let page_cap = snap
             .settings
-            .get("read.page_rows")
+            .get(fleetd_infra::settings_spec::fab::READ_PAGE_ROWS.key)
+            .filter(|v| fleetd_infra::settings_spec::fab::READ_PAGE_ROWS.kind.admissible(v))
             .and_then(Value::as_u64)
-            .map(|n| (n as usize).max(1))
-            .unwrap_or(200);
+            .map(|n| n as usize)
+            .unwrap_or_else(|| {
+                fleetd_infra::settings_spec::fab::READ_PAGE_ROWS
+                    .kind
+                    .default_json()
+                    .as_u64()
+                    .unwrap_or(200) as usize
+            });
         let effective_limit = wanted_limit.unwrap_or(page_cap).min(page_cap);
 
         let default_fleet = ctx.config.domain_id.as_str();
@@ -2875,20 +2545,38 @@ impl RpcDispatcher {
         Ok(json!({"job": job_doc(&job), "priority": job.priority, "said": said}))
     }
 
+    /// How long ago a millisecond stamp fell, in the largest whole unit under a day: `37s`, `4m`, `2h`, `3d`.
+    fn span(ago_ms: u64) -> String {
+        if ago_ms < 60_000 { format!("{}s", ago_ms / 1000) }
+        else if ago_ms < 3_600_000 { format!("{}m", ago_ms / 60_000) }
+        else if ago_ms < 86_400_000 { format!("{}h", ago_ms / 3_600_000) }
+        else { format!("{}d", ago_ms / 86_400_000) }
+    }
+
     fn op_job_top(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let job = Self::authorized_job_read(ctx, actor, params)?;
-        let cores_used = ctx.engine.busy_of(&job.job_id).map_or(0.0, |b| (b * 100.0).round() / 100.0);
         let host = job.assigned_host.as_deref().unwrap_or("-");
         let state_str = serde_json::to_value(job.state).ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| format!("{:?}", job.state));
-        let text = format!(
-            "job {} ({state_str}) node={host} cores_used={cores_used:.2} allocated={}\n",
-            job.job_id, job.allocated_cores
-        );
+        let reading = ctx.engine.busy_of(&job.job_id).map(|b| (b * 100.0).round() / 100.0);
+        let text = if job.state.is_terminal() {
+            let when = match job.finished_ms {
+                Some(ms) => format!("{} ({} ago)", crate::engine::booking_notice::said(ms / 1000), Self::span(now_ms().saturating_sub(ms))),
+                None => "at an unknown time".to_owned(),
+            };
+            let used = reading.map_or_else(|| "no reading left".to_owned(), |b| format!("last reading: cores_used={b:.2}"));
+            format!("job {} ({state_str}) node={host} ended {when}, {used} allocated={}\n", job.job_id, job.allocated_cores)
+        } else {
+            format!(
+                "job {} ({state_str}) node={host} cores_used={:.2} allocated={}\n",
+                job.job_id, reading.unwrap_or(0.0), job.allocated_cores
+            )
+        };
         let top = json!({
             "job_id": job.job_id, "state": job.state, "host": job.assigned_host, "node": job.assigned_host,
-            "allocated_cores": job.allocated_cores, "grant": job.allocated_cores, "cores_used": cores_used,
+            "allocated_cores": job.allocated_cores, "grant": job.allocated_cores, "cores_used": reading.unwrap_or(0.0),
+            "ended_ms": job.finished_ms,
         });
         Ok(json!({
             "ok": true, "job_id": job.job_id, "state": job.state, "host": job.assigned_host,
@@ -2903,23 +2591,39 @@ impl RpcDispatcher {
     }
 
     /// The submitter's word that it unpacked its job's artifacts and checked every file, naming the manifest it holds by its
-    /// sha256. Only this marks the output on its node as received; node gc may then take it before its days are over
-    /// (node.gc_out_fetched_h). Another reader's copy does not stand for the submitter's.
+    /// sha256. Only this marks the output on its verified location(s) as received; node gc may then take it before its days
+    /// are over (node.gc_out_fetched_h). Another reader's copy does not stand for the submitter's.
+    /// Resolves the exact same verified locations (`cold_outputs::artifact_places`) as `job.artifacts` fetch.
     fn op_job_artifacts_received(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let job = Self::authorized_job_read(ctx, actor, params)?;
         let manifest = req_str_any(params, &["manifest"])?;
-        let marked = match Self::artifact_place(&job) {
-            Some((host, key)) if job.submitted_by == actor && job.state.is_terminal() => ctx.engine.mark_artifacts_fetched(host, key, manifest)?,
-            _ => false,
-        };
+        let mut marked = false;
+        if job.submitted_by == actor && job.state.is_terminal() {
+            let places = crate::cold_outputs::artifact_places(&job);
+            let mut last_err = None;
+            let mut any_ok = false;
+            for place in &places {
+                match ctx.engine.mark_artifacts_fetched_at(&place.host, &place.key, place.root.as_deref(), manifest) {
+                    Ok(m) => {
+                        any_ok = true;
+                        marked |= m;
+                    }
+                    Err(e) if e.code == crate::ErrorCode::BadRequest => return Err(e),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if !any_ok {
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+            }
+        }
         Ok(json!({ "job_id": job.job_id, "marked": marked }))
     }
 
-    /// The node that ran a job and the key its output stands under there.
-    fn artifact_place(job: &JobRecord) -> Option<(&str, &str)> {
-        let key = job.current_attempt_id.as_deref()
-            .or_else(|| job.extra.get("prior_effect_key").and_then(Value::as_str).filter(|s| !s.is_empty()))?;
-        Some((job.assigned_host.as_deref()?, key))
+    pub(crate) fn artifact_key_of(job: &JobRecord) -> Option<&str> {
+        job.current_attempt_id.as_deref()
+            .or_else(|| job.extra.get("prior_effect_key").and_then(Value::as_str).filter(|s| !s.is_empty()))
     }
 
     fn op_job_preview(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
@@ -3095,7 +2799,7 @@ impl RpcDispatcher {
             } else if let Some(h) = j.assigned_host.as_deref() {
                 if j.state.is_live() {
                     inflight_by_host.entry(h).or_default().push(json!({
-                        "job_id": j.job_id, "project_id": j.project, "repo_id": j.repo,
+                        "id": j.job_id, "job_id": j.job_id, "project_id": j.project, "repo_id": j.repo,
                         "state": j.state, "kind": Self::job_kind_str(j),
                         "phase": j.extra.get("phase"), "reason": j.extra.get("reason"),
                         "waiting": j.extra.get("waiting"), "effect_key": j.extra.get("effect_key"),
@@ -3154,7 +2858,7 @@ impl RpcDispatcher {
                 done.sort_by(newest_first);
                 let rows: Vec<Value> = done.into_iter().map(|j| {
                     let mut row = json!({
-                        "job_id": j.job_id, "project_id": j.project, "repo_id": j.repo,
+                        "id": j.job_id, "job_id": j.job_id, "project_id": j.project, "repo_id": j.repo,
                         "state": j.state, "exit_code": j.exit_code,
                         "reason": j.extra.get("reason"), "effect_key": j.extra.get("effect_key"),
                         "finished_at": j.finished_ms.map(|ms| ms as f64 / 1000.0),
@@ -3316,9 +3020,15 @@ impl RpcDispatcher {
         }
         let (mut total_cores, mut used_cores, mut free_cores, mut placed_jobs) = (0u32, 0u32, 0u32, 0usize);
         let mut per_node = Vec::new();
-        let stall_bar = snap.settings.get("placement.admit_io_pressure_max_pct").and_then(Value::as_f64)
-            .or(ctx.config.capacity_stall_bar).unwrap_or(100.0);
+        let stall_bar = snap
+            .settings
+            .get(fleetd_infra::settings_spec::fab::PLACEMENT_ADMIT_IO_PRESSURE_MAX_PCT.key)
+            .filter(|v| fleetd_infra::settings_spec::fab::PLACEMENT_ADMIT_IO_PRESSURE_MAX_PCT.kind.admissible(v))
+            .and_then(Value::as_f64)
+            .or(ctx.config.capacity_stall_bar)
+            .unwrap_or(100.0);
         let reserves = crate::reserves::Policy::read(&snap.settings, &ctx.config.extra);
+        let visits = crate::visit::rows(ctx.config).0;
         for node in snap.nodes.values() {
             if want_hosts.as_ref().is_some_and(|want| !want.contains(node.host.as_str())) { continue; }
             let (used, _) = ctx.engine.used_cores_on_host_live(snap, &node.host);
@@ -3356,8 +3066,9 @@ impl RpcDispatcher {
             let inventory_error = inventory_error.as_ref().filter(|(host, _)| host == &node.host).map(|(_, why)| why);
             let budget_cores = node.total_cores.saturating_sub(reserve_cores)
                 .min(Self::node_extra_u32(node, "budget_cores").unwrap_or(node.total_cores));
+            let (shut, shut_note) = crate::engine::shut_cpus(snap, node);
             let claim_cores = Self::node_extra_u32(node, "quiet_cores")
-                .filter(|&q| q > 0).map_or(budget_cores, |q| budget_cores.min(q));
+                .filter(|&q| q > 0).map_or(budget_cores, |q| budget_cores.min(q)).min(node.total_cores.saturating_sub(shut));
             let core_speed = node.extra.get("core_speed").and_then(Value::as_f64)
                 .or_else(|| node.extra.get("capabilities").and_then(|c| c.get("core_speed")).and_then(Value::as_f64))
                 .or_else(|| node.catalog_speed_milli.or(node.measured_speed_milli).map(|m| f64::from(m) / 1000.0));
@@ -3447,7 +3158,6 @@ impl RpcDispatcher {
                     "disk_mb": (node.disk_total_bytes > 0).then_some(node.disk_total_bytes.saturating_sub(node.disk_used_bytes) / (1024 * 1024)),
                     "cpu_pressure_pct": node.cpu_pressure_some_pct, "io_pressure_pct": node.io_pressure_full_pct,
                     "memory_pressure_pct": node.memory_pressure_full_pct, "stall_source": node.stall_source,
-                    "disk_speed": node.extra.get("disk_speed"), "disk_trim": node.extra.get("disk_trim"),
                     "stalled": stalled, "online_cpus": online_cpus, "sampled_at": sampled_at, "stale_s": stale_s,
                 })
             };
@@ -3480,11 +3190,12 @@ impl RpcDispatcher {
             let gc = ctx.node_gc.project_for_node(executor, &node.host);
             meter.node(&node.host, executor, run.jobs, run.claimed, &run.meter);
             per_node.push(json!({
+                "visited": crate::visit::visited(&visits, node),
                 "host": node.host, "status": node.status, "state": state, "held": held, "excluded": excluded,
                 "executor": executor, "online_cpus": online_cpus, "reserve_cores": reserve_cores,
                 "reserve_ram_gb": reserve_ram_gb, "inventory_error": inventory_error,
                 "budget_cores": budget_cores, "claim_cores": claim_cores, "core_speed": core_speed,
-                "holds": holds_list, "probe": probe, "probe_error": probe_error,
+                "holds": holds_list, "probe": probe, "probe_error": probe_error, "shut_note": shut_note,
                 // Beside `probe`, which a held node that does not answer shows none of (probe::ProbeSilence).
                 "probe_silence": node.extra.get(crate::probe::PROBE_SILENCE_KEY), "gc": gc, "free": free_obj,
                 "whole_gate_room_cores": whole_gate_room_cores, "whole_gate_room_basis": whole_gate_room_basis,
@@ -3775,7 +3486,7 @@ impl RpcDispatcher {
             .unwrap_or_else(|| u64::from(job.min_cores.max(1)) * 1000);
         let res_slots = job.extra.get("resources").and_then(|r| r.get("slots")).and_then(Value::as_u64).unwrap_or(1);
         json!({
-            "job_id": job.job_id, "project_id": job.project, "repo_id": job.repo,
+            "id": job.job_id, "job_id": job.job_id, "project_id": job.project, "repo_id": job.repo,
             "kind": Self::job_kind_str(job), "seq": seq, "tries": job.requeue_count,
             "cpu_millicores": cpu_millicores, "cores": cpu_millicores as f64 / 1000.0,
             "reason": job.extra.get("last_reason").and_then(Value::as_str),
@@ -3875,11 +3586,17 @@ impl RpcDispatcher {
     /// with): Some(true) where one does, Some(false) where the only reader is the config fabd started with, None where
     /// this fabd cannot say. Read off the readers: the engine's live_setting and snap.settings reads, the grant
     /// policy's live keys (JobEngine::grant_policy), the calm gate's live keys, the reserves table, and the toggles
-    /// config.set hands the engine at once. No reader is known to take only the startup config, so none answers false.
+    /// config.set hands the engine at once. None answers false: a key named nowhere here counts from fabd's next start,
+    /// which is what `counts` tells the one who sets or asks it.
     fn reads_live(key: &str) -> Option<bool> {
         (READ_LIVE.contains(&key) || crate::grant_release::live_key(key) || crate::gate_calm::live_key(key) || crate::placement_health::live_key(key) || crate::reserves::validate(key, &Value::Null).is_some()
-            || key == crate::job_kinds::TABLE_KEY || crate::retention::KEYS.contains(&key) || crate::light_node::validate(key, &Value::Null).is_some()).then_some(true)
+            || crate::node_drain::SETTINGS.iter().any(|(k, _)| *k == key)
+            || key == crate::job_kinds::TABLE_KEY || matches!(key, crate::job_view::MODE_KEY | crate::job_view::PATHS_KEY) || crate::light_node::validate(key, &Value::Null).is_some()
+            || crate::retention::KEYS.contains(&key)).then_some(true)
     }
+
+    /// When a value set for `key` counts.
+    fn counts(key: &str) -> &'static str { if Self::reads_live(key) == Some(true) { "now" } else { "from fabd's next start" } }
 
     // -----------------------------------------------------------------------
     // Nodes / Power / Book / Maint / Disk
@@ -3916,11 +3633,16 @@ impl RpcDispatcher {
         }
         let now = now_ms();
         let speeds = crate::measured_speed::measured_speeds(snap, now, &crate::measured_speed::SpeedPolicy::of(ctx.config));
+        let visits = crate::visit::rows(ctx.config).0;
         let nodes = snap
             .nodes
             .values()
             .map(|node| {
                 let mut row = Self::node_observation_row(node)?;
+                // Nothing probes a visited computer: no reading of one is no sign it is down.
+                if crate::visit::visited(&visits, node) {
+                    (row["up"], row["probe_state"], row["visited"], row["reason"]) = (json!(true), json!("VISITED"), json!(true), Value::Null);
+                }
                 let speed = speeds.get(&node.host);
                 if let Some(m) = speed {
                     row["measured_wall_ratio"] = json!(m.wall_ratio());
@@ -4259,7 +3981,7 @@ impl RpcDispatcher {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let mut extra = BTreeMap::new();
-        for key in ["reserve_ram_gb", "reserve_threads", "reserve_situational", "capabilities", "spill_lpc", "auto_place"] {
+        for key in ["reserve_ram_gb", "reserve_threads", "reserve_situational", "capabilities", "volumes", "spill_lpc", "auto_place"] {
             if let Some(value) = params.get(key) { extra.insert(key.to_owned(), value.clone()); }
         }
         // First registration (including the inventory pass) is not a live probe. Only the
@@ -4490,6 +4212,18 @@ impl RpcDispatcher {
             let started_ms = crate::now_ms();
             let (report, exit_code) =
                 ctx.node_gc.run_manual_gc(ctx.node_runner, &executor, host, days, caps)?;
+            let offload = crate::cold_outputs::offload_node_outputs(
+                ctx.node_runner,
+                ctx.store,
+                host,
+                ctx.node_gc.policy(),
+                &asleep,
+                artifact_stream_max_bytes(ctx.config),
+            );
+            let cold_reap = crate::cold_outputs::reap_node_cold_outputs(ctx.node_runner, &node, ctx.node_gc.policy());
+            for err in offload.errors.iter().chain(cold_reap.errors.iter()) {
+                eprintln!("fabd: node.gc cold outputs on {host}: {err}");
+            }
             let ended_ms = crate::now_ms();
             let mut guard = ctx.lock_store()?;
             let node = guard
@@ -4511,6 +4245,11 @@ impl RpcDispatcher {
                 "report": report,
                 "exit_code": exit_code,
                 "gc_preview": preview,
+                "cold_offloaded": offload.offloaded,
+                "cold_retired": offload.retired,
+                "cold_reaped": cold_reap.reaped,
+                "cold_offload_errors": offload.errors,
+                "cold_reap_errors": cold_reap.errors,
             }));
         }
         let node = guard
@@ -5058,23 +4797,69 @@ impl RpcDispatcher {
             }
         }
         if terminal {
-            if let Some((h, k)) = job.as_ref().and_then(Self::artifact_place) {
-                if let Some(tar_bytes) = ctx.engine.fetch_artifacts_tar(h, k, max_bytes)? {
-                    if let Some(obj) = result.as_object_mut() {
-                        obj.insert("stream".to_owned(), json!("tar"));
-                        // The receiver is asked for a receipt only while a rule reads it.
-                        if crate::node_gc::out_marks_wanted(ctx.config) && job.as_ref().is_some_and(|j| j.submitted_by == actor) {
-                            obj.insert("confirm".to_owned(), json!(true));
+            if let Some(job_ref) = job.as_ref() {
+                let places = crate::cold_outputs::artifact_places(job_ref);
+                let mut last_err = None;
+                for place in &places {
+                    match ctx.engine.fetch_artifacts_tar_at(&place.host, &place.key, place.root.as_deref(), max_bytes) {
+                        Ok(Some(tar_bytes)) => {
+                            if let Some(expected_sha) = place.manifest_sha256.as_deref() {
+                                match crate::cold_outputs::verify_tar_against_manifest(
+                                    &tar_bytes,
+                                    expected_sha,
+                                    &job_ref.job_id,
+                                    &place.key,
+                                ) {
+                                    Ok(verified) => {
+                                        if let Some(expected_meta) = place.tree_meta_sha256.as_deref() {
+                                            if verified.tree_meta != expected_meta {
+                                                last_err = Some(FabError::bad_request(
+                                                    "tar tree metadata does not match verified replica",
+                                                ));
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        last_err = Some(e);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(obj) = result.as_object_mut() {
+                                obj.insert("stream".to_owned(), json!("tar"));
+                                // The receiver is asked for a receipt only while a rule reads it.
+                                if crate::node_gc::out_marks_wanted(ctx.config) && job_ref.submitted_by == actor {
+                                    obj.insert("confirm".to_owned(), json!(true));
+                                }
+                            }
+                            return Ok((result, Some(tar_bytes)));
                         }
+                        Ok(None) => {}
+                        Err(e) => last_err = Some(e),
                     }
-                    return Ok((result, Some(tar_bytes)));
+                }
+                if let Some(e) = last_err {
+                    return Err(e);
                 }
             }
         }
         if needs_delivery {
+            let node = host.unwrap_or("node");
+            let why = if asked.is_empty() {
+                format!(
+                    "it named no --artifact PATH when it started, so no result file was collected; result files come back only when the submitting command names them with --artifact PATH ({})",
+                    crate::engine::ARTIFACT_LITERAL_WAY
+                )
+            } else {
+                let asked_s = asked.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+                format!(
+                    "it was asked for {asked_s}, and neither {node} nor this fabd holds a copy now (a finished job's files go with node.gc_keep_days); run it again with --artifact to bring them back"
+                )
+            };
             return Err(FabError::new(
                 crate::ErrorCode::NoArtifacts,
-                format!("{} holds none for this job", host.unwrap_or("node")),
+                format!("{node} holds none for this job: {why}"),
             ));
         }
         Ok((result, None))
@@ -5987,8 +5772,8 @@ impl RpcDispatcher {
             "nodes": snap.nodes.len(),
             "receipts": snap.receipts.len(),
             "land_reserve_cores": ctx.config.land_reserve_cores,
-            "land_reserve": ctx.config.land_reserve,
-            "land_disk_reserve_gb": ctx.config.land_disk_reserve_gb,
+            "land_reserve": FabConfig::live_reserve_words::<u32>(&snap.settings, "fab.land_reserve").unwrap_or_else(|| ctx.config.land_reserve.clone()),
+            "land_disk_reserve_gb": FabConfig::live_reserve_words::<u64>(&snap.settings, "fab.land_disk_reserve_gb").unwrap_or_else(|| ctx.config.land_disk_reserve_gb.clone()),
             "reserve_priorities": ctx.config.reserve_priorities,
             "node_min_free_gb": ctx.config.node_min_free_gb,
             "disk_claims": ctx.config.disk_claims,
@@ -6614,6 +6399,7 @@ pub(crate) fn job_doc_with_snapshot(
 pub(crate) fn job_doc(job: &JobRecord) -> Value {
     let mut val = serde_json::to_value(job).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
+        obj.insert("id".to_owned(), json!(job.job_id));
         obj.insert("node".to_owned(), job.assigned_host.as_ref().map(|h| Value::String(h.clone())).unwrap_or(Value::Null));
         obj.insert("terminal".to_owned(), Value::Bool(job.state.is_terminal()));
         match job.effective_failure_class() {
@@ -7028,7 +6814,7 @@ mod auth_policy_tests {
             store.0.grants = vec![grant(cap)];
             let proof = |store: &MemoryStore, hash| {
                 RpcDispatcher::authorized_receipt(
-                    store, &policy, None, "reader", op, params, "test-key", hash,
+                    store, &policy, "reader", op, params, "test-key", hash,
                 )
             };
             assert!(matches!(proof(&store, "same"), Ok(ReceiptMatch::New)));
@@ -7228,6 +7014,8 @@ mod effective_policy_tests {
             }
         }
         assert!(keys.len() > 15 && keys.contains("placement.gate_min_cores"), "the readers were not found: {keys:?}");
+        let told_later: Vec<&String> = keys.iter().filter(|k| RpcDispatcher::reads_live(k) != Some(true)).collect();
+        assert!(told_later.is_empty(), "read live, and config.set says they count from the next start (READ_LIVE): {told_later:?}");
         let groups = [include_str!("grant_release.rs"), include_str!("gate_calm.rs"), include_str!("placement_health.rs")];
         let named = groups.iter().flat_map(|src| src.split('"')).chain(READ_LIVE.iter().copied());
         let fresh = format!("{:?}", FabConfig::default());
@@ -7276,6 +7064,53 @@ mod effective_policy_tests {
         let mut at_default = FabConfig::default();
         crate::daemon::apply_settings_doc(&mut at_default, &json!({})).unwrap();
         assert_eq!(RpcDispatcher::service_identity(&at_default, &BTreeMap::new())["policy"], json!({}));
+    }
+
+    #[test]
+    fn job_list_get_wait_and_status_carry_id_beside_job_id() {
+        let dir = std::env::temp_dir().join(format!("fabd-job-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::sqlite_store::SqliteStore::initialize(&dir, "fab").unwrap();
+        let svc = crate::FabService::open(FabConfig::for_dir(&dir)).unwrap();
+        svc.dispatch("root", "admin.project.add", json!({"name": "p"})).unwrap();
+        svc.dispatch("root", "admin.repo.add", json!({"project": "p", "name": "r"})).unwrap();
+        svc.dispatch("root", "admin.principal.add", json!({"fleet": "staging", "name": "seat-a"})).unwrap();
+        svc.dispatch("root", "admin.grant.add", json!({"principal": "seat-a", "project": "p", "capabilities": ["*"], "repos": ["r"]})).unwrap();
+        let sub = svc.dispatch("seat-a", "job.submit", json!({
+            "project": "p", "repo": "r", "command": ["true"], "key": "key-ended-1",
+            "serves": {"seat": "fleet-demohc-qwen-2", "lane": "lane/demo"}
+        })).unwrap();
+        let ended_id = sub["job"].as_str().unwrap().to_owned();
+        svc.dispatch("seat-a", "job.cancel", json!({"project": "p", "job": &ended_id, "key": "key-cancel-1"})).unwrap();
+        let sub_q = svc.dispatch("seat-a", "job.submit", json!({
+            "project": "p", "repo": "r", "command": ["true"], "key": "key-queued-1",
+            "placement": {"exclude_hosts": ["local"]},
+            "serves": {"seat": "fleet-demohc-qwen-2", "lane": "lane/wait"}
+        })).unwrap();
+        let queued_id = sub_q["job"].as_str().unwrap().to_owned();
+
+        let listed = svc.dispatch("seat-a", "job.list", json!({"project": "p"})).unwrap();
+        let rows = listed["jobs"].as_array().unwrap();
+        let ended = rows.iter().find(|r| r["job_id"] == ended_id).expect("ended job in list");
+        assert_eq!(ended["id"], json!(ended_id), "job.list must carry id beside job_id: {ended}");
+        assert_eq!(ended["job_id"], json!(ended_id));
+
+        // Two-call proof: take "id" from job.list and fetch job.log with it.
+        let taken_id = ended["id"].as_str().unwrap();
+        let log_reply = svc.dispatch("seat-a", "job.log", json!({"project": "p", "job": taken_id, "offset": 0})).unwrap();
+        assert_eq!(log_reply["job_id"], json!(ended_id));
+
+        let got = svc.dispatch("seat-a", "job.get", json!({"project": "p", "job": taken_id})).unwrap();
+        assert_eq!((&got["job"]["id"], &got["job"]["job_id"]), (&json!(ended_id), &json!(ended_id)));
+
+        let waited = svc.dispatch("seat-a", "job.wait", json!({"project": "p", "job": taken_id, "timeout_ms": 100})).unwrap();
+        assert_eq!((&waited["job"]["id"], &waited["job"]["job_id"]), (&json!(ended_id), &json!(ended_id)));
+
+        let st = svc.dispatch("seat-a", "status.read", json!({"project": "p", "live": false})).unwrap();
+        let q = st["queued"].as_array().unwrap().iter().find(|r| r["job_id"] == queued_id).expect("queued row");
+        assert_eq!((&q["id"], &q["job_id"]), (&json!(queued_id), &json!(queued_id)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

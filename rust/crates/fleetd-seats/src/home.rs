@@ -853,13 +853,137 @@ pub fn start_trust(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Res
     Ok(if trusted(&doc, &repo) { StartTrust::Declined(top) } else { StartTrust::Untrusted(repo) })
 }
 
+/// A folder `doc` already trusts (non-`$HOME` ancestor of `cwd` first, else an existing trusted directory in `projects`
+/// sharing the longest path prefix with `cwd`), so a refused start can name a folder that asks nothing.
+fn trusted_folder_in(doc: &Value, cwd: &Path) -> Option<PathBuf> {
+    let user = std::env::var_os("HOME").map(PathBuf::from);
+    let usable = |p: &Path| Some(p) != user.as_deref() && p.is_dir() && trusted(doc, p);
+    let real = realpath(cwd).unwrap_or_else(|| normalize(cwd));
+    if let Some(anc) = real.ancestors().skip(1).find(|p| usable(p)) {
+        return Some(anc.to_path_buf());
+    }
+    let cwd_comps: Vec<_> = real.components().collect();
+    let mut best: Option<(usize, PathBuf)> = None;
+    for key in doc.get("projects").and_then(Value::as_object).into_iter().flat_map(|m| m.keys()) {
+        let cand = Path::new(key);
+        if !usable(cand) {
+            continue;
+        }
+        let shared = cand.components().zip(cwd_comps.iter()).take_while(|(a, b)| a == *b).count();
+        let better = match &best {
+            None => true,
+            Some((best_shared, best_path)) => shared > *best_shared || (shared == *best_shared && cand < best_path.as_path()),
+        };
+        if better {
+            best = Some((shared, cand.to_path_buf()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// A folder `config_home` already trusts near `cwd`, or `None` when the home trusts none.
+fn trusted_folder(config_home: &Path, cwd: &Path) -> Result<Option<PathBuf>, Error> {
+    let doc = read_trust_doc(&config_home.join(CLAUDE_STATE))?;
+    Ok(trusted_folder_in(&doc, cwd))
+}
+
+/// What a pane start in `cwd` refuses when `config_home` does not trust it and no seed will grant it, naming a folder
+/// the home does trust when one exists. `Ok(None)` when trust is already held or seeded by the start.
+pub fn start_trust_refusal(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Result<Option<String>, Error> {
+    let trust = start_trust(config_home, cwd, minted)?;
+    let reason = match trust {
+        StartTrust::Held | StartTrust::Owed => return Ok(None),
+        StartTrust::Untrusted(repo) => format!(
+            "{} does not trust the repository {}, so no trust is seeded: the next page would {TRUST_PAGE}",
+            config_home.display(), repo.display()
+        ),
+        StartTrust::Declined(top) => format!(
+            "{} trusts the repository, but its row for {} does not accept trust: the next page would {TRUST_PAGE}",
+            config_home.display(), top.display()
+        ),
+        StartTrust::Unplaced => format!(
+            "{} holds no trust for {}, which is in no main checkout or linked worktree of one: the next page would {TRUST_PAGE}",
+            config_home.display(), cwd.display()
+        ),
+    };
+    let way = match trusted_folder(config_home, cwd)? {
+        Some(p) => format!("; that home trusts {0}, so `--cwd {0}` starts it there", p.display()),
+        None => format!("; {APPROVE_HINT}"),
+    };
+    Ok(Some(format!("{reason}{way}")))
+}
+
+/// What a start in `approved` says when `doc` holds no trust for it, with the way on: the folder above it that the home
+/// does trust, when there is one.
+fn mint_refused_path(config_home: &Path, doc: &Value, approved: &Path) -> Option<String> {
+    if trusted(doc, approved) {
+        return None;
+    }
+    let way = trusted_folder_in(doc, approved)
+        .map(|p| format!("; that home trusts {0}, so `--cwd {0}` on the same verb starts it there", p.display())).unwrap_or_default();
+    Some(format!(
+        "{} does not hold the trust fleet approved for {} at mint: a writer replaced the file or the row says no{way}",
+        config_home.display(), approved.display()
+    ))
+}
+
+/// What a start in `cwd` says when fleet approved that folder at mint and `doc` holds no trust for it.
+fn mint_refused(config_home: &Path, doc: &Value, cwd: &Path, minted: Option<&Path>) -> Option<String> {
+    let approved = minted.filter(|a| realpath(cwd).as_deref() == Some(*a))?;
+    mint_refused_path(config_home, doc, approved)
+}
+
+/// Canonicalize `path`, or its deepest existing ancestor plus remaining components for a pending move target not yet on disk.
+fn future_realpath(path: &Path) -> PathBuf {
+    if let Some(real) = realpath(path) {
+        return real;
+    }
+    let norm = normalize(path);
+    let mut tail = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        if let Some(mut base) = realpath(parent) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    norm
+}
+
+/// What [`seed_claude_state`] and then [`claude_trust_held`] would refuse for a start in `cwd`, asked with nothing written.
+pub fn claude_trust_would_refuse(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Result<Option<String>, Error> {
+    let doc = read_trust_doc(&config_home.join(CLAUDE_STATE))?;
+    let seeded = owed_seed(&doc, cwd, checkout_top(cwd).as_deref(), minted, None)?.unwrap_or(doc);
+    Ok(mint_refused(config_home, &seeded, cwd, minted))
+}
+
+/// What a pending room move's start in `to` (which may not exist on disk yet) would refuse once `apply_pending_move` moves
+/// `worktree` and `minted_home.cwd` to `to`: still refuses an unreadable `.claude.json`, a non-object `projects`, or an
+/// explicit `hasTrustDialogAccepted: false` on `to`, without locking a live seat in an untrusted OLD folder it is leaving.
+pub fn claude_trust_would_refuse_pending(config_home: &Path, to: &Path, minted: bool) -> Result<Option<String>, Error> {
+    let doc = read_trust_doc(&config_home.join(CLAUDE_STATE))?;
+    if doc.get("projects").is_some_and(|p| !p.is_object()) {
+        return Err(Error::refused("projects in .claude.json is not an object"));
+    }
+    if !minted {
+        return Ok(None);
+    }
+    let dest = future_realpath(to);
+    if trust_answered(&doc, &dest) {
+        return Ok(mint_refused_path(config_home, &doc, &dest));
+    }
+    Ok(None)
+}
+
 pub fn claude_trust_held(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Result<Option<String>, Error> {
     let doc = read_trust_doc(&config_home.join(CLAUDE_STATE))?;
-    if let Some(approved) = minted.filter(|a| realpath(cwd).as_deref() == Some(*a) && !trusted(&doc, a)) {
-        return Ok(Some(format!(
-            "{} does not hold the trust fleet approved for {} at mint: a writer replaced the file or the row says no",
-            config_home.display(), approved.display()
-        )));
+    if let Some(why) = mint_refused(config_home, &doc, cwd, minted) {
+        return Ok(Some(why));
     }
     if owed_seed(&doc, cwd, checkout_top(cwd).as_deref(), minted, None)?.is_none() {
         Ok(None)
@@ -1013,6 +1137,263 @@ pub fn vendor_homes(words: &[String], user_home: &Path) -> Vec<(String, PathBuf)
     rows.into_iter().map(|(real, folder, clis)| (format!("{folder} ({})", clis.join(", ")), real)).collect()
 }
 
+/// The custom `HOME=` an `agy` vendor-cli seat launches under (`env HOME=... agy ...`), expanded against `user_home`.
+pub fn agy_launch_home(record: &serde_json::Map<String, Value>, user_home: &Path) -> Option<PathBuf> {
+    if vendor_cli_of(record) != Some("agy") {
+        return None;
+    }
+    record
+        .get("agent_cmd")
+        .and_then(Value::as_str)
+        .and_then(|cmd| crate::foldcarry::launch_home_for(cmd, user_home))
+}
+
+/// The host's shared `agy` config directory (`seats.vendor_cli_skills_home` `agy=` word expanded against `user_home`,
+/// defaulting to `<user_home>/.gemini/config`).
+pub fn agy_shared_config_dir(vendor_words: &[String], user_home: &Path) -> PathBuf {
+    vendor_words
+        .iter()
+        .rev()
+        .find_map(|w| {
+            let (k, v) = w.split_once('=')?;
+            (k.trim() == "agy" && !v.trim().is_empty()).then(|| expand_tilde(v.trim(), user_home))
+        })
+        .unwrap_or_else(|| user_home.join(".gemini/config"))
+}
+
+/// Every account home under `<fleet_home>/agy-homes/` (sorted by entry name).
+pub fn agy_account_homes(fleet_home: &Path) -> Vec<(String, PathBuf)> {
+    let dir = fleet_home.join("agy-homes");
+    let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            out.push((name, path));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Result of inspecting or syncing one isolated `agy` account home (`~/.fleet/agy-homes/<acct>/.gemini/config`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgyAccountConfigReport {
+    /// True when `<acct>/.gemini/config` already canonicalizes to the shared `~/.gemini/config` (e.g. whole-dir symlink).
+    pub shared_whole_dir: bool,
+    /// Fleet entries absent or stale (only populated when not cured, e.g. dry run or real `rules/` missing guide).
+    pub missing: Vec<String>,
+    /// Existing non-symlink or user-owned symlink entries left untouched.
+    pub conflicts: Vec<String>,
+    /// Human-readable plan/apply lines.
+    pub lines: Vec<String>,
+}
+
+impl AgyAccountConfigReport {
+    pub fn is_ok(&self) -> bool {
+        self.missing.is_empty() && self.conflicts.is_empty()
+    }
+}
+
+pub(crate) fn agy_link_is_ours(real_cfg: &Path, to: &Path, fleet_home: &Path, shared_cfg: &Path) -> bool {
+    if skills_link_is_ours(real_cfg, to, fleet_home) {
+        return true;
+    }
+    let at = real_cfg.join(to);
+    let plain = !at.components().any(|part| part == std::path::Component::ParentDir);
+    let shared = [Some(shared_cfg.to_path_buf()), fs::canonicalize(shared_cfg).ok()];
+    plain && shared.iter().flatten().any(|dir| at.starts_with(dir))
+}
+
+struct AgySyncCtx<'a> {
+    label: &'a str,
+    acct_cfg: &'a Path,
+    fleet_home: &'a Path,
+    shared_cfg: &'a Path,
+    apply: bool,
+}
+
+// writes: <agy account home>/.gemini/config/{skills,skills.json,hooks.json,rules}: linked when missing, never over the user's; shipped seats.vendor_cli_skills_home
+fn sync_agy_subentry_link(
+    ctx: &AgySyncCtx<'_>,
+    leaf_name: &str,
+    target: &Path,
+    expect_dir: bool,
+    report: &mut AgyAccountConfigReport,
+) -> Result<(), Error> {
+    let Ok(target_real) = fs::canonicalize(target) else {
+        return Ok(());
+    };
+    if expect_dir && !target_real.is_dir() {
+        return Ok(());
+    }
+    if !expect_dir && !target_real.is_file() {
+        return Ok(());
+    }
+    let leaf = ctx.acct_cfg.join(leaf_name);
+    match fs::symlink_metadata(&leaf) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            report.lines.push(format!("  {}: {leaf_name} link (absent)", ctx.label));
+            if ctx.apply {
+                std::os::unix::fs::symlink(target, &leaf)
+                    .map_err(|e| Error::unreadable(format!("cannot link {}: {e}", leaf.display())))?;
+            } else {
+                report.missing.push(leaf_name.to_owned());
+            }
+        }
+        Ok(md) if md.file_type().is_symlink() => {
+            let to = fs::read_link(&leaf)
+                .map_err(|e| Error::unreadable(format!("cannot read {}: {e}", leaf.display())))?;
+            let resolved = fs::canonicalize(ctx.acct_cfg.join(&to)).ok();
+            let valid_kind = if expect_dir {
+                resolved.as_deref().is_some_and(Path::is_dir)
+            } else {
+                resolved.as_deref().is_some_and(Path::is_file)
+            };
+            if resolved.as_deref() == Some(target_real.as_path()) && valid_kind {
+                return Ok(());
+            }
+            if !agy_link_is_ours(ctx.acct_cfg, &to, ctx.fleet_home, ctx.shared_cfg) {
+                report.conflicts.push(leaf_name.to_owned());
+                report.lines.push(format!(
+                    "  {}: {leaf_name} link is yours, left as it is ({})",
+                    ctx.label,
+                    to.display()
+                ));
+            } else {
+                report
+                    .lines
+                    .push(format!("  {}: {leaf_name} relink (was {})", ctx.label, to.display()));
+                if ctx.apply {
+                    fs::remove_file(&leaf)
+                        .map_err(|e| Error::unreadable(format!("cannot unlink {}: {e}", leaf.display())))?;
+                    std::os::unix::fs::symlink(target, &leaf)
+                        .map_err(|e| Error::unreadable(format!("cannot relink {}: {e}", leaf.display())))?;
+                } else {
+                    report.missing.push(leaf_name.to_owned());
+                }
+            }
+        }
+        Ok(_) => {
+            report.conflicts.push(leaf_name.to_owned());
+            report
+                .lines
+                .push(format!("  {}: {leaf_name} conflict (left untouched)", ctx.label));
+        }
+        Err(err) => {
+            return Err(Error::unreadable(format!("cannot examine {}: {err}", leaf.display())));
+        }
+    }
+    Ok(())
+}
+
+/// Inspect (when `!apply`) or wire (when `apply`) Fleet's sub-entries (`skills`, `skills.json`, `hooks.json`, `rules`)
+/// into an isolated `agy` account home (`<acct_home>/.gemini/config`), preserving account-local files (`config.json`,
+/// `projects/`, `.migrated`, `mcp_config.json`) and leaving an existing whole-dir symlink to `shared_cfg` intact.
+pub fn sync_agy_account_config(
+    label: &str,
+    acct_home: &Path,
+    shared_cfg: &Path,
+    shared_hooks: Option<&Path>,
+    hub: Option<&Path>,
+    fleet_home: &Path,
+    apply: bool,
+) -> Result<AgyAccountConfigReport, Error> {
+    let mut report = AgyAccountConfigReport::default();
+    let acct_cfg = acct_home.join(".gemini/config");
+    if let (Ok(acct_real), Ok(shared_real)) = (fs::canonicalize(&acct_cfg), fs::canonicalize(shared_cfg)) {
+        if acct_real == shared_real {
+            report.shared_whole_dir = true;
+            report.lines.push(format!("  {label}: agy config ok (shared dir)"));
+            return Ok(report);
+        }
+    }
+    match fs::symlink_metadata(&acct_cfg) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if apply {
+                fs::create_dir_all(&acct_cfg)
+                    .map_err(|e| Error::unreadable(format!("cannot create {}: {e}", acct_cfg.display())))?;
+            }
+        }
+        Ok(md) if md.is_dir() => {}
+        Ok(md) if md.file_type().is_symlink() && fs::metadata(&acct_cfg).is_ok_and(|t| t.is_dir()) => {}
+        Ok(_) => {
+            report.conflicts.push(".gemini/config".to_owned());
+            report
+                .lines
+                .push(format!("  {label}: .gemini/config conflict (left untouched)"));
+            return Ok(report);
+        }
+        Err(err) => {
+            return Err(Error::unreadable(format!(
+                "cannot examine {}: {err}",
+                acct_cfg.display()
+            )));
+        }
+    }
+    let real_cfg = fs::canonicalize(&acct_cfg).unwrap_or(acct_cfg);
+    let ctx = AgySyncCtx { label, acct_cfg: &real_cfg, fleet_home, shared_cfg, apply };
+    if let Some(hub) = hub.filter(|h| h.is_dir()) {
+        sync_agy_subentry_link(&ctx, "skills", hub, true, &mut report)?;
+    }
+    let shared_skills_json = shared_cfg.join("skills.json");
+    if shared_skills_json.is_file() {
+        sync_agy_subentry_link(&ctx, "skills.json", &shared_skills_json, false, &mut report)?;
+    }
+    let default_hooks = shared_cfg.join("hooks.json");
+    let hooks_src = shared_hooks.unwrap_or(&default_hooks);
+    if hooks_src.is_file() {
+        sync_agy_subentry_link(&ctx, "hooks.json", hooks_src, false, &mut report)?;
+    }
+    let rules_leaf = real_cfg.join("rules");
+    let shared_rules = shared_cfg.join("rules");
+    match fs::symlink_metadata(&rules_leaf) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+            if !rules_leaf.join("fleet-seat-guide.md").is_file() {
+                report.missing.push("rules/fleet-seat-guide.md".to_owned());
+                report
+                    .lines
+                    .push(format!("  {label}: rules dir missing fleet-seat-guide.md (left untouched)"));
+            }
+        }
+        _ if shared_rules.is_dir() => {
+            sync_agy_subentry_link(&ctx, "rules", &shared_rules, true, &mut report)?;
+        }
+        _ => {}
+    }
+    if report.lines.is_empty() {
+        report.lines.push(format!("  {label}: agy config ok"));
+    }
+    Ok(report)
+}
+
+/// The vendor CLI name a `vendor-cli` seat record resolves to (`cli`, catalog row, or `family`), `None` for non-vendor seats.
+pub(crate) fn vendor_cli_of(record: &serde_json::Map<String, Value>) -> Option<&str> {
+    if record.get("harness").and_then(Value::as_str) != Some(crate::recipe::VENDOR_CLI) {
+        return None;
+    }
+    record.get("cli").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| crate::recipe::program_row(record).and_then(|f| f.cli))
+        .or_else(|| record.get("family").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+}
+
+pub(crate) fn vendor_skills_dir(record: &serde_json::Map<String, Value>, vendor_words: &[String], user_home: &Path) -> Option<PathBuf> {
+    let cli = vendor_cli_of(record)?;
+    let base_home = if cli == "agy" {
+        agy_launch_home(record, user_home).unwrap_or_else(|| user_home.to_path_buf())
+    } else {
+        user_home.to_path_buf()
+    };
+    vendor_words.iter().rev().find_map(|w| {
+        let (k, v) = w.split_once('=')?;
+        (k.trim() == cli && !v.trim().is_empty()).then(|| expand_tilde(v.trim(), &base_home))
+    })
+}
+
 /// Check (and optionally create if absent) a seat home's `skills` symlink (`seatconfig.py` `seat_skills_link`).
 // writes: <claude home>/skills, ~/.gemini/config/skills: made when missing, never over the user's; shipped seats.vendor_cli_skills_home
 pub fn seat_skills_link(
@@ -1025,14 +1406,7 @@ pub fn seat_skills_link(
         return (SkillsLinkStatus::Unknown, "skills home or canonical hub unreadable; needs user".into());
     };
     let cdir = if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
-        let cli = record.get("cli").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            .or_else(|| crate::recipe::program_row(record).and_then(|f| f.cli))
-            .or_else(|| record.get("family").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-            .unwrap_or("");
-        vendor_words.iter().rev().find_map(|w| {
-            let (k, v) = w.split_once('=')?;
-            (k.trim() == cli && !v.trim().is_empty()).then(|| expand_tilde(v.trim(), user_home))
-        })
+        vendor_skills_dir(record, vendor_words, user_home)
     } else {
         record.get("config_home").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)
     };
@@ -1116,6 +1490,19 @@ pub fn sync_skills_homes(
             Ok(_) => lines.push(format!("  {label}: skills conflict (left untouched)")),
             Err(err) => return Err(Error::unreadable(format!("cannot examine {}: {err}", leaf.display()))),
         }
+    }
+    let shared_cfg = agy_shared_config_dir(vendor_words, user_home);
+    for (acct_name, acct_home) in agy_account_homes(fleet_home) {
+        let report = sync_agy_account_config(
+            &format!("agy-homes/{acct_name}"),
+            &acct_home,
+            &shared_cfg,
+            None,
+            Some(hub),
+            fleet_home,
+            apply,
+        )?;
+        lines.extend(report.lines);
     }
     Ok(lines)
 }
@@ -1335,7 +1722,8 @@ pub fn render_seat(record: &serde_json::Map<String, Value>, global_dir: &Path, v
     if let Some((state, why)) = set_aside_of(global_dir, &seat, verdict) {
         return Ok(RenderRow { seat, action: "skip".into(), why: named_skip(&state, Some(&why)), state: Some(state) });
     }
-    let found = crate::seathooks::seat_hooks(&seat, record, &global_dir.join("seats"), &crate::duty::hook_settings(global_dir), apply).map_err(Error::refused)?;
+    let fleet_home = global_dir.parent().unwrap_or(global_dir);
+    let found = crate::seathooks::seat_hooks(&seat, record, &global_dir.join("seats"), fleet_home, &crate::duty::hook_settings(global_dir), apply).map_err(Error::refused)?;
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
     let skip = |why: String| ("skip", Some("no hooks file".to_owned()), why);
     let (action, state, why) = match found {
@@ -1578,10 +1966,9 @@ fn gate_notary(cfg: &Path, seat: &str, dir: &Path, global_dir: &Path, settings: 
     }
     if let Some(block) = notary_block(seat, dir, fleet_home, settings) { gated.push_str(&block); }
     if gated == text { return Ok(None); }
-    // One rename, the file's own mode kept: the proxy never reads a half-written config.yaml.
     let mode = fs::symlink_metadata(cfg).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777)
         .map_err(|err| format!("{} will not stat: {err}", cfg.display()))?;
-    fleetd_infra::fs::replace_atomic(cfg, gated.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode })
+    fleetd_infra::fs::replace_in_place(cfg, gated.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode })
         .map_err(|err| format!("{} will not take the notary gate: {err}", cfg.display()))?;
     Ok(Some(gated.into_bytes()))
 }
@@ -1911,5 +2298,33 @@ mod retire_compaction_words_teeth {
         assert!(super::own_regular(&sub).is_none(), "own_regular must refuse a directory");
         assert!(super::own_regular(&dir.join("missing")).is_none(), "own_regular must refuse a missing path");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod notary_gate_inode_tests {
+    use super::gate_notary;
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn the_gate_keeps_config_yamls_inode() {
+        let base = std::env::temp_dir().join(format!("fleetd-gate-ino-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (dir, global) = (base.join("seats").join("seat-a"), base.join("_global"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&global).unwrap();
+        let cfg = dir.join("config.yaml");
+        fs::write(&cfg, "port: 1\nnotary:\n  enabled: true\n  log: \"/tmp/x.jsonl\"\n").unwrap();
+        let ino = fs::symlink_metadata(&cfg).unwrap().ino();
+        // `notary.seats` names no seat: the gate strips the stale block — a real rewrite.
+        let settings = json!({"notary.seats": []}).as_object().unwrap().clone();
+        let gated = gate_notary(&cfg, "seat-a", &dir, &global, &settings).unwrap();
+        assert!(gated.is_some(), "the stale notary block is gated out");
+        assert_eq!(fs::symlink_metadata(&cfg).unwrap().ino(), ino, "the gate renamed config.yaml");
+        assert!(!fs::read_to_string(&cfg).unwrap().contains("notary:"));
+        assert_eq!(gate_notary(&cfg, "seat-a", &dir, &global, &settings).unwrap(), None, "an already-gated file writes nothing");
+        let _ = fs::remove_dir_all(&base);
     }
 }

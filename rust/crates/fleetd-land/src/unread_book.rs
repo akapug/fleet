@@ -122,8 +122,6 @@ fn scan_last_counted(path: &Path) -> Result<Option<LastCounted>, Fault> {
 }
 
 const GIT_WALL: Duration = Duration::from_secs(300);
-/// Another call fills the same record.
-const LOCK_WALL: Duration = Duration::from_secs(60);
 /// A count is kept this often. The standing engine opens the book that often, so it is kept with nobody asking.
 pub const BEAT_MS: u64 = 600_000;
 /// So near its start a chat row says its verdict, and so near behind the word stands the commit.
@@ -135,12 +133,15 @@ pub struct Book<'a> {
     path: PathBuf,
     rows: Vec<Row>,
     log: Vec<Entry>,
-    file: File,
     /// NAME.said.jsonl beside the record: its Said rows, and how far it has read the chat for them. Kept apart, so that
     /// a program from before them still opens the record.
-    said: (PathBuf, File),
+    said: PathBuf,
     said_to: Vec<Row>,
-    _lock: LockGuard,
+    /// False once rows could not be kept: nothing after them is kept either, so the record never has a hole.
+    keeps: bool,
+    count: Count,
+    /// How often this opening asked git: a count with nothing new on main asks once.
+    pub asked_git: std::cell::Cell<usize>,
     /// Commits of main that are not in the record yet: the count is too low by them.
     pub missing: usize,
 }
@@ -153,8 +154,37 @@ pub fn of(log: &Path) -> PathBuf {
 fn opened(path: &Path) -> Result<(File, Vec<Row>), Fault> {
     let file = OpenOptions::new().read(true).append(true).create(true).open(path).map_err(at(path))?; // fail-open-allow: the error goes out with the path
     let (rows, len) = rows_of(path)?;
-    file.set_len(len).map_err(at(path))?;
+    if file.metadata().map_err(at(path))?.len() != len {
+        file.set_len(len).map_err(at(path))?;
+    }
     Ok((file, rows))
+}
+
+/// The rows of one file of the record, read without its lock: a line that is being written is not taken yet.
+fn whole_rows(path: &Path) -> Result<Vec<Row>, Fault> {
+    if path.is_file() { Ok(rows_of(path)?.0) } else { Ok(Vec::new()) }
+}
+
+/// What is the same row, when two calls read the same thing at once.
+fn same(row: &Row) -> Option<String> {
+    match row {
+        Row::Commit(c) => Some(format!("c {}", c.id)),
+        Row::Verdict(v) => Some(format!("v {} {} {}", v.by, v.tip, v.word)),
+        Row::Said(s) => Some(format!("s {} {} {} {:?}", s.at_ms, s.by, s.room, s.tips)),
+        Row::ReadTo { file, byte } => Some(format!("r {byte} {}", file.display())),
+        Row::Counted { .. } => None,
+    }
+}
+
+/// The rows of `new` that `there` does not hold: another call may have kept them meanwhile.
+fn unkept(there: &[Row], new: &[Row]) -> Vec<Row> {
+    let known: HashSet<String> = there.iter().filter_map(same).collect();
+    let counted = there.iter().rev().find_map(|r| if let Row::Counted { at_ms, .. } = r { Some(*at_ms) } else { None });
+    let due = |row: &Row| match row {
+        Row::Counted { at_ms, .. } => counted.is_none_or(|b| at_ms.saturating_sub(b) >= BEAT_MS),
+        _ => same(row).is_none_or(|key| !known.contains(&key)),
+    };
+    new.iter().filter(|r| due(r)).cloned().collect()
 }
 
 fn at<E: std::fmt::Display>(path: &Path) -> impl Fn(E) -> Fault + '_ {
@@ -203,35 +233,52 @@ pub fn last(log: &Path, now_ms: u64) -> String {
     }
 }
 
+/// What the record holds: its rows, how far it has read the chat, where that stands, and the log.
+type Held = (Vec<Row>, Vec<Row>, PathBuf, Vec<Entry>);
+
+fn held(log: &Path) -> Result<Held, Fault> {
+    let mut rows = whole_rows(&of(log))?;
+    let said = log.with_extension("said.jsonl");
+    let (said_to, heard): (Vec<Row>, Vec<Row>) = whole_rows(&said)?.into_iter().partition(|r| matches!(r, Row::ReadTo { .. }));
+    rows.extend(heard);
+    // Without an engine there is no log: nobody has anything in hand then.
+    let entries = if log.is_file() { unread_log_entries(log)? } else { Vec::new() };
+    Ok((rows, said_to, said, entries))
+}
+
+/// The count by what the record and the log hold now: nothing is filled or kept and git is not asked. A commit of main
+/// that no opening of the book has kept yet is not in it.
+pub fn kept(s: &Settings, log: &Path, now_ms: u64) -> Result<Count, Fault> {
+    let (rows, _, _, entries) = held(log)?;
+    Ok(unread::count(&rows, &entries, s, now_ms))
+}
+
 impl<'a> Book<'a> {
-    /// Opens the record and brings it up to main. `project` names the draw of the day's sample.
+    /// Reads the record and brings it up to main. `project` names the draw of the day's sample. Nothing is locked while
+    /// the log, the record, git and the chat are read; the lock is taken only to keep what is new, and whoever holds it is
+    /// not waited for: the answer is the same, and the next call keeps the rows.
     pub fn open(s: &'a Settings, log: &Path, project: &str, now_ms: u64) -> Result<Self, Fault> {
         let path = of(log);
-        let lock = LockGuard::exclusive_until(&path.with_extension("lock"), Instant::now() + LOCK_WALL, Duration::from_millis(200)).map_err(at(&path))?;
-        let (file, mut rows) = opened(&path)?;
-        let said_path = log.with_extension("said.jsonl");
-        let (said, heard) = opened(&said_path)?;
-        let (said_to, heard): (Vec<Row>, Vec<Row>) = heard.into_iter().partition(|r| matches!(r, Row::ReadTo { .. }));
-        rows.extend(heard);
-        // Without an engine there is no log: nobody has anything in hand then.
-        let log = if log.is_file() { unread_log_entries(log)? } else { Vec::new() };
-        let mut book = Self { s, path, rows, log, file, said: (said_path, said), said_to, _lock: lock, missing: 0 };
+        let (rows, said_to, said, log) = held(log)?;
+        let mut book = Self { s, path, rows, log, said, said_to, keeps: true, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
         book.fill()?;
         // A verdict is held against what main had when it was given, so main comes first.
         if book.missing == 0 {
             book.hear()?;
-            let count = book.count(now_ms);
-            let beat = book.counted_at();
-            if beat.is_none_or(|b| now_ms.saturating_sub(b) >= BEAT_MS) {
-                let of_rank = count.unread.iter().filter(|c| c.rank == 0).collect::<Vec<_>>();
-                let (first, oldest_first_ms) = (of_rank.len(), of_rank.iter().map(|c| c.came_ms).min());
-                let oldest_ms = count.unread.iter().map(|c| c.came_ms).min();
-                let read_bare = Some((count.in_time, count.bare));
-                let sample = unread::sample(&count, s, project, now_ms);
-                let unread_of = |of: &[&unread::Landing]| of.iter().filter(|l| !l.read).count();
-                let sample = (s.sample_a_day > 0).then(|| (sample.today.len(), unread_of(&sample.today), sample.yesterday.len(), unread_of(&sample.yesterday)));
-                book.put(vec![Row::Counted { at_ms: now_ms, unread: count.unread.len(), first, oldest_ms, oldest_first_ms, read_bare, sample }])?;
-            }
+        }
+        book.count = unread::count(&book.rows, &book.log, s, now_ms);
+        let beat = book.counted_at();
+        if book.missing == 0 && beat.is_none_or(|b| now_ms.saturating_sub(b) >= BEAT_MS) {
+            let count = &book.count;
+            let of_rank = count.unread.iter().filter(|c| c.rank == 0).collect::<Vec<_>>();
+            let (first, oldest_first_ms) = (of_rank.len(), of_rank.iter().map(|c| c.came_ms).min());
+            let oldest_ms = count.unread.iter().map(|c| c.came_ms).min();
+            let read_bare = Some((count.in_time, count.bare));
+            let sample = unread::sample(count, s, project, now_ms);
+            let unread_of = |of: &[&unread::Landing]| of.iter().filter(|l| !l.read).count();
+            let sample = (s.sample_a_day > 0).then(|| (sample.today.len(), unread_of(&sample.today), sample.yesterday.len(), unread_of(&sample.yesterday)));
+            let row = Row::Counted { at_ms: now_ms, unread: count.unread.len(), first, oldest_ms, oldest_first_ms, read_bare, sample };
+            book.put(vec![row])?;
         }
         Ok(book)
     }
@@ -241,16 +288,19 @@ impl<'a> Book<'a> {
         self.rows.iter().rev().find_map(|r| if let Row::Counted { at_ms, .. } = r { Some(*at_ms) } else { None })
     }
 
-    pub fn count(&self, now_ms: u64) -> Count {
-        unread::count(&self.rows, &self.log, self.s, now_ms)
+    /// The count as this opening found it.
+    pub fn count(&self) -> &Count {
+        &self.count
     }
 
-    /// The one unread change whose id starts so.
-    pub fn named(&self, name: &str, now_ms: u64) -> Result<Change, Fault> {
-        let mut found = self.count(now_ms).unread.into_iter().filter(|c| name.len() >= 8 && c.id.as_str().starts_with(name));
-        match (found.next(), found.next()) {
-            (Some(change), None) => Ok(change),
-            _ => Err(Fault(format!("{name} names no unread change (at least 8 signs of its id). Next: fleet-land unread PROJECT"))),
+    /// The one unread change whose id, or that of one of its commits, starts so.
+    pub fn named(&self, name: &str) -> Result<Change, Fault> {
+        let fits = |id: &Oid| name.len() >= 7 && id.as_str().starts_with(name);
+        let mut found: Vec<Change> = self.count.unread.iter().filter(|c| fits(&c.id) || c.commits.iter().any(fits)).cloned().collect();
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => Err(Fault(format!("{name} names no unread change (at least 7 signs of its id). Next: fleet-land unread PROJECT"))),
+            n => Err(Fault(format!("{name} fits {n} unread changes: {}. Next: name the one that is meant", found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")))),
         }
     }
 
@@ -261,9 +311,29 @@ impl<'a> Book<'a> {
     }
 
     fn put(&mut self, rows: Vec<Row>) -> Result<(), Fault> {
-        append(&mut self.file, &self.path, &rows)?;
+        let path = self.path.clone();
+        self.keep(&path, &rows)?;
         self.rows.extend(rows);
         Ok(())
+    }
+
+    /// Appends to one file of the record under its lock, which nothing else is done under.
+    fn keep(&mut self, path: &Path, rows: &[Row]) -> Result<(), Fault> {
+        if !self.keeps {
+            return Ok(());
+        }
+        let lock = self.path.with_extension("lock");
+        let _lock = match LockGuard::try_exclusive(&lock) {
+            Ok(held) => held,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                self.keeps = false;
+                return Ok(());
+            }
+            Err(e) => return Err(at(&lock)(e)),
+        };
+        let (mut file, there) = opened(path)?;
+        let new = unkept(&there, rows);
+        if new.is_empty() { Ok(()) } else { append(&mut file, path, &new) }
     }
 
     fn git(&self, args: &[&str], stdin: Option<&str>) -> Result<String, Fault> {
@@ -272,12 +342,14 @@ impl<'a> Book<'a> {
         for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"] {
             cmd.env_remove(name);
         }
+        self.asked_git.set(self.asked_git.get() + 1);
         let ran = bounded(&mut cmd, stdin.map(str::as_bytes), GIT_WALL).map_err(|e| Fault(format!("git: {e}")))?;
         if ran.ok() { Ok(ran.out_text()) } else { Err(Fault(format!("git {} in {}: {}", args.first().unwrap_or(&""), self.s.repo.display(), ran.err_text().trim()))) }
     }
 
-    /// Main's heads with their times, the oldest first: what this clone saw of main, else main's own line.
-    fn heads(&self) -> Result<Vec<(u64, String)>, Fault> {
+    /// Main's heads with their times, the oldest first: what this clone saw of main, else main's own line. `few`: the
+    /// newest so many, which holds every head that so many new commits can have come with.
+    fn heads(&self, few: Option<usize>) -> Result<Vec<(u64, String)>, Fault> {
         let pairs = |text: String| -> Vec<(u64, String)> {
             let one = |l: &str| {
                 let (id, rest) = l.split_once(' ')?;
@@ -288,8 +360,17 @@ impl<'a> Book<'a> {
             all.reverse();
             all
         };
-        let seen = pairs(self.git(&["reflog", "show", "--date=unix", "--format=%H %gd", &self.s.main, "--"], None).unwrap_or_default()); // fail-open-allow: a clone without a reflog has main's own line
-        if seen.first().is_some_and(|(at, _)| *at <= self.s.since_ms) { Ok(seen) } else { Ok(pairs(self.git(&["log", "--first-parent", "--format=%H {%ct}", &self.s.main, "--"], None)?)) }
+        let limit = few.map(|n| format!("--max-count={n}"));
+        let ask = |words: &[&str]| {
+            let mut all = words.to_vec();
+            all.extend(limit.as_deref());
+            all.extend([self.s.main.as_str(), "--"]);
+            self.git(&all, None)
+        };
+        let seen = pairs(ask(&["reflog", "show", "--date=unix", "--format=%H %gd"]).unwrap_or_default()); // fail-open-allow: a clone without a reflog has main's own line
+        let unique = seen.iter().map(|(_, id)| id.as_str()).collect::<HashSet<_>>().len();
+        let enough = few.is_some_and(|n| unique >= n) || seen.first().is_some_and(|(at, _)| *at <= self.s.since_ms);
+        if enough { Ok(seen) } else { Ok(pairs(ask(&["log", "--first-parent", "--format=%H {%ct}"])?)) }
     }
 
     fn base(&self, heads: &[(u64, String)]) -> Option<String> {
@@ -299,10 +380,38 @@ impl<'a> Book<'a> {
     /// Every commit of main since the start that the record has not.
     fn fill(&mut self) -> Result<(), Fault> {
         let began = Instant::now();
-        let heads = self.heads()?;
+        let known: HashSet<&str> = self.rows.iter().filter_map(|r| if let Row::Commit(c) = r { Some(c.id.as_str()) } else { None }).collect();
+        // Commits are kept parents first, so with main's tip in the record there is nothing to look for.
+        if known.contains(self.commit(&self.s.main)?.as_str()) {
+            return Ok(());
+        }
+        // Only a commit already sealed by a completed fill (`Row::Counted` is written only when `missing == 0`) is
+        // guaranteed to sit on main's line past `since_ms` and dominate `base`. A partial fill (`fill_ms`) can stop on a
+        // side-branch commit forked before `since_ms`, where `^last` alone would walk pre-`since_ms` history on main.
+        let anchor = self
+            .rows
+            .iter()
+            .rposition(|r| matches!(r, Row::Counted { .. }))
+            .and_then(|at| self.rows[..at].iter().rev().find_map(|r| if let Row::Commit(c) = r { Some(c.id.to_string()) } else { None }));
+        let last = self.rows.iter().rev().find_map(|r| if let Row::Commit(c) = r { Some(c.id.to_string()) } else { None });
         let mut ask = vec!["rev-list".to_owned(), "--topo-order".into(), "--reverse".into(), "--parents".into(), self.s.main.clone()];
-        ask.extend(self.base(&heads).map(|b| format!("^{b}")));
+        let mut heads = Vec::new();
+        match &anchor {
+            Some(anc) => {
+                ask.push(format!("^{anc}"));
+                if let Some(last) = last.as_deref().filter(|l| *l != anc.as_str()) {
+                    ask.push(format!("^{last}"));
+                }
+            }
+            None => {
+                heads = self.heads(None)?;
+                ask.extend(self.base(&heads).map(|b| format!("^{b}")));
+            }
+        }
         let listed = self.git(&ask.iter().map(String::as_str).collect::<Vec<_>>(), None)?;
+        if anchor.is_some() {
+            heads = self.heads(Some(listed.lines().count() + 1))?;
+        }
         let parents: HashMap<&str, Vec<&str>> = listed.lines().filter_map(|l| l.split_once(' ').map_or(Some((l, vec![])), |(id, up)| Some((id, up.split(' ').collect())))).collect();
         let mut came: HashMap<&str, u64> = HashMap::new();
         for (at, head) in heads.iter().filter(|(at, _)| *at > self.s.since_ms) {
@@ -314,7 +423,6 @@ impl<'a> Book<'a> {
                 }
             }
         }
-        let known: HashSet<&str> = self.rows.iter().filter_map(|r| if let Row::Commit(c) = r { Some(c.id.as_str()) } else { None }).collect();
         // One that no head of this clone's memory explains is counted when a later head does.
         let new: Vec<&str> = listed.lines().map(|l| l.split(' ').next().unwrap_or(l)).filter(|id| !known.contains(id) && came.contains_key(id)).collect();
         self.missing = new.len();
@@ -358,7 +466,8 @@ impl<'a> Book<'a> {
         let said_marks: Vec<Row> = said_marks.into_iter().flatten().map(to).collect();
         if !said.is_empty() || !said_marks.is_empty() {
             let new: Vec<Row> = said.iter().chain(&said_marks).cloned().collect();
-            append(&mut self.said.1, &self.said.0, &new)?;
+            let path = self.said.clone();
+            self.keep(&path, &new)?;
             self.said_to.extend(said_marks);
             self.rows.extend(said);
         }
@@ -381,19 +490,24 @@ impl<'a> Book<'a> {
         if tips.len() != verdicts.len() {
             return Err(Fault(format!("git told {} of {} tips", tips.len(), verdicts.len())));
         }
-        let mut ask: Vec<String> = tips.iter().flatten().map(|t| (*t).to_owned()).collect();
-        if ask.is_empty() {
-            return Ok(());
-        }
-        ask.extend(self.base(&self.heads()?).map(|b| format!("^{b}")));
-        let text = self.git(&["log", "--stdin", "--no-show-signature", "--format=%H%x02%P%x02%at%x02%s"], Some(&(ask.join("\n") + "\n")))?;
-        let tree: HashMap<&str, (Vec<&str>, u64, &str)> = text
-            .lines()
-            .filter_map(|l| {
-                let [id, up, at, subject] = l.splitn(4, '\x02').collect::<Vec<_>>()[..] else { return None };
-                Some((id, (up.split(' ').collect(), at.parse().ok()?, subject)))
-            })
+        // The record holds all of main, so git is asked only for what a tip holds that main does not.
+        let mut tree: HashMap<&str, (Vec<&str>, u64, &str)> = self
+            .rows
+            .iter()
+            .filter_map(|r| if let Row::Commit(c) = r { Some((c.id.as_str(), (c.parents.iter().map(Oid::as_str).collect(), c.written, c.subject.as_str()))) } else { None })
             .collect();
+        let mut ask: Vec<&str> = tips.iter().flatten().copied().filter(|t| !tree.contains_key(t)).collect();
+        let text = if ask.is_empty() {
+            String::new()
+        } else {
+            let not_main = format!("^{}", self.s.main);
+            ask.push(&not_main);
+            self.git(&["log", "--stdin", "--no-show-signature", "--format=%H%x02%P%x02%at%x02%s"], Some(&(ask.join("\n") + "\n")))?
+        };
+        tree.extend(text.lines().filter_map(|l| {
+            let [id, up, at, subject] = l.splitn(4, '\x02').collect::<Vec<_>>()[..] else { return None };
+            Some((id, (up.split(' ').collect(), at.parse().ok()?, subject)))
+        }));
         let came: HashMap<&str, u64> = self.rows.iter().filter_map(|r| if let Row::Commit(c) = r { Some((c.id.as_str(), c.came_ms)) } else { None }).collect();
         for (v, tip) in verdicts.iter_mut().zip(tips) {
             let Some(tip) = tip else { continue };
@@ -618,7 +732,7 @@ mod tests {
             let mut f = File::create(&path).unwrap();
             let seed = [
                 Entry::new(1, 100, Event::Listed { place: at_head(1), reads: vec![(test_a.clone(), Some("d1".into())), (test_b.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
-                Entry::new(2, 110, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "ann".into(), place: at_head(1), touched: Touched::default(), chosen: vec![test_a.clone()], asked_at_ms: 105, waited: vec![], undoes: None, unread: false })),
+                Entry::new(2, 110, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "ann".into(), place: at_head(1), touched: Touched::default(), chosen: vec![test_a.clone()], asked_at_ms: 105, waited: vec![], undoes: None, unread: false, none_owed: None })),
                 Entry::new(3, 120, Event::Read { tip: make_oid(11), by: "bob".into(), family: "f".into() }),
             ];
             for e in &seed {
@@ -634,7 +748,7 @@ mod tests {
             log.append_all(
                 200,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "cy".into(), place: at_head(2), touched: Touched::default(), chosen: vec![test_b.clone(), test_a.clone()], asked_at_ms: 190, waited: vec![], undoes: None, unread: false }),
+                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "cy".into(), place: at_head(2), touched: Touched::default(), chosen: vec![test_b.clone(), test_a.clone()], asked_at_ms: 190, waited: vec![], undoes: None, unread: false, none_owed: None }),
                     Event::Answered(Proof { check: Check::Test(test_a.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 }),
                     Event::Answered(Proof { check: Check::Test(test_b.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 }),
                     Event::Read { tip: make_oid(12), by: "dee".into(), family: "g".into() },
@@ -645,14 +759,112 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"passed_batch\""), "fixture must contain compact passed_batch");
 
-        // Warm delta read over mixed long+short log must decode both Landed (including chosen) and both Read rows.
+        // Warm delta read over mixed long+short log must decode both Landed and both Read rows.
         let both = unread_log_entries(&path).unwrap();
         assert_eq!(both.len(), 4, "mixed log must yield 2 Landed + 2 Read entries: {both:?}");
         let landed2 = both.iter().find_map(|e| match &e.event {
             Event::Landed(l) if l.change.0 == "lane/compact" => Some(l),
             _ => None,
         }).unwrap();
-        assert_eq!(landed2.chosen, vec![test_b, test_a]);
+        // The names of the chosen tests are most of a landing's row and no count reads them.
+        assert!(landed2.chosen.is_empty(), "{:?}", landed2.chosen);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opened_clean_file_does_not_bust_unread_or_last_counted_caches_and_still_trims_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("unread-book-noop-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+        let path = of(&log_path);
+
+        // Seed ~512 KiB of clean JSONL rows (Commit rows + final Counted row).
+        {
+            let mut f = File::create(&path).unwrap();
+            let pad = "p".repeat(1024);
+            for i in 1..=450u64 {
+                let row = Row::Commit(Commit {
+                    id: Oid::try_from(format!("{i:040x}")).unwrap(),
+                    parents: Vec::new(),
+                    came_ms: 1_700_000_000_000 + i * 1000,
+                    seat: "ann".into(),
+                    subject: format!("commit {i} {pad}"),
+                    written: 1_700_000_000 + i,
+                    files: vec![("src/lib.rs".into(), 1)],
+                    reverts: None,
+                    names: Vec::new(),
+                });
+                writeln!(f, "{}", serde_json::to_string(&row).unwrap()).unwrap();
+            }
+            let counted = Row::Counted {
+                at_ms: 1_700_000_500_000,
+                unread: 3,
+                first: 1,
+                oldest_ms: Some(1_700_000_000_000),
+                oldest_first_ms: Some(1_700_000_000_000),
+                read_bare: Some((10, 0)),
+                sample: None,
+            };
+            writeln!(f, "{}", serde_json::to_string(&counted).unwrap()).unwrap();
+        }
+        let clean_len = std::fs::metadata(&path).unwrap().len();
+        assert!(clean_len > 500_000, "fixture should exceed 500 KiB, got {clean_len}");
+        // Backdate mtime so any no-op set_len(len) visibly advances mtime without sleeping.
+        let past = std::time::SystemTime::now() - Duration::from_secs(10);
+        OpenOptions::new().write(true).open(&path).unwrap().set_modified(past).unwrap();
+
+        // Warm both caches once.
+        let (_, warm_rows) = opened(&path).unwrap();
+        assert_eq!(warm_rows.len(), 451);
+        let first_line = last(&log_path, 1_700_000_500_000);
+        assert!(first_line.contains("1 changes of the first rank"), "{first_line}");
+
+        #[cfg(target_os = "linux")]
+        let rchar_now = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .expect("read /proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+
+        // Re-backdate mtime and re-warm caches once so both caches hold the backdated stamp before measuring.
+        OpenOptions::new().write(true).open(&path).unwrap().set_modified(past).unwrap();
+        let _ = rows_of(&path).unwrap();
+        let _ = last(&log_path, 1_700_000_500_000);
+        let stamp_before = crate::log::FileStamp::of(&std::fs::metadata(&path).unwrap());
+        #[cfg(target_os = "linux")]
+        let before = rchar_now();
+
+        for _ in 0..4 {
+            let (_, rows) = opened(&path).unwrap();
+            assert_eq!(rows.len(), 451);
+            let line = last(&log_path, 1_700_000_500_000);
+            assert_eq!(line, first_line);
+        }
+
+        let stamp_after = crate::log::FileStamp::of(&std::fs::metadata(&path).unwrap());
+        assert_eq!(stamp_before, stamp_after, "opened() on a clean file must not bump mtime/ctime");
+        #[cfg(target_os = "linux")]
+        {
+            let delta = rchar_now().saturating_sub(before);
+            assert!(
+                delta < 256 * 1024,
+                "4 warm opened() + last() pairs must hit incremental caches (<256 KiB probes), read {delta} B"
+            );
+        }
+
+        // Torn half-line tail MUST still be truncated back to clean_len.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"commit\":{\"id\":\"torn").unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > clean_len);
+        let (_, trimmed_rows) = opened(&path).unwrap();
+        assert_eq!(trimmed_rows.len(), 451);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), clean_len, "torn half-line tail must be truncated");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

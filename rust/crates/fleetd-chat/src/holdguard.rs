@@ -17,14 +17,44 @@ const GUARD: &str = "chat-hold";
 const REASON: &str = "hold-no-cure";
 const HEAD: usize = 160;
 
-/// Every accepted form is a command the reader RUNS, not a flag list to read: a refusal whose cure is prose is the
-/// shape this guard exists to stop, and the census that reads it counts a `why` naming no remedy as one
-/// (`friction/autopilot.rs` `names_remedy`).
-pub const REFUSAL: &str = "fleet chat: this row's verdict is a HOLD, SPLIT or REFUTE with no cure and no allowed reason — a reviewer \
-hands back a PATCH, never a findings list: it fixes its own findings in the same pass. Nothing was sent.\n  \
-Accepted: commit the tested cure as a child of the exact tip (push it to review/<lane> or your own lane, never the author's) and \
-run: fleet chat post 'MELD AGREE <cure-sha>, author: are these changes good enough?' — or paste the exact tested unified diff \
-into this row — or add the flag `--hold-why design-fork|owner|large|in-progress` to your post.";
+/// The rule's one line.
+pub const HEAD_LINE: &str = "this row's verdict is a HOLD, SPLIT or REFUTE with no cure and no allowed reason — a reviewer \
+hands back a PATCH, never a findings list: it fixes its own findings in the same pass. Nothing was sent.";
+
+pub fn accepted(door: Door) -> &'static str {
+    match door {
+        Door::Post => "Accepted: commit the tested cure as a child of the exact tip (push it to review/<lane> or your own lane, \
+never the author's) and run: fleet chat post 'MELD AGREE <cure-sha>, author: are these changes good enough?' — or paste the exact \
+tested unified diff into this row — or add the flag `--hold-why design-fork|owner|large|in-progress` to your post.",
+        Door::Meld => "Accepted: commit the tested cure as a child of the exact tip (push it to review/<lane> or your own lane, \
+never the author's) and run: fleet chat meld say <room> --class silent 'MELD AGREE <cure-sha>, author: are these changes good enough?' \
+— or paste the exact tested unified diff into this row — or add the flag `--hold-why design-fork|owner|large|in-progress` to your say.",
+    }
+}
+
+/// Which door refused. The guard asks one question; the cure each prints is the one that door's own verb takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Door {
+    /// `fleet chat post` (postop's prepare and act) and any row signed straight to `chat.post`.
+    Post,
+    /// `fleet chat meld say` and the meld door's own seals.
+    Meld,
+}
+
+impl Door {
+    fn label(self) -> &'static str {
+        match self {
+            Door::Post => "fleet chat",
+            Door::Meld => "fleet chat meld",
+        }
+    }
+}
+
+/// The refusal of one door: the rule's one line, then that door's accepted forms. The label sits on the
+/// head line, where a reader sees which door spoke, and the cure follows.
+pub fn refusal_of(text: &str, hold_why: Option<&str>, door: Door) -> Option<String> {
+    bare_hold(text, hold_why).then(|| format!("{}: {}\n  {}", door.label(), HEAD_LINE, accepted(door)))
+}
 
 fn word_char(c: char) -> bool {
     py_word(c)
@@ -187,8 +217,9 @@ fn past_lead(text: &str) -> &str {
 }
 
 /// Whether a verdict word (`VERDICTS`) LEADS `head`: only the row's lead tokens (@mentions, [tags]), `<...>` wrappers and
-/// read-mode words may stand before it. The quote fix: a verdict mid-sentence is prose.
-fn verdict_leads(head: &str) -> bool {
+/// read-mode words may stand before it. The quote fix: a verdict mid-sentence is prose. `holds_back` beside it is the
+/// other way a lead word gives no verdict: the writer takes a hold back.
+pub(crate) fn verdict_leads(head: &str) -> bool {
     let t: Vec<char> = past_lead(head).chars().collect();
     let mut at = 0;
     for _ in 0..MODES.len() {
@@ -212,7 +243,35 @@ fn verdict_leads(head: &str) -> bool {
     while j < t.len() && py_space(t[j]) {
         j += 1;
     }
-    !(*word == "HOLD" && ci_at(&t, j, "off") && t.get(j + 3).is_none_or(|&c| !word_char(c)))
+    if *word == "HOLD" && ci_at(&t, j, "off") && t.get(j + 3).is_none_or(|&c| !word_char(c)) {
+        return false;
+    }
+    !holds_back(&t, j)
+}
+
+fn holds_back(t: &[char], after_word: usize) -> bool {
+    let Some(id_end) = sha_run_at(t, after_word) else {
+        return false;
+    };
+    // One id and nothing glued to it: "HOLD <id>: accepted" (a colon) and "<id>accepted" stay verdicts.
+    if !t.get(id_end).is_some_and(|&c| py_space(c)) {
+        return false;
+    }
+    // `shas` reads a sha as hex with at least one digit; a run of letters only is a word, not an id.
+    if !t[after_word..id_end].iter().any(|&c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut j = id_end;
+    while j < t.len() && py_space(t[j]) {
+        j += 1;
+    }
+    if ci_at(t, j, "is") && t.get(j + 2).is_none_or(|&c| !word_char(c)) {
+        j += 2;
+        while j < t.len() && py_space(t[j]) {
+            j += 1;
+        }
+    }
+    ci_at(t, j, "accepted") && t.get(j + 8).is_none_or(|&c| !word_char(c))
 }
 
 /// Whether `text` posts an exact unified diff (MELD-DIFF: "the exact diff in the pair meld" is a cure handed back, not a
@@ -527,23 +586,33 @@ fn reason_named(text: &str) -> bool {
     design_fork(&t) || owner_decision(&t) || large_enough(&t) || in_progress(&t) || asks_ruling(&t)
 }
 
-/// The refusal sentence when `text` is a bare review HOLD, else None. `hold_why` is the
-/// --hold-why value (already validated to REASONS by the parser).
-pub fn refusal(text: &str, hold_why: Option<&str>) -> Option<&'static str> {
-    if !is_hold(text) {
-        return None;
+pub fn hold_why_word(value: Option<&str>, prog: &str) -> std::result::Result<String, String> {
+    let reasons = REASONS.join("|");
+    match value {
+        Some(v) if !v.is_empty() && !v.starts_with('-') => {
+            if REASONS.contains(&v) {
+                Ok(v.to_owned())
+            } else {
+                Err(format!("{prog}: --hold-why is one of {reasons}, and {} is not one — nothing was sent.", fleetd_infra::text::repr(v)))
+            }
+        }
+        _ => Err(format!("{prog}: --hold-why wants one of {reasons} — a hold verdict names its reason or its cure sha")),
     }
-    if hold_why.is_some_and(|h| REASONS.contains(&h)) || reason_named(text) || cure_named(text) || diff_posted(text) {
-        return None;
-    }
-    Some(REFUSAL)
 }
 
-pub fn counted(store: &ChatStore, settings: &Settings, seat: &str) {
-    let _ = counted_inner(store, settings, seat);
+/// Whether `text` is a bare review HOLD: a verdict leads it and it names no cure and no allowed reason.
+/// `hold_why` is the --hold-why value (already judged by `hold_why_word`, the one parser both doors read).
+/// The sentence a door prints is `refusal_of`, whose cure is that door's own.
+fn bare_hold(text: &str, hold_why: Option<&str>) -> bool {
+    is_hold(text)
+        && !(hold_why.is_some_and(|h| REASONS.contains(&h)) || reason_named(text) || cure_named(text) || diff_posted(text))
 }
 
-fn counted_inner(store: &ChatStore, settings: &Settings, seat: &str) -> std::io::Result<()> {
+pub fn counted(store: &ChatStore, settings: &Settings, seat: &str, door: Door) {
+    let _ = counted_inner(store, settings, seat, door);
+}
+
+fn counted_inner(store: &ChatStore, settings: &Settings, seat: &str, door: Door) -> std::io::Result<()> {
     let path = store.global_dir.join(STATE);
     let lock = store.chat_dir.join("state").join("lock").join(LOCK);
     if let Some(parent) = lock.parent() {
@@ -576,10 +645,10 @@ fn counted_inner(store: &ChatStore, settings: &Settings, seat: &str) -> std::io:
     let raw = serde_json::to_vec(&Value::Object(out)).map_err(std::io::Error::other)?;
     fleetd_infra::fs::replace_atomic(&path, &raw, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
         .map_err(std::io::Error::other)?;
-    record_row(store, seat)
+    record_row(store, seat, door)
 }
 
-fn record_row(store: &ChatStore, seat: &str) -> std::io::Result<()> {
+fn record_row(store: &ChatStore, seat: &str, door: Door) -> std::io::Result<()> {
     let dest = store.fleet_global().join(".state").join("friction.jsonl");
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -593,7 +662,7 @@ fn record_row(store: &ChatStore, seat: &str) -> std::io::Result<()> {
         "session": seat,
         "reason": REASON,
         "facts": {"family": "unknown"},
-        "why": WHY,
+        "why": friction_why(door),
     });
     let mut file = fleetd_infra::fs::open_no_follow(
         &dest,
@@ -608,6 +677,10 @@ fn record_row(store: &ChatStore, seat: &str) -> std::io::Result<()> {
 
 const WHY: &str = "review HOLD/SPLIT/REFUTE with no cure sha and no allowed reason; cure: commit the tested cure as a child of the exact tip, run: fleet chat post 'MELD AGREE <cure-sha>', or add --hold-why design-fork|owner|large|in-progress";
 
+fn friction_why(door: Door) -> String {
+    format!("{WHY} (on {})", door.label())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,7 +689,7 @@ mod tests {
     const CURE: &str = "10c1b2968a66";
 
     fn refused(text: &str) -> bool {
-        refusal(text, None).is_some()
+        bare_hold(text, None)
     }
 
     #[test]
@@ -643,13 +716,16 @@ mod tests {
         assert!(!refused("please hold the merge until the scan lands"));
         assert!(!refused(&format!("status: candidate {TIP} is on HOLD while smoke runs")));
         assert!(!refused(&format!("HOLD off promoting {TIP} until trace lands")));
+        assert!(!refused("@seat-a HOLD 0d86bd52 accepted whole: the cut rule goes under key 19. Exact tip follows. [DONE]"));
+        assert!(refused(&format!("HOLD {TIP}: accepted in part, two findings stay open")));
+        assert!(refused(&format!("HOLD {TIP} not accepted: findings")));
         assert!(!refused(&format!("box-booking: I'll hold card b70-1 for {TIP} until 14:30Z")));
         assert!(!refused(&format!(
             "{}Earlier demo-codex wrote HOLD {TIP}: findings; this row reports on it.",
             "context. ".repeat(30)
         )));
-        assert!(refusal(&format!("HOLD {TIP}: findings"), Some("owner")).is_none());
-        assert!(refusal(&format!("HOLD {TIP}: findings"), Some("in-progress")).is_none());
+        assert!(!bare_hold(&format!("HOLD {TIP}: findings"), Some("owner")));
+        assert!(!bare_hold(&format!("HOLD {TIP}: findings"), Some("in-progress")));
     }
 
     #[test]
@@ -694,7 +770,7 @@ mod tests {
         for body in &cured {
             assert!(!refused(body), "{body:?} refused although it carries its cure or reason");
         }
-        assert!(refusal(&format!("SPLIT {TIP}: findings"), Some("large")).is_none());
+        assert!(!bare_hold(&format!("SPLIT {TIP}: findings"), Some("large")));
         // Prose and the meld's own words stay prose.
         for body in [
             format!("@example-project-codex [STANDING] Taking SPLIT finding (1) myself on the lane now at {TIP}"),
@@ -708,7 +784,22 @@ mod tests {
         ] {
             assert!(!refused(&body), "{body:?} refused although no verdict leads it");
         }
-        assert!(REFUSAL.contains("PATCH, never a findings list") && REFUSAL.contains("review/<lane>"));
+        assert!(HEAD_LINE.contains("PATCH, never a findings list"));
+        for (door, verb, label) in [
+            (Door::Post, "fleet chat post ", "fleet chat"),
+            (Door::Meld, "fleet chat meld say ", "fleet chat meld"),
+        ] {
+            let said = refusal_of(&format!("HOLD {TIP}: findings"), None, door).unwrap();
+            assert!(said.starts_with(&format!("{label}: ")), "{door:?} head wrong: {said}");
+            assert!(said.contains(verb), "{door:?} names no command of its own: {said}");
+            assert!(said.contains("--hold-why"), "{door:?} names no allowed reason: {said}");
+            assert!(!said.contains("\n  \n  "), "{door:?} has a double indent blank line: {said:?}");
+            assert_eq!(refusal_of(&format!("HOLD {TIP}: findings"), Some("owner"), door), None);
+            let why = friction_why(door);
+            assert!(why.ends_with(&format!("(on {label})")), "{door:?} friction why malformed: {why:?}");
+            assert!(!why.contains(":)"), "{door:?} friction why carries stray colon: {why:?}");
+        }
+        assert!(refusal_of(&format!("MELD AGREE {CURE} on {TIP}"), None, Door::Meld).is_none());
     }
 
     #[test]

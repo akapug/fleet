@@ -1,4 +1,5 @@
 
+use crate::delivery;
 use crate::ownerclock::{OwnerClock, STAMP_MOST};
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, today_utc_date, ChatStore, DM_PREFIX};
@@ -362,6 +363,18 @@ pub fn helper_sender_label(row: &Row) -> Option<String> {
     let seat = dsan_field(row, "from", "?");
     let short = helper_short_id(&seat, helper);
     Some(format!("{seat}/helper/{short}"))
+}
+
+pub fn helper_address(address: &str) -> Option<(String, String)> {
+    let token = address.trim().trim_start_matches('@');
+    let mut parts = token.split('/');
+    let (Some(seat), Some(word), Some(id), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    if !word.eq_ignore_ascii_case("helper") || !crate::names::is_seat_token(seat) || !delivery::valid_helper_id(id) {
+        return None;
+    }
+    Some((seat.to_owned(), id.to_owned()))
 }
 
 /// read.py _fmt: one row, rendered. `idx` renders the one-level thread; `body` prints in place of the text.

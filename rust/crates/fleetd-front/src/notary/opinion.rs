@@ -185,9 +185,22 @@ impl Entry {
     }
 
     pub fn bytes(&self) -> u64 {
-        let c = self.call.as_ref().map_or(0, |c| c.text.len() + c.id.len() + c.tool.as_ref().map_or(0, String::len) + c.flags.len() * 48 + 96);
-        let r = self.result.as_ref().map_or(0, |r| r.excerpt.len() + r.of.len() + r.jobs.len() * 48 + 72);
-        (64 + c + r) as u64
+        let c = self.call.as_ref().map_or(0, |c| {
+            c.text.capacity()
+                + c.id.capacity()
+                + c.tool.as_ref().map_or(0, String::capacity)
+                + c.kind.capacity()
+                + c.by.capacity()
+                + c.flags.capacity() * std::mem::size_of::<String>()
+                + c.flags.iter().map(String::capacity).sum::<usize>()
+        });
+        let r = self.result.as_ref().map_or(0, |r| {
+            r.excerpt.capacity()
+                + r.of.capacity()
+                + r.jobs.capacity() * std::mem::size_of::<String>()
+                + r.jobs.iter().map(String::capacity).sum::<usize>()
+        });
+        (std::mem::size_of::<Self>() + c + r) as u64
     }
 }
 
@@ -437,7 +450,15 @@ impl Window {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.entries.iter().map(Entry::bytes).sum::<u64>() + 256
+        let live: u64 = self.entries.iter().map(Entry::bytes).sum();
+        let slack = self.entries.capacity().saturating_sub(self.entries.len()) * std::mem::size_of::<Entry>();
+        live.saturating_add(slack as u64).saturating_add(std::mem::size_of::<Self>() as u64)
+    }
+
+    fn shrink_entries(&mut self) {
+        if self.entries.capacity() > self.entries.len().saturating_mul(2).max(256) {
+            self.entries.shrink_to_fit();
+        }
     }
 
     /// (opens with its genesis) for the log as it is now, `entries` holding every entry at or after `since`. A line
@@ -460,11 +481,13 @@ impl Window {
         let whole = !(covered && self.path == path && self.cursor.look(&mut fh, limits.tail_bytes).is_ok_and(|l| l != Look::Recut));
         if whole {
             self.entries.clear();
+            self.shrink_entries();
             (self.cursor.done, self.genesis) = (0, None);
             self.max_t_known = true;
             self.max_t = None;
         } else {
             self.entries.retain(|e| e.t >= floor);
+            self.shrink_entries();
         }
         let done = self.cursor.done;
         fh.seek(SeekFrom::Start(done))?;

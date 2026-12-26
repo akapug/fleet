@@ -338,6 +338,9 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
         stopreads::record(env, s);
         // `edit_check.*`: the turn end runs every still-pending check for the session at once.
         crate::editcheck::settle_stop(env.global_dir, s);
+        if fallback_bound(env) && !blocks(&s.action, s.exit) && !s.denied {
+            crate::powercompact::fallback::after_stop(env.state_root, env.global_dir, env.settings, &s.payload, s.chat_name.as_deref());
+        }
         return Ok(());
     }
     if s.event == Event::UserPromptSubmit {

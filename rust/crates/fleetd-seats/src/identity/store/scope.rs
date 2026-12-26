@@ -80,9 +80,9 @@ pub(crate) fn issue<D: Driver>(
     if !crate::identity::valid_label(name) || !crate::identity::valid_label(revoker) || name.eq_ignore_ascii_case(revoker) {
         return Err(StoreError::new(code::INVALID_NAME, "scope issue needs two distinct plain labels"));
     }
-    // The enrolled seat label must also be legal in a signed land intent (custody.rs::is_name).
+    // The enrolled seat label is a plain ASCII label.
     if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
-        return Err(StoreError::new(code::INVALID_NAME, "the scoped seat name is not a land seat label"));
+        return Err(StoreError::new(code::INVALID_NAME, "the scoped seat name is not a plain seat label"));
     }
     let seat_key = key(request, "public_key")?;
     let revoker_key = key(request, "revoker_public_key")?;
@@ -113,7 +113,6 @@ pub(crate) fn issue<D: Driver>(
         })?;
         let seat = write::enrol(tx, &target, &Enrolment {
             kind: "seat", name, public_key: seat_key,
-            // Land custody uses the identity catalogue's events.append capability.
             wanted: &["session.open".to_owned(), "events.append".to_owned()], role: None,
         })?;
         Ok(json!({"project_id": project_id, "repo_id": repo_id, "seat": seat, "revoker": revoker}))

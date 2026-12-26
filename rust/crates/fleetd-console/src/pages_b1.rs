@@ -34,17 +34,23 @@ fn burn_chart(series: &[Value]) -> String {
     let (Some(first), Some(last)) = (series.first(), series.last()) else { return String::new() };
     let open: Vec<u64> = series.iter().map(|p| uv(p, "open")).collect();
     let (low, high) = (open.iter().copied().min().unwrap_or(0), open.iter().copied().max().unwrap_or(0));
-    let pts = open.iter().enumerate().map(|(i, v)| format!("{:.1},{:.1}", i as f64 * 600.0 / (open.len().max(2) - 1) as f64, 154.0 - (v - low) as f64 / (high - low).max(1) as f64 * 148.0)).collect::<Vec<_>>().join(" ");
+    let at = |i: usize, v: u64| format!("{:.1},{:.1}", i as f64 * 600.0 / (open.len().max(2) - 1) as f64, 154.0 - (v - low) as f64 / (high - low).max(1) as f64 * 148.0);
+    // Where the count takes in another project the line ends and a new one starts: the two do not compare.
+    let mut lines: Vec<Vec<String>> = vec![open.first().map(|v| at(0, *v)).into_iter().collect()];
     let mut counted = String::new();
-    for pair in series.windows(2) {
+    for (i, pair) in series.windows(2).enumerate() {
         let names = |p: &Value| av(p, "projects").iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
         let (before, now) = (names(&pair[0]), names(&pair[1]));
         let new: Vec<&str> = now.iter().filter(|n| !before.contains(n)).map(String::as_str).collect();
-        if !before.is_empty() && !new.is_empty() {
+        let changed = !before.is_empty() && !new.is_empty();
+        if changed { lines.push(Vec::new()); }
+        if let Some(line) = lines.last_mut() { line.push(at(i + 1, open[i + 1])); }
+        if changed {
             counted = format!(r#"<p class="notice">From {} the count also takes in {}, so the line before that day does not compare.</p>"#, esc(sv(&pair[1], "day")), esc(&new.join(", ")));
         }
     }
-    format!(r#"<p class="sub">Highest {high}</p><svg class="burndown" viewBox="0 0 600 160" width="600" height="160" preserveAspectRatio="none" role="img" aria-label="open problems by day"><path class="axis" style="fill:none" vector-effect="non-scaling-stroke" d="M0,0V160H600"/><polyline class="count" vector-effect="non-scaling-stroke" points="{pts}"/></svg><p class="sub">Lowest {low}</p><p class="sub" style="display:flex;justify-content:space-between;max-width:none"><span>{}</span><span>{}</span></p>{counted}"#, esc(sv(first, "day")), esc(sv(last, "day")))
+    let drawn: String = lines.iter().map(|l| format!(r#"<polyline class="count" vector-effect="non-scaling-stroke" points="{}"/>"#, l.join(" "))).collect();
+    format!(r#"<p class="sub">Highest {high}</p><svg class="burndown" viewBox="0 0 600 160" width="600" height="160" preserveAspectRatio="none" role="img" aria-label="open problems by day"><path class="axis" style="fill:none" vector-effect="non-scaling-stroke" d="M0,0V160H600"/>{drawn}</svg><p class="sub">Lowest {low}</p><p class="sub" style="display:flex;justify-content:space-between;max-width:none"><span>{}</span><span>{}</span></p>{counted}"#, esc(sv(first, "day")), esc(sv(last, "day")))
 }
 
 /// A landed change's number; it leads to its receipt where one was kept.
@@ -127,6 +133,12 @@ fn proc_text(c: &Value, withheld: bool) -> String {
         Some(Value::Array(ps)) => format!("used by {}", ps.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
         _ => "what runs on it did not read".to_string(),
     }
+}
+
+/// "2026-W48" in words.
+fn week_words(label: Option<&&str>) -> String {
+    let label = label.copied().unwrap_or_default();
+    esc(&label.split_once("-W").map_or_else(|| label.to_owned(), |(year, week)| format!("week {week} of {year}")))
 }
 
 /// the source implementation `holdText`: the card booking's cards and holder.
@@ -217,14 +229,14 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             let mut o = format!(r#"<h1>Switches <small>what is on, and what is off</small></h1>{said}"#);
             if let Some(parts) = d.get("parts").and_then(Value::as_array) {
                 o.push_str("<h2>Parts you may already have elsewhere</h2>");
-                o.push_str(&mktr_a("", &["Part", "Now", "What off means", "Setting"], parts.iter(), |r| (format!(r#" data-optional="{}""#, esc(sv(r, "key"))), ["name", "state", "label", "key"].iter().map(|k| esc(sv(r, k))).collect())));
+                o.push_str(&mktr_a("", &["Part", "Now", "What off means, or what is wrong", "Setting"], parts.iter(), |r| (format!(r#" data-optional="{}""#, esc(sv(r, "key"))), ["name", "state", "label", "key"].iter().map(|k| esc(sv(r, k))).collect())));
                 o.push_str(r#"<p class="sub">To change one: fleet settings set KEY VALUE, or the <a href="/settings">Settings page</a>. FLEET_NTFY_TOPIC is set where fleetd starts.</p><h2>Agent switches</h2>"#);
             }
             if let Some(m) = d.get("toggles").and_then(Value::as_object) { o.push_str(&mktr_a("", &["Switch", "State", "Setting", ""], m.iter(), |(k, r)| { let (en, st) = (bv(r, "enabled"), if sv(r, "status") == "UNKNOWN" { "UNKNOWN" } else if bv(r, "enabled") { "Enabled" } else { "Off" }); let lbl = switch_said(k); (format!(r#" data-actuator="{}""#, esc(k)), vec![esc(&lbl), esc(st), esc(sv(r, "key")), if write && st != "UNKNOWN" { format!(r#"<button type="button" data-toggle="{}">{}</button>"#, if en { "off" } else { "on" }, if en { "Turn off" } else { "Turn on" }) } else { String::new() }]) })); }
             if let Some(sp) = d.get("sampling").filter(|v| v.is_object()) {
                 let rate = sp.get("rate_pct").map(ToString::to_string).unwrap_or_else(|| "UNKNOWN".into());
                 o.push_str(&format!(r#"<h2>Sampling</h2><p>{}% of acts go to an independent reviewer. <span class="sub">{}</span></p>"#, esc(&rate), esc(&[sv(sp, "key"), sv(sp, "source")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "))));
-                if write { o.push_str(&format!(r#"<div class="sampling"><label>Review %<input type="number" id="sample-rate" min="0" max="100" step="1" value="{}"> of acts</label> <label>Because <input id="sample-why" placeholder="why this rate"></label> <button type="button" data-actuators="rate">Set the rate</button></div>"#, esc(&rate))); }
+                if write { o.push_str(&format!(r#"<div class="sampling"><label>Review %<input type="number" id="sample-rate" name="sample-rate" min="0" max="100" step="1" value="{}"> of acts</label> <label>Because <input id="sample-why" name="sample-why" placeholder="why this rate"></label> <button type="button" data-actuators="rate">Set the rate</button></div>"#, esc(&rate))); }
             }
             o
         }
@@ -248,7 +260,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 let at = if day.is_empty() { "now".to_owned() } else { format!("on {day}") };
                 let whose: Vec<&str> = ser.last().map_or(&[][..], |p| av(p, "projects")).iter().filter_map(Value::as_str).collect();
                 let whose = if whose.is_empty() { String::new() } else { format!(" of {}", whose.join(" or ")) };
-                let means = format!("A problem is one task{whose} that is not done, counted once a day; the open work on Home is every project's, counted now.");
+                let means = format!("A problem is one open task{whose}, counted once a day. Work and Home count now, and also the tasks that name no project.");
                 format!(r#"<h1>Burndown <small>{open} problems open {}, over the last {span}</small></h1><p class="sub">{}</p><div class="tiles">{}{}{}</div>{svg}<p class="sub">{} <a href="{}">Were they done when promised?</a></p>"#, esc(&at), esc(&means), tile("#", "Open", &open.to_string(), &at, false), tile("#", "Opened", &uv(d, "opened").to_string(), &format!("in {span}"), false), tile("#", "Closed", &uv(d, "closed").to_string(), &format!("in {span}"), false), esc(sv(d, "caption")), crate::due_truth::PATH)
             }
         }
@@ -262,17 +274,38 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                     None => skills.push(r.clone()),
                 }
             }
-            let is_flg = |r: &&Value| bv(r, "shadowed") || bv(r, "diverged") || r.get("has_manifest").and_then(Value::as_bool) == Some(false);
+            let skill_flags = |r: &Value| -> Vec<&'static str> {
+                let mut fl = Vec::new();
+                if bv(r, "shadowed") { fl.push("shadowed"); }
+                if bv(r, "diverged") { fl.push("diverged"); }
+                if r.get("has_manifest").and_then(Value::as_bool) == Some(false) { fl.push("no manifest"); }
+                fl
+            };
+            let is_flg = |r: &&Value| !skill_flags(r).is_empty();
             let (off, flg) = (skills.iter().filter(|r| bv(r, "disabled")).count(), skills.iter().filter(is_flg).count());
             let listed: Vec<&Value> = skills.iter().filter(|r| match f { "off" => bv(r, "disabled"), "flagged" => is_flg(r), _ => true }).collect();
             let (page, nav) = row_window(&listed, query, "skills_page", "/configs", 20);
-            let stbl = nav + &mktr("", &["Skill", "State", "Home", "Change"], page.iter().copied(), |r| { let (dis, p) = (bv(r, "disabled"), sv(r, "path")); vec![esc(sv(r, "name")), pill(if dis { "warn" } else { "ok" }, if dis { "off" } else { "on" }), code(sv(r, "home")), if door.is_some() && !p.is_empty() { form_link(door, "skill", p, if dis { "Turn on" } else { "Turn off" }) } else { "read only".into() }] });
+            let stbl = nav + &mktr("", &["Skill", "State", "Home", "Change"], page.iter().copied(), |r| {
+                let (dis, p) = (bv(r, "disabled"), sv(r, "path"));
+                let mut state_cell = pill(if dis { "warn" } else { "ok" }, if dis { "off" } else { "on" });
+                for fl in skill_flags(r) {
+                    state_cell.push(' ');
+                    state_cell.push_str(&pill("warn", fl));
+                }
+                vec![esc(sv(r, "name")), state_cell, code(sv(r, "home")), if door.is_some() && !p.is_empty() { form_link(door, "skill", p, if dis { "Turn on" } else { "Turn off" }) } else { "read only".into() }]
+            });
             let bhtml = if bad.is_empty() { String::new() } else { format!("<h2>Broken links</h2><ul>{}</ul>", bad.iter().map(|b| format!("<li>{}: {}</li>", code(sv(b, "path")), esc(signed::said(withheld, b, &["why"]).unwrap_or("no reason was given")))).collect::<String>()) };
             let homes = d.get("files").map_or(&[][..], |fl| av(fl, "homes"));
             let (homes, homes_nav) = row_window(homes, query, "homes_page", "/configs", 4);
             let open = if qv(query, "homes_page").is_empty() { "" } else { " open" };
             let fhtml: String = Some(homes).map(|homes| homes.iter().map(|h| format!("<details><summary>{} <small>{}</small></summary>{}</details>", code(sv(h, "home")), esc(sv(h, "harness")), mktr("", &["File", "Kind", "Open"], av(h, "files").iter(), |x| { let p = sv(x, "path"); vec![code(sv(x, "rel")), esc(sv(x, "kind")), if door.is_some() && !p.is_empty() { form_link(door, "config", p, "Edit") } else { "Read".into() }] }))).collect()).unwrap_or_default();
-            format!(r#"<h1>Skills <small>skills and config files</small></h1><div class="tiles">{}{}{}</div>{stbl}{bhtml}<details{open}><summary>Config files of every home</summary>{homes_nav}{fhtml}</details>{}"#, tile("/configs", "Skills", &(skills.len() - off).to_string(), "enabled", false), tile("/configs?skills=off", "Turned off", &off.to_string(), "disabled", off > 0), tile("/configs?skills=flagged", "Flagged", &(flg + bad.len()).to_string(), "issues", flg + bad.len() > 0), data.facts.get("precompute").map_or_else(String::new, |p| crate::pages_ops_supply::precompute_section(p, query)))
+            let flag_sub = match (flg, bad.len()) {
+                (0, 0) => "issues".to_owned(),
+                (s, 0) => format!("{s} {}", if s == 1 { "flagged skill" } else { "flagged skills" }),
+                (0, b) => format!("{b} {}", if b == 1 { "broken link" } else { "broken links" }),
+                (s, b) => format!("{s} {}, {b} broken {}", if s == 1 { "skill" } else { "skills" }, if b == 1 { "link" } else { "links" }),
+            };
+            format!(r#"<h1>Skills <small>skills and config files</small></h1><div class="tiles">{}{}{}</div>{stbl}{bhtml}<details{open}><summary>Config files of every home</summary>{homes_nav}{fhtml}</details>{}"#, tile("/configs", "Skills", &(skills.len() - off).to_string(), "enabled", false), tile("/configs?skills=off", "Turned off", &off.to_string(), "disabled", off > 0), tile("/configs?skills=flagged", "Flagged", &(flg + bad.len()).to_string(), &flag_sub, flg + bad.len() > 0), data.facts.get("precompute").map_or_else(String::new, |p| crate::pages_ops_supply::precompute_section(p, query)))
         }
         "drives" => {
             let (boxes, uf) = (av(d, "boxes"), av(d, "unread_fab").iter().filter_map(Value::as_str).collect::<Vec<_>>());
@@ -292,14 +325,14 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                     col.line() + &mktr("", &col.row(vec!["Mount", "FS", "Used", "Note"], 3), of.iter().copied(), |dk| col.row(row(dk), 3))
                 };
                 let mut disks = if measured.is_empty() { "<p class=\"sub\">No disk was measured.</p>".to_owned() } else { table(&measured) };
-                if !skipped.is_empty() { disks.push_str(&format!("<details><summary>{} not measured: set aside in the drive list (vitals.devices)</summary>{}</details>", skipped.len(), table(&skipped))); }
+                if !skipped.is_empty() { disks.push_str(&format!("<details><summary>{} not measured: set aside in the drive list</summary>{}</details>", skipped.len(), table(&skipped))); }
                 let held = drives_line(b, sv(d, "generated"));
                 let gpu_face = gpu_face(b);
                 let gpu_line = if gpu_face.is_empty() { String::new() } else { format!(r#"<p class="sub">{}</p>"#, esc(&gpu_face)) };
                 let card_rows = gpu_card_rows(b, withheld);
                 format!(r#"<div class="node"><h3><code>{}</code></h3>{held}{disks}{gpu_line}{card_rows}</div>"#, esc(sv(b, "host")))
             }).collect();
-            let declared = match sv(d, "devices_error") { "" => String::new(), why => format!(r#"<p class="notice warn">The list of declared drives (vitals.devices) did not read: {}.</p>"#, free_text(why)) };
+            let declared = match sv(d, "devices_error") { "" => String::new(), why => format!(r#"<p class="notice warn">The list of declared drives did not read: {}.</p>"#, free_text(why)) };
             format!(r#"<h1>Disks <small>{} on the drive list, read {}; <a href="/nodes">Boxes</a> counts only those that take jobs</small></h1>{stale}{unread}{declared}<div class="nodes">{cards}</div>{nav}"#, boxes.len(), when(sv(d, "generated")))
         }
         "experts" => {
@@ -372,7 +405,8 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                     .iter()
                     .map(|(k, rs)| {
                         format!(
-                            "<details open><summary>{} <small>{}</small></summary>{}</details>",
+                            "<details{}><summary>{} <small>{}</small></summary>{}</details>",
+                            if flt.is_empty() { "" } else { " open" },
                             esc(k),
                             rs.len(),
                             mktr("", &["Piece", "Status", "Description"], rs.iter(), |r| {
@@ -383,42 +417,23 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                     .collect();
                 return Some(format!(r#"<h1>Features <small>{total} shipped pieces</small></h1><div class="tiles">{tiles}</div>{secs}"#));
             }
-            // Legacy fixture FEATURES.md table renderer: only `| Feature | Status | ... | Missing |` tables.
-            // A reader who is not signed in has the file's text taken off (signed.rs): no number then, never zero.
-            let Some(text) = data.facts.get("text").and_then(Value::as_str) else {
-                let why = if withheld { SIGN_IN } else { "not read, and no reason was given" };
-                return Some(format!("<h1>Features</h1><p>The list of features: {why}.</p>"));
+            // FEATURES.md's rows (estate_readers `feature_rows`). A reader who is not signed in has the last column taken
+            // off (signed.rs) and keeps the names, states and counts.
+            let Some(rows) = data.facts.get("features").and_then(Value::as_array) else {
+                return Some("<h1>Features</h1><p>The list of features: not read, and no reason was given.</p>".to_owned());
             };
-            let has_features_h2 = text.lines().any(|l| l.trim() == "## Features");
-            let (mut in_features, mut in_table, mut sec) = (!has_features_h2, false, "Overview");
-            let (flt, mut total, mut cnts, mut by_s) = (qv(query, "status"), 0usize, BTreeMap::<&str, usize>::new(), BTreeMap::<&str, Vec<(&str, &str, String)>>::new());
-            for line in text.lines().map(str::trim) {
-                if let Some(h) = line.strip_prefix("## ") {
-                    if has_features_h2 { in_features = h.trim() == "Features"; } else { sec = h.trim(); }
-                    in_table = false;
-                    continue;
-                }
-                if let Some(h) = line.strip_prefix("#### ").or_else(|| line.strip_prefix("### ")) {
-                    sec = h.trim();
-                    in_table = false;
-                    continue;
-                }
-                if !in_features || !line.starts_with('|') { in_table = false; continue; }
-                let c: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-                if c.len() >= 2 && c[0].eq_ignore_ascii_case("feature") && c[1].eq_ignore_ascii_case("status") {
-                    in_table = true;
-                    continue;
-                }
-                if !in_table || c.len() < 3 || c[0].chars().all(|x| matches!(x, '-' | ':' | ' ')) { continue; }
-                let raw_miss = c.last().copied().unwrap_or("");
-                let miss = if raw_miss.chars().count() <= 280 { raw_miss.to_owned() } else { format!("{} ...", raw_miss.chars().take(280).collect::<String>().trim_end()) };
-                total += 1;
-                *cnts.entry(c[1]).or_default() += 1;
-                if flt.is_empty() || c[1].eq_ignore_ascii_case(flt) { by_s.entry(sec).or_default().push((c[0], c[1], miss)); }
+            let (flt, mut cnts, mut by_s) = (qv(query, "status"), BTreeMap::<&str, usize>::new(), BTreeMap::<&str, Vec<(&str, &str, &str)>>::new());
+            for r in rows {
+                let st = sv(r, "state");
+                *cnts.entry(st).or_default() += 1;
+                if flt.is_empty() || st.eq_ignore_ascii_case(flt) { by_s.entry(sv(r, "group")).or_default().push((sv(r, "name"), st, sv(r, "note"))); }
             }
+            let total = rows.len();
+            let heads: &[&str] = if withheld { &["Feature", "Status"] } else { &["Feature", "Status", "Still missing"] };
+            let unsaid = if withheld { format!(r#"<p class="sub">Still missing: {SIGN_IN}.</p>"#) } else { String::new() };
             let tiles: String = cnts.iter().map(|(st, n)| tile(&format!("?status={}", qenc(st)), st, &n.to_string(), "features", !matches!(*st, "BUILT" | "live" | "full"))).collect();
-            let secs: String = by_s.iter().map(|(s, rs)| format!("<details{}><summary>{} <small>{}</small></summary>{}</details>", if flt.is_empty() { "" } else { " open" }, esc(s), rs.len(), mktr("", &["Feature", "Status", "Still missing"], rs.iter(), |r| vec![esc(r.0), pill(if matches!(r.1, "BUILT" | "live" | "full") { "ok" } else { "warn" }, r.1), esc(&r.2)]))).collect();
-            format!(r#"<h1>Features <small>{total} rows of FEATURES.md</small></h1><div class="tiles">{tiles}</div>{secs}"#)
+            let secs: String = by_s.iter().map(|(s, rs)| format!("<details{}><summary>{} <small>{}</small></summary>{}</details>", if flt.is_empty() { "" } else { " open" }, esc(s), rs.len(), mktr("", heads, rs.iter(), |r| { let mut cells = vec![esc(r.0), pill(if matches!(r.1, "BUILT" | "live" | "full") { "ok" } else { "warn" }, r.1), esc(r.2)]; cells.truncate(heads.len()); cells }))).collect();
+            format!(r#"<h1>Features <small>{total} rows of FEATURES.md</small></h1><div class="tiles">{tiles}</div>{unsaid}{secs}"#)
         }
         "fire" => {
             let rows = av_any(d, &["rows", "trajectories"]);
@@ -479,7 +494,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 Some(rs) => format!("{}<h2>How landing goes</h2>{}", crate::ops_readings::main_in_words(rs, withheld, fleetd_infra::time::now_epoch(), &fleetd_infra::time::Zone::local()), crate::ops_readings::draw_readings_table(rs, withheld)),
                 None => String::new(),
             };
-            format!(r#"<h1>Land record <small>the newest {}</small></h1>{delivery}{}<div class="chips">{chips}</div>{receipts}{nav}{}"#, rows.len(), data.facts.get("stopped").and_then(Value::as_str).map_or_else(String::new, |s| format!(r#"<p class="notice warn">{}</p>"#, esc(s))), mktr("lands", &heads, shown.iter().copied(), |r| vec![when(sv(r, "ts")), format!("{}<p class=\"sub\">{}</p>", land_link(r), esc(sv2(r, "project", "repo"))), esc(sv(r, "lane")), esc(sv2(r, "author", "by")), esc(if sv(r, "notary").is_empty() { "UNKNOWN" } else { sv(r, "notary") }), r.get("trunk_red").and_then(Value::as_u64).map_or_else(String::new, |n| format!("{n} red"))].into_iter().zip(keep).filter_map(|(cell, on)| on.then_some(cell)).collect()))
+            format!(r#"<h1>Land record</h1>{delivery}{}<div class="chips">{chips}</div>{receipts}{nav}<p class="sub">the newest {}</p>{}"#, data.facts.get("stopped").and_then(Value::as_str).map_or_else(String::new, |s| format!(r#"<p class="notice warn">{}</p>"#, esc(s))), rows.len(), mktr("lands", &heads, shown.iter().copied(), |r| vec![when(sv(r, "ts")), format!("{}<p class=\"sub\">{}</p>", land_link(r), esc(sv2(r, "project", "repo"))), esc(sv(r, "lane")), esc(sv2(r, "author", "by")), esc(if sv(r, "notary").is_empty() { "UNKNOWN" } else { sv(r, "notary") }), r.get("trunk_red").and_then(Value::as_u64).map_or_else(String::new, |n| format!("{n} red"))].into_iter().zip(keep).filter_map(|(cell, on)| on.then_some(cell)).collect()))
         }
         "lanes" => {
             let (projs, sel, held) = (av(d, "projects"), qv(query, "project"), qv(query, "held") == "1");
@@ -504,7 +519,12 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 };
                 let heads = ["Project", "Worktrees", "Lanes"];
                 let (shown, nav) = row_window(&read, query, "page", "/lanes", 20);
-                let mut out = format!(r#"<h1>Lanes <small>open a project to read its lanes</small></h1>{nav}{}"#, if read.is_empty() { r#"<p class="sub">No project's lanes were read.</p>"#.to_owned() } else { mktr("index", &heads, shown.iter(), row) });
+                let scope = if projs.is_empty() {
+                    "open a project to read its lanes".to_owned()
+                } else {
+                    format!("{} of {} registered repos read ({} unread, including retired and shelved); open a project to read its lanes", read.len(), projs.len(), unread.len())
+                };
+                let mut out = format!(r#"<h1>Lanes <small>{scope}</small></h1>{nav}{}"#, if read.is_empty() { r#"<p class="sub">No project's lanes were read.</p>"#.to_owned() } else { mktr("index", &heads, shown.iter(), row) });
                 if !unread.is_empty() {
                     let (shown, nav) = row_window(&unread, query, "unread_page", "/lanes", 20);
                     out.push_str(&format!("<details{}><summary>{} projects whose lanes were not read</summary>{nav}{}</details>", if query.contains_key("unread_page") { " open" } else { "" }, unread.len(), mktr("unread", &heads, shown.iter(), row)));
@@ -535,7 +555,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 Some(v) => format!(r#"<p class="notice">{}</p>"#, esc(sv(v, "why"))),
                 None => r#"<p class="sub">Pick a seat.</p>"#.into(),
             };
-            format!(r#"<h1>Loop <small>one seat's context loop</small></h1>{}{body}"#, crate::look::pick("Agent", if seat.is_empty() { "none chosen" } else { seat }, &chips, seat.is_empty()))
+            format!(r#"<h1>Loop <small>one seat's context loop</small></h1>{}{body}"#, crate::look::pick("Agent", if seat.is_empty() { "none chosen" } else { seat }, &chips, false))
         }
         "models" => {
             let (roles, assigns, props, camps, tree) = (av(d, "roles"), d.get("assignments").and_then(Value::as_object), av(d, "proposals"), d.get("evals").map_or(&[][..], |e| av(e, "campaigns")), av(d, "review_tree"));
@@ -579,11 +599,11 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 if !sv(r, "cause").is_empty() { *causes.entry(sv(r, "cause")).or_default() += 1; }
             }
             let bars: String = wks.values().enumerate().map(|(i, (s, m, f))| { let (x, t) = (10 + i * 28, (*s + *m + *f).max(1) as f64); let (sh, mh, fh) = ((*s as f64 / t * 60.0) as usize, (*m as f64 / t * 60.0) as usize, (*f as f64 / t * 60.0) as usize); format!(r##"<rect x="{x}" y="{}" width="20" height="{sh}" style="fill:var(--accent)"/><rect x="{x}" y="{}" width="20" height="{mh}" style="fill:var(--warn)"/><rect x="{x}" y="{}" width="20" height="{fh}" style="fill:var(--bad)"/>"##, 70usize.saturating_sub(sh), 70usize.saturating_sub(sh + mh), 70usize.saturating_sub(sh + mh + fh)) }).collect();
-            let chtml = if causes.is_empty() { String::new() } else { format!(r#"<h2>Top frustration causes</h2><div class="chips">{}</div>"#, causes.iter().map(|(c, n)| format!(r#"<span class="pill">{} <b>{n}</b></span>"#, esc(c))).collect::<String>()) };
+            let chtml = if causes.is_empty() { String::new() } else { format!(r#"<h2>Top frustration causes <small>a cause is written down for {} of {} mornings</small></h2><div class="chips">{}</div>"#, causes.values().sum::<usize>(), rows.len(), causes.iter().map(|(c, n)| format!(r#"<span class="pill">{} <b>{n}</b></span>"#, esc(c))).collect::<String>()) };
             // 92 of 98 live rows carry no date: a morning is named by its day where that was kept, else by its week.
             let day = |r: &Value| {
-                let week = match sv2(r, "week", "label").split_once("-W") { Some((year, week)) => format!("week {week} of {year}"), None => sv2(r, "week", "label").to_owned() };
-                match sv(r, "date") { "" => format!("{}, day not kept", esc(&week)), date => format!("{}, {}", esc(date), esc(&week)) }
+                let week = week_words(Some(&sv2(r, "week", "label")));
+                match sv(r, "date") { "" => format!("{week}, day not kept"), date => format!("{}, {week}", esc(date)) }
             };
             let (cause, note) = (|r| signed::said(false, r, &["cause"]), |r| signed::said(withheld, r, &["note"]));
             let newest: Vec<&Value> = rows.iter().rev().collect();
@@ -591,7 +611,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             let (causes, notes) = (Column::of("Cause", shown.iter().map(|r| cause(*r))), Column::of("Note", shown.iter().map(|r| note(*r))));
             let keep = |cells| causes.row(notes.row(cells, 3), 2);
             let table = notes.line() + &mktr("", &keep(vec!["Morning", "How it went", "Cause", "Note"]), shown.iter().copied(), |r| causes.row(notes.row(vec![day(r), pill(if sv(r, "class") == "satisfied" { "ok" } else { "warn" }, sv(r, "class")), esc(cause(r).unwrap_or("none written down")), esc(note(r).unwrap_or("none written down"))], 3), 2));
-            format!(r#"<h1>Morning trend <small>{} mornings across {} weeks</small></h1><div class="tiles">{}{}{}{}</div><h2>Weekly satisfaction</h2><svg viewBox="0 0 {} 80" width="320" height="80" preserveAspectRatio="none">{bars}</svg>{chtml}<h2>Recent mornings</h2>{nav}{table}"#, rows.len(), wks.len(), tile("#", "Mornings", &rows.len().to_string(), "logged", false), tile("#", "Satisfied", &sat.to_string(), "mornings", false), tile("#", "Mixed", &mix.to_string(), "mornings", false), tile("#", "Frustrated", &fru.to_string(), "mornings", fru > 0), (10 + wks.len() * 28).max(320))
+            format!(r#"<h1>Morning trend <small>{} mornings in {} weeks</small></h1><div class="tiles">{}{}{}{}</div><h2>Weekly satisfaction</h2><p class="sub">One bar for each week with a morning, {} to {}: green satisfied, amber mixed, red frustrated, from the bottom up.</p><svg viewBox="0 0 {} 80" width="320" height="80" preserveAspectRatio="none">{bars}</svg>{chtml}<h2>Recent mornings</h2>{nav}{table}"#, rows.len(), wks.len(), tile("#", "Mornings", &rows.len().to_string(), "logged", false), tile("#", "Satisfied", &sat.to_string(), "mornings", false), tile("#", "Mixed", &mix.to_string(), "mornings", false), tile("#", "Frustrated", &fru.to_string(), "mornings", fru > 0), week_words(wks.keys().next()), week_words(wks.keys().next_back()), (10 + wks.len() * 28).max(320))
         }
         _ => unreachable!(),
     })

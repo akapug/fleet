@@ -724,11 +724,19 @@ impl Readers for Live {
 struct Look<R: Readers> {
     harness: Watch<R>,
     dots: crate::seatdots::Watch,
+    /// When the harness half last looked: it keeps its own, slower [`LOOK_KEY`] on the dots' clock.
+    harness_at: Option<f64>,
 }
 
 impl<R: Readers> Pass for Look<R> {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
-        let mut out = self.harness.tick(now);
+        let setting = &self.harness.seams.setting;
+        let (every, step) = (crate::bodies::num(setting, LOOK_KEY, 900.0), crate::bodies::num(setting, crate::seatdots::LOOK_KEY, crate::seatdots::LOOK_S));
+        let mut out = Vec::new();
+        if self.harness_at.is_none_or(|at| now - at >= every - step / 2.0) {
+            self.harness_at = Some(now);
+            out = self.harness.tick(now);
+        }
         out.extend(self.dots.tick(now));
         out
     }
@@ -739,10 +747,10 @@ impl<R: Readers> Pass for Look<R> {
     }
 }
 
-/// The clock mount of a watch: at start, then every `bones.seat_harness.look_s`, each pass on its own worker
-/// ([`crate::bodies::Worker`], as the Orca roll's): reading every dot walks every seat, as a draw of the Agents
-/// page does, and a pass that asks its seats waits on each one's pane. Its events are its records' own readings, so
-/// the fold is a no-op.
+/// The clock mount of a watch: at start, then every `seats.dot_look_s` (the harness half every
+/// `bones.seat_harness.look_s`), each pass on its own worker ([`crate::bodies::Worker`], as the Orca roll's):
+/// reading every dot walks every seat, as a draw of the Agents page does, and a pass that asks its seats waits on
+/// each one's pane. Its events are its records' own readings, so the fold is a no-op.
 pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
     let setting = watch.seams.setting.clone();
     let dots = crate::seatdots::Watch::new(Arc::clone(&watch.duty), watch.seams.clone());
@@ -751,7 +759,7 @@ pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
         due_in: None,
         at_start: true,
         doc: "seats behind the installed harness release are asked to relaunch when idle, and every other dot of the Agents page that is not green gets its remedy, then one page".into(),
-        body: Box::new(Worker::new(Look { harness: watch, dots }, "seat-harness", setting, LOOK_KEY, 900.0, Box::new(|_, _, _| {}))),
+        body: Box::new(Worker::new(Look { harness: watch, dots, harness_at: None }, "seat-harness", setting, crate::seatdots::LOOK_KEY, crate::seatdots::LOOK_S, Box::new(|_, _, _| {}))),
     }
 }
 

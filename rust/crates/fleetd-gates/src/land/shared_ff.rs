@@ -53,24 +53,81 @@ pub(super) fn follow_detached(fleet_home: &Path) -> bool {
         .unwrap_or(true)
 }
 
+fn head_symbolic_short(root: &Path, timeout: Duration) -> (i32, String) {
+    match fleetd_infra::revlist_cache::symbolic_ref_head_no_spawn(root) {
+        Some(Some(branch)) => (0, branch),
+        Some(None) => (1, String::new()),
+        None => git(root, &["symbolic-ref", "--short", "-q", "HEAD"], timeout),
+    }
+}
+
+fn resolve_ref_sha(root: &Path, spec: &str, timeout: Duration) -> (i32, String) {
+    match fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, spec) {
+        Some(sha) => (0, sha),
+        None => git(root, &["rev-parse", spec], timeout),
+    }
+}
+
+fn is_ancestor_cached(root: &Path, anc: &str, tip: &str, timeout: Duration) -> bool {
+    fleetd_infra::revlist_cache::is_ancestor(root, anc, tip, || {
+        match git(root, &["merge-base", "--is-ancestor", anc, tip], timeout).0 {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(()),
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// The folder's own remote that stands for the project: `origin`, else one with the project's URL, else the only one.
+/// `listing` is what `git remote -v` says. None is added, renamed or written.
+fn remote_of<'a>(listing: &'a str, url: &str) -> Option<&'a str> {
+    let rows: Vec<(&str, &str)> = listing
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.split_once('\t')?;
+            Some((name, rest.split_once(" (fetch)")?.0))
+        })
+        .collect();
+    let bare = |url: &'_ str| url.trim_end_matches('/').trim_end_matches(".git").to_owned();
+    rows.iter()
+        .find(|(name, _)| *name == "origin")
+        .or_else(|| rows.iter().find(|(_, its)| bare(its) == bare(url)))
+        .or_else(|| (rows.len() == 1).then(|| &rows[0]))
+        .map(|(name, _)| *name)
+}
+
+/// The commit the folder stands at, or what git says instead.
+pub(super) fn stands_at(root: &Path) -> String {
+    resolve_ref_sha(root, "HEAD", FETCH_TIMEOUT).1
+}
+
 /// The project's shared folder brought up to its main after a landing. `None`: it is there, or this machine has no such
 /// folder. Else the folder's HEAD and why it stayed. `Err`: main could not be fetched, which says nothing about the folder.
-pub(super) fn follow(fleet_home: &Path, root: &Path, trunk: &str) -> Result<Option<(String, String)>, String> {
+pub(super) fn follow(fleet_home: &Path, root: &Path, trunk: &str, url: &str) -> Result<Option<(String, String)>, String> {
     if !root.join(".git").exists() {
         return Ok(None);
     }
     let refused = |what: &str, why: &str| format!("git {what} in {}: {}", root.display(), first_line(why));
-    let tracking = format!("refs/remotes/origin/{trunk}");
-    let (rc, said) = git(root, &["fetch", "-q", "origin", &format!("+refs/heads/{trunk}:{tracking}")], FETCH_TIMEOUT);
+    let (rc, remotes) = git(root, &["remote", "-v"], FETCH_TIMEOUT);
+    if rc != 0 {
+        return Err(refused("remote", &remotes));
+    }
+    let Some(remote) = remote_of(&remotes, url) else {
+        let why = format!("left: no remote of {} can be taken for the project's: none is named origin or has its URL, and there is not just one", root.display());
+        return Ok(Some((stands_at(root), why)));
+    };
+    let tracking = format!("refs/remotes/{remote}/{trunk}");
+    let (rc, said) = git(root, &["fetch", "-q", remote, &format!("+refs/heads/{trunk}:{tracking}")], FETCH_TIMEOUT);
     if rc != 0 {
         return Err(refused("fetch", &said));
     }
-    let (rc, head) = git(root, &["rev-parse", &tracking], FETCH_TIMEOUT);
+    let (rc, head) = resolve_ref_sha(root, &tracking, FETCH_TIMEOUT);
     if rc != 0 {
         return Err(refused("rev-parse", &head));
     }
     let (verdict, line) = fast_forward(root, trunk, &head, follow_detached(fleet_home), FETCH_TIMEOUT);
-    Ok((verdict == Verdict::Refused).then(|| (git(root, &["rev-parse", "HEAD"], FETCH_TIMEOUT).1, line)))
+    Ok((verdict == Verdict::Refused).then(|| (stands_at(root), line)))
 }
 
 /// Fast-forward the shared checkout at `root` to `head` when safe, returning `(verdict, line)`
@@ -82,18 +139,23 @@ pub(super) fn fast_forward(
     follow_detached: bool,
     timeout: Duration,
 ) -> (Verdict, String) {
-    let (rc, current) = git(root, &["symbolic-ref", "--short", "-q", "HEAD"], timeout);
+    let (rc, current) = head_symbolic_short(root, timeout);
     let cur = current.trim();
     let detached = rc == 1 && cur.is_empty() && follow_detached;
     if !detached && (rc != 0 || cur != branch) {
         return (Verdict::Refused, format!("left: the shared checkout {} is not on {branch}", root.display()));
     }
 
-    let (gd_rc, gitdir_raw) = git(root, &["rev-parse", "--path-format=absolute", "--git-dir"], timeout);
-    if gd_rc != 0 {
-        return (Verdict::Refused, format!("left: the git dir of {} is unreadable", root.display()));
-    }
-    let gitdir = PathBuf::from(gitdir_raw.trim());
+    let gitdir = match fleetd_infra::revlist_cache::gitdirs_no_spawn(root) {
+        Some((gd, _)) => gd,
+        None => {
+            let (gd_rc, gitdir_raw) = git(root, &["rev-parse", "--path-format=absolute", "--git-dir"], timeout);
+            if gd_rc != 0 {
+                return (Verdict::Refused, format!("left: the git dir of {} is unreadable", root.display()));
+            }
+            PathBuf::from(gitdir_raw.trim())
+        }
+    };
     let held: Vec<&str> = IN_FLIGHT.iter().copied().filter(|m| gitdir.join(m).exists()).collect();
     if !held.is_empty() {
         return (
@@ -110,7 +172,7 @@ pub(super) fn fast_forward(
         Err(why) => return (Verdict::Refused, format!("left: git status refused in {}: {why}", root.display())),
     }
 
-    let (at_rc, at_raw) = git(root, &["rev-parse", "HEAD"], timeout);
+    let (at_rc, at_raw) = resolve_ref_sha(root, "HEAD", timeout);
     let at = at_raw.trim();
     if at_rc != 0 || at.is_empty() {
         return (
@@ -121,7 +183,7 @@ pub(super) fn fast_forward(
     if at == head {
         return (Verdict::Current, format!("already at {}", short(head)));
     }
-    if git(root, &["merge-base", "--is-ancestor", at, head], timeout).0 != 0 {
+    if !is_ancestor_cached(root, at, head, timeout) {
         return (
             Verdict::Refused,
             format!("left: {}'s {} is not an ancestor of {}", root.display(), short(at), short(head)),
@@ -155,6 +217,11 @@ struct GitOut {
     timed_out: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SHARED_FF_GIT_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn run_git_os(
     root: &Path,
     args: &[&OsStr],
@@ -162,6 +229,8 @@ fn run_git_os(
     max_bytes: usize,
     extra_env: &[(&str, &str)],
 ) -> Result<GitOut, String> {
+    #[cfg(test)]
+    SHARED_FF_GIT_EXECS.with(|c| c.set(c.get() + 1));
     let mut cmd = Command::new("git");
     cmd.args(QUIET_GIT).arg("-C").arg(root).args(args).env("GIT_TERMINAL_PROMPT", "0");
     for key in SCRUB {
@@ -486,6 +555,19 @@ mod tests {
             assert_eq!(git(&work, &["rev-parse", "HEAD"]), base);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    /// danger: stuck: live fleetd-front spawns 8-30 git/min in shared_ff.rs:184; checking an already-current
+    /// shared checkout must resolve HEAD/branch/gitdir in-process and only spawn git status (1 spawn, not 4).
+    #[test]
+    fn fast_forward_already_current_only_spawns_status() {
+        let (root, work, base, _next) = setup_repo("current-nospawn");
+        let before = SHARED_FF_GIT_EXECS.with(std::cell::Cell::get);
+        let (v, line) = fast_forward(&work, "main", &base, true, Duration::from_secs(30));
+        let spawns = SHARED_FF_GIT_EXECS.with(std::cell::Cell::get) - before;
+        assert_eq!(v, Verdict::Current, "line={line}");
+        assert_eq!(spawns, 1, "already-current fast_forward must only spawn git status, got {spawns} spawns");
+        let _ = fs::remove_dir_all(&root);
     }
 
 }

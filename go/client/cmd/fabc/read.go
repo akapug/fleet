@@ -687,6 +687,9 @@ func cmdCapacity(argv []string) int {
 		}
 		fmt.Printf("%-10s %-11s %-11s %-15s %-21s %s\n",
 			fabd.PyStr(node["host"]), state, freeCores, source, runCell, "-")
+		if note, _ := node["shut_note"].(string); note != "" {
+			fmt.Printf("  %s %s\n", fabd.PyStr(node["host"]), note)
+		}
 		if fabd.Truthy(node["probe_pending"]) && state != "LATE" {
 			fmt.Printf("  %s %s\n", fabd.PyStr(node["host"]), fabd.PyStr(node["probe_pending_reason"]))
 		}

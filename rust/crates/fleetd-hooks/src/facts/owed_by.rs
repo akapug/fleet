@@ -3,12 +3,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-// The one wait for an event (rust/testsupport/wait.rs): a test waits for the refresh's own stamp, never a time
-// it guesses, and never on a signal the refresh may have given before the test began to wait for it.
-#[cfg(test)]
-#[path = "../../../../testsupport/wait.rs"]
-mod testwait;
-
 use fleetd_chat::pending::{epoch as chat_epoch, Pending};
 use fleetd_chat::store::ChatStore;
 use fleetd_infra::time::ago_words;
@@ -251,7 +245,7 @@ mod tests {
 
         // The refresh the band call already ran has landed; hold the stale reading again and ask past ten
         // times the cache: it is not the seat's state any more and stays away for this prompt.
-        let _ = testwait::seen(|| {
+        let _ = crate::testwait::seen(|| {
             cache().lock().unwrap().get(&key).filter(|(at, _)| *at >= now + 61.0).cloned()
         });
         cache().lock().unwrap().insert(key.clone(), (now, held.clone()));
@@ -259,7 +253,7 @@ mod tests {
         assert_eq!(stale, OwedBy::default(), "a reading older than ten times refocus.owed_cache_s must stay away, not be shown: {stale:?}");
 
         // The event itself: the refresh thread's own completion signal, not a time this test guessed.
-        let refilled = testwait::seen(|| {
+        let refilled = crate::testwait::seen(|| {
             cache()
                 .lock()
                 .unwrap()
@@ -311,7 +305,7 @@ mod tests {
 
         // Cold read: nothing held yet, the refresh runs behind.
         assert_eq!(owed_by(&global, &chat, &settings, seat, now), OwedBy::default());
-        let Some((_, held)) = testwait::seen(|| {
+        let Some((_, held)) = crate::testwait::seen(|| {
             cache().lock().unwrap().get(&key).filter(|(at, _)| *at >= now).cloned()
         }) else {
             panic!("the owed-by-refresh of {seat} never landed");
@@ -331,7 +325,7 @@ mod tests {
         assert!(stale.asks[0].starts_with("65b27eab"), "the served reading is the held one, ask id and all: {stale:?}");
 
         // The refresh's own completion signal: the next reading is judged clean.
-        let Some((_, clean)) = testwait::seen(|| {
+        let Some((_, clean)) = crate::testwait::seen(|| {
             cache().lock().unwrap().get(&key).filter(|(at, _)| *at >= now + 61.0).cloned()
         }) else {
             panic!("the post-withdraw owed-by-refresh of {seat} never landed");

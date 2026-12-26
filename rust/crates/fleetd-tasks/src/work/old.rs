@@ -13,10 +13,44 @@ use crate::custody::Book;
 use crate::git::Git;
 use crate::settings::Settings;
 use crate::Caller;
+use fleetd_infra::filecache::FileStamp;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const RECORDED_CACHE_CAP: usize = 32;
+
+type RecordedCacheEntry = (PathBuf, FileStamp, Vec<(String, String)>);
+
+static RECORDED_CACHE: OnceLock<Mutex<Vec<RecordedCacheEntry>>> = OnceLock::new();
+
+fn recorded_cache() -> &'static Mutex<Vec<RecordedCacheEntry>> {
+    RECORDED_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.work.old_recorded_cache",
+                "work/old.rs:RECORDED_CACHE",
+                "RECORDED_CACHE_CAP",
+            )
+            .bound(RECORDED_CACHE_CAP);
+            let Some(held) = RECORDED_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c.iter().map(|(p, _, lanes)| {
+                    (p.as_os_str().len()
+                        + lanes.iter().map(|(l, s)| l.len() + s.len() + 48).sum::<usize>()
+                        + 64) as u64
+                }).sum();
+                r.entries(c.len()).bytes(bytes)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
 
 /// The lanes a clause names; the rest are a count.
 const NAMED: usize = 3;
@@ -115,6 +149,17 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
 
 /// (lane, seat) of every branch of the checkout `root` that records who last held its lease, or why the config did not read.
 pub(super) fn recorded(settings: &Settings, root: &Path) -> Recorded {
+    let cfg = fleetd_infra::revlist_cache::gitdirs_no_spawn(root).map(|(_, common)| common.join("config"));
+    let before = cfg.as_deref().and_then(fleetd_infra::filecache::settled_file);
+    let cache = recorded_cache();
+    if let (Some(path), Some((stamp, true))) = (cfg.as_deref(), before) {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == path && *s == stamp) {
+            let lanes = held[pos].2.clone();
+            fleetd_infra::filecache::touch(&mut held, pos);
+            return Ok((lanes, None));
+        }
+    }
     let git = Git { timeout: settings.git_timeout };
     let got = git.run(root, &["config", "--get-regexp", r"^branch\.lane/.*\.fableaseholder$"]);
     let lanes: Vec<(String, String)> = got.out.lines().filter_map(|l| {
@@ -122,11 +167,26 @@ pub(super) fn recorded(settings: &Settings, root: &Path) -> Recorded {
         Some((key.strip_prefix("branch.lane/")?.strip_suffix(".fableaseholder")?.to_owned(), seat.to_owned()))
     }).collect();
     match got.code {
-        0 | 1 => Ok((lanes, None)),
-        _ => Ok((
-            Vec::new(),
-            Some(format!("{}: the lease records did not read ({})", root.display(), super::unread_why(&got))),
-        )),
+        0 | 1 => {
+            if let (Some(path), Some((stamp, true))) = (cfg, before) {
+                if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+                    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    fleetd_infra::filecache::hold_newest(&mut held, RECORDED_CACHE_CAP, (path, stamp, lanes.clone()), |a, b| a.0 == b.0);
+                } else {
+                    cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != &path);
+                }
+            }
+            Ok((lanes, None))
+        }
+        _ => {
+            if let Some(path) = cfg {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != &path);
+            }
+            Ok((
+                Vec::new(),
+                Some(format!("{}: the lease records did not read ({})", root.display(), super::unread_why(&got))),
+            ))
+        }
     }
 }
 
@@ -179,10 +239,31 @@ fn named(lanes: &[Lane]) -> String {
     format!("{}{more}", names.join(", "))
 }
 
-/// Whether `release` would refuse the lane for the files its room holds.
-fn keeps_files(git: &Git, lane: &Lane) -> bool {
-    let Ok((path, Some(room))) = super::room_of(git, &lane.root, &lane.name, true) else { return false };
-    room.branch.as_deref() == Some(&format!("refs/heads/lane/{}", lane.name)) && super::holds_files(git, &path)
+/// What `release` would refuse a lane for, read from its room in one pass.
+enum Keeps {
+    /// Nothing: the lane goes back.
+    Free,
+    /// Files the room holds that no commit holds.
+    Files,
+    /// A room whose git directory holds no `index`. Git then names every tracked path as deleted, so the room reads as
+    /// holding the whole tree as work. It holds none: the deletions are the missing index, and a commit there would
+    /// record their deletion against the trunk. This is never "uncommitted files", and never a lane to commit.
+    NoIndex,
+}
+
+fn keeps(git: &Git, lane: &Lane) -> Keeps {
+    let Ok((path, Some(room))) = super::room_of(git, &lane.root, &lane.name, true) else { return Keeps::Free };
+    if room.branch.as_deref() != Some(&format!("refs/heads/lane/{}", lane.name)) {
+        return Keeps::Free;
+    }
+    let dirt = super::dirty_of(git, &path);
+    if dirt.no_index {
+        Keeps::NoIndex
+    } else if dirt.kept() {
+        Keeps::Files
+    } else {
+        Keeps::Free
+    }
 }
 
 /// What each seat with old lanes hears: how many the one command ends, the newest by name, and apart from them those it
@@ -203,14 +284,34 @@ pub fn clauses(tasks: &crate::Tasks) -> Result<BTreeMap<String, String>, String>
             return (seat, stalled.unwrap_or_default());
         }
         let and_stalled = |said: String| stalled.as_ref().map_or_else(|| said.clone(), |s| format!("{said}. {s}"));
-        let (kept, free): (Vec<Lane>, Vec<Lane>) = h.old.into_iter().partition(|l| keeps_files(&git, l));
+        let (kept, free, no_index): (Vec<Lane>, Vec<Lane>, Vec<Lane>) = h.old.into_iter().fold(
+            (Vec::new(), Vec::new(), Vec::new()),
+            |(mut kept, mut free, mut no_index), l| {
+                match keeps(&git, &l) {
+                    Keeps::Files => kept.push(l),
+                    Keeps::NoIndex => no_index.push(l),
+                    Keeps::Free => free.push(l),
+                }
+                (kept, free, no_index)
+            },
+        );
+        // A room with no index is named beside the others and never as uncommitted files: "commit them there" on one
+        // of these would record the deletion of every file in the tree against the trunk.
+        let more_no_index = || format!("{} more hold no index and stay: {}. {}", no_index.len(), named(&no_index), super::no_index_why());
         if free.is_empty() {
-            return (seat, and_stalled(format!("{} of your {} git lanes are old and hold uncommitted files: {}. Commit them there, or say why they stay", kept.len(), h.leases, named(&kept))));
+            let held = if kept.is_empty() {
+                format!("hold no index: {}. {}", named(&no_index), super::no_index_why())
+            } else {
+                format!("hold uncommitted files: {}. Commit them there, or say why they stay", named(&kept))
+            };
+            let apart = if kept.is_empty() || no_index.is_empty() { String::new() } else { format!(". {}", more_no_index()) };
+            return (seat, and_stalled(format!("{} of your {} git lanes are old and {held}{apart}", kept.len() + no_index.len(), h.leases)));
         }
         let landed = free.iter().filter(|l| l.landed).count();
         let apart = if kept.is_empty() { String::new() } else {
             format!(". {} more hold uncommitted files and stay: {}: commit them there, or say why", kept.len(), named(&kept))
         };
+        let apart = if no_index.is_empty() { apart } else { format!("{apart}. {}", more_no_index()) };
         let said = format!("{} of your {} git lanes are old: {landed} landed, {} pushed, none touched for {} h: {}. Give back what you are done with: `fab work release --old` ends them all, `fab work release --old LANE...` some. Branches stay, and so does a room with a live process{apart}",
             free.len(), h.leases, free.len() - landed, settings.old_lane_h, named(&free));
         (seat, and_stalled(said))

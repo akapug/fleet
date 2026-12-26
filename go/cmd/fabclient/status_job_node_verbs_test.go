@@ -453,7 +453,7 @@ func TestWave2BookCLI(t *testing.T) {
 		"--purpose", "whole node", "--holder", "alice", "--client-root", rootDir,
 	})
 	if code != 0 || stderr != "" || strings.Contains(stdout, "yields to") ||
-		!strings.Contains(stdout, "releases it when the node shows no work for it") {
+		!strings.Contains(stdout, "fab lends none of it, idle or not") {
 		t.Fatalf("whole-node book set: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 

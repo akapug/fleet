@@ -936,15 +936,11 @@ fn oa_site_bytes(s: &OaSite) -> usize {
 fn oa_record_rows_bytes(r: &OaRecordRows) -> usize {
     r.ids.capacity() * std::mem::size_of::<String>()
         + r.ids.iter().map(String::capacity).sum::<usize>()
-        + r.rows.capacity() * std::mem::size_of::<(String, BTreeSet<String>)>()
-        + r.rows
-            .iter()
-            .map(|(id, words)| {
-                id.capacity()
-                    + words.len() * (std::mem::size_of::<String>() + 24)
-                    + words.iter().map(String::capacity).sum::<usize>()
-            })
-            .sum::<usize>()
+        + r.rows.capacity() * std::mem::size_of::<(String, Box<[u32]>)>()
+        + r.rows.iter().map(|(id, words)| id.capacity() + 4 * words.len()).sum::<usize>()
+        + r.words.capacity() * std::mem::size_of::<Arc<str>>()
+        + r.words.iter().map(|w| w.len() + 16).sum::<usize>()
+        + r.places.capacity() * std::mem::size_of::<(Arc<str>, u32)>()
 }
 
 fn oa_doc_ask_bytes(a: &OaDocAsk) -> usize {
@@ -1286,7 +1282,26 @@ fn oa_withdrawn_ids(record: &Path) -> Arc<Option<HashSet<String>>> {
 #[derive(Clone, Default)]
 struct OaRecordRows {
     ids: HashSet<String>,
-    rows: Vec<(String, BTreeSet<String>)>,
+    /// Each word once; a row names its words by their place here.
+    words: Vec<Arc<str>>,
+    places: HashMap<Arc<str>, u32>,
+    rows: Vec<(String, Box<[u32]>)>,
+}
+
+impl OaRecordRows {
+    fn take(&mut self, id: &str, text: &str) {
+        if !self.ids.insert(id.to_owned()) { return; }
+        let of = oa_index_seen(text).into_iter().map(|w| match self.places.get(w.as_str()) {
+            Some(at) => *at,
+            None => {
+                let (word, at) = (Arc::<str>::from(w), self.words.len() as u32);
+                self.words.push(Arc::clone(&word));
+                self.places.insert(word, at);
+                at
+            }
+        }).collect();
+        self.rows.push((id.to_owned(), of));
+    }
 }
 type OaIndexHeld = (Arc<Option<OaRecordRows>>, Arc<Option<HashSet<String>>>, Arc<(usize, HashMap<String, u64>)>);
 
@@ -1300,7 +1315,7 @@ pub(crate) fn oa_index(settings: &Settings, state_root: &Path, home_dir: Option<
             for line in lines {
                 let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
                 let (Some(id), Some(text)) = (obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()), obj.get("text").and_then(Value::as_str)) else { continue };
-                if rec.ids.insert(id.to_string()) { rec.rows.push((id.to_string(), oa_index_seen(text))); }
+                rec.take(id, text);
             }
         },
         oa_record_rows_bytes,
@@ -1311,11 +1326,13 @@ pub(crate) fn oa_index(settings: &Settings, state_root: &Path, home_dir: Option<
     }
     let (mut df, mut n) = (HashMap::<String, u64>::new(), 0usize);
     if let Some(rows) = record.as_ref() {
+        let mut counts = vec![0u64; rows.words.len()];
         for (id, words) in &rows.rows {
             if withdrawn.as_ref().as_ref().is_some_and(|w| w.contains(id)) { continue; }
             n += 1;
-            for w in words { *df.entry(w.clone()).or_default() += 1; }
+            for w in words { counts[*w as usize] += 1; }
         }
+        df = rows.words.iter().zip(counts).filter(|(_, c)| *c > 0).map(|(w, c)| (w.to_string(), c)).collect();
     }
     let index = Arc::new((n, df));
     *held = Some((record, withdrawn, index.clone()));

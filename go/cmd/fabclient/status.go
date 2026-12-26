@@ -207,6 +207,7 @@ func cmdStatusWaits(clientRoot, project, windowMin string, windowFound bool, unt
 		fmt.Println(line)
 	}
 	printKindUse(doc["by_kind"])
+	printOutsideView(doc["outside_view"])
 	for _, rowAny := range rows {
 		row, _ := rowAny.(map[string]any)
 		started := row["started_at"]
@@ -590,6 +591,17 @@ func dash(v any) string {
 		return s
 	}
 	return "-"
+}
+
+// printOutsideView names each path the window's jobs used outside their list (fabd's job_view by_path): what job.view
+// enforce would hide from them. A fabd that watches none prints none.
+func printOutsideView(view any) {
+	doc, _ := view.(map[string]any)
+	paths, _ := doc["paths"].(map[string]any)
+	for _, path := range slices.Sorted(maps.Keys(paths)) {
+		row, _ := paths[path].(map[string]any)
+		fmt.Printf("  outside job.view %s jobs=%d of %d last=%s\n", path, fabclient.NumInt(row["jobs"]), fabclient.NumInt(doc["jobs"]), fabclient.Str(row["last_job"]))
+	}
 }
 
 // printKindUse prints what each kind of work that ended in the window held, used and left idle, in core-hours, and the

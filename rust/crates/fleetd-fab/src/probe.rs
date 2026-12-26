@@ -462,6 +462,8 @@ pub enum ProbeOutcome {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RemoteAnswer {
     pub boot_id: String,
+    /// `book_hold KEY LIST`: the CPUs the node holds for each booking of fixed cores (own_cores::BOOK_CORES_SH).
+    pub book_holds: BTreeMap<String, String>,
     pub load_1m: Option<f64>,
     pub mem_avail_bytes: Option<u64>,
     /// A probe tried to read usable memory and failed, unlike a legacy reply without the tag.
@@ -489,7 +491,9 @@ pub struct RemoteAnswer {
     /// `slot_idle_read` and `slot_idle <repo key>.<n> BYTES`: each unleased warm slot as its last exit left it, read after
     /// its free space (SlotNow::idle); None when the answer read no slots.
     pub slot_idle_bytes: Option<BTreeMap<String, u64>>,
-    /// `hot_io`: cumulative writes and busy time on the hot filesystem's block device.
+    /// `slot_held <repo key>.<n> ATT`: the running attempt that leases each warm slot (SlotNow::held).
+    pub slot_held: BTreeMap<String, String>,
+    /// `hot_io`: the hot filesystem's block device, and the node's uptime.
     pub hot_io: Option<crate::write_rate::DeviceSample>,
     /// Explicit tmpfs observation, not inferred from a missing block sample.
     pub hot_io_memory: bool,
@@ -548,6 +552,13 @@ fn idle_lines(lines: &[&str], tag: &str) -> Option<BTreeMap<String, u64>> {
     Some(out)
 }
 
+/// The `slot_held <repo key>.<n> ATT` lines as the holder by slot name; a slot or an attempt named twice is absent.
+fn slot_held_lines(lines: &[&str]) -> BTreeMap<String, String> {
+    let rows: Vec<(&str, &str)> = lines.iter().filter_map(|l| l.strip_prefix("slot_held ")?.split_once(' ')).collect();
+    rows.iter().filter(|(slot, att)| rows.iter().filter(|(s, a)| s == slot || a == att).count() == 1)
+        .map(|(slot, att)| ((*slot).to_owned(), (*att).to_owned())).collect()
+}
+
 /// The `slot_now_kb ATT KB` lines as bytes by attempt; an unread (`-`), malformed or repeated attempt is absent.
 fn slot_now_lines(lines: &[&str]) -> BTreeMap<String, u64> {
     let (mut out, mut seen, mut twice) = (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
@@ -577,7 +588,7 @@ fn valid_counter_boot(boot: &str) -> bool {
     !boot.is_empty() && boot != "-" && !boot.contains(char::is_whitespace)
 }
 
-// Both rates must be differenced against the same Linux major:minor, boot and node clock, not hub time.
+// A rate must be differenced against the same Linux major:minor, boot and node clock, not hub time.
 fn io_stamp(device: &str, boot: &str, ms: &str) -> Option<(String, String, u64)> {
     let (major, minor) = device.split_once(':')?;
     if !(1..4096).contains(&io_counter(major)?) || io_counter(minor)? >= 1 << 20
@@ -587,12 +598,9 @@ fn io_stamp(device: &str, boot: &str, ms: &str) -> Option<(String, String, u64)>
 
 fn hot_io(lines: &[&str], boot: &str) -> Option<crate::write_rate::DeviceSample> {
     let words = tagged(lines, "hot_io")?;
-    let [dev, ms, sectors, writes, busy, discard] = words.as_slice() else { return None; };
+    let [dev, ms] = words.as_slice() else { return None; };
     let (device, boot, time_ms) = io_stamp(dev, boot, ms)?;
-    Some(crate::write_rate::DeviceSample {
-        device, boot, time_ms, sectors: io_counter(sectors)?, write_ms: io_counter(writes)?, busy_ms: io_counter(busy)?,
-        trim: io_counter(discard).map(|max| max > 0),
-    })
+    Some(crate::write_rate::DeviceSample { device, boot, time_ms })
 }
 
 /// A separate optional line beside OBS; neither a legacy answer nor an absent io.stat row proves zero writes.
@@ -755,7 +763,8 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 boot_id: boot.to_owned(), load_1m, mem_avail_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
                 hot_disk_bytes, work_disk_bytes, work_disk_mount, work_slot_idle_bytes: idle_lines(&tags, "work_slot_idle"),
                 host_io_full_pct: tagged_pct(&tags, "io_psi_full_avg60"),
-                slot_now_bytes: slot_now_lines(&tags), slot_idle_bytes: slot_idle_lines(&tags), hot_io: hot_io(&tags, boot),
+                book_holds: tags.iter().filter_map(|l| l.strip_prefix("book_hold ")?.split_once(' ')).map(|(k, c)| (k.to_owned(), c.to_owned())).collect(),
+                slot_now_bytes: slot_now_lines(&tags), slot_idle_bytes: slot_idle_lines(&tags), slot_held: slot_held_lines(&tags), hot_io: hot_io(&tags, boot),
                 hot_io_memory: matches!(tagged(&tags, "hot_io_memory").as_deref(), Some(["1"]))
                     && !tags.iter().any(|line| line.starts_with("hot_io ")),
                 cpu_idle_pct: tagged_pct(&tags, "cpu_idle_pct"), at_ms: now_ms(),
@@ -837,7 +846,7 @@ impl LocalHostProber {
         if let Some(h) = cfg.effective_scheduler_host().filter(|s| !s.is_empty()) { hosts.insert(h.to_owned()); }
         if let Some(sys_host) = read_system_hostname(&paths.proc_root) { hosts.insert(sys_host); }
         let browsers_dir = crate::node_runner::configured_browsers_dir(cfg).and_then(|d| resolve_local_browsers_dir(&d));
-        let caps = requirements::capability_probes_sh(cfg.extra.get(requirements::CAPABILITY_PROBES_SETTING)).unwrap_or_default();
+        let caps = requirements::capability_probes_sh(cfg.extra.get(requirements::CAPABILITY_PROBES_SETTING), requirements::configured_userns_helper(&cfg.extra)).unwrap_or_default();
         Self { paths, local_hosts: hosts, prev_stat: Mutex::new(HashMap::new()), initial_delta_delay: Duration::from_millis(cfg.probe_initial_delta_ms), stall: StallScope::of(cfg), browsers_dir,
             inventory_script: format!("{caps}\n{RUST_TARGET_SH}") }
     }
@@ -845,7 +854,7 @@ impl LocalHostProber {
     pub fn with_paths(paths: SensorPaths, local_hosts: impl IntoIterator<Item = String>, initial_delta_delay: Duration) -> Self {
         let browsers_dir = resolve_local_browsers_dir(crate::node_runner::DEFAULT_BROWSERS_DIR);
         Self { paths, local_hosts: local_hosts.into_iter().collect(), prev_stat: Mutex::new(HashMap::new()), initial_delta_delay, stall: StallScope::from("fab"), browsers_dir,
-            inventory_script: format!("{}\n{RUST_TARGET_SH}", requirements::capability_probes_sh(None).unwrap_or_default()) }
+            inventory_script: format!("{}\n{RUST_TARGET_SH}", requirements::capability_probes_sh(None, "").unwrap_or_default()) }
     }
 
     /// Take a single direct local sensor reading for `host`.
@@ -958,6 +967,9 @@ pub struct SlotNow {
     /// after the free space: the node drops that reading before a lease or a gc removal touches the slot, so it holds
     /// across a fabd restart (engine scratch_by_host). None: the answer read no slots.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub idle: Option<BTreeMap<String, u64>>,
+    /// The running attempt that leases each warm slot, by the slot's name (`slot_held`), read in the same answer. A slot in
+    /// neither map is not known to be leased: removed, changed since its reading, unread, or read before the probe said this.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub held: BTreeMap<String, String>,
 }
 
 impl SlotNow {
@@ -1053,6 +1065,8 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
         }
         ProbeOutcome::Answered(answer) => {
             bind_boot(node, &answer.boot_id);
+            if answer.book_holds.is_empty() { node.extra.remove(crate::engine::BOOK_HOLDS_KEY); }
+            else { node.extra.insert(crate::engine::BOOK_HOLDS_KEY.to_owned(), json!(answer.book_holds)); }
             for (k, v) in [("up", json!(true)), ("probe_state", json!("UP")), ("no_answer", json!(false)), ("probe_pending", json!(false)),
                 ("sampled_at", json!(answer.at_ms / 1000))] {
                 node.extra.insert(k.to_owned(), v);
@@ -1106,7 +1120,7 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
                     node.extra.remove(DISK_UNREAD_KEY);
                     // df runs before the rest of the probe. Its reply time cannot order it after a concurrent room read.
                     let at_ms = answer.disk_probe_started_ms.unwrap_or(answer.at_ms).min(answer.at_ms);
-                    let now = SlotNow { total_bytes: size, used_bytes: size - avail, at_ms, slots: answer.slot_now_bytes.clone(), idle: answer.slot_idle_bytes.clone() };
+                    let now = SlotNow { total_bytes: size, used_bytes: size - avail, at_ms, slots: answer.slot_now_bytes.clone(), idle: answer.slot_idle_bytes.clone(), held: answer.slot_held.clone() };
                     node.extra.insert(SLOT_NOW_KEY.to_owned(), json!(now));
                 }
                 None => { node.extra.insert(DISK_UNREAD_KEY.to_owned(), json!(true)); node.extra.remove(SLOT_NOW_KEY); }
@@ -1485,7 +1499,7 @@ fn tools_read(node: &NodeRecord) -> Option<ToolsRead> { serde_json::from_value(n
 impl ToolsPace {
     fn of(config: &FabConfig) -> Self {
         let every_s = config.extra.get(TOOLS_EVERY_S).and_then(Value::as_u64).unwrap_or(DEFAULT_TOOLS_EVERY_S);
-        let asks = requirements::capability_probes_sh(config.extra.get(requirements::CAPABILITY_PROBES_SETTING)).unwrap_or_default() + RUST_TARGET_SH;
+        let asks = requirements::capability_probes_sh(config.extra.get(requirements::CAPABILITY_PROBES_SETTING), requirements::configured_userns_helper(&config.extra)).unwrap_or_default() + RUST_TARGET_SH;
         Self { every_ms: every_s.saturating_mul(1000), interval_ms: config.probe_interval_ms, asks: fleetd_infra::crypto::sha256_hex(asks.as_bytes())[..16].to_owned() }
     }
 
@@ -1532,6 +1546,8 @@ pub struct NodeProbeRunner {
     prober: Arc<dyn NodeProber>,
     remote: Option<Arc<NodeRunner>>,
     contact: Arc<crate::node_contact::NodeContact>,
+    /// The computers a job only visits (crate::visit): never probed, never fenced for having no inventory row.
+    visited: HashSet<String>,
     /// `placement.stall_psi_scope` and `placement.host_io_pressure_max_pct`, read over each remote answer's stall PSI (`remote_stall_psi`).
     stall: StallScope,
     probe_timeout_ms: u64,
@@ -1553,6 +1569,7 @@ impl NodeProbeRunner {
     pub fn new(store: Arc<Mutex<Box<dyn FabStore>>>, engine: Arc<JobEngine>, prober: Arc<dyn NodeProber>, config: &FabConfig) -> Self {
         Self {
             store, engine, prober, remote: None, contact: Arc::clone(&config.node_contact),
+            visited: crate::visit::rows(config).0.into_keys().collect(),
             stall: StallScope::of(config),
             probe_timeout_ms: config.probe_timeout_ms,
             probe_interval_ms: config.probe_interval_ms,
@@ -1579,7 +1596,7 @@ impl NodeProbeRunner {
         let Ok(guard) = self.store.lock() else { return Vec::new(); };
         guard.snapshot().nodes.keys().filter_map(|host| {
             let local = self.prober.handles(host);
-            (local || (self.remote.is_some() && !self.contact.left(host))).then(|| (host.clone(), local))
+            (local || (self.remote.is_some() && !self.visited.contains(host) && !self.contact.left(host))).then(|| (host.clone(), local))
         }).collect()
     }
 
@@ -1588,7 +1605,7 @@ impl NodeProbeRunner {
     pub(crate) fn fence_left(&self) -> Result<Vec<String>, crate::FabError> {
         let mut guard = self.store.lock().map_err(|_| crate::FabError::internal("store lock poisoned"))?;
         let left: Vec<String> = guard.snapshot().nodes.values()
-            .filter(|n| n.host != "local" && !self.prober.handles(&n.host) && self.contact.left(&n.host))
+            .filter(|n| n.host != "local" && !self.prober.handles(&n.host) && !self.visited.contains(&n.host) && self.contact.left(&n.host))
             .filter(|n| !unreachable(n) || n.extra.get("reason").and_then(Value::as_str) != Some(crate::node_contact::left_words(&n.host).as_str()))
             .map(|n| n.host.clone()).collect();
         for host in &left {
@@ -1696,6 +1713,8 @@ impl NodeProbeRunner {
                 let _in_flight = in_flight;
                 let stopped = || stopped.load(Ordering::SeqCst);
                 if stopped() { return; }
+                // Before the box's own clock begins: the wait for fabd's store is fabd's, not the box's silence.
+                let held = store.lock().ok().and_then(|g| tools.held(g.snapshot().nodes.get(&host_w)?, now_ms()));
                 let started = Instant::now();
                 slot_w.with(|s| s.asked_at = Some(started));
                 let remaining = || (started + timeout).saturating_duration_since(Instant::now());
@@ -1709,7 +1728,6 @@ impl NodeProbeRunner {
                     let at = Self::commit_outcome(&store, &engine, &host_w, outcome, quarantine_ms, targets, local);
                     slot_w.with(|s| s.published_at = at);
                 };
-                let held = store.lock().ok().and_then(|g| tools.held(g.snapshot().nodes.get(&host_w)?, now_ms()));
                 if let Some(remote) = remote {
                     let held = held.unwrap_or_default();
                     let left = remaining();
@@ -1729,6 +1747,7 @@ impl NodeProbeRunner {
                         targets.probes = answer.probes.as_ref().map_or(Value::Null, |p| json!(p));
                     }
                     publish(&outcome, Some(targets));
+                    if matches!(outcome, ProbeOutcome::Answered(_)) { engine.give_dead_holds(&host_w); }
                 } else {
                     let outcome = prober.probe(&host_w, timeout);
                     publish(&outcome, None);
@@ -1824,7 +1843,6 @@ impl NodeProbeRunner {
             }
         }
         if let Ok(mut guard) = store.lock() {
-            let write_policy = engine.write_policy(guard.snapshot());
             if let Some(node) = guard.snapshot_mut().nodes.get_mut(host) {
                 let capabilities_only = matches!(outcome, ProbeOutcome::Skipped);
                 let observed_before = (!local).then(|| node.clone());
@@ -1832,7 +1850,7 @@ impl NodeProbeRunner {
                 let silence = note_silence(node, outcome, now_ms());
                 apply_probe_outcome(node, outcome);
                 if let ProbeOutcome::Answered(answer) = outcome {
-                    write_policy.device(node, answer.hot_io.as_ref(), answer.at_ms);
+                    crate::write_rate::device(node, answer.hot_io.as_ref());
                 }
                 let (mut caps_changed, mut asked) = (false, false);
                 if let Some(targets) = targets {
@@ -1879,7 +1897,6 @@ impl NodeProbeRunner {
                         || before.io_pressure_full_pct != node.io_pressure_full_pct
                         || before.memory_pressure_full_pct != node.memory_pressure_full_pct
                         || before.stall_source != node.stall_source
-                        || before.extra.get("disk_speed") != node.extra.get("disk_speed")
                 });
                 if guard.commit().is_ok() {
                     let published_at = answered.then(Instant::now);
@@ -2184,22 +2201,20 @@ mod remote_probe_tests {
     }
 
     #[test]
-    fn hot_io_parsers_keep_zero_distinct_from_missing_or_ambiguous_samples() {
+    fn hot_io_parsers_take_no_missing_or_ambiguous_sample() {
         let sample = |tags: &str| {
             let out = ssh_ok(&format!("boot-a\n0 0 0 1/1 1\nhot_disk_kb 10 2\n{tags}\n"));
             let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(out)), 1, 1000, "fab") else { panic!() };
             assert_eq!(a.hot_disk_bytes, Some((10240, 2048)));
             a.hot_io
         };
-        let zero = "hot_io 8:0 1230 0 0 0 -";
+        let zero = "hot_io 8:0 1230";
         assert_eq!(sample(zero), Some(crate::write_rate::DeviceSample {
-            device: "8:0".into(), boot: "boot-a".into(), time_ms: 1230, sectors: 0, write_ms: 0, busy_ms: 0, trim: None,
+            device: "8:0".into(), boot: "boot-a".into(), time_ms: 1230,
         }));
-        assert_eq!(sample("hot_io 8:0 1230 1 2 2 0").unwrap().trim, Some(false));
         assert_eq!(sample(&format!("{zero}\n{zero}")), None);
         assert_eq!(sample(&format!("rust_target installed\n{zero}")), None);
-        for bad in ["", "hot_io -", "hot_io 8:0 1 2 3", "hot_io 8:0 1 2 3 3 0 extra", "hot_io 8:0 1 2 2 - 0",
-                    "hot_io 8:0 1 18446744073709551616 3 3 -", "hot_io sda 1 2 3 3 0", "hot_io 8:0 -1 2 3 3 0"] {
+        for bad in ["", "hot_io -", "hot_io 8:0", "hot_io 8:0 1 extra", "hot_io 8:0 18446744073709551616", "hot_io sda 1", "hot_io 8:0 -1"] {
             assert_eq!(sample(bad), None, "{bad}");
         }
         let row = "write_io 8:0 boot-a 1230 0";
@@ -2899,7 +2914,7 @@ mod remote_probe_tests {
         let probe = |tags: &str| remote_outcome(Some(&Ok(ssh_ok(&format!("boot-x\n1.0 1.0 1.0 1/1 1\n{tags}\n")))), 1, 1000, "fab");
         let memory = probe("hot_io_memory 1");
         for other in [probe(""), probe("hot_io_memory 0"), probe("hot_io_memory 1 extra"),
-                      probe("hot_io_memory 1\nhot_io_memory 1"), probe("hot_io_memory 1\nhot_io 8:0 1230 0 0 0 -"),
+                      probe("hot_io_memory 1\nhot_io_memory 1"), probe("hot_io_memory 1\nhot_io 8:0 1230"),
                       ProbeOutcome::TimedOut { elapsed_ms: 1001, timeout_ms: 1000 }] {
             apply_probe_outcome(&mut node, &memory);
             assert_eq!(serde_json::to_value(&node).unwrap()["hot_io_memory"], true);
@@ -3328,7 +3343,9 @@ mod remote_probe_tests {
             assert_eq!(evidence(&ssh_ok(&silent), ask), requirements::Evidence::Unknown, "{ask}: an unread line is unknown");
         }
         assert_eq!(evidence(&old, "sandbox=bwrap"), requirements::Evidence::Unsupported);
-        for not in ["sandbox=other", "userns=sandboxed", "os=plan9"] {
+        assert_eq!(evidence(&able, "userns=sandboxed"), requirements::Evidence::Supported);
+        assert_eq!(evidence(&bare, "userns=sandboxed"), requirements::Evidence::Unsupported);
+        for not in ["sandbox=other", "userns=other", "os=plan9"] {
             assert_eq!(evidence(&able, not), requirements::Evidence::Unsupported, "{not}");
         }
         for reply in [&able, &bare, &old] { assert_eq!(evidence(reply, "os=linux"), requirements::Evidence::Supported, "{}", reply.stdout); }
@@ -3336,6 +3353,48 @@ mod remote_probe_tests {
         let local = LocalHostProber::for_config(&cfg).rust_targets("local", Duration::from_secs(10)).unwrap().readings();
         for (kind, reading) in PROBE_CAPABILITIES.into_iter().zip(local) {
             assert!(kind == BROWSER || kind.starts_with("rust_") || reading.is_array(), "the local probe reads its {kind} line: {reading}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: refusal: a node without nested userns inside bwrap is advertised for userns=sandboxed, or a bad node.userns_helper path passes policy load.
+    #[test]
+    fn a_node_holds_userns_sandboxed_only_where_its_helper_gave_a_user_namespace() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fleetd-userns-{}-{}", std::process::id(), now_ms()));
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let helper = dir.join("helper");
+        let exe = |p: &Path, body: &str| { fs::write(p, body).unwrap(); fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap(); };
+        exe(&bin.join("bwrap"), &format!("#!/bin/sh\n[ -z \"$BOXED\" ] || [ -e '{}' ] || exit 1\nwhile [ \"$1\" != -- ]; do shift; done; shift\nBOXED=1 exec \"$@\"\n", dir.join("nested").display()));
+        let node = || serde_json::from_value::<NodeRecord>(json!({"host":"box","total_cores":8,"status":"online","labels":{},"last_seen_ms":0,"disk_total_bytes":0,"disk_used_bytes":0,"gc_runs":0})).unwrap();
+        let read = |set: &str| {
+            let mut cfg = FabConfig::for_dir(dir.join("state"));
+            cfg.extra.insert("node.userns_helper".to_owned(), json!(set));
+            let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg));
+            let out = std::process::Command::new("bash").arg("-uc").arg(&script)
+                .env("HOME", &dir).env("FABD_LOGIN_HOME", &dir).env("R", dir.join("node-root")).env("FABD_PROBE_CPU_WINDOW_S", "0")
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env_remove("FAB_PROBE_ROOT")
+                .output().expect("run probe");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let mut n = node();
+            n.extra.insert("capabilities".into(), json!({ "host_fact": remote_target_inventory(&ssh_ok(&String::from_utf8(out.stdout).unwrap())).host_facts }));
+            requirements::evidence(&n, "userns=sandboxed")
+        };
+        let set = helper.to_str().unwrap();
+        assert_eq!(read(set), requirements::Evidence::Unsupported, "not installed");
+        exe(&helper, "#!/bin/sh\n[ \"$1\" != -Ur ] || shift\nexec \"$@\"\n");
+        assert_eq!(read(set), requirements::Evidence::Unsupported, "helper alone");
+        fs::write(dir.join("nested"), "").unwrap();
+        assert_eq!(read(set), requirements::Evidence::Supported);
+        exe(&helper, "#!/bin/sh\nexit 1\n");
+        assert_eq!(read(set), requirements::Evidence::Unsupported, "helper refused");
+        assert_eq!(read(""), requirements::Evidence::Unsupported, "empty turns it off");
+        assert_eq!(requirements::evidence(&node(), "userns=sandboxed"), requirements::Evidence::Unknown);
+        for bad in [json!("../x"), json!("relative/helper"), json!("/a,b"), json!(3)] {
+            fs::create_dir_all(dir.join("cfg")).unwrap();
+            fs::write(dir.join("cfg/fabd.json"), json!({ "schema": 2, "domain_name": "userns-bad", "policy": { "node.userns_helper": bad } }).to_string()).unwrap();
+            assert!(crate::daemon::load_fab_config(&dir.join("cfg"), None, None).unwrap_err().to_string().contains("node.userns_helper"));
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3532,7 +3591,7 @@ mod remote_probe_tests {
         // The setting is judged at load: a path in programs, a relative path, an unknown key or an empty probe refuses.
         for bad in [json!({"x": {"programs": ["/usr/bin/qemu"]}}), json!({"x": {"rw": ["dev/kvm"]}}),
                     json!({"x": {"rw": ["/dev/kvm'"]}}), json!({"x": {"devices": ["/dev/kvm"]}}), json!({"x": {}}), json!({"bad name": {"present": ["/x"]}})] {
-            assert!(requirements::capability_probes_sh(Some(&bad)).is_err(), "{bad}");
+            assert!(requirements::capability_probes_sh(Some(&bad), "").is_err(), "{bad}");
             let state = dir.join(format!("bad-{}", now_ms()));
             fs::create_dir_all(&state).unwrap();
             fs::write(state.join("fabd.json"), json!({"schema": 2, "domain_name": "cp-bad", "policy": {"node.capability_probes": bad}}).to_string()).unwrap();
@@ -3545,8 +3604,8 @@ mod remote_probe_tests {
     /// The rendered probe run as the login of `home`, its stdout as a node's reply would send it.
     fn run_login_probe(script: &str, dir: &Path, home: &Path) -> String {
         let out = std::process::Command::new("bash").arg("-uc").arg(script)
-            .env("HOME", home).env("FABD_LOGIN_HOME", home).env("R", dir.join("node-root"))
-            .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.join("node-root/home")).env("FABD_LOGIN_HOME", home).env("R", dir.join("node-root"))
+            .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin").env_remove("RUSTUP_HOME")
             .output().expect("run the probe");
         assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).expect("the probe replies in utf-8")
@@ -3580,8 +3639,12 @@ mod remote_probe_tests {
         // A compiler that answers --version, and one that answers only its `version` subcommand (zig).
         program("fakecc", "printf 'fakecc (test) 1.2.3\\n'\n");
         program("fakezig", "[ \"$1\" = version ] && printf '0.14.1\\n'\nexit 2\n");
+        // One that finds its toolchain through RUSTUP_HOME, else its HOME, as rustup's rustc does.
+        fs::create_dir_all(home.join(".rustup")).unwrap();
+        fs::write(home.join(".rustup/settings.toml"), "").unwrap();
+        program("fakerustc", "[ -e \"${RUSTUP_HOME:-$HOME/.rustup}/settings.toml\" ] && printf 'fakerustc 1.100.0\\n' || printf 'error: no default is configured\\n'\n");
         let setting = json!({
-            "release-pack": {"versions": ["fakecc@1.2.3", "fakezig@0.14.1"]},
+            "release-pack": {"versions": ["fakecc@1.2.3", "fakezig@0.14.1", "fakerustc@1.100.0"]},
             "release-pack-near": {"versions": ["fakecc@1.2.30"]},
             "release-pack-absent": {"versions": ["no-such-compiler-capprobe@1.0.0"]},
         });
@@ -3594,7 +3657,7 @@ mod remote_probe_tests {
         // The setting is judged at load: a path or a program with no version refuses.
         for bad in [json!({"x": {"versions": ["/usr/bin/fakecc@1.2.3"]}}), json!({"x": {"versions": ["fakecc"]}}),
                     json!({"x": {"versions": ["fakecc@"]}}), json!({"x": {"versions": ["fakecc@1.2']"]}})] {
-            assert!(requirements::capability_probes_sh(Some(&bad)).is_err(), "{bad}");
+            assert!(requirements::capability_probes_sh(Some(&bad), "").is_err(), "{bad}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3624,7 +3687,7 @@ mod remote_probe_tests {
             oversized[format!("disk{n}")] = json!({"rw": vec![format!("/{}", "a".repeat(200)); 16]});
         }
         for invalid in [json!({"UnKnOwN": {"present": ["/"]}}), json!({"vm": {"present": ["/"], "typo": []}}), oversized] {
-            assert!(requirements::capability_probes_sh(Some(&invalid)).is_err(), "{invalid}");
+            assert!(requirements::capability_probes_sh(Some(&invalid), "").is_err(), "{invalid}");
         }
     }
 

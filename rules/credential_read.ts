@@ -41,6 +41,7 @@ export const descriptor: RungDescriptor = {
     "env:XDG_CONFIG_HOME",
     "env:GH_CONFIG_DIR",
     "env.grep",
+    "git.tracked",
   ],
 };
 
@@ -73,9 +74,9 @@ const QUOTED = /(['"])([^'"\r\n]+)\1/g;
  * `test_regex_parity`'s credential_read worked case reporting what a COPY gets wrong, not by a name match.
  */
 const SCRIPT_READ_CALL = new RegExp(
-  "(?<![\\p{L}\\p{N}_])(?:open" + PY_S + "*\\(|\\.read_(?:text|bytes)" + PY_S + "*\\(|" +
+  "(?<![\\p{L}\\p{N}_])(?:open" + PY_S + "*\\(|" +
     "readFile(?:Sync)?" + PY_S + "*\\(|(?:File|IO)\\.(?:read|readlines|foreach|open)(?![\\p{L}\\p{N}_])|" +
-    "cat(?![\\p{L}\\p{N}_])|fileinput\\.|linecache\\.)",
+    "cat(?![\\p{L}\\p{N}_])|fileinput\\.|linecache\\.)|\\.read_(?:text|bytes)" + PY_S + "*\\(",
   "gu",
 );
 
@@ -272,12 +273,13 @@ function fnmatch(name: string, pattern: string): boolean {
 
 /** One row of `judge.credential_paths` as `_credential_rows` reads it. */
 interface CredentialRow {
-  readonly deny: boolean; readonly pattern: string; readonly parts: readonly string[];
+  readonly deny: boolean; readonly spelled: string; readonly pattern: string; readonly parts: readonly string[];
   readonly pieces: readonly Piece[] | null; readonly prefix: string; readonly suffix: string; readonly needle: string;
 }
 interface CredentialCatalog {
   readonly rows: readonly CredentialRow[]; readonly literalAllow: ReadonlySet<string>;
   readonly globAllow: readonly CredentialRow[]; readonly scriptTails: ReadonlySet<string>;
+  readonly tailRules: ReadonlyMap<string, string>;
 }
 
 /** Bounded multi-seat LRU cache of compiled credential catalogs (64 entries) + bounded memos for setting Sets.
@@ -385,6 +387,7 @@ function buildCatalog(spelledRows: readonly string[], homeDir: string, env: Env)
   const literalAllow: Set<string> = new Set();
   const globAllow: CredentialRow[] = [];
   const scriptTails: Set<string> = new Set();
+  const tailRules: Map<string, string> = new Map();
   for (const spelled of spelledRows) {
     const deny = spelled.startsWith("!");
     const text = deny ? spelled.slice(1) : spelled;
@@ -407,22 +410,28 @@ function buildCatalog(spelledRows: readonly string[], homeDir: string, env: Env)
     const pieces = GLOB_META.test(norm) ? parseGlob(norm) : null;
     const hints = pieces !== null ? globHints(pieces) : { prefix: "", suffix: "", needle: "" };
     const row: CredentialRow = {
-      deny, pattern: norm, parts: parts.map((p) => p.replace(/\*/g, "")).filter((p) => p !== ""),
+      deny, spelled: text, pattern: norm, parts: parts.map((p) => p.replace(/\*/g, "")).filter((p) => p !== ""),
       pieces, prefix: hints.prefix, suffix: hints.suffix, needle: hints.needle,
     };
     rows.push(row);
     if (!deny) {
       if (pieces === null) literalAllow.add(norm); else globAllow.push(row);
       const tail = rsplit1(norm, "/");
-      if (!tail.includes("*")) scriptTails.add(tail);
+      if (!tail.includes("*")) {
+        scriptTails.add(tail);
+        if (!tailRules.has(tail)) tailRules.set(tail, text);
+      }
     }
   }
-  for (const w of GENERIC_TAILS) scriptTails.delete(w);
-  return { rows, literalAllow, globAllow, scriptTails };
+  for (const w of GENERIC_TAILS) {
+    scriptTails.delete(w);
+    tailRules.delete(w);
+  }
+  return { rows, literalAllow, globAllow, scriptTails, tailRules };
 }
 
-/** `_is_credential(path, rows)`. */
-function isCredential(path: string, cat: CredentialCatalog): boolean {
+/** Return the matching catalog pattern (`row.spelled`) when `path` is a credential, else null. */
+function credentialRule(path: string, cat: CredentialCatalog): string | null {
   let mayMatch = cat.literalAllow.has(path);
   if (!mayMatch) {
     for (let i = 0; i < cat.globAllow.length; i++) {
@@ -430,19 +439,27 @@ function isCredential(path: string, cat: CredentialCatalog): boolean {
       if ((g.prefix === "" || path.startsWith(g.prefix)) && (g.suffix === "" || path.endsWith(g.suffix)) &&
           (g.needle === "" || path.includes(g.needle))) { mayMatch = true; break; }
     }
-    if (!mayMatch) return false;
+    if (!mayMatch) return null;
   }
-  let hit = false;
+  let matchedRule: string | null = null;
   let name: number[] | null = null;
   for (let i = 0; i < cat.rows.length; i++) {
     const row = cat.rows[i];
-    if (row.pieces === null) { if (path === row.pattern) hit = !row.deny; continue; }
+    if (row.pieces === null) {
+      if (path === row.pattern) matchedRule = row.deny ? null : row.spelled;
+      continue;
+    }
     if ((row.prefix !== "" && !path.startsWith(row.prefix)) || (row.suffix !== "" && !path.endsWith(row.suffix)) ||
         (row.needle !== "" && !path.includes(row.needle))) continue;
     if (name === null) name = points(path);
-    if (fnmatchcase(name, row.pieces)) hit = !row.deny;
+    if (fnmatchcase(name, row.pieces)) matchedRule = row.deny ? null : row.spelled;
   }
-  return hit;
+  return matchedRule;
+}
+
+/** `_is_credential(path, rows)`. */
+function isCredential(path: string, cat: CredentialCatalog): boolean {
+  return credentialRule(path, cat) !== null;
 }
 
 /** `_credential_mentioned(text, rows)`: could this text spell a credential path at all? */
@@ -451,37 +468,109 @@ function credentialMentioned(text: string, rows: readonly CredentialRow[]): bool
   return rows.some((row) => !row.deny && row.parts.length > 0 && row.parts.every((p) => clean.includes(p)));
 }
 
+/** Sanitize a matched command word for inclusion in a refusal line (never carries newlines, backticks, or unbounded text).
+ *  For long paths, keep the tail so the matched filename is never clipped off. */
+function safeWord(word: string): string {
+  const clean = word.replace(/[`\r\n\x00-\x1f]/g, " ").trim();
+  if (clean.length <= 120) return clean;
+  if (clean.includes("/")) return "…" + clean.slice(clean.length - 119);
+  return clean.slice(0, 119) + "…";
+}
+
+/** Prefer the user's `~/...` spelling when `shell.parse` expanded `~` to `HOME`. */
+function asTyped(word: string, homeDir: string, command: string | null): string {
+  if (homeDir && command && word.startsWith(homeDir + "/")) {
+    const tilde = "~" + word.slice(homeDir.length);
+    if (command.includes(tilde)) return tilde;
+  }
+  return word;
+}
+
+/** Format 1-based script line number(s) for a script/heredoc refusal, e.g. ` (script line 13)`. */
+function scriptLineNote(lines: readonly number[]): string {
+  const uniq: number[] = [];
+  for (const n of lines) {
+    if (n > 0 && !uniq.includes(n)) uniq.push(n);
+  }
+  if (uniq.length === 0) return "";
+  if (uniq.length === 1) return " (script line " + uniq[0] + ")";
+  return " (script lines " + uniq.join(", ") + ")";
+}
+
+/** Format one or more matched command words as they stood in the command, with script line number(s) when present. */
+function formatMatchedWords(matched: readonly string[], lines: readonly number[] = []): string {
+  const shown: string[] = [];
+  for (const w of matched) {
+    const s = safeWord(w);
+    if (s && !shown.includes(s)) shown.push(s);
+  }
+  if (shown.length === 0) return "";
+  const atLine = scriptLineNote(lines);
+  if (shown.length === 1) return " The word that matched is `" + shown[0] + "`" + atLine + ".";
+  return " The words that matched are " + shown.map((s) => "`" + s + "`").join(", ") + atLine + ".";
+}
+
 /** The way on from a refused config.json: the one command that reads a model's, and whom to ask for any other. */
-const CONFIG_WAY_ON = " The name that matched is `config.json`, where some tools keep keys. A public model's is read on its " +
+const CONFIG_WAY_ON = " A public model's is read on its " +
   "node with `ssh NODE cat /models/MODEL/config.json`, not from a script, or ask the seat that owns the box. For a provider's, " +
   "ask the seat that owns the provider.";
 
-/** `_credential_says(path)`: the refusal, naming only a redacted host line. */
-function credentialSays(path: string | null): string {
+/** Format a non-secret display path (collapsing `homeDir` to `~`). */
+function displayPath(path: string, homeDir: string): string {
+  if (homeDir && path.startsWith(homeDir + "/")) return "~" + path.slice(homeDir.length);
+  return path;
+}
+
+/** `_credential_says(path)`: the refusal, naming the matched word(s), match kind/rule, path (when non-secret), a redacted host line, and a way on. */
+function credentialSays(
+  path: string | null,
+  matched: readonly string[] = [],
+  fromScript = false,
+  lines: readonly number[] = [],
+  ruleInfo = "",
+): string {
   const norm = typeof path === "string" && path ? normpath(path) : "";
   const base = rsplit1(norm, "/");
+  const wordPart = formatMatchedWords(matched, lines);
+  const rulePart = ruleInfo ? " (matched rule: " + ruleInfo + ")" : "";
+  const scriptWayOn = fromScript
+    ? " If that word is only data and not a file you open, keep it in a plain word list that never reaches `open`, `Path`, `read_text`, `glob`, or a join."
+    : "";
   if (base.startsWith(".git-credentials") || base.startsWith("git-credentials") ||
       norm.endsWith("/git/credentials") || norm === "git/credentials") {
     return "this call reads a git credential store (redacted host line: https://<redacted>@<host>), and a " +
-      "credential's bytes in a transcript or a posted row stay there. Use `git credential fill` or " +
-      "check file metadata with `stat`.";
+      "credential's bytes in a transcript or a posted row stay there." + wordPart + rulePart + " Use `git credential fill` or " +
+      "check file metadata with `stat`." + scriptWayOn;
   }
   if (norm.endsWith("/gh/hosts.yml") || norm === "gh/hosts.yml" || base === "hosts.yml") {
     return "this call reads a GitHub CLI hosts file (redacted host line: <host>: oauth_token=<redacted>), " +
-      "and a credential's bytes in a transcript or a posted row stay there. Use `gh auth status` or " +
-      "check file metadata with `stat`.";
+      "and a credential's bytes in a transcript or a posted row stay there." + wordPart + rulePart + " Use `gh auth status` or " +
+      "check file metadata with `stat`." + scriptWayOn;
   }
   if (base === ".netrc" || base === "_netrc") {
     return "this call reads a netrc credentials file (redacted host line: machine <host> login <redacted> " +
-      "password <redacted>), and a credential's bytes in a transcript or a posted row stay there. " +
-      "Use the service's credential mechanism, or check file metadata with `stat`.";
+      "password <redacted>), and a credential's bytes in a transcript or a posted row stay there." + wordPart + rulePart + " " +
+      "Use the service's credential mechanism, or check file metadata with `stat`." + scriptWayOn;
+  }
+  if (base === "config.json") {
+    const shown = matched.length > 0 ? safeWord(matched[0]) : "";
+    const atLine = scriptLineNote(lines);
+    const cfgWord = shown && shown !== "config.json"
+      ? " The word that matched is `" + shown + "`" + atLine + " (`config.json`, where some tools keep keys)."
+      : " The name that matched is `config.json`" + atLine + ", where some tools keep keys.";
+    return "this call reads a credentials file (redacted: <redacted>), and a credential's bytes in a transcript " +
+      "or a posted row stay there. Use the service's credential mechanism, or check file metadata with `stat`." +
+      cfgWord + rulePart + CONFIG_WAY_ON + scriptWayOn;
   }
   return "this call reads a credentials file (redacted: <redacted>), and a credential's bytes in a transcript " +
-    "or a posted row stay there. Use the service's credential mechanism, or check file metadata with `stat`." +
-    (base === "config.json" ? CONFIG_WAY_ON : "");
+    "or a posted row stay there." + wordPart + rulePart + " Use the service's credential mechanism, or check file metadata with `stat`." +
+    scriptWayOn;
 }
 
 const PROVIDERS: readonly string[] = ["providers", "provider"];
+
+/** A word of a path that is nothing but pattern characters (`*`, `?`, or a run of them) names no folder. */
+const BARE_PATTERN = /^[*?]+$/;
 
 /** Programs that carry a file's bytes elsewhere without printing them: every operand but the last is a source, or all of
  * them when a flag names the target. `mv` and `ln` take a whole folder with no flag at all, and `tar` archives whatever it
@@ -489,10 +578,16 @@ const PROVIDERS: readonly string[] = ["providers", "provider"];
 const COPY_VERBS: readonly string[] = ["cp", "install", "rsync", "scp", "mv", "ln", "tar"];
 
 function holdsProviderConfig(path: string, glob: boolean, whole: boolean): boolean {
-  const [store, over, name] = ["", "", ...normpath(path).split("/")].slice(-3);
-  const spells = (want: string): boolean => name === want || glob && fnmatch(want, name);
-  return PROVIDERS.includes(store) && spells("config.json") ||
-    whole && (store === "_global" && PROVIDERS.includes(over) || over === "_global" && PROVIDERS.some(spells));
+  const words = normpath(path).split("/");
+  const last = words.length - 1;
+  const says = (at: number, want: string): boolean => words[at] === want || glob && fnmatch(want, words[at]);
+  const named = (at: number): boolean => !BARE_PATTERN.test(words[at]);
+  const folder = (at: number): boolean => named(at) && PROVIDERS.some((name) => says(at, name));
+  if (last >= 2 && folder(last - 2) && says(last, "config.json")) return true;
+  // The store's place: `_global` beside a providers folder, anywhere in the path, and whatever stands under it.
+  if (!whole) return false;
+  for (let i = 0; i < last; i++) if (named(i) && says(i, "_global") && folder(i + 1)) return true;
+  return false;
 }
 
 const TARGET_DIR_VERBS: readonly string[] = ["cp", "mv", "ln", "install"];
@@ -538,6 +633,7 @@ function isObject(value: Json): value is { readonly [key: string]: Json } {
 /** What `_read_target` answers. */
 interface ReadTarget {
   readonly path: string | null;
+  readonly raw: string | null;
   readonly unsure: boolean;
 }
 
@@ -554,7 +650,8 @@ function readTarget(facts: Facts, host: Host, env: Env): ReadTarget {
       }
     }
   }
-  if (!raw) return { path: null, unsure: false };
+  if (!raw) return { path: null, raw: null, unsure: false };
+  const typed = raw;
   const homeDir = env("HOME");
   if (raw === "~" || raw.startsWith("~/")) raw = homeDir + raw.slice(1);
   if (!raw.startsWith("/")) {
@@ -562,19 +659,32 @@ function readTarget(facts: Facts, host: Host, env: Env): ReadTarget {
       const tail = rsplit1(raw, "/");
       const unsure = tail !== "" &&
         credentialCatalog(host, env).rows.some((row) => !row.deny && fnmatch(tail, rsplit1(row.pattern, "/")));
-      return { path: null, unsure };
+      return { path: null, raw: typed, unsure };
     }
     raw = join(facts.cwd, raw);
   }
-  return { path: normpath(raw), unsure: false };
+  return { path: normpath(raw), raw: typed, unsure: false };
 }
 
 /** `_read_refuses(call)` for a file tool. */
 function readRefuses(facts: Facts, host: Host, env: Env): Verdict {
   const target = readTarget(facts, host, env);
   if (target.path === null) return target.unsure ? { kind: "cannot_decide", why: UNSURE } : { kind: "abstain" };
-  if (!holdsProviderConfig(target.path, false, false) && !isCredential(target.path, credentialCatalog(host, env))) return { kind: "abstain" };
-  return { kind: "refuse", reason: credentialSays(target.path) };
+  const homeDir = env("HOME");
+  let ruleInfo: string | null = null;
+  if (holdsProviderConfig(target.path, false, false)) {
+    ruleInfo = "provider config.json, path `" + safeWord(displayPath(target.path, homeDir)) + "`";
+  } else {
+    const rule = credentialRule(target.path, credentialCatalog(host, env));
+    if (rule !== null) {
+      ruleInfo = "credential path `" + safeWord(rule) + "`, path `" + safeWord(displayPath(target.path, homeDir)) + "`";
+    }
+  }
+  if (ruleInfo === null) return { kind: "abstain" };
+  return {
+    kind: "refuse",
+    reason: credentialSays(target.path, target.raw ? [target.raw] : [], false, [], ruleInfo),
+  };
 }
 
 // ---- the printing verbs --------------------------------------------------------------------------------------------
@@ -665,13 +775,13 @@ function verbFileArgs(command: ShellCommand, homeDir: string): ShellReadWord[] {
   return out;
 }
 
-/** `_search_roots(command)`: the words a recursive search walks (defaulting to `.` when cwd is settled and no path operand is given). */
-function searchRoots(command: ShellCommand): ShellReadWord[] {
+/** `_search_roots(command)`: the words a recursive search walks (defaulting to `.` when `defaultDot` is true and no path operand is given). */
+function searchRoots(command: ShellCommand, defaultDot: boolean): ShellReadWord[] {
   const spelled = command.args.map((w) => w.text);
   if (spelled.some((w) => w.startsWith("--include") || w.startsWith("--type") || w.startsWith("-g") ||
     w.startsWith("--glob") || w.startsWith("-t"))) return [];
   const roots = patternArgs(command.args, "", false);
-  return roots.length === 0 && command.cwd !== null ? [word(".")] : roots;
+  return roots.length === 0 && defaultDot ? [word(".")] : roots;
 }
 
 /** `_searches_a_tree(command)`: a recursive search whose output carries file bytes, not one that only prints names. */
@@ -836,48 +946,1390 @@ function sendsASecret(host: Host, read: () => readonly ShellCommand[]): string |
 /** File names that are bare words the trade spells too (`_GENERIC_TAILS`): alone in a script each is no credential. */
 const GENERIC_TAILS: readonly string[] = ["credentials", "config", "hub", "identity"];
 
-/** `_script_reads_one(text, rows, environ, cwd)`: a script body that opens a credentials path. */
-function scriptReadsOne(text: string, cat: CredentialCatalog, env: Env, cwd: string | null): string | null {
+type ScriptTokKind = "str" | "tstr" | "fstr" | "ident" | "punct" | "nl" | "other";
+interface ScriptTok {
+  readonly kind: ScriptTokKind;
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+}
+interface TextSpan {
+  readonly start: number;
+  readonly end: number;
+}
+interface ScriptMatch {
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+}
+interface ScriptLex {
+  readonly tokens: readonly ScriptTok[];
+  readonly match: readonly number[];
+  readonly balanced: boolean;
+  readonly hasOpaque: boolean;
+  readonly hasExec: boolean;
+  readonly nonCodeSpans: readonly TextSpan[];
+}
+interface ScriptHit {
+  readonly path: string;
+  readonly words: readonly string[];
+  readonly lines: readonly number[];
+  readonly rule: string;
+}
+
+const JS_PROGRAMS: ReadonlySet<string> = new Set(["node", "nodejs", "deno", "bun", "js"]);
+/** Dynamic reflection / code-eval primitives that can read a local word list without naming it at a call site. */
+const OPAQUE_SCRIPT_IDENTS: ReadonlySet<string> = new Set([
+  "eval", "exec", "getattr", "setattr", "delattr", "globals", "locals", "vars", "compile",
+  "__import__", "importlib", "builtins", "__builtins__", "Function",
+]);
+/** Process-execution / shell-out primitives that could run `cat` or another reader from a string argument. */
+const EXEC_SCRIPT_IDENTS: ReadonlySet<string> = new Set([
+  "subprocess", "Popen", "system", "popen", "popen2", "popen3", "popen4",
+  "spawn", "spawnSync", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+  "posix_spawn", "posix_spawnp",
+  "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+  "execSync", "execFile", "execFileSync", "child_process",
+  "check_output", "check_call", "getoutput", "getstatusoutput",
+  "create_subprocess_exec", "create_subprocess_shell",
+  "Open3", "Kernel", "pty", "qx",
+]);
+/** Write-only `open()` mode literals (no `r`, no `+`, no `U`): a call with one of these cannot read file bytes. */
+const WRITE_ONLY_OPEN_MODE = /^(?:[wax][bt]?|[bt][wax])$/;
+/** Calls that only write, substitute, encode, or print text (never open or construct a file path). */
+const SAFE_TEXT_CONSUMERS: ReadonlySet<string> = new Set([
+  "write", "write_text", "writelines", "sub", "replace", "print", "encode",
+]);
+/** Calls that open, traverse, join, copy, or execute paths: a word-list value reaching any of these refuses. */
+const PATH_SINK_CALLS: ReadonlySet<string> = new Set([
+  "open", "Path", "PurePath", "PosixPath", "PurePosixPath", "WindowsPath", "PureWindowsPath",
+  "read_text", "read_bytes", "glob", "iglob", "rglob", "listdir", "scandir", "walk",
+  "join", "joinpath", "with_name", "with_stem", "with_suffix", "expanduser", "abspath", "realpath", "normpath", "resolve",
+  "readFile", "readFileSync", "createReadStream", "read", "readlines", "foreach", "input", "getline", "getlines",
+  "symlink", "link", "copy", "copy2", "copyfile", "copytree", "move", "stat", "lstat", "exists", "isfile", "is_file",
+  "run", "Popen", "system", "popen", "check_output", "check_call", "call", "execSync", "spawn", "spawnSync", "execFile",
+]);
+const LIST_CONTAINER_BEFORE_KW: ReadonlySet<string> = new Set([
+  "in", "not", "and", "or", "if", "else", "elif", "return", "yield", "for", "of",
+]);
+const SAFE_LIST_WRAPPERS: ReadonlySet<string> = new Set([
+  "sorted", "set", "frozenset", "list", "tuple", "reversed", "enumerate",
+]);
+const SAFE_COMP_CONSUMERS: ReadonlySet<string> = new Set(["any", "all", "sum", "len", "print"]);
+const SAFE_ITEM_METHODS: ReadonlySet<string> = new Set(["lower", "upper", "strip", "lstrip", "rstrip", "casefold"]);
+const SAFE_STR_MATCH_METHODS: ReadonlySet<string> = new Set([
+  "includes", "indexOf", "startsWith", "endsWith", "startswith", "endswith", "count", "find",
+]);
+const IDENT_START = /^[\p{L}_]/u;
+const IDENT_RUN = /^[\p{L}\p{N}_]+/u;
+const TWO_CHAR_OPS: ReadonlySet<string> = new Set([
+  "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", ":=", "=>", "//", "**", "&&", "||",
+]);
+const STATEMENT_PREFIX_KW: ReadonlySet<string> = new Set(["const", "let", "var"]);
+const DELIM_AFTER_LIST: ReadonlySet<string> = new Set([":", ")", "]", "}", ",", ";"]);
+const KW_AFTER_LIST: ReadonlySet<string> = new Set(["and", "or", "if", "else", "elif"]);
+
+/** Tokenize a script body for word-list / flow checking, recursively lexing Python f-string `{...}` and JS `${...}`
+ *  interpolations so a tainted loop variable interpolated into `open(f".../{x}")` is always visible. */
+function lexScript(text: string, program: string): ScriptLex {
+  const isJs = JS_PROGRAMS.has(program);
+  const tokens: ScriptTok[] = [];
+  const nonCodeSpans: TextSpan[] = [];
+  let hasOpaque = false;
+  let hasExec = false;
+
+  const lexRange = (src: string, baseOffset: number): void => {
+    const n = src.length;
+    let i = 0;
+    while (i < n) {
+      const ch = src[i];
+      if (ch === "\n") {
+        tokens.push({ kind: "nl", text: "\n", start: baseOffset + i, end: baseOffset + i + 1 });
+        i += 1;
+        continue;
+      }
+      if (ch === " " || ch === "\t" || ch === "\r" || PY_ONE.test(ch)) { i += 1; continue; }
+      if (!isJs && ch === "#") {
+        const cStart = i;
+        while (i < n && src[i] !== "\n") i += 1;
+        nonCodeSpans.push({ start: baseOffset + cStart, end: baseOffset + i });
+        continue;
+      }
+      if (isJs && ch === "/" && i + 1 < n && src[i + 1] === "/") {
+        const cStart = i;
+        while (i < n && src[i] !== "\n") i += 1;
+        nonCodeSpans.push({ start: baseOffset + cStart, end: baseOffset + i });
+        continue;
+      }
+      if (isJs && ch === "/" && i + 1 < n && src[i + 1] === "*") {
+        const cStart = i;
+        const end = src.indexOf("*/", i + 2);
+        i = end < 0 ? n : end + 2;
+        nonCodeSpans.push({ start: baseOffset + cStart, end: baseOffset + i });
+        continue;
+      }
+      // Python string prefixes (r, b, u, f, rf, fr, rb, br, ...)
+      if (!isJs && /[rRbBuUfF]/.test(ch)) {
+        let pEnd = i + 1;
+        if (pEnd < n && /[rRbBuUfF]/.test(src[pEnd])) pEnd += 1;
+        if (pEnd < n && (src[pEnd] === "'" || src[pEnd] === '"')) {
+          const pref = src.slice(i, pEnd).toLowerCase();
+          const isF = pref.includes("f");
+          const q = src[pEnd];
+          const triple = pEnd + 2 < n && src[pEnd + 1] === q && src[pEnd + 2] === q;
+          const qStart = pEnd;
+          let j = pEnd + (triple ? 3 : 1);
+          const bodyStart = j;
+          let closed = false;
+          while (j < n) {
+            if (src[j] === "\\") { j += 2; continue; }
+            if (triple) {
+              if (j + 2 < n && src[j] === q && src[j + 1] === q && src[j + 2] === q) { closed = true; break; }
+            } else {
+              if (src[j] === q) { closed = true; break; }
+              if (src[j] === "\n") break;
+            }
+            j += 1;
+          }
+          const bodyEnd = j;
+          const tokEnd = closed ? j + (triple ? 3 : 1) : j;
+          if (isF) {
+            tokens.push({ kind: "fstr", text: src.slice(bodyStart, bodyEnd), start: baseOffset + qStart, end: baseOffset + tokEnd });
+            lexPythonFExprs(src.slice(bodyStart, bodyEnd), baseOffset + bodyStart);
+          } else if (triple) {
+            tokens.push({ kind: "tstr", text: src.slice(bodyStart, bodyEnd), start: baseOffset + qStart, end: baseOffset + tokEnd });
+            nonCodeSpans.push({ start: baseOffset + qStart, end: baseOffset + tokEnd });
+          } else {
+            tokens.push({ kind: "str", text: src.slice(bodyStart, bodyEnd), start: baseOffset + qStart, end: baseOffset + tokEnd });
+            nonCodeSpans.push({ start: baseOffset + qStart, end: baseOffset + tokEnd });
+          }
+          i = tokEnd;
+          continue;
+        }
+      }
+      if (ch === "'" || ch === '"') {
+        const triple = !isJs && i + 2 < n && src[i + 1] === ch && src[i + 2] === ch;
+        let j = i + (triple ? 3 : 1);
+        const bodyStart = j;
+        let closed = false;
+        while (j < n) {
+          if (src[j] === "\\") { j += 2; continue; }
+          if (triple) {
+            if (j + 2 < n && src[j] === ch && src[j + 1] === ch && src[j + 2] === ch) { closed = true; break; }
+          } else {
+            if (src[j] === ch) { closed = true; break; }
+            if (src[j] === "\n") break;
+          }
+          j += 1;
+        }
+        const bodyEnd = j;
+        const tokEnd = closed ? j + (triple ? 3 : 1) : j;
+        tokens.push({
+          kind: triple ? "tstr" : "str",
+          text: src.slice(bodyStart, bodyEnd),
+          start: baseOffset + i,
+          end: baseOffset + tokEnd,
+        });
+        nonCodeSpans.push({ start: baseOffset + i, end: baseOffset + tokEnd });
+        i = tokEnd;
+        continue;
+      }
+      if (!isJs && ch === "`") {
+        hasExec = true;
+        tokens.push({ kind: "punct", text: ch, start: baseOffset + i, end: baseOffset + i + 1 });
+        i += 1;
+        continue;
+      }
+      if ((program === "ruby" || program === "perl") && ch === "%" && i + 1 < n && src[i + 1] === "x") {
+        hasExec = true;
+      }
+      if (isJs && ch === "`") {
+        let j = i + 1;
+        const bodyStart = j;
+        while (j < n) {
+          if (src[j] === "\\") { j += 2; continue; }
+          if (src[j] === "`") break;
+          j += 1;
+        }
+        const bodyEnd = j;
+        const tokEnd = j < n ? j + 1 : j;
+        tokens.push({ kind: "fstr", text: src.slice(bodyStart, bodyEnd), start: baseOffset + i, end: baseOffset + tokEnd });
+        lexJsTemplateExprs(src.slice(bodyStart, bodyEnd), baseOffset + bodyStart);
+        i = tokEnd;
+        continue;
+      }
+      if (IDENT_START.test(ch)) {
+        const m = IDENT_RUN.exec(src.slice(i));
+        const id = m ? m[0] : ch;
+        const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null;
+        if (OPAQUE_SCRIPT_IDENTS.has(id) && !(prev && prev.kind === "punct" && prev.text === ".")) {
+          hasOpaque = true;
+        }
+        if (EXEC_SCRIPT_IDENTS.has(id)) {
+          hasExec = true;
+        }
+        tokens.push({ kind: "ident", text: id, start: baseOffset + i, end: baseOffset + i + id.length });
+        i += id.length;
+        continue;
+      }
+      if (ch >= "0" && ch <= "9") {
+        let j = i + 1;
+        while (j < n && /[0-9A-Za-z._]/.test(src[j])) j += 1;
+        tokens.push({ kind: "other", text: src.slice(i, j), start: baseOffset + i, end: baseOffset + j });
+        i = j;
+        continue;
+      }
+      if (i + 1 < n && TWO_CHAR_OPS.has(src.slice(i, i + 2))) {
+        tokens.push({ kind: "punct", text: src.slice(i, i + 2), start: baseOffset + i, end: baseOffset + i + 2 });
+        i += 2;
+        continue;
+      }
+      tokens.push({ kind: "punct", text: ch, start: baseOffset + i, end: baseOffset + i + 1 });
+      i += 1;
+    }
+  };
+
+  const lexPythonFExprs = (body: string, bodyOff: number): void => {
+    let k = 0;
+    while (k < body.length) {
+      if (body[k] === "{") {
+        if (k + 1 < body.length && body[k + 1] === "{") { k += 2; continue; }
+        let depth = 1, m = k + 1, specAt = -1;
+        let inQ = "";
+        while (m < body.length && depth > 0) {
+          const c = body[m];
+          if (inQ) {
+            if (c === "\\") { m += 2; continue; }
+            if (c === inQ) inQ = "";
+          } else {
+            if (c === "'" || c === '"') inQ = c;
+            else if (c === "{" || c === "(" || c === "[") depth += 1;
+            else if (c === "}" || c === ")" || c === "]") depth -= 1;
+            else if (depth === 1 && c === ":" && body[m + 1] !== "=" && specAt < 0) specAt = m;
+          }
+          m += 1;
+        }
+        const exprEnd = specAt >= 0 ? specAt : (depth === 0 ? m - 1 : m);
+        tokens.push({ kind: "punct", text: "{", start: bodyOff + k, end: bodyOff + k + 1 });
+        lexRange(body.slice(k + 1, exprEnd), bodyOff + k + 1);
+        tokens.push({ kind: "punct", text: "}", start: bodyOff + exprEnd, end: bodyOff + exprEnd + 1 });
+        k = m;
+        continue;
+      }
+      k += 1;
+    }
+  };
+
+  const lexJsTemplateExprs = (body: string, bodyOff: number): void => {
+    let k = 0;
+    while (k < body.length) {
+      if (body[k] === "\\" ) { k += 2; continue; }
+      if (body[k] === "$" && k + 1 < body.length && body[k + 1] === "{") {
+        let depth = 1, m = k + 2, inQ = "";
+        while (m < body.length && depth > 0) {
+          const c = body[m];
+          if (inQ) {
+            if (c === "\\") { m += 2; continue; }
+            if (c === inQ) inQ = "";
+          } else {
+            if (c === "'" || c === '"' || c === "`") inQ = c;
+            else if (c === "{") depth += 1;
+            else if (c === "}") depth -= 1;
+          }
+          m += 1;
+        }
+        const exprEnd = depth === 0 ? m - 1 : m;
+        tokens.push({ kind: "punct", text: "{", start: bodyOff + k + 1, end: bodyOff + k + 2 });
+        lexRange(body.slice(k + 2, exprEnd), bodyOff + k + 2);
+        tokens.push({ kind: "punct", text: "}", start: bodyOff + exprEnd, end: bodyOff + exprEnd + 1 });
+        k = m;
+        continue;
+      }
+      k += 1;
+    }
+  };
+
+  lexRange(text, 0);
+
+  const match: number[] = new Array(tokens.length).fill(-1);
+  const stack: number[] = [];
+  let balanced = true;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind !== "punct") continue;
+    if (t.text === "(" || t.text === "[" || t.text === "{") {
+      stack.push(i);
+    } else if (t.text === ")" || t.text === "]" || t.text === "}") {
+      const want = t.text === ")" ? "(" : t.text === "]" ? "[" : "{";
+      if (stack.length === 0 || tokens[stack[stack.length - 1]].text !== want) {
+        balanced = false;
+        break;
+      }
+      const open = stack.pop() as number;
+      match[open] = i;
+      match[i] = open;
+    }
+  }
+  if (stack.length > 0) balanced = false;
+  return { tokens, match, balanced, hasOpaque, hasExec, nonCodeSpans };
+}
+
+function prevNonNl(tokens: readonly ScriptTok[], i: number): number {
+  let k = i - 1;
+  while (k >= 0 && tokens[k].kind === "nl") k -= 1;
+  return k;
+}
+
+function nextNonNl(tokens: readonly ScriptTok[], i: number): number {
+  let k = i + 1;
+  while (k < tokens.length && tokens[k].kind === "nl") k += 1;
+  return k;
+}
+
+/** Enclosing bracket indices `[open0, open1, ...]` from innermost to outermost around `pos`. */
+function enclosingOpens(tokens: readonly ScriptTok[], match: readonly number[], pos: number): number[] {
+  const opens: number[] = [];
+  for (let k = pos - 1; k >= 0; k--) {
+    const t = tokens[k];
+    if (t.kind === "punct" && (t.text === ")" || t.text === "]" || t.text === "}")) {
+      const m = match[k];
+      if (m < 0) return [];
+      k = m;
+      continue;
+    }
+    if (t.kind === "punct" && (t.text === "(" || t.text === "[" || t.text === "{")) {
+      if (match[k] > pos) opens.push(k);
+    }
+  }
+  return opens;
+}
+
+/** Return the call name immediately preceding an opening `(`, or null if `(` is not a call. */
+function callNameAt(tokens: readonly ScriptTok[], openParen: number): string | null {
+  const p = prevNonNl(tokens, openParen);
+  if (p < 0 || tokens[p].kind !== "ident") return null;
+  if (LIST_CONTAINER_BEFORE_KW.has(tokens[p].text)) return null;
+  return tokens[p].text;
+}
+
+/** If `strIdx` is an element of a plain string-only list/tuple/set literal `[...]`, `(...)`, `{...}` not attached to
+ *  indexing, calling, concatenation or slicing, return its `[openIdx, closeIdx]` span; else null. */
+function enclosingPlainWordList(lex: ScriptLex, strIdx: number): { readonly openIdx: number; readonly closeIdx: number } | null {
+  const { tokens, match } = lex;
+  const opens = enclosingOpens(tokens, match, strIdx);
+  if (opens.length === 0) return null;
+  const openIdx = opens[0];
+  const closeIdx = match[openIdx];
+  const openChar = tokens[openIdx].text;
+  let commas = 0;
+  let expectStr = true;
+  let count = 0;
+  for (let k = openIdx + 1; k < closeIdx; k++) {
+    const t = tokens[k];
+    if (t.kind === "nl") continue;
+    if (expectStr) {
+      if (t.kind !== "str") return null;
+      count += 1;
+      expectStr = false;
+    } else {
+      if (t.kind !== "punct" || t.text !== ",") return null;
+      commas += 1;
+      expectStr = true;
+    }
+  }
+  if (count === 0) return null;
+  if (openChar === "(" && commas === 0) return null;
+  const before = prevNonNl(tokens, openIdx);
+  if (before >= 0) {
+    const bt = tokens[before];
+    if (bt.kind === "ident" && !LIST_CONTAINER_BEFORE_KW.has(bt.text)) return null;
+    if (bt.kind === "punct" && (bt.text === ")" || bt.text === "]" || bt.text === "+" || bt.text === "*" ||
+        bt.text === "/" || bt.text === "|" || bt.text === "$")) return null;
+  }
+  const after = nextNonNl(tokens, closeIdx);
+  if (after < tokens.length) {
+    const at = tokens[after];
+    if (at.kind === "punct" && (at.text === "[" || at.text === "." || at.text === "(" || at.text === "+" ||
+        at.text === "*" || at.text === "/" || at.text === "|")) return null;
+  }
+  return { openIdx, closeIdx };
+}
+
+/** Check whether `inIdx` (`ident("in")`) is the `in` of a `for <var> in ...` header; if so, return `{ forIdx, varIdx }`. */
+function forHeaderBeforeIn(tokens: readonly ScriptTok[], inIdx: number): { readonly forIdx: number; readonly varIdx: number } | null {
+  const v = prevNonNl(tokens, inIdx);
+  if (v < 0 || tokens[v].kind !== "ident") return null;
+  const f = prevNonNl(tokens, v);
+  if (f >= 0 && tokens[f].kind === "ident" && tokens[f].text === "for") {
+    return { forIdx: f, varIdx: v };
+  }
+  return null;
+}
+
+/** Check whether `inIdx` is part of ANY `for ... in` (even multi-target `for a, b in`), to distinguish from membership `x in L`. */
+function isAnyForIn(tokens: readonly ScriptTok[], inIdx: number): boolean {
+  let k = inIdx - 1;
+  while (k >= 0) {
+    const t = tokens[k];
+    if (t.kind === "nl") return false;
+    if (t.kind === "ident") {
+      if (t.text === "for") return true;
+      if (t.text === "if" || t.text === "elif" || t.text === "while" || t.text === "and" || t.text === "or" ||
+          t.text === "not" || t.text === "return" || t.text === "yield") return false;
+    }
+    if (t.kind === "punct" && (t.text === ";" || t.text === ":" || t.text === "=" || t.text === "(" ||
+        t.text === "[" || t.text === "{")) return false;
+    k -= 1;
+  }
+  return false;
+}
+
+interface TaintedList {
+  readonly name: string;
+  readonly defIdx: number;
+}
+interface TaintedItem {
+  readonly name: string;
+  readonly defIdx: number;
+  readonly from: number;
+  readonly to: number;
+  readonly compOpen: number; // enclosing comprehension bracket if scoped to one, else -1
+}
+
+function isStmtAssignmentLhs(lex: ScriptLex, lhs: number): boolean {
+  const { tokens, match } = lex;
+  if (lhs < 0 || tokens[lhs].kind !== "ident") return false;
+  if (!enclosingOpens(tokens, match, lhs).every((o) => tokens[o].text === "{")) return false;
+  const pre = lhs - 1;
+  return pre < 0 || tokens[pre].kind === "nl" ||
+    (tokens[pre].kind === "punct" && (tokens[pre].text === ";" || tokens[pre].text === ":")) ||
+    (tokens[pre].kind === "ident" && STATEMENT_PREFIX_KW.has(tokens[pre].text));
+}
+
+/** If a comprehension `[expr for v in ...]` is assigned to `L2 = [...]`, return `{ name, defIdx }`; if consumed by a
+ *  safe aggregator (`any`/`all`/`sum`/`len`/`print`), return `"safe"`; else return `null` (fail closed). */
+function compTargetKind(lex: ScriptLex, compOpen: number): TaintedList | "safe" | null {
+  const { tokens, match } = lex;
+  const compClose = match[compOpen];
+  const after = nextNonNl(tokens, compClose);
+  if (after < tokens.length && tokens[after].kind === "punct" &&
+      (tokens[after].text === "[" || tokens[after].text === "." || tokens[after].text === "(" ||
+       tokens[after].text === "+" || tokens[after].text === "*" || tokens[after].text === "/")) {
+    return null;
+  }
+  const before = prevNonNl(tokens, compOpen);
+  if (before >= 0 && tokens[before].kind === "punct" && tokens[before].text === "=") {
+    const lhs = prevNonNl(tokens, before);
+    if (isStmtAssignmentLhs(lex, lhs)) return { name: tokens[lhs].text, defIdx: lhs };
+    return null;
+  }
+  const cname = tokens[compOpen].text === "(" ? callNameAt(tokens, compOpen) : null;
+  if (cname && SAFE_COMP_CONSUMERS.has(cname)) return "safe";
+  const outerOpens = enclosingOpens(tokens, match, compOpen);
+  if (outerOpens.length > 0 && tokens[outerOpens[0]].text === "(") {
+    const outerCall = callNameAt(tokens, outerOpens[0]);
+    if (outerCall && SAFE_COMP_CONSUMERS.has(outerCall)) return "safe";
+  }
+  return null;
+}
+
+function hasWalrusInRange(tokens: readonly ScriptTok[], from: number, to: number): boolean {
+  for (let k = from; k <= to; k++) if (tokens[k].kind === "punct" && tokens[k].text === ":=") return true;
+  return false;
+}
+
+/** Fail-closed taint check: returns true ONLY when every occurrence of every tainted list and every tainted loop item
+ *  is proven to stay within safe word-list operations and never reaches `open`, `Path`, `read_text`, `glob`, a path join,
+ *  or any unknown call/indexing/slicing. */
+function taintSafe(lex: ScriptLex, initLists: readonly TaintedList[], initItems: readonly TaintedItem[]): boolean {
+  const { tokens, match } = lex;
+  const lists: TaintedList[] = [...initLists];
+  const items: TaintedItem[] = [...initItems];
+  const listKey = (l: TaintedList): string => l.name + "@" + l.defIdx;
+  const itemKey = (it: TaintedItem): string => it.name + "@" + it.defIdx + ":" + it.from + ":" + it.to;
+  const seenLists = new Set(lists.map(listKey));
+  const seenItems = new Set(items.map(itemKey));
+
+  const addList = (l: TaintedList): boolean => {
+    const k = listKey(l);
+    if (seenLists.has(k)) return false;
+    seenLists.add(k);
+    lists.push(l);
+    return true;
+  };
+  const addItem = (it: TaintedItem): boolean => {
+    const k = itemKey(it);
+    if (seenItems.has(k)) return false;
+    seenItems.add(k);
+    items.push(it);
+    return true;
+  };
+
+  // Helper: check if `pos` sits inside any sink call up its enclosing call stack.
+  const insideAnySink = (pos: number, skipOpenParen = -1): boolean => {
+    const opens = enclosingOpens(tokens, match, pos);
+    for (const o of opens) {
+      if (o === skipOpenParen) continue;
+      if (tokens[o].text !== "(") continue;
+      const cn = callNameAt(tokens, o);
+      if (cn && PATH_SINK_CALLS.has(cn)) return true;
+    }
+    return false;
+  };
+
+  // Helper: check if `pos` is inside a `print(...)` call with no sink call between `print` and `pos`.
+  const insidePrintOnly = (pos: number, allowedInnerOpen = -1): boolean => {
+    const opens = enclosingOpens(tokens, match, pos);
+    let sawPrint = false;
+    for (const o of opens) {
+      if (o === allowedInnerOpen) continue;
+      if (tokens[o].text !== "(") continue;
+      const cn = callNameAt(tokens, o);
+      if (cn === "print") { sawPrint = true; continue; }
+      if (cn === null) continue;
+      if (!sawPrint && (cn === "repr" || cn === "str" || cn === "len")) continue;
+      if (PATH_SINK_CALLS.has(cn)) return false;
+      if (!sawPrint) return false;
+    }
+    return sawPrint;
+  };
+
+  for (let round = 0; round < 8; round++) {
+    let grew = false;
+
+    for (let li = 0; li < lists.length; li++) {
+      const L = lists[li];
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t.kind !== "ident" || t.text !== L.name || i === L.defIdx) continue;
+        const p = prevNonNl(tokens, i);
+        if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === ".") continue;
+        const nx = nextNonNl(tokens, i);
+
+        // (L5) Safe non-path display join inside `print(...)`: `','.join(L)` where separator is non-empty and has no `/` or `\`.
+        if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === "(" &&
+            nx < tokens.length && tokens[nx].kind === "punct" && tokens[nx].text === ")") {
+          const jName = prevNonNl(tokens, p);
+          const jDot = jName >= 0 ? prevNonNl(tokens, jName) : -1;
+          const jSep = jDot >= 0 ? prevNonNl(tokens, jDot) : -1;
+          if (jName >= 0 && tokens[jName].kind === "ident" && tokens[jName].text === "join" &&
+              jDot >= 0 && tokens[jDot].kind === "punct" && tokens[jDot].text === "." &&
+              jSep >= 0 && tokens[jSep].kind === "str" &&
+              tokens[jSep].text.length > 0 && !tokens[jSep].text.includes("/") && !tokens[jSep].text.includes("\\") &&
+              insidePrintOnly(i, p)) {
+            continue;
+          }
+        }
+
+        if (insideAnySink(i)) return false;
+
+        // (L1) Direct membership test: `expr [not] in L`
+        if (p >= 0 && tokens[p].kind === "ident" && tokens[p].text === "in" && !isAnyForIn(tokens, p)) {
+          const rawNext = i + 1;
+          if (rawNext >= tokens.length || tokens[rawNext].kind === "nl" ||
+              (tokens[rawNext].kind === "punct" && DELIM_AFTER_LIST.has(tokens[rawNext].text)) ||
+              (tokens[rawNext].kind === "ident" && KW_AFTER_LIST.has(tokens[rawNext].text))) {
+            continue;
+          }
+        }
+
+        // (L2) Loop iteration: `for v in L` or `for v in sorted(L)` / `set(L)` / ...
+        let iterIn = -1;
+        if (p >= 0 && tokens[p].kind === "ident" && tokens[p].text === "in") {
+          iterIn = p;
+        } else if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === "(" &&
+            nx < tokens.length && tokens[nx].kind === "punct" && tokens[nx].text === ")") {
+          const wn = callNameAt(tokens, p);
+          if (wn && SAFE_LIST_WRAPPERS.has(wn)) {
+            const wPrev = prevNonNl(tokens, prevNonNl(tokens, p));
+            if (wPrev >= 0 && tokens[wPrev].kind === "ident" && tokens[wPrev].text === "in") {
+              iterIn = wPrev;
+            } else if (wPrev >= 0 && tokens[wPrev].kind === "punct" && tokens[wPrev].text === "=") {
+              // (L6) `L2 = set(L)` / `sorted(L)` / `list(L)` / `tuple(L)`
+              const lhs = prevNonNl(tokens, wPrev);
+              if (isStmtAssignmentLhs(lex, lhs)) {
+                if (addList({ name: tokens[lhs].text, defIdx: lhs })) grew = true;
+                continue;
+              }
+            }
+          }
+        }
+        if (iterIn >= 0) {
+          const fh = forHeaderBeforeIn(tokens, iterIn);
+          if (fh === null) return false;
+          const opens = enclosingOpens(tokens, match, fh.forIdx);
+          let from = 0, to = tokens.length - 1, compOpen = -1;
+          if (opens.length > 0 && (tokens[opens[0]].text === "[" || tokens[opens[0]].text === "(" || tokens[opens[0]].text === "{")) {
+            compOpen = opens[0];
+            const compClose = match[compOpen];
+            if (hasWalrusInRange(tokens, compOpen, compClose)) return false;
+            const kind = compTargetKind(lex, compOpen);
+            if (kind === null) return false;
+            if (kind !== "safe") {
+              if (addList(kind)) grew = true;
+            }
+            from = compOpen;
+            to = compClose;
+          }
+          if (addItem({ name: tokens[fh.varIdx].text, defIdx: fh.varIdx, from, to, compOpen })) grew = true;
+          continue;
+        }
+
+        // (L3) JS membership/iteration: `L.includes(...)`, `L.indexOf(...)`, `for (const v of L)`, `L.some(v => ...)`
+        if (p >= 0 && tokens[p].kind === "ident" && tokens[p].text === "of") {
+          const v = prevNonNl(tokens, p);
+          if (v >= 0 && tokens[v].kind === "ident") {
+            if (addItem({ name: tokens[v].text, defIdx: v, from: 0, to: tokens.length - 1, compOpen: -1 })) grew = true;
+            continue;
+          }
+        }
+        if (nx < tokens.length && tokens[nx].kind === "punct" && tokens[nx].text === ".") {
+          const mTok = nextNonNl(tokens, nx);
+          if (mTok < tokens.length && tokens[mTok].kind === "ident") {
+            const mName = tokens[mTok].text;
+            if (mName === "includes" || mName === "indexOf") continue;
+            if (mName === "some" || mName === "every" || mName === "filter") {
+              const lp = nextNonNl(tokens, mTok);
+              if (lp < tokens.length && tokens[lp].kind === "punct" && tokens[lp].text === "(") {
+                const rp = match[lp];
+                const param = nextNonNl(tokens, lp);
+                const arrow = param < rp ? nextNonNl(tokens, param) : -1;
+                if (param < rp && tokens[param].kind === "ident" && arrow < rp &&
+                    tokens[arrow].kind === "punct" && tokens[arrow].text === "=>") {
+                  if (mName === "filter") {
+                    const eq = prevNonNl(tokens, i);
+                    if (eq < 0 || tokens[eq].kind !== "punct" || tokens[eq].text !== "=") return false;
+                    const lhs = prevNonNl(tokens, eq);
+                    if (lhs < 0 || tokens[lhs].kind !== "ident") return false;
+                    if (addList({ name: tokens[lhs].text, defIdx: lhs })) grew = true;
+                  }
+                  if (addItem({ name: tokens[param].text, defIdx: param, from: lp, to: rp, compOpen: -1 })) grew = true;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+
+        // (L4) `len(L)` / `bool(L)` or truthiness `if L:` / `if not L:`
+        if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === "(" &&
+            nx < tokens.length && tokens[nx].kind === "punct" && tokens[nx].text === ")") {
+          const cn = callNameAt(tokens, p);
+          if (cn === "len" || cn === "bool") continue;
+        }
+        if (p >= 0 && tokens[p].kind === "ident" && (tokens[p].text === "if" || tokens[p].text === "elif" ||
+            tokens[p].text === "not" || tokens[p].text === "and" || tokens[p].text === "or") &&
+            nx < tokens.length && ((tokens[nx].kind === "punct" && (tokens[nx].text === ":" || tokens[nx].text === ")")) ||
+            (tokens[nx].kind === "ident" && (tokens[nx].text === "and" || tokens[nx].text === "or")))) {
+          continue;
+        }
+
+        // (L6) Direct alias `L2 = L`
+        if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === "=" &&
+            (i + 1 >= tokens.length || tokens[i + 1].kind === "nl" ||
+             (tokens[i + 1].kind === "punct" && tokens[i + 1].text === ";"))) {
+          const lhs = prevNonNl(tokens, p);
+          if (isStmtAssignmentLhs(lex, lhs)) {
+            if (addList({ name: tokens[lhs].text, defIdx: lhs })) grew = true;
+            continue;
+          }
+        }
+
+        return false;
+      }
+    }
+
+    for (let ii = 0; ii < items.length; ii++) {
+      const it = items[ii];
+      for (let i = it.from; i <= it.to; i++) {
+        const t = tokens[i];
+        if (t.kind !== "ident" || t.text !== it.name || i === it.defIdx) continue;
+        const p = prevNonNl(tokens, i);
+        if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === ".") continue;
+        const nx = nextNonNl(tokens, i);
+
+        if (insideAnySink(i)) return false;
+        if (p >= 0 && tokens[p].kind === "punct" && (tokens[p].text === "/" || tokens[p].text === "+")) return false;
+        if (nx < tokens.length && tokens[nx].kind === "punct" && (tokens[nx].text === "/" || tokens[nx].text === "+")) return false;
+
+        // (I2) Leading output element of a tracked comprehension: `[v for v in L ...]`
+        if (it.compOpen >= 0 && p === it.compOpen && nx < tokens.length && tokens[nx].kind === "ident" && tokens[nx].text === "for") {
+          continue;
+        }
+
+        // (I1) Substring / membership / equality test: `v [not] in ...`, `... [not] in v`, `v == ...`, `v != ...`,
+        // `v.lower() in ...`, or `s.includes(v)` / `s.startswith(v)` / `s.endswith(v)` / `s.count(v)`.
+        let afterExpr = nx;
+        if (afterExpr < tokens.length && tokens[afterExpr].kind === "punct" && tokens[afterExpr].text === ".") {
+          const m = nextNonNl(tokens, afterExpr);
+          const lp = m < tokens.length ? nextNonNl(tokens, m) : -1;
+          if (m < tokens.length && tokens[m].kind === "ident" && SAFE_ITEM_METHODS.has(tokens[m].text) &&
+              lp >= 0 && lp < tokens.length && tokens[lp].kind === "punct" && tokens[lp].text === "(" &&
+              match[lp] === nextNonNl(tokens, lp)) {
+            afterExpr = nextNonNl(tokens, match[lp]);
+          }
+        }
+        if (afterExpr < tokens.length && tokens[afterExpr].kind === "ident") {
+          if (tokens[afterExpr].text === "in") continue;
+          if (tokens[afterExpr].text === "not") {
+            const a2 = nextNonNl(tokens, afterExpr);
+            if (a2 < tokens.length && tokens[a2].kind === "ident" && tokens[a2].text === "in") continue;
+          }
+        }
+        if (afterExpr < tokens.length && tokens[afterExpr].kind === "punct" &&
+            (tokens[afterExpr].text === "==" || tokens[afterExpr].text === "!=")) {
+          continue;
+        }
+        if (p >= 0 && tokens[p].kind === "ident" && tokens[p].text === "in" && !isAnyForIn(tokens, p)) continue;
+        if (p >= 0 && tokens[p].kind === "punct" && (tokens[p].text === "==" || tokens[p].text === "!=")) continue;
+        if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === "(" &&
+            nx < tokens.length && tokens[nx].kind === "punct" && tokens[nx].text === ")") {
+          const cn = callNameAt(tokens, p);
+          if (cn === "len") continue;
+          if (cn && SAFE_STR_MATCH_METHODS.has(cn)) {
+            const cDot = prevNonNl(tokens, prevNonNl(tokens, p));
+            if (cDot >= 0 && tokens[cDot].kind === "punct" && tokens[cDot].text === ".") continue;
+          }
+        }
+
+        // (I3) Direct `print(...)` argument
+        if (insidePrintOnly(i)) continue;
+
+        return false;
+      }
+    }
+
+    if (!grew) return true;
+  }
+  return false;
+}
+
+/** Decide whether a plain word-list literal at `[openIdx, closeIdx]` is provably data-only (never reaches `open`, `Path`,
+ *  `read_text`, `glob`, a path join, or any unknown call/indexing). */
+function wordListIsSafe(lex: ScriptLex, openIdx: number, closeIdx: number): boolean {
+  if (!lex.balanced || lex.hasOpaque) return false;
+  const { tokens, match } = lex;
+  const before = prevNonNl(tokens, openIdx);
+  if (before < 0) return false;
+  const bt = tokens[before];
+
+  // Context 1 & 2: `... in LIT` (membership test) or `for v in LIT` (inline loop / comprehension)
+  if (bt.kind === "ident" && bt.text === "in") {
+    if (!isAnyForIn(tokens, before)) {
+      const rawAfter = closeIdx + 1;
+      return rawAfter >= tokens.length || tokens[rawAfter].kind === "nl" ||
+        (tokens[rawAfter].kind === "punct" && DELIM_AFTER_LIST.has(tokens[rawAfter].text)) ||
+        (tokens[rawAfter].kind === "ident" && KW_AFTER_LIST.has(tokens[rawAfter].text));
+    }
+    const fh = forHeaderBeforeIn(tokens, before);
+    if (fh === null) return false;
+    const opens = enclosingOpens(tokens, match, fh.forIdx);
+    const lists: TaintedList[] = [];
+    let from = 0, to = tokens.length - 1, compOpen = -1;
+    if (opens.length > 0 && (tokens[opens[0]].text === "[" || tokens[opens[0]].text === "(" || tokens[opens[0]].text === "{")) {
+      compOpen = opens[0];
+      const compClose = match[compOpen];
+      if (hasWalrusInRange(tokens, compOpen, compClose)) return false;
+      const kind = compTargetKind(lex, compOpen);
+      if (kind === null) return false;
+      if (kind !== "safe") lists.push(kind);
+      from = compOpen;
+      to = compClose;
+    }
+    return taintSafe(lex, lists, [{ name: tokens[fh.varIdx].text, defIdx: fh.varIdx, from, to, compOpen }]);
+  }
+
+  // Context 3: `[const|let|var] NAME = LIT`
+  if (bt.kind === "punct" && bt.text === "=") {
+    const lhs = prevNonNl(tokens, before);
+    if (!isStmtAssignmentLhs(lex, lhs)) return false;
+    return taintSafe(lex, [{ name: tokens[lhs].text, defIdx: lhs }], []);
+  }
+
+  return false;
+}
+
+/** 1-based line number of `offset` inside `text`. */
+function lineOfOffset(text: string, offset: number): number {
+  let line = 1;
+  const end = Math.min(offset, text.length);
+  for (let i = 0; i < end; i++) {
+    if (text[i] === "\n") line += 1;
+  }
+  return line;
+}
+
+/** Fail-closed check: true ONLY when `tokens[openIdentIdx]` (`open`) is called with balanced parens and an explicit
+ *  write-only mode literal (`'w'`, `'wb'`, `'wt'`, `'a'`, `'x'`, etc., never `'r'`, `'+'`, default, or dynamic). */
+function isWriteOnlyOpenCall(program: string, lex: ScriptLex, openIdentIdx: number): boolean {
+  const { tokens, match } = lex;
+  if (openIdentIdx < 0 || openIdentIdx >= tokens.length) return false;
+  if (tokens[openIdentIdx].kind !== "ident" || tokens[openIdentIdx].text !== "open") return false;
+  if (program === "perl") return false;
+  const openParen = nextNonNl(tokens, openIdentIdx);
+  if (openParen >= tokens.length || tokens[openParen].kind !== "punct" || tokens[openParen].text !== "(") return false;
+  const closeParen = match[openParen];
+  if (closeParen <= openParen) return false;
+
+  let modePositionalIndex = 1;
+  const prev = prevNonNl(tokens, openIdentIdx);
+  if (prev >= 0 && tokens[prev].kind === "punct" && tokens[prev].text === ".") {
+    const recv = prevNonNl(tokens, prev);
+    if (recv < 0) return false;
+    const rt = tokens[recv];
+    if (rt.kind === "ident") {
+      if (rt.text === "os" || rt.text === "posix") return false;
+      if (rt.text === "io" || rt.text === "codecs" || rt.text === "File" || rt.text === "IO") {
+        modePositionalIndex = 1;
+      } else {
+        modePositionalIndex = 0;
+      }
+    } else if (rt.kind === "punct" && rt.text === ")") {
+      modePositionalIndex = 0;
+    } else {
+      return false;
+    }
+  }
+
+  // Split top-level arguments inside `(...)` (ignoring newlines), rejecting `*`/`**` unpacking.
+  const args: number[][] = [];
+  let cur: number[] = [];
+  let depth = 0;
+  for (let k = openParen + 1; k < closeParen; k++) {
+    const t = tokens[k];
+    if (t.kind === "nl") continue;
+    if (t.kind === "punct" && (t.text === "(" || t.text === "[" || t.text === "{")) {
+      depth += 1;
+      cur.push(k);
+    } else if (t.kind === "punct" && (t.text === ")" || t.text === "]" || t.text === "}")) {
+      depth -= 1;
+      cur.push(k);
+    } else if (depth === 0 && t.kind === "punct" && t.text === ",") {
+      if (cur.length > 0) args.push(cur);
+      cur = [];
+    } else {
+      cur.push(k);
+    }
+  }
+  if (cur.length > 0) args.push(cur);
+
+  let modeExpr: number[] | null = null;
+  let posIndex = 0;
+  for (const arg of args) {
+    const first = tokens[arg[0]];
+    if (first.kind === "punct" && (first.text === "*" || first.text === "**")) return false;
+    if (arg.length >= 2 && first.kind === "ident" && tokens[arg[1]].kind === "punct" && tokens[arg[1]].text === "=") {
+      if (first.text === "mode") {
+        if (modeExpr !== null) return false;
+        modeExpr = arg.slice(2);
+      }
+    } else {
+      if (posIndex === modePositionalIndex) {
+        if (modeExpr !== null) return false;
+        modeExpr = arg;
+      }
+      posIndex += 1;
+    }
+  }
+  if (modeExpr === null || modeExpr.length !== 1) return false;
+  const mt = tokens[modeExpr[0]];
+  return mt.kind === "str" && WRITE_ONLY_OPEN_MODE.test(mt.text);
+}
+
+/** Fail-closed check: returns `false` ONLY when the script has no real read call (every `SCRIPT_READ_CALL` match is
+ *  either inside a comment/plain string literal or is an explicit write-only `open(..., 'w'|'a'|'x')`, with balanced
+ *  syntax, no eval/exec/reflection, no shell-out calls, and no uncalled `open` alias). */
+function scriptHasReadCall(program: string, text: string, lex: ScriptLex): boolean {
+  if (!lex.balanced || lex.hasOpaque || lex.hasExec) return true;
+  const { tokens, nonCodeSpans } = lex;
+  const identAt: Map<number, number> = new Map();
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind !== "ident") continue;
+    identAt.set(t.start, i);
+    // Reject bare uncalled `open` aliases such as `f = open; f('token').read()`.
+    if (t.text === "open") {
+      const prev = prevNonNl(tokens, i);
+      const next = nextNonNl(tokens, i);
+      const isAttr = prev >= 0 && tokens[prev].kind === "punct" && tokens[prev].text === ".";
+      const isKwargName = next < tokens.length && tokens[next].kind === "punct" && tokens[next].text === "=";
+      if (!isAttr && !isKwargName && !isWriteOnlyOpenCall(program, lex, i)) return true;
+    }
+  }
+  const inNonCode = (start: number, end: number): boolean =>
+    nonCodeSpans.some((sp) => sp.start <= start && end <= sp.end);
+
+  SCRIPT_READ_CALL.lastIndex = 0;
+  for (let rm = SCRIPT_READ_CALL.exec(text); rm !== null; rm = SCRIPT_READ_CALL.exec(text)) {
+    const mStart = rm.index;
+    const mEnd = mStart + rm[0].length;
+    if (inNonCode(mStart, mEnd)) continue;
+    if (rm[0].startsWith("open")) {
+      const idx = identAt.get(mStart);
+      if (idx !== undefined && isWriteOnlyOpenCall(program, lex, idx)) continue;
+      return true;
+    }
+    if (rm[0] === "File.open" || rm[0] === "IO.open") {
+      const idx = identAt.get(mStart + rm[0].indexOf("open"));
+      if (idx !== undefined && isWriteOnlyOpenCall(program, lex, idx)) continue;
+      return true;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** True when a token at `pos` sits inside a `SAFE_TEXT_CONSUMERS` call and NOT inside any `PATH_SINK_CALLS`. */
+function insideSafeTextConsumerOnly(lex: ScriptLex, pos: number): boolean {
+  const { tokens, match } = lex;
+  const opens = enclosingOpens(tokens, match, pos);
+  let sawSafe = false;
+  for (const o of opens) {
+    if (tokens[o].text !== "(") continue;
+    const cn = callNameAt(tokens, o);
+    if (cn && PATH_SINK_CALLS.has(cn)) return false;
+    if (cn && SAFE_TEXT_CONSUMERS.has(cn)) sawSafe = true;
+  }
+  return sawSafe;
+}
+
+/** True when a `QUOTED` hit sits strictly inside a multi-line triple-quoted text literal (`'''...'''` / `"""..."""`)
+ *  whose body contains whitespace and no read call, and whose value only reaches safe text/write operations (`write`,
+ *  `write_text`, `re.sub`, `replace`, `print`, `encode`) without indexing, splitting, concatenation, or path sinks. */
+function tripleQuotedTextIsSafe(lex: ScriptLex, tstrIdx: number): boolean {
+  if (!lex.balanced || lex.hasOpaque || lex.hasExec) return false;
+  const { tokens } = lex;
+  const tok = tokens[tstrIdx];
+  if (tok.kind !== "tstr" || !anySpace(tok.text)) return false;
+  SCRIPT_READ_CALL.lastIndex = 0;
+  if (SCRIPT_READ_CALL.test(tok.text)) return false;
+
+  const isBadAdj = (idx: number): boolean => {
+    if (idx < 0 || idx >= tokens.length) return false;
+    const t = tokens[idx];
+    return t.kind === "punct" && (t.text === "." || t.text === "[" || t.text === "(" ||
+      t.text === "+" || t.text === "/" || t.text === "*" || t.text === "%");
+  };
+  const before = prevNonNl(tokens, tstrIdx);
+  const after = nextNonNl(tokens, tstrIdx);
+  if (isBadAdj(after)) return false;
+
+  if (insideSafeTextConsumerOnly(lex, tstrIdx)) {
+    if (isBadAdj(before)) return false;
+    return true;
+  }
+
+  // Bound to a statement-level variable: `[const|let|var] NAME = '''...'''`
+  if (before >= 0 && tokens[before].kind === "punct" && tokens[before].text === "=") {
+    const rawAfter = tstrIdx + 1;
+    if (rawAfter < tokens.length && tokens[rawAfter].kind !== "nl" &&
+        !(tokens[rawAfter].kind === "punct" && tokens[rawAfter].text === ";")) {
+      return false;
+    }
+    const lhs = prevNonNl(tokens, before);
+    if (!isStmtAssignmentLhs(lex, lhs)) return false;
+    const name = tokens[lhs].text;
+    for (let i = 0; i < tokens.length; i++) {
+      if (i === lhs) continue;
+      const t = tokens[i];
+      if (t.kind !== "ident" || t.text !== name) continue;
+      const p = prevNonNl(tokens, i);
+      if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === ".") continue;
+      const nx = nextNonNl(tokens, i);
+      if (isBadAdj(p) || isBadAdj(nx)) return false;
+      if (p >= 0 && tokens[p].kind === "punct" && tokens[p].text === "=") return false;
+      if (nx < tokens.length && tokens[nx].kind === "punct" && tokens[nx].text === "=") return false;
+      if (!insideSafeTextConsumerOnly(lex, i)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** Calls that could build or shift a path outside literal git-tracked opens. */
+const TRACKED_SCRIPT_FORBIDDEN: ReadonlySet<string> = new Set([
+  "join", "joinpath", "expanduser", "chdir", "fchdir", "with_name", "with_stem", "with_suffix",
+  "glob", "iglob", "rglob", "listdir", "scandir", "walk", "iterdir", "parent", "parents",
+]);
+
+/** Calls that take a name as an argument and bind nothing. */
+const PLAIN_READERS: ReadonlySet<string> = new Set(["open", "Path", "PurePath", "PosixPath", "print"]);
+
+/** Extract the single literal string argument of a `Path("lit")` / `open("lit", ...)` call, or null if dynamic/complex. */
+function literalFirstPathArg(
+  lex: ScriptLex,
+  callIdentIdx: number,
+  litVars: ReadonlyMap<string, string | null>,
+  litPathVars: ReadonlyMap<string, string | null>,
+  allowPathExpr: boolean,
+): string | null {
+  const { tokens, match } = lex;
+  const openParen = nextNonNl(tokens, callIdentIdx);
+  if (openParen >= tokens.length || tokens[openParen].kind !== "punct" || tokens[openParen].text !== "(") return null;
+  const closeParen = match[openParen];
+  if (closeParen < 0) return null;
+  const args: number[][] = [];
+  let cur: number[] = [];
+  let depth = 0;
+  for (let k = openParen + 1; k < closeParen; k++) {
+    const t = tokens[k];
+    if (t.kind === "nl") continue;
+    if (t.kind === "punct" && (t.text === "(" || t.text === "[" || t.text === "{")) {
+      depth += 1;
+      cur.push(k);
+    } else if (t.kind === "punct" && (t.text === ")" || t.text === "]" || t.text === "}")) {
+      depth -= 1;
+      cur.push(k);
+    } else if (depth === 0 && t.kind === "punct" && t.text === ",") {
+      if (cur.length === 0) return null;
+      args.push(cur);
+      cur = [];
+    } else {
+      cur.push(k);
+    }
+  }
+  if (cur.length > 0) args.push(cur);
+  if (args.length === 0) return null;
+  let pathExpr: number[] | null = null;
+  for (const arg of args) {
+    const first = tokens[arg[0]];
+    if (first.kind === "punct" && (first.text === "*" || first.text === "**")) return null;
+    if (arg.length >= 2 && first.kind === "ident" && tokens[arg[1]].kind === "punct" && tokens[arg[1]].text === "=") {
+      if (first.text === "file") pathExpr = arg.slice(2);
+    } else if (pathExpr === null) {
+      pathExpr = arg;
+    }
+  }
+  if (pathExpr === null || pathExpr.length === 0) return null;
+  if (pathExpr.length === 1) {
+    const tok = tokens[pathExpr[0]];
+    if (tok.kind === "str") return tok.text;
+    if (tok.kind === "ident") {
+      const s = litVars.get(tok.text);
+      if (typeof s === "string") return s;
+      if (allowPathExpr) {
+        const p = litPathVars.get(tok.text);
+        if (typeof p === "string") return p;
+      }
+    }
+    return null;
+  }
+  if (allowPathExpr && pathExpr.length >= 4) {
+    const fnTok = tokens[pathExpr[0]];
+    const lp = tokens[pathExpr[1]];
+    const rp = tokens[pathExpr[pathExpr.length - 1]];
+    if (fnTok.kind === "ident" && (fnTok.text === "Path" || fnTok.text === "PurePath" || fnTok.text === "PosixPath") &&
+        lp.kind === "punct" && lp.text === "(" && rp.kind === "punct" && rp.text === ")" &&
+        match[pathExpr[1]] === pathExpr[pathExpr.length - 1]) {
+      return literalFirstPathArg(lex, pathExpr[0], litVars, litPathVars, false);
+    }
+  }
+  return null;
+}
+
+/** True ONLY when every read call in the script opens a literal, non-credential, regular file tracked by git in `cwd`'s
+ *  checkout (`git.tracked`). Any dynamic read, glob/walk, path-join, home/untracked file, or escaping symlink returns false. */
+function scriptReadsOnlyTrackedFiles(
+  host: Host,
+  program: string,
+  text: string,
+  lex: ScriptLex,
+  cwd: string | null,
+  cat: CredentialCatalog,
+): boolean {
+  if (!cwd || !cwd.startsWith("/") || !lex.balanced || lex.hasOpaque || lex.hasExec) return false;
+  const { tokens, match, nonCodeSpans } = lex;
+  const identAt: Map<number, number> = new Map();
+  const litVars: Map<string, string | null> = new Map();
+  const litPathVars: Map<string, string | null> = new Map();
+  const boundAt: Map<string, number> = new Map();
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind !== "ident") continue;
+    identAt.set(t.start, i);
+    if (TRACKED_SCRIPT_FORBIDDEN.has(t.text)) return false;
+    if (t.text === "open") {
+      const prev = prevNonNl(tokens, i);
+      const next = nextNonNl(tokens, i);
+      const isAttr = prev >= 0 && tokens[prev].kind === "punct" && tokens[prev].text === ".";
+      const isKwarg = next < tokens.length && tokens[next].kind === "punct" && tokens[next].text === "=";
+      if (!isAttr && !isKwarg && (next >= tokens.length || tokens[next].kind !== "punct" || tokens[next].text !== "(")) {
+        return false;
+      }
+    }
+    const eq = nextNonNl(tokens, i);
+    if (eq < tokens.length && tokens[eq].kind === "punct" && tokens[eq].text === "=" && isStmtAssignmentLhs(lex, i)) {
+      if (!boundAt.has(t.text)) boundAt.set(t.text, i);
+      const rhs = nextNonNl(tokens, eq);
+      const afterRhs = nextNonNl(tokens, rhs);
+      const endsStmt = afterRhs >= tokens.length || tokens[afterRhs].kind === "nl" ||
+        (tokens[afterRhs].kind === "punct" && tokens[afterRhs].text === ";");
+      if (rhs < tokens.length && tokens[rhs].kind === "str" && endsStmt) {
+        litVars.set(t.text, litVars.has(t.text) ? null : tokens[rhs].text);
+      } else if (rhs < tokens.length && tokens[rhs].kind === "ident" &&
+          (tokens[rhs].text === "Path" || tokens[rhs].text === "PurePath" || tokens[rhs].text === "PosixPath")) {
+        const lp = nextNonNl(tokens, rhs);
+        const rp = lp < tokens.length && tokens[lp].text === "(" ? match[lp] : -1;
+        const afterCall = rp >= 0 ? nextNonNl(tokens, rp) : -1;
+        const callEnds = afterCall >= 0 && (afterCall >= tokens.length || tokens[afterCall].kind === "nl" ||
+          (tokens[afterCall].kind === "punct" && tokens[afterCall].text === ";"));
+        const p = callEnds ? literalFirstPathArg(lex, rhs, litVars, litPathVars, false) : null;
+        litPathVars.set(t.text, p !== null && !litPathVars.has(t.text) ? p : null);
+      } else {
+        litVars.set(t.text, null);
+        litPathVars.set(t.text, null);
+      }
+    }
+  }
+  // A name stands for its literal only while nothing else can bind it (`for p in`, `as p`, `def f(p)`, `p +=`, `:=`, a tuple):
+  // every other mention is `p.attr`, another object's `.p` that is not assigned, or one plain argument of a reader.
+  const textAt = (k: number): string => k >= 0 && k < tokens.length && tokens[k].kind !== "str" ? tokens[k].text : "";
+  for (let i = 0; i < tokens.length; i++) {
+    const name = tokens[i].text, first = tokens[i].kind === "ident" ? boundAt.get(name) : undefined;
+    if (first === undefined || first === i) continue;
+    const before = textAt(prevNonNl(tokens, i)), after = textAt(nextNonNl(tokens, i));
+    if (before === "." ? after !== "=" : after === ".") continue;
+    const open = enclosingOpens(tokens, match, i)[0] ?? -1, callee = open < 0 ? -1 : prevNonNl(tokens, open);
+    if (["(", ",", "="].includes(before) && [")", ","].includes(after) && PLAIN_READERS.has(textAt(callee)) &&
+        !["def", "class", "case"].includes(textAt(prevNonNl(tokens, callee)))) continue;
+    litVars.set(name, null);
+    litPathVars.set(name, null);
+  }
+  const inNonCode = (start: number, end: number): boolean =>
+    nonCodeSpans.some((sp) => sp.start <= start && end <= sp.end);
+  const opened: string[] = [];
+  const addPath = (p: string | null): boolean => {
+    if (p === null || p === "" || p.startsWith("~") || p.startsWith("$HOME") || anySpace(p)) return false;
+    const base = rsplit1(p, "/");
+    if (cat.scriptTails.has(base) || base.startsWith(".git-credentials") || base.startsWith("git-credentials")) return false;
+    const abs = p.startsWith("/") ? normpath(p) : normpath(join(cwd, p));
+    if (isCredential(abs, cat) || holdsProviderConfig(abs, false, false)) return false;
+    if (!opened.includes(p)) opened.push(p);
+    return true;
+  };
+
+  SCRIPT_READ_CALL.lastIndex = 0;
+  for (let rm = SCRIPT_READ_CALL.exec(text); rm !== null; rm = SCRIPT_READ_CALL.exec(text)) {
+    const mStart = rm.index;
+    const mEnd = mStart + rm[0].length;
+    if (inNonCode(mStart, mEnd)) continue;
+    const raw = rm[0];
+    if (raw.startsWith("open")) {
+      const idx = identAt.get(mStart);
+      if (idx === undefined) return false;
+      if (isWriteOnlyOpenCall(program, lex, idx)) continue;
+      if (!addPath(literalFirstPathArg(lex, idx, litVars, litPathVars, true))) return false;
+      continue;
+    }
+    if (raw === "io.open" || raw === "codecs.open" || raw === "File.open" || raw === "IO.open") {
+      const idx = identAt.get(mStart + raw.indexOf("open"));
+      if (idx === undefined) return false;
+      if (isWriteOnlyOpenCall(program, lex, idx)) continue;
+      if (!addPath(literalFirstPathArg(lex, idx, litVars, litPathVars, true))) return false;
+      continue;
+    }
+    if (raw === "readFileSync" || raw === "fs.readFileSync") {
+      const idx = identAt.get(mStart + raw.indexOf("readFileSync"));
+      if (idx === undefined) return false;
+      if (!addPath(literalFirstPathArg(lex, idx, litVars, litPathVars, false))) return false;
+      continue;
+    }
+    if (raw.startsWith("Path") || raw.startsWith("PurePath") || raw.startsWith("PosixPath")) {
+      const idx = identAt.get(mStart);
+      if (idx === undefined) return false;
+      const lp = nextNonNl(tokens, idx);
+      const rp = lp < tokens.length && tokens[lp].text === "(" ? match[lp] : -1;
+      const after = rp >= 0 ? nextNonNl(tokens, rp) : -1;
+      if (after >= 0 && after < tokens.length && tokens[after].kind === "punct" && tokens[after].text === "/") return false;
+      if (!addPath(literalFirstPathArg(lex, idx, litVars, litPathVars, false))) return false;
+      continue;
+    }
+    if (raw.startsWith(".read_text") || raw.startsWith(".read_bytes")) {
+      const dotIdx = identAt.get(mStart + 1);
+      if (dotIdx === undefined) return false;
+      const dotTok = prevNonNl(tokens, dotIdx);
+      const recv = dotTok >= 0 ? prevNonNl(tokens, dotTok) : -1;
+      if (recv < 0) return false;
+      if (tokens[recv].kind === "ident") {
+        const beforeRecv = prevNonNl(tokens, recv);
+        const isAttr = beforeRecv >= 0 && tokens[beforeRecv].kind === "punct" && tokens[beforeRecv].text === ".";
+        const p = isAttr ? null : litPathVars.get(tokens[recv].text);
+        if (typeof p === "string" && addPath(p)) continue;
+      } else if (tokens[recv].kind === "punct" && tokens[recv].text === ")") {
+        const lp = match[recv];
+        const fn = lp >= 0 ? prevNonNl(tokens, lp) : -1;
+        if (fn >= 0 && tokens[fn].kind === "ident" &&
+            (tokens[fn].text === "Path" || tokens[fn].text === "PurePath" || tokens[fn].text === "PosixPath")) {
+          if (addPath(literalFirstPathArg(lex, fn, litVars, litPathVars, false))) continue;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+  if (opened.length === 0) return false;
+  return host.fact("git.tracked", { dir: cwd, paths: opened }) === true;
+}
+
+/** `_script_reads_one(text, rows, environ, cwd)`: a script body that opens a credentials path. A script that only
+ *  writes a file (every `open(...)` is an explicit write-only mode and no other read call exists) passes; a quoted
+ *  word inside a data-only plain word list or a multi-line triple-quoted text payload that never reaches `open`,
+ *  `Path`, `read_text`, `glob`, or a join passes; a bare `scriptTails` word in a script that only reads git-tracked
+ *  non-credential files of this checkout passes; every direct path, bound name, untracked/home read, or list element
+ *  that can reach a read/path sink stays refused and reports its 1-based line number, rule kind, and path. */
+function scriptReadsOne(
+  host: Host,
+  program: string,
+  text: string,
+  cat: CredentialCatalog,
+  env: Env,
+  cwd: string | null,
+): ScriptHit | null {
   SCRIPT_READ_CALL.lastIndex = 0;
   if (!SCRIPT_READ_CALL.test(text)) return null;
   const homeDir = env("HOME");
   const xdgDir = env("XDG_CONFIG_HOME");
   const ghDir = env("GH_CONFIG_DIR");
   const tails = cat.scriptTails;
-  const quoted: string[] = [];
+  const matches: ScriptMatch[] = [];
   QUOTED.lastIndex = 0;
-  for (let m = QUOTED.exec(text); m !== null; m = QUOTED.exec(text)) quoted.push(m[2]);
-  for (const spelled of quoted) {
+  for (let m = QUOTED.exec(text); m !== null; m = QUOTED.exec(text)) {
+    matches.push({ text: m[2], start: m.index, end: m.index + m[0].length });
+  }
+  if (matches.length === 0) return null;
+
+  // Lex lazily only when a candidate actually matches a credential path, tail, or multi-part row.
+  let lexCache: ScriptLex | null = null;
+  let hasReadCache: boolean | null = null;
+  let onlyTrackedCache: boolean | null = null;
+  let spanToTok: Map<string, number> | null = null;
+  let tstrIndices: number[] | null = null;
+  const listVerdict: Map<number, boolean> = new Map();
+  const tstrVerdict: Map<number, boolean> = new Map();
+  const ensureLex = (): ScriptLex => {
+    if (lexCache === null) {
+      lexCache = lexScript(text, program);
+      spanToTok = new Map();
+      tstrIndices = [];
+      for (let i = 0; i < lexCache.tokens.length; i++) {
+        const tok = lexCache.tokens[i];
+        if (tok.kind === "str") spanToTok.set(tok.start + ":" + tok.end, i);
+        else if (tok.kind === "tstr") tstrIndices.push(i);
+      }
+    }
+    return lexCache;
+  };
+  const hasRealRead = (): boolean => {
+    if (hasReadCache === null) hasReadCache = scriptHasReadCall(program, text, ensureLex());
+    return hasReadCache;
+  };
+  const onlyReadsTracked = (): boolean => {
+    if (onlyTrackedCache === null) onlyTrackedCache = scriptReadsOnlyTrackedFiles(host, program, text, ensureLex(), cwd, cat);
+    return onlyTrackedCache;
+  };
+  const isSafeWordListMatch = (start: number, end: number): boolean => {
+    const lex = ensureLex();
+    if (!lex.balanced || lex.hasOpaque) return false;
+    const tokIdx = spanToTok!.get(start + ":" + end);
+    if (tokIdx === undefined) return false;
+    const box = enclosingPlainWordList(lex, tokIdx);
+    if (box === null) return false;
+    const cached = listVerdict.get(box.openIdx);
+    if (cached !== undefined) return cached;
+    const safe = wordListIsSafe(lex, box.openIdx, box.closeIdx);
+    listVerdict.set(box.openIdx, safe);
+    return safe;
+  };
+  const isSafeTripleQuotedInnerMatch = (start: number, end: number, matchedText: string): boolean => {
+    const lex = ensureLex();
+    if (!lex.balanced || lex.hasOpaque || lex.hasExec) return false;
+    for (const idx of tstrIndices!) {
+      const tok = lex.tokens[idx];
+      if (tok.start < start && end < tok.end) {
+        if (tok.text === matchedText) return false;
+        const cached = tstrVerdict.get(idx);
+        if (cached !== undefined) return cached;
+        const safe = tripleQuotedTextIsSafe(lex, idx);
+        tstrVerdict.set(idx, safe);
+        return safe;
+      }
+    }
+    return false;
+  };
+  const isSafeMatch = (m: ScriptMatch): boolean =>
+    isSafeWordListMatch(m.start, m.end) || isSafeTripleQuotedInnerMatch(m.start, m.end, m.text);
+
+  for (const m of matches) {
+    const spelled = m.text;
     let path = spelled;
     if (path.startsWith("~/") && homeDir) path = homeDir + path.slice(1);
     else if (path.startsWith("$HOME/") && homeDir) path = homeDir + path.slice("$HOME".length);
     else if (path.startsWith("$XDG_CONFIG_HOME/") && isabs(xdgDir)) path = xdgDir + path.slice("$XDG_CONFIG_HOME".length);
     else if (path.startsWith("$GH_CONFIG_DIR/") && isabs(ghDir)) path = ghDir + path.slice("$GH_CONFIG_DIR".length);
+    let hitPath: string | null = null;
+    let hitRule = "";
+    let isBareTail = false;
     if (path.startsWith("/")) {
       const norm = normpath(path);
-      if (isCredential(norm, cat)) return norm;
+      const rule = credentialRule(norm, cat);
+      if (rule !== null) {
+        hitPath = norm;
+        hitRule = "script credential path `" + safeWord(rule) + "`, path `" + safeWord(displayPath(norm, homeDir)) + "`";
+      }
     } else if (!anySpace(spelled)) {
       const bases: (string | null)[] = [cwd, path.includes("/") ? homeDir : null,
         path.includes("/") && isabs(xdgDir) ? xdgDir : null];
       for (const base of bases) {
         if (base) {
           const norm = normpath(join(base, path));
-          if (isCredential(norm, cat)) return norm;
+          const rule = credentialRule(norm, cat);
+          if (rule !== null) {
+            hitPath = norm;
+            hitRule = "script credential path `" + safeWord(rule) + "`, path `" + safeWord(displayPath(norm, homeDir)) + "`";
+            break;
+          }
         }
       }
     }
-    if (!anySpace(spelled)) {
+    if (hitPath === null && !anySpace(spelled)) {
       const base = rsplit1(spelled, "/");
-      if (tails.has(base)) return spelled;
-      if ((base.startsWith(".git-credentials") || base.startsWith("git-credentials")) &&
+      if (tails.has(base)) {
+        hitPath = spelled;
+        isBareTail = true;
+        hitRule = "script bare-word tail for `" + safeWord(cat.tailRules.get(base) ?? base) + "`";
+      } else if ((base.startsWith(".git-credentials") || base.startsWith("git-credentials")) &&
           !(base.endsWith(".example") || base.endsWith(".sample") || base.endsWith(".template"))) {
-        return spelled;
+        hitPath = spelled;
+        hitRule = "script bare-word tail for `*/.git-credentials*`";
       }
     }
+    if (hitPath !== null) {
+      if (!hasRealRead()) return null;
+      if (isSafeMatch(m)) continue;
+      if (isBareTail && onlyReadsTracked()) continue;
+      return { path: hitPath, words: [spelled], lines: [lineOfOffset(text, m.start)], rule: hitRule };
+    }
   }
-  const quotedSet = new Set(quoted);
+
+  const allQuoted = new Set(matches.map((m) => m.text));
   for (const row of cat.rows) {
-    if (!row.deny && row.parts.length >= 2 && row.parts.every((p) => quotedSet.has(p))) return row.parts.join("/");
+    if (row.deny || row.parts.length < 2 || !row.parts.every((p) => allQuoted.has(p))) continue;
+    if (!hasRealRead()) return null;
+    const partLines: number[] = [];
+    let allPartsActive = true;
+    for (const p of row.parts) {
+      const active = matches.find((m) => m.text === p && !isSafeMatch(m));
+      if (!active) { allPartsActive = false; break; }
+      partLines.push(lineOfOffset(text, active.start));
+    }
+    if (allPartsActive) {
+      return {
+        path: row.parts.join("/"),
+        words: row.parts,
+        lines: partLines,
+        rule: "script path parts for `" + safeWord(row.spelled) + "`",
+      };
+    }
   }
   return null;
 }
@@ -988,6 +2440,44 @@ function namesItsVariables(host: Host, text: string, shell: ShellRead, at: numbe
   return printed !== null && !printed.opaque && printed.names.every((name) => !DOUBTFUL_NAME.test(name));
 }
 
+function isTextOnlySink(c: ShellCommand): boolean {
+  if (c.args.length === 0 || c.args[0].dynamic) return false;
+  if (c.program === "fab") return c.args[0].text === "task";
+  if (c.program === "fleet") return c.args[0].text === "chat" || c.args[0].text === "dm";
+  return false;
+}
+
+function isNonPushingHeredocText(shell: ShellRead): boolean {
+  if (shell.unread !== "heredoc" || shell.scripts.length > 0 || shell.commands.length === 0) return false;
+  let hasSink = false;
+  let hasBody = false;
+  const isCatToSink = (c: ShellCommand, idx: number): boolean =>
+    c.program === "cat" &&
+    c.redirects.every(([op, to]: readonly [string, ShellReadWord]) => op === "<" || (!to.dynamic && to.text === "/dev/null")) &&
+    shell.commands.some((dst: ShellCommand) => dst.piped_from === idx && isTextOnlySink(dst));
+  for (let i = 0; i < shell.commands.length; i += 1) {
+    const c = shell.commands[i];
+    if (c.origin !== "top" || c.program === "" || c.words.length === 0 || c.words[0].dynamic) return false;
+    const sink = isTextOnlySink(c);
+    const catToSink = !sink && isCatToSink(c, i);
+    const benignPipe = c.stdin_body === null && (c.program === "cd" || c.program === "head" || c.program === "tail");
+    if (!sink && !catToSink && !benignPipe) return false;
+    if (sink) hasSink = true;
+    if (c.stdin_body !== null) {
+      if (!sink && !catToSink) return false;
+      const [body, literal] = c.stdin_body;
+      if (!literal && (body.includes("$(") || body.includes("`"))) return false;
+      hasBody = true;
+    }
+  }
+  return hasSink && hasBody;
+}
+
+function unreadDetail(shell: ShellRead): string {
+  const why = shell.unread ?? "";
+  return typeof shell.unread_line === "number" ? why + ", line " + shell.unread_line : why;
+}
+
 export function judge(facts: Facts, host: Host): Verdict {
   const env = environ(host);
   if (facts.tool !== null && FILE_TOOLS.includes(facts.tool)) return readRefuses(facts, host, env);
@@ -1007,10 +2497,15 @@ export function judge(facts: Facts, host: Host): Verdict {
     const args = command.args.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
     const dumpsEnvironment = (command.program === "env" ||
       (command.words.length === 0 && command.wrapped.includes("env"))) && args.length === 0;
-    const readsSecret = command.program === "printenv" &&
-      (args.length === 0 || args.some((name) => SECRET_NAME.test(name)));
+    const secretArg = command.program === "printenv" ? args.find((name: string) => SECRET_NAME.test(name)) : undefined;
+    const readsSecret = command.program === "printenv" && (args.length === 0 || secretArg !== undefined);
     if ((dumpsEnvironment && !namesItsVariables(host, facts.command ?? "", shell, at)) || readsSecret) {
-      return { kind: "refuse", reason: "This command prints environment credentials; name a non-secret variable instead." };
+      const word = secretArg !== undefined ? safeWord(secretArg) : (command.program || "env");
+      return {
+        kind: "refuse",
+        reason: "This command prints environment credentials. The word that matched is `" + word +
+          "`. Name a non-secret variable instead (for example `printenv HOME`, or `env | grep '^PREFIX_'` matching only non-secret names).",
+      };
     }
   }
   const cat = credentialCatalog(host, env);
@@ -1024,60 +2519,124 @@ export function judge(facts: Facts, host: Host): Verdict {
   let possibleVal: boolean | null = null;
   const isPossible = (): boolean =>
     possibleVal ?? (possibleVal = credentialMentioned(facts.command as string, rows) || commands.some((c) => searchesATree(c)));
-  let unsure = parse().unread !== null && isPossible();
+  // A shell parse failure becomes a credential-read refusal when the command text mentions a credential path,
+  // or when a parsed recursive search is still open at the unread boundary or carries a dynamic root.
+  const unreadUnsure = shell.unread !== null && !isNonPushingHeredocText(shell) && (
+    credentialMentioned(facts.command as string, rows) ||
+    commands.some((c, i) => searchesATree(c) && (i === commands.length - 1 || searchRoots(c, false).some((w) => w.dynamic)))
+  );
+  let unsure = false;
+  let unknownCd: string | null = null;
+  let activeUnknownCd: string | null = null;
+  let backtickWord: string | null = null;
 
-  const hit = (value: ShellReadWord, cwd: string | null): string | null => {
+  const homeDir = env("HOME");
+  const typedWord = (w: string): string => asTyped(w, homeDir, facts.command);
+
+  const hit = (value: ShellReadWord, cwd: string | null): { readonly path: string; readonly word: string; readonly rule: string } | null => {
     const text = value.text;
-    if (holdsProviderConfig(join(cwd ?? "", text), value.glob, false)) return "config.json";
+    if (holdsProviderConfig(join(cwd ?? "", text), value.glob, false)) {
+      return { path: "config.json", word: typedWord(text), rule: "provider config.json" };
+    }
     if (value.dynamic) {
       // A word the shell has yet to finish isn't a read, unless what it spells ends in a credential's name.
       const tail = rsplit1(text, "/");
       if (tail !== "" && !stillUnsettled(tail) && isPossible() &&
           rows.some((row) => !row.deny && fnmatch(tail, rsplit1(row.pattern, "/")))) {
         unsure = true;
+        if (backtickWord === null && text.includes("`")) backtickWord = text;
       }
       return null;
     }
     const path = text.startsWith("/") ? text : cwd ? join(cwd, text) : null;
     if (path === null) {
-      if (isPossible() && rows.some((row) => !row.deny && fnmatch(text, "*" + rsplit1(row.pattern, "/")))) unsure = true;
+      if ((isPossible() || facts.cwd !== null) && rows.some((row) => !row.deny && fnmatch(text, "*" + rsplit1(row.pattern, "/")))) {
+        unsure = true;
+        if (activeUnknownCd && !unknownCd) unknownCd = activeUnknownCd;
+      }
       return null;
     }
     const norm = normpath(path);
     if (value.glob) {
-      if (rows.some((row) => !row.deny && (fnmatch(row.pattern, norm) || fnmatch(norm, row.pattern)))) return norm;
+      const matchedRow = rows.find((row) => !row.deny && (fnmatch(row.pattern, norm) || fnmatch(norm, row.pattern)));
+      if (matchedRow) {
+        return {
+          path: norm,
+          word: typedWord(text),
+          rule: "credential glob `" + safeWord(matchedRow.spelled) + "`, path `" + safeWord(displayPath(norm, homeDir)) + "`",
+        };
+      }
       return null;
     }
-    return isCredential(norm, cat) ? norm : null;
+    const rule = credentialRule(norm, cat);
+    return rule !== null
+      ? {
+          path: norm,
+          word: typedWord(text),
+          rule: "credential path `" + safeWord(rule) + "`, path `" + safeWord(displayPath(norm, homeDir)) + "`",
+        }
+      : null;
   };
 
-  const homeDir = env("HOME");
+  const hitIn = (value: ShellReadWord, dirs: readonly (string | null)[]): { readonly path: string; readonly word: string; readonly rule: string } | null => {
+    if (value.text.startsWith("/")) return hit(value, dirs[0] ?? null);
+    for (const dir of dirs) {
+      const matched = hit(value, dir);
+      if (matched) return matched;
+    }
+    return null;
+  };
+
   // pushd moves the shell as cd does and popd brings it back; the parser follows cd alone, so from the first pushd
-  // on the directory is kept here, and what follows reads from there as it does after a cd.
+  // on the directory is kept here, and what follows reads from there as it does after a cd. Otherwise judge every
+  // directory `c.cwds` names (whichever earlier literal cd succeeded or failed).
   const stack: (string | null)[] = [];
   let here: string | null | undefined;
+  let hereUnknownCd: string | null = null;
   for (const c of commands) {
-    const cwd = here === undefined ? c.cwd : here;
+    const dirs: readonly (string | null)[] = here !== undefined
+      ? [here]
+      : c.cwds && c.cwds.length > 0
+        ? c.cwds
+        : [c.cwd];
+    activeUnknownCd = here !== undefined
+      ? hereUnknownCd
+      : c.cwds && c.cwds.length === 0 && c.cwd_unknown_cd
+        ? c.cwd_unknown_cd
+        : null;
+    const cwd = dirs[0] ?? null;
     for (const [op, target] of c.redirects) {
       if (op === "<" || op === "<>") {
-        const matched = hit(target, cwd);
-        if (matched) return { kind: "refuse", reason: credentialSays(matched) };
+        const matched = hitIn(target, dirs);
+        if (matched) return { kind: "refuse", reason: credentialSays(matched.path, [matched.word], false, [], matched.rule) };
       }
     }
     const name = c.program;
     if (searchesATree(c)) {
-      for (const w of searchRoots(c)) {
+      const hasKnownDir = dirs.some((d) => d !== null);
+      const defaultDot = hasKnownDir || facts.cwd !== null;
+      for (const w of searchRoots(c, defaultDot)) {
         if (w.dynamic) continue;
-        const where = normpath(join(cwd ?? "/", w.text));
-        if (holdsProviderConfig(where, w.glob, true)) return { kind: "refuse", reason: credentialSays("config.json") };
-        const prefix = globEscape(where) + "/";
-        if (rows.some((row) => !row.deny && row.pattern.startsWith(prefix))) {
-          return {
-            kind: "refuse",
-            reason: "this searches a directory containing credentials files (redacted host lines: " +
-              "https://<redacted>@<host>), and what it prints can carry their bytes. Search the " +
-              "directory you mean, or print names only with `-l`.",
-          };
+        const targets: readonly (string | null)[] = w.text.startsWith("/") ? [null] : dirs;
+        for (const dir of targets) {
+          if (!w.text.startsWith("/") && dir === null && facts.cwd !== null) {
+            unsure = true;
+            if (activeUnknownCd && !unknownCd) unknownCd = activeUnknownCd;
+            continue;
+          }
+          const where = normpath(w.text.startsWith("/") ? w.text : join(dir ?? "/", w.text));
+          if (holdsProviderConfig(where, w.glob, true)) {
+            return { kind: "refuse", reason: credentialSays("config.json", [typedWord(w.text)], false, [], "provider config.json") };
+          }
+          const prefix = globEscape(where) + "/";
+          if (rows.some((row) => !row.deny && row.pattern.startsWith(prefix))) {
+            return {
+              kind: "refuse",
+              reason: "this searches `" + safeWord(typedWord(w.text)) + "`, a directory containing credentials files (redacted host lines: " +
+                "https://<redacted>@<host>), and what it prints can carry their bytes. Search the " +
+                "directory you mean, or print names only with `-l`.",
+            };
+          }
         }
       }
     }
@@ -1092,12 +2651,20 @@ export function judge(facts: Facts, host: Host): Verdict {
         down ||= said.down;
       }
       if (name !== "tar" && !target) words.pop();
-      if (words.some((w) => holdsProviderConfig(join(cwd ?? "", name === "tar" ? tarWord(w.text) : w.text), w.glob, down))) return { kind: "refuse", reason: credentialSays("config.json") };
+      const bad = words.find((w) => {
+        const p = name === "tar" ? tarWord(w.text) : w.text;
+        return p.startsWith("/")
+          ? holdsProviderConfig(p, w.glob, down)
+          : dirs.some((dir) => holdsProviderConfig(join(dir ?? "", p), w.glob, down));
+      });
+      if (bad !== undefined) {
+        return { kind: "refuse", reason: credentialSays("config.json", [typedWord(bad.text)], false, [], "provider config.json") };
+      }
     }
     if (verbs.has(name)) {
       for (const value of verbFileArgs(c, homeDir)) {
-        const matched = hit(value, cwd);
-        if (matched) return { kind: "refuse", reason: credentialSays(matched) };
+        const matched = hitIn(value, dirs);
+        if (matched) return { kind: "refuse", reason: credentialSays(matched.path, [matched.word], false, [], matched.rule) };
       }
     }
     for (let i = 0; i < c.args.length; i++) {
@@ -1105,26 +2672,45 @@ export function judge(facts: Facts, host: Host): Verdict {
       const t = w.text;
       for (let j = 0; j < options.length; j++) {
         if (t === options[j] && i + 1 < c.args.length) {
-          const matched = hit(c.args[i + 1], cwd);
-          if (matched) return { kind: "refuse", reason: credentialSays(matched) };
+          const matched = hitIn(c.args[i + 1], dirs);
+          if (matched) return { kind: "refuse", reason: credentialSays(matched.path, [matched.word], false, [], matched.rule) };
         }
         if (t.startsWith(optEq[j])) {
-          const matched = hit(word(t.slice(optEq[j].length), w.dynamic), cwd);
-          if (matched) return { kind: "refuse", reason: credentialSays(matched) };
+          const matched = hitIn(word(t.slice(optEq[j].length), w.dynamic), dirs);
+          if (matched) return { kind: "refuse", reason: credentialSays(matched.path, [matched.word], false, [], matched.rule) };
         }
       }
     }
     // Where the shell is for what follows: this command's own read is done with the directory it ran in.
     const place = c.args.find((w) => !w.text.startsWith("-"));
     if (name === "pushd") stack.push(cwd);
-    if (name === "popd") here = stack.pop() ?? cwd;
-    else if (name === "pushd" || name === "cd" && here !== undefined) {
-      here = place === undefined || place.dynamic ? cwd : cwd === null && !isabs(place.text) ? null : normpath(join(cwd ?? "", place.text));
+    if (name === "popd") {
+      here = stack.pop() ?? cwd;
+      hereUnknownCd = null;
+    } else if (name === "pushd" || name === "cd" && here !== undefined) {
+      if (place !== undefined && place.dynamic) {
+        here = null;
+        hereUnknownCd = place.text;
+      } else {
+        hereUnknownCd = null;
+        here = place === undefined ? cwd : cwd === null && !isabs(place.text) ? null : normpath(join(cwd ?? "", place.text));
+      }
     }
   }
-  for (const [_program, text] of parse().scripts) {
-    const matched = scriptReadsOne(text, cat, env, facts.cwd);
-    if (matched) return { kind: "refuse", reason: credentialSays(matched) };
+  for (const [program, text] of parse().scripts) {
+    const matched = scriptReadsOne(host, program, text, cat, env, facts.cwd);
+    if (matched) return { kind: "refuse", reason: credentialSays(matched.path, matched.words, true, matched.lines, matched.rule) };
   }
-  return unsure ? { kind: "cannot_decide", why: UNSURE } : { kind: "abstain" };
+  if (unsure) {
+    return {
+      kind: "cannot_decide",
+      why: unknownCd
+        ? "I could not tell which folder cd " + unknownCd + " went to"
+        : backtickWord
+          ? "backticks inside double quotes (" + safeWord(backtickWord) + ") trigger shell command substitution, so the guard cannot read the path as a literal; use single quotes for a literal pattern"
+          : UNSURE,
+    };
+  }
+  if (unreadUnsure) return { kind: "cannot_decide", why: "credential_read: shell unread (" + unreadDetail(shell) + ")" };
+  return { kind: "abstain" };
 }

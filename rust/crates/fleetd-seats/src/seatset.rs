@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD | --effort LEVEL|none | --cwd PATH [--move] | --directory PATH \
+pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD | --area TEXT|none | --effort LEVEL|none | --cwd PATH [--move] | --directory PATH \
 | --external-proxy-port PORT [--unit UNIT] | --pane-host NAME | --qualified N --why TEXT [--until T] [--pool ID] \
 | --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T] \
 | --chats-to-training TEXT|true|false|none | (--env KEY=VALUE | --unset-env KEY)...\n\
@@ -48,8 +48,8 @@ same assignment (KEY with the same old value). KEY is [A-Z_][A-Z0-9_]*; a VALUE 
 it and may hold no NUL or line break. A KEY naming KEY, TOKEN, SECRET, PASS or AUTH has its values printed as\n\
 <redacted>. A record with no agent_cmd refuses.";
 
-const LEGS: [&str; 15] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
-    "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role", "--effort", "--chats-to-training"];
+const LEGS: [&str; 16] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
+    "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role", "--effort", "--chats-to-training", "--area"];
 
 pub(super) fn unchanged(subject: &str, state: &str) -> CliAnswer {
     CliAnswer::out(0, vec![format!("{subject}: already {state}: nothing was written and nobody was told")])
@@ -109,7 +109,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     if !env.is_empty() { legs.push("--env"); }
     let extras = has("--why") || has("--pool");
     if words.len() != 1 || !record::valid_name(&words[0]) || legs.len() != 1 || (extras && !has("--qualified")) || (has("--unit") && !has("--external-proxy-port")) || (has("--move") && !has("--cwd")) {
-        return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --cwd PATH [--move], \
+        return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --area TEXT|none, --cwd PATH [--move], \
 --directory PATH, --external-proxy-port PORT [--unit UNIT], --pane-host NAME, --qualified N --why TEXT, --until T|none, --repo PATH, --model M, \
 --launcher PATH|none, --engine-held TEXT|none or (--env KEY=VALUE | --unset-env KEY)...\n{USAGE}"));
     }
@@ -119,6 +119,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         "--node" => set_node(duty, call, seat, &val("--node")),
         "--family" => set_family(duty, call, seat, &val("--family")),
         "--role" => set_role(duty, call, seat, &val("--role")),
+        "--area" => set_area(duty, call, seat, &val("--area")),
         "--effort" => set_effort(duty, call, seat, &val("--effort")),
         "--cwd" if has("--move") => move_cwd(duty, call, seat, &val("--cwd")),
         "--cwd" => set_cwd(duty, call, seat, &val("--cwd")),
@@ -258,6 +259,25 @@ fn set_role(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str) -> CliAns
         answer.lines.extend(super::enrolment::role_grant_now(duty, call, seat, &word));
     }
     answer
+}
+
+fn set_area(duty: &SeatsDuty, call: &Call<'_>, seat: &str, raw: &str) -> CliAnswer {
+    if let Some(no) = denied(duty, call, seat) { return no; }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return refuse("--area wants TEXT or none"); }
+    let value = if trimmed.eq_ignore_ascii_case("none") { Value::Null } else { Value::String(trimmed.to_owned()) };
+    let done = fenced_put(duty, seat, |rec| {
+        if rec.get("area").unwrap_or(&Value::Null) == &value {
+            let state = if value.is_null() { "standing in no realm".to_owned() } else { format!("standing in the realm {trimmed:?}") };
+            return Err(unchanged(&format!("fleet seat set {seat}"), &state));
+        }
+        Ok(Map::from_iter([("area".to_owned(), value.clone())]))
+    });
+    match done {
+        Ok(_) if value.is_null() => CliAnswer::out(0, vec![format!("fleet seat set: {seat} stands in no realm; every other field of its record is unchanged")]),
+        Ok(_) => CliAnswer::out(0, vec![format!("fleet seat set: {seat} stands in the realm {trimmed:?}; every other field of its record is unchanged")]),
+        Err(answer) => answer,
+    }
 }
 
 fn set_effort(duty: &SeatsDuty, call: &Call<'_>, seat: &str, level: &str) -> CliAnswer {

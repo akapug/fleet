@@ -99,13 +99,13 @@ pub fn q(t: &Tasks, st: &Settings, book: &str, args: &[String]) -> CliAnswer {
             .map_err(|why| format!("the native task record could not be read safely ({why})"))?;
         if book == "paused-work" {
             Ok(match union.as_ref() {
-                Some(Ok(rows)) => crate::paused::book_with_union(rec, Some(rows), st, t.root(), at),
+                Some(Ok(rows)) => crate::paused::book_with_union(rec, Some(rows), st, t.root(), &t.state_root(), at),
                 Some(Err(why)) => {
-                    let mut lines = crate::paused::book(rec, st, t.root(), at);
+                    let mut lines = crate::paused::book(rec, st, t.root(), &t.state_root(), at);
                     lines.push(format!("  UNKNOWN routed task union: {why}"));
                     lines
                 }
-                None => crate::paused::book(rec, st, t.root(), at),
+                None => crate::paused::book(rec, st, t.root(), &t.state_root(), at),
             })
         } else {
             places(rec, st, t.root(), args, at)
@@ -417,7 +417,7 @@ pub(crate) fn act_recipients(row: &Map<String, Value>, law: &fleetd_chat::needs_
         if !raw.is_empty() {
             names.push(raw);
         }
-        if law.needs_act(row, &names) {
+        if !fleetd_chat::address::declared_fyi_for(text, &names) && law.needs_act(row, &names) {
             lead.push(names.iter().any(|n| named.contains(&n.trim().to_lowercase())));
             out.push(key);
         }
@@ -536,7 +536,7 @@ impl fleetd_infra::heap::HeapSize for ActEvent {
 struct CachedActRoom {
     path: PathBuf,
     tail_bytes: u64,
-    settings_stamp: Option<FileStamp>,
+    law_key: String,
     stamp: FileStamp,
     end_off: u64,
     head_probe: Vec<u8>,
@@ -544,7 +544,21 @@ struct CachedActRoom {
     events: Arc<Vec<ActEvent>>,
 }
 
-fleetd_infra::heap_size!(CachedActRoom; path, head_probe, tail_probe, events);
+fleetd_infra::heap_size!(CachedActRoom; path, law_key, head_probe, tail_probe, events);
+
+/// Digest of every setting consulted by `needs_act::Law::needs_act` during `extract_act_event`,
+/// so unrelated `settings.json` writes never bust `ACTS_ROOMS_CACHE` while any law change invalidates immediately.
+fn acts_law_key(law: &fleetd_chat::needs_act::Law<'_>) -> String {
+    let encoded = serde_json::json!([
+        &law.owners,
+        law.settings.flag("wake.broadcast_lead_only"),
+        law.settings.flag("chat.lean"),
+        law.settings.words("needs_act.urgent_words"),
+        law.settings.words("needs_act.urgent_over_fyi_words"),
+    ])
+    .to_string();
+    fleetd_infra::crypto::sha256_hex(encoded.as_bytes())
+}
 
 static ACTS_ROOMS_CACHE: OnceLock<Mutex<Vec<CachedActRoom>>> = OnceLock::new();
 
@@ -713,8 +727,7 @@ fn read_room_events_cached(
     at: f64,
     back_s: f64,
     tail_bytes: u64,
-    settings_stamp: Option<FileStamp>,
-    settings_settled: bool,
+    law_key: &str,
     law: &fleetd_chat::needs_act::Law<'_>,
 ) -> Result<Option<(u64, Arc<Vec<ActEvent>>)>, String> {
     let pre_meta = match fs::symlink_metadata(path) {
@@ -733,10 +746,10 @@ fn read_room_events_cached(
             return Ok(None);
         }
         let stamp = FileStamp::from_meta(m);
-        if settings_settled && stamp.settled() {
+        if stamp.settled() {
             let mut held = acts_rooms_cache().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = held.iter().position(|e| {
-                e.path == path && e.tail_bytes == tail_bytes && e.settings_stamp == settings_stamp && e.stamp == stamp
+                e.path == path && e.tail_bytes == tail_bytes && e.law_key == law_key && e.stamp == stamp
             }) {
                 fleetd_infra::filecache::touch(&mut held, pos);
                 let top = held.last().expect("touched");
@@ -758,23 +771,19 @@ fn read_room_events_cached(
         return Ok(None);
     }
     let post_stamp = FileStamp::from_meta(&meta);
-    let prior = if settings_settled {
-        acts_rooms_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|e| {
-                e.path == path
-                    && e.tail_bytes == tail_bytes
-                    && e.settings_stamp == settings_stamp
-                    && e.stamp.dev == post_stamp.dev
-                    && e.stamp.ino == post_stamp.ino
-                    && post_stamp.len >= e.end_off
-            })
-            .map(|e| (e.end_off, e.head_probe.clone(), e.tail_probe.clone(), Arc::clone(&e.events)))
-    } else {
-        None
-    };
+    let prior = acts_rooms_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|e| {
+            e.path == path
+                && e.tail_bytes == tail_bytes
+                && e.law_key == law_key
+                && e.stamp.dev == post_stamp.dev
+                && e.stamp.ino == post_stamp.ino
+                && post_stamp.len >= e.end_off
+        })
+        .map(|e| (e.end_off, e.head_probe.clone(), e.tail_probe.clone(), Arc::clone(&e.events)));
 
     let (events, end_off) = if let Some((prev_end, prev_head, prev_tail, prev_events)) = prior {
         let probe_ok = read_probe_pair(&file, prev_end)
@@ -783,7 +792,7 @@ fn read_room_events_cached(
         if probe_ok && post_stamp.len == prev_end {
             if let Ok(mut held) = acts_rooms_cache().lock() {
                 if let Some(pos) = held.iter().position(|e| {
-                    e.path == path && e.tail_bytes == tail_bytes && e.settings_stamp == settings_stamp
+                    e.path == path && e.tail_bytes == tail_bytes && e.law_key == law_key
                 }) {
                     held[pos].stamp = post_stamp;
                     fleetd_infra::filecache::touch(&mut held, pos);
@@ -815,25 +824,23 @@ fn read_room_events_cached(
         (Arc::new(fresh), new_end)
     };
 
-    if settings_settled {
-        if let Ok((head_probe, tail_probe)) = read_probe_pair(&file, end_off) {
-            let mut held = acts_rooms_cache().lock().unwrap_or_else(|e| e.into_inner());
-            fleetd_infra::filecache::hold_newest(
-                &mut held,
-                ACTS_ROOMS_MAX,
-                CachedActRoom {
-                    path: path.to_path_buf(),
-                    tail_bytes,
-                    settings_stamp,
-                    stamp: post_stamp,
-                    end_off,
-                    head_probe,
-                    tail_probe,
-                    events: Arc::clone(&events),
-                },
-                |a, b| a.path == b.path && a.tail_bytes == b.tail_bytes,
-            );
-        }
+    if let Ok((head_probe, tail_probe)) = read_probe_pair(&file, end_off) {
+        let mut held = acts_rooms_cache().lock().unwrap_or_else(|e| e.into_inner());
+        fleetd_infra::filecache::hold_newest(
+            &mut held,
+            ACTS_ROOMS_MAX,
+            CachedActRoom {
+                path: path.to_path_buf(),
+                tail_bytes,
+                law_key: law_key.to_owned(),
+                stamp: post_stamp,
+                end_off,
+                head_probe,
+                tail_probe,
+                events: Arc::clone(&events),
+            },
+            |a, b| a.path == b.path && a.tail_bytes == b.tail_bytes,
+        );
     }
     Ok(Some((post_stamp.len, events)))
 }
@@ -861,17 +868,9 @@ fn acts_since(t: &Tasks, vals: &Map<String, Value>, at: f64, horizon_s: f64, bac
         .unwrap_or(262_144.0)
         .max(1024.0) as u64;
 
-    let settings_path = t.root().join("settings.json");
-    let (settings_stamp, settings_settled) = match fs::symlink_metadata(&settings_path) {
-        Ok(m) if m.is_file() => {
-            let st = FileStamp::from_meta(&m);
-            (Some(st), st.settled())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, true),
-        _ => (None, false),
-    };
     let chat_settings = fleetd_chat::settings::Settings::new(t.root());
     let law = fleetd_chat::needs_act::Law::of(&chat_settings);
+    let law_key = acts_law_key(&law);
 
     let chat_dir = t.chat_dir();
     let files = crate::resident::asks::room_files(&chat_dir).map_err(|why| why.to_string())?;
@@ -882,8 +881,7 @@ fn acts_since(t: &Tasks, vals: &Map<String, Value>, at: f64, horizon_s: f64, bac
             at,
             back_s,
             tail_bytes,
-            settings_stamp,
-            settings_settled,
+            &law_key,
             &law,
         )?
         else {
@@ -1032,6 +1030,13 @@ pub(crate) fn places(
     ) = Default::default();
     for rid in ids {
         let Some(row) = rec.get(rid) else { continue };
+        let full_row;
+        let row = if show_all && CLOSED.contains(&s(row, "state")) && rec.is_cold(rid) {
+            full_row = rec.full(rid)?;
+            full_row.as_ref().unwrap_or(row)
+        } else {
+            row
+        };
         let placed = obj(row, "placed").unwrap_or(&empty);
         let holder = held_by(row);
         let p = |k: &str| py(placed.get(k));
@@ -1203,4 +1208,86 @@ fn door(st: &Settings) -> Vec<String> {
         out.push(format!("  places.projects IGNORES {}: a word is `project=seat+seat`, the project as a row's tag reads it", ignored.join(", ")));
     }
     out
+}
+
+#[cfg(test)]
+mod acts_cache_tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{Duration, SystemTime};
+
+    /// danger: stuck: unrelated settings.json writes bust ACTS_ROOMS_CACHE and force fresh_acts to re-read multi-MiB chat rooms on PostToolUse
+    #[test]
+    fn fresh_acts_cache_survives_unrelated_settings_write_and_invalidates_on_law_change() {
+        let dir = std::env::temp_dir().join(format!("fleet-books-acts-law-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sp = dir.join("settings.json");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        fs::write(&sp, json!({"chat.owner_names": ["alice"]}).to_string()).unwrap();
+        File::options().write(true).open(&sp).unwrap().set_modified(old).unwrap();
+
+        let tasks = Tasks::open(&dir);
+        let chat_dir = tasks.chat_dir();
+        fs::create_dir_all(&chat_dir).unwrap();
+        let room = chat_dir.join("room-a.jsonl");
+        let ts = "2026-12-25T10:00:00Z";
+        let at = UtcTimestamp::parse_rfc3339("2026-12-25T10:01:00Z").unwrap().as_unix_f64();
+        let pad = json!({"id": "pad", "ts": ts, "from": "bot", "text": "x".repeat(400)}).to_string();
+        let mut body = String::with_capacity(260_000);
+        for _ in 0..550 {
+            body.push_str(&pad);
+            body.push('\n');
+        }
+        let addrs = json!([{"raw": "seat-a", "canonical": "seat-a", "membership": "JOINED"}]);
+        body.push_str(&json!({"id": "ask001", "ts": ts, "from": "bob", "text": "@seat-a [ACT] check", "addressees": addrs}).to_string());
+        body.push('\n');
+        body.push_str(&json!({"id": "ask003", "ts": ts, "from": "carol", "origin": "approved-window", "text": "@seat-a [ACT] note", "addressees": addrs, "tagged": [{"tag": "fact", "attrs": {"kind": "note", "about": "x"}}]}).to_string());
+        body.push('\n');
+        fs::write(&room, body.as_bytes()).unwrap();
+        File::options().write(true).open(&room).unwrap().set_modified(old).unwrap();
+
+        let first = fresh_acts(&tasks, "seat-a", at).unwrap();
+        assert!(first.iter().any(|r| r["id"] == "ask001") && !first.iter().any(|r| r["id"] == "ask003"), "{first:?}");
+
+        // Unrelated setting write (even inside 2s racy window) must keep ACTS_ROOMS_CACHE warm.
+        fs::write(&sp, json!({"chat.owner_names": ["alice"], "console.voice_auto_send": false}).to_string()).unwrap();
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let second = fresh_acts(&tasks, "seat-a", at).unwrap();
+        let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert_eq!(second, first);
+        assert!(delta < 64 * 1024, "unrelated settings write re-read chat room: {delta} B");
+
+        // Relevant law change (chat.owner_names adding carol) must invalidate cache immediately.
+        fs::write(&sp, json!({"chat.owner_names": ["alice", "carol"]}).to_string()).unwrap();
+        let after = fresh_acts(&tasks, "seat-a", at).unwrap();
+        assert!(after.iter().any(|r| r["id"] == "ask003"), "law change must invalidate cache: {after:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod task_14838_tests {
+    use super::act_recipients;
+    use fleetd_chat::needs_act::Law;
+    use fleetd_chat::settings::Settings;
+    use serde_json::json;
+
+    #[test]
+    fn act_recipients_excludes_fyi_addressees_in_mixed_row() {
+        let dir = std::env::temp_dir().join(format!("books-act-fyi-14838-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings::new(&dir);
+        let law = Law::of(&settings);
+        for text in [
+            "@seat-orca [ACT] @seat-meta @seat-claude [FYI] ready for READ FIRST",
+            "[ACT] @seat-orca [FYI] @seat-meta @seat-claude ready for READ FIRST",
+            "@seat-orca [ACT] @seat-meta @seat-claude [FYI] deadline moved up",
+        ] {
+            let row = json!({"from": "peer-a", "text": text}).as_object().unwrap().clone();
+            assert_eq!(act_recipients(&row, &law), vec!["seat-orca".to_string()], "only [ACT] seat owes act: {text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

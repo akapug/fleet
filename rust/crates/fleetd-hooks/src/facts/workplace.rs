@@ -10,10 +10,10 @@ use fleetd_seats::oldcopy;
 use fleetd_store::store_jit::FileSig;
 use serde_json::{json, Map, Value};
 
-use super::git::{branch_lease, cached_registry, file_sig, find_git_dir, git_common_dir, head_branch, run_git_bounded};
+use super::git::{branch_lease, cached_registry, file_sig, find_git_dir, git_common_dir, head_branch, run_git_bounded, shared_opted_in, shared_top_of};
 use super::{catalog_default, read_json_opt, realpath, LiveFactContext, LiveReader};
 
-pub(crate) static READERS: &[(&str, LiveReader)] = &[("seat.home", read_seat_home), ("lane.behind", read_lane_behind), ("lane.lease_record", read_lane_lease_record), ("copy.old", read_old_copies)];
+pub(crate) static READERS: &[(&str, LiveReader)] = &[("seat.home", read_seat_home), ("shared.tracked", read_shared_tracked), ("lane.behind", read_lane_behind), ("lane.lease_record", read_lane_lease_record), ("copy.old", read_old_copies)];
 
 /// The projects whose seat homes are no workplace, each named by its main checkout's folder, its registry key or its
 /// registry name; "*" is every project. Empty turns the whole rule off.
@@ -199,6 +199,67 @@ fn edited_home<'a>(ctx: &LiveFactContext, paths: impl Iterator<Item = &'a str>) 
     })
 }
 
+fn read_shared_tracked(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let ask = args.as_object().ok_or("shared.tracked wants {paths}")?;
+    let paths = ask.get("paths").and_then(Value::as_array).ok_or("shared.tracked wants {paths}")?;
+    Ok(tracked_in_shared(ctx, paths.iter().filter_map(Value::as_str)).unwrap_or(Value::Null))
+}
+
+fn tracked_in_shared<'a>(ctx: &LiveFactContext, paths: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let rail = setting(ctx, "judge.rail_profile").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let opted: Vec<String> = setting(ctx, "work.shared_checkout_projects")
+        .unwrap_or_default()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut dirs: BTreeMap<PathBuf, Option<usize>> = BTreeMap::new();
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    for raw in paths.take(EDITS_MAX) {
+        if !raw.starts_with('/') { continue; }
+        let real = realpath(raw).unwrap_or_else(|_| raw.to_owned());
+        let mut dir = PathBuf::from(&real);
+        while !dir.is_dir() {
+            if !dir.pop() { break; }
+        }
+        if !dir.is_dir() { continue; }
+        let at = *dirs.entry(dir).or_insert_with_key(|dir| {
+            let top = shared_top_of(ctx, dir.to_str()?, &rail)?;
+            if shared_opted_in(ctx, &top, &opted) { return None; }
+            Some(found.iter().position(|(held, _)| *held == top).unwrap_or_else(|| {
+                found.push((top, Vec::new()));
+                found.len() - 1
+            }))
+        });
+        let Some(at) = at else { continue };
+        let top = &found[at].0;
+        let exclude = realpath(&format!("{top}/.git/info/exclude")).unwrap_or_else(|_| format!("{top}/.git/info/exclude"));
+        if real == exclude { continue; }
+        let rel = if real == *top {
+            ".".to_owned()
+        } else if let Some(rest) = real.strip_prefix(&format!("{top}/")) {
+            if rest.is_empty() { ".".to_owned() } else { rest.to_owned() }
+        } else {
+            continue;
+        };
+        if !found[at].1.contains(&rel) {
+            found[at].1.push(rel);
+        }
+    }
+    found.into_iter().find_map(|(top, rels)| {
+        if rels.is_empty() { return None; }
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--full-name", "--"];
+        args.extend(rels.iter().map(String::as_str));
+        let tracked = run_git_bounded(&top, &args, GIT_S).filter(|(code, _)| *code == 0).map(|(_, out)| out)?;
+        let first = tracked.split('\0').find(|name| !name.is_empty())?;
+        Some(json!({ "top": top, "path": format!("{top}/{first}") }))
+    })
+}
+
 fn home_of(ctx: &LiveFactContext, path: &str, act: &str, word: &str, verb: &str) -> Option<Value> {
     let (here, seat) = registered(ctx, path, &projects(ctx), act == "door")?;
     let mut lane = Value::Null;
@@ -257,7 +318,7 @@ fn read_old_copies(ctx: &LiveFactContext, args: &Value) -> Result<Value, String>
 fn lease_record_of(ctx: &LiveFactContext, path: &str) -> Option<Value> {
     let here = Checkout::at(ctx, path).filter(|c| path.starts_with('/') && c.linked)?;
     let (branch, common) = (here.head()?, git_common_dir(here.gitdir.to_str()?));
-    let (holder, ends) = branch_lease(&common, &branch)?;
+    let (holder, ends) = branch_lease(Some(ctx), &common, &branch)?;
     let ends_at = ends.as_deref().and_then(fleetd_infra::time::UtcTimestamp::parse_iso_utc).map(fleetd_infra::time::UtcTimestamp::as_unix_f64);
     let repo = Path::new(&common).parent()?.to_str()?;
     Some(json!({ "lane": branch.strip_prefix("lane/")?, "repo": repo, "holder": holder, "ends": ends_at.and(ends), "ends_at": ends_at }))

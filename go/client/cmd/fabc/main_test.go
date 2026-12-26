@@ -656,7 +656,7 @@ func TestAllEightNativeTestOptions(t *testing.T) {
 				return c.handle(op, fields)
 			})
 			args := append([]string{"test", "--repo", repo, "--quiet", "--detach"}, tc.args...)
-			args = append(args, "--", "--focus")
+			args = append(args, "--", "f.txt")
 			if code := run(args); code != 0 {
 				t.Fatalf("exit = %d", code)
 			}
@@ -679,7 +679,7 @@ func TestAllEightNativeTestOptions(t *testing.T) {
 						t.Fatalf("%s = %v, want %v", tc.field, r.Fields[tc.field], want)
 					}
 					argv := r.Fields["argv"].([]any)
-					if len(argv) != 1 || argv[0] != "--focus" {
+					if len(argv) != 1 || argv[0] != "f.txt" {
 						t.Fatalf("command flags were parsed: %v", argv)
 					}
 				}
@@ -1431,7 +1431,10 @@ func TestRunTestPrintsTheRunnersExitFooter(t *testing.T) {
 				}
 				return c.handle(op, fields)
 			})
-			code, out, _ := captureLogCommand(t, "test", "--repo", repo, "--quiet", "--", "true")
+			code, out, said := captureLogCommand(t, "test", "--repo", repo, "--", "true")
+			if !strings.Contains(said, "fab job log job_14259b6cc8ec4b128614d09e --offset 0 --follow") {
+				t.Fatalf("a followed job does not name the command that streams its log: %q", said)
+			}
 			if !strings.HasPrefix(out, tc.log) {
 				t.Fatalf("the log is not first on stdout: %q", out)
 			}
@@ -1590,5 +1593,35 @@ func TestCapacityPrintsMeasuredSpeed(t *testing.T) {
 	}
 	if strings.Contains(out, "node-b speed") {
 		t.Fatalf("a node with no measured speed printed one:\n%s", out)
+	}
+}
+func TestFlagFirstCommandIsRefusedBeforeAJob(t *testing.T) {
+	repo := makeGitRepo(t)
+	c := &canned{t: t, jobID: "job_flag_first", project: "proj_env"}
+	s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
+		return c.handle(op, fields)
+	})
+	// The line a seat typed by mistake: the first word after -- is a flag.
+	args := append([]string{"test", "--repo", repo, "--quiet", "--detach"}, "--", "--test", "suite", "--", "a_row")
+	if code := run(args); code == 0 {
+		t.Fatal("exit = 0, want a refusal")
+	}
+	for _, r := range s.Seen() {
+		if r.Op == "job.submit" {
+			t.Fatalf("a job was sent for a command that cannot run: %v", r.Fields["argv"])
+		}
+	}
+}
+
+
+func TestJobArtifactsHelpNamesHowFilesComeBack(t *testing.T) {
+	text, code := captureStdout(t, []string{"job", "artifacts", "--help"})
+	if code != 0 {
+		t.Fatalf("fab job artifacts --help exit %d: %q", code, text)
+	}
+	for _, want := range []string{".fab-artifacts/JOB", "--artifact PATH", "when the job started", "one --artifact per file or folder"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("fab job artifacts --help leaves out %q:\n%s", want, text)
+		}
 	}
 }

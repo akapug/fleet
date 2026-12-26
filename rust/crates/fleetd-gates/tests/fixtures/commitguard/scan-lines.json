@@ -140,5 +140,194 @@
       "needle": false,
       "address": true
     }
-  ]
+  ],
+  "own_names": {
+    "about": "A needle that is a repository's own name, in one without settings of its own. own: which of its names the line holds; the commit passes it and the push lets it out to a remote proven private alone (OWN_NAME), in a state that frees that name. Every other line, and every line in another state, is a needle at both.",
+    "needles": [
+      "zorblhub",
+      "zorblorigin",
+      "example/zorblorigin",
+      "blorig",
+      "zorblscope",
+      "zorblscope-lab",
+      "zorblpkg",
+      "zorbltool",
+      "zorblcrate",
+      "zorblnear"
+    ],
+    "registry": "ZorblHub",
+    "origin": "https://github.com/example/ZorblOrigin.git",
+    "files": {
+      "package.json": "{\"name\": \"zorblpkg\", \"dependencies\": {\"@zorblnear/x\": \"1\"}}",
+      "apps/api/package.json": "{\"name\": \"@zorblscope/api\"}",
+      "web/package.json": "{\"name\" : \"@zorblscope/web\"}",
+      "Cargo.toml": "[workspace.package]\nname = \"zorblnear\"\n[package]\nname = \"zorblcrate\" # its own\n[dependencies]\nname = \"zorblnear\"\n"
+    },
+    "states": [
+      {
+        "what": "no audience declared",
+        "frees": [
+          "registry",
+          "origin",
+          "package",
+          "scope",
+          "crate"
+        ]
+      },
+      {
+        "what": "TEAM",
+        "audience": "TEAM",
+        "frees": [
+          "registry",
+          "origin",
+          "package",
+          "scope",
+          "crate"
+        ]
+      },
+      {
+        "what": "WORLD",
+        "audience": "WORLD",
+        "frees": []
+      },
+      {
+        "what": "no audience there is",
+        "audience": "wrold",
+        "frees": []
+      },
+      {
+        "what": "a remote known to be public",
+        "public": "example/zorblorigin",
+        "frees": []
+      },
+      {
+        "what": "settings of its own on a trunk",
+        "settings": true,
+        "frees": []
+      },
+      {
+        "what": "a package of another scope",
+        "files": {
+          "apps/near/package.json": "{\"name\": \"@zorblnear/x\"}"
+        },
+        "frees": [
+          "registry",
+          "origin",
+          "package",
+          "crate"
+        ]
+      },
+      {
+        "what": "no package at the top",
+        "files": {
+          "package.json": null
+        },
+        "frees": [
+          "registry",
+          "origin",
+          "crate"
+        ]
+      },
+      {
+        "what": "a scope at the top, and a longer name",
+        "files": {
+          "package.json": "{\"name\": \"@zorblscope/zorbltool-kit\"}"
+        },
+        "frees": [
+          "registry",
+          "origin",
+          "scope",
+          "crate"
+        ]
+      },
+      {
+        "what": "a nested name in package.json",
+        "files": {
+          "package.json": "{\"name\": \"zorblpkg\", \"author\": {\"name\": \"@zorblnear/team\"}}",
+          "apps/api/package.json": null,
+          "web/package.json": null
+        },
+        "frees": [
+          "registry",
+          "origin",
+          "package",
+          "crate"
+        ]
+      },
+      {
+        "what": "an unscoped sub-package beside one scoped one",
+        "files": {
+          "apps/api/package.json": "{\"name\": \"my-api\"}",
+          "web/package.json": null,
+          "vendor/near/package.json": "{\"name\": \"@zorblnear/sdk\"}"
+        },
+        "frees": [
+          "registry",
+          "origin",
+          "package",
+          "crate"
+        ]
+      }
+    ],
+    "lines": [
+      {
+        "what": "its name in the registry",
+        "line": "on zorblhub",
+        "own": "registry"
+      },
+      {
+        "what": "its origin's name",
+        "line": "see ZorblOrigin",
+        "own": "origin"
+      },
+      {
+        "what": "its origin's owner/name slug",
+        "line": "see example/ZorblOrigin",
+        "own": "origin"
+      },
+      {
+        "what": "its top package",
+        "line": "import 'zorblpkg/x'",
+        "own": "package"
+      },
+      {
+        "what": "its packages' scope",
+        "line": "import { a } from '@zorblscope/shared'",
+        "own": "scope"
+      },
+      {
+        "what": "its crate",
+        "line": "use zorblcrate::a;",
+        "own": "crate"
+      },
+      {
+        "what": "a part of its package's name",
+        "line": "on zorbltool"
+      },
+      {
+        "what": "a neighbour's longer name",
+        "line": "on zorblscope-lab"
+      },
+      {
+        "what": "a neighbour's name",
+        "line": "import '@zorblnear/x'"
+      },
+      {
+        "what": "a part of its own name, alone",
+        "line": "on blorig"
+      },
+      {
+        "what": "a part of its own name in a longer one",
+        "line": "see ZorblOrigin-other"
+      },
+      {
+        "what": "a neighbour under the same owner",
+        "line": "see example/zorblnear"
+      },
+      {
+        "what": "a neighbour's name beside its own",
+        "line": "zorblhub and zorblnear"
+      }
+    ]
+  }
 }

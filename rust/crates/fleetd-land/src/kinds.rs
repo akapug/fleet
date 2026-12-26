@@ -311,6 +311,17 @@ pub struct Request {
     pub by: String,
 }
 
+/// Default days to keep packed closed logs (`*.until-*.zst`) beside the active log.
+pub const DEFAULT_LOG_KEEP_DAYS: u64 = 30;
+
+fn default_log_keep_days() -> u64 {
+    DEFAULT_LOG_KEEP_DAYS
+}
+
+fn is_default_log_keep_days(days: &u64) -> bool {
+    *days == DEFAULT_LOG_KEEP_DAYS
+}
+
 impl Commits {
     fn usual(&self) -> bool {
         *self == Self::Merge
@@ -346,7 +357,8 @@ pub struct Project {
     pub tests: Vec<String>,
     /// Optional list of part commands that each list and run their own part of the tests in one job, side by side on a new head:
     /// each prints its listing rows (and may start running linked binaries right away), prints `{"listed": N}` once its listing
-    /// is whole, and prints its answer rows (which count only once `{"listed": N}` arrives). Put the warm-cache/heaviest part
+    /// is whole, and prints its answer rows (one counts as it comes when its own listing
+    /// row, the same test and reads, came before it, and the others once `{"listed": N}` arrives). Put the warm-cache/heaviest part
     /// (Cargo) first: only part 0's runner box is remembered for follow-up runs. Empty: list with `tests` and ask in a second job.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests_parts: Vec<Vec<String>>,
@@ -403,6 +415,10 @@ pub struct Project {
     pub door_core_ms: u64,
     /// The most core time its chosen tests may take after it.
     pub chosen_core_ms: u64,
+    /// Days to keep packed closed logs (`*.until-*.zst`) beside the active log (default 30).
+    /// The newest closed pack always stays so readers (such as `answered::closed_ms`) still know when the log was last folded.
+    #[serde(default = "default_log_keep_days", skip_serializing_if = "is_default_log_keep_days")]
+    pub log_keep_days: u64,
 }
 
 impl Project {
@@ -524,6 +540,19 @@ impl Answer {
     pub fn is_skipped(&self) -> bool {
         matches!(self, Self::NotAnswered(why) if why.starts_with(SKIPPED))
     }
+    /// Whether the test itself said it cannot tell on this box (skipped, or exit 125 with `failure_class == "test"`),
+    /// as opposed to a lost box, timeout, killed job, or fab infra refusal (exit 125 with `infra` or missing class).
+    pub fn cannot_tell(&self) -> bool {
+        match self {
+            Self::NotAnswered(why) => {
+                why.starts_with(SKIPPED)
+                    || why
+                        .strip_prefix("exit Some(125), ")
+                        .is_some_and(|rest| rest.trim_end().ends_with(" test"))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What one run proved: which check, on which exact place, how. A bare "green" does not exist.
@@ -571,10 +600,27 @@ impl fmt::Display for WaitedOn {
     }
 }
 
+fn none_of_it(ms: &u64) -> bool {
+    *ms == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waited {
     pub on: WaitedOn,
     pub ms: u64,
+    /// Of `ms`, so much behind a take-out that goes in first. A field and no new word, so that older readers of the log go on.
+    #[serde(default, skip_serializing_if = "none_of_it")]
+    pub take_out_ms: u64,
+}
+
+/// Why an empty choice owes nothing: the chooser had the project's list of tests and said one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoneOwed {
+    /// No listed test points at what the change touched.
+    NoTest,
+    /// Those that do each cost more than `chosen_core_ms`.
+    TooCostly,
 }
 
 /// A change on main.
@@ -587,6 +633,9 @@ pub struct Landed {
     /// The tests `choose` named for it, the first [NAMED_CHOSEN] of them. They run behind it, first in line.
     #[serde(default)]
     pub chosen: Vec<TestId>,
+    /// Set when `chosen` is empty and nothing was owed. Absent: a test was owed, or nobody can say, as in every older row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none_owed: Option<NoneOwed>,
     pub asked_at_ms: u64,
     /// What it waited for on its way in, and how long.
     #[serde(default)]

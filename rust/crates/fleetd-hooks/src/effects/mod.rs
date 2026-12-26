@@ -216,6 +216,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "editcheck_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text)] },
     // An edit-check advisory hint shown (or suppressed) on an answer: moves the hint cursor, records dedup/turn state, and bumps hints_told.
     OpSpec { op: "editcheck_hint_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text), ("told", Arg::Json)] },
+    OpSpec { op: "editcheck_forget", phase: Phase::After, args: &[("command", Arg::Text), ("path", Arg::Text), ("sha256", Arg::Text)] },
     OpSpec { op: "saiddone_record", phase: Phase::After, args: &[("seat", Arg::Text), ("rows", Arg::Json), ("state", Arg::Json)] },
     OpSpec { op: "whisper_after", phase: Phase::After, args: &[("rendered", Arg::Json)] },
     // Pinned always-on rules delivered at SessionStart for a headless helper or agy subagent: stamps seen-state after

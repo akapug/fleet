@@ -124,24 +124,102 @@ fn read_at(file: &mut File, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Compact storage of a row's own text: when `his_own(text)` matches `flat` verbatim (the common case for
+/// prompts without pasted or quoted blocks), avoid storing a second heap copy of the text.
+enum OwnText {
+    None,
+    SameAsFlat,
+    Distinct(Box<str>),
+}
+
+impl fleetd_infra::heap::HeapSize for OwnText {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Distinct(s) => s.len(),
+            Self::None | Self::SameAsFlat => 0,
+        }
+    }
+}
+
+/// Compact storage of `lower_in_place(body())`: when `body()` is already lowercase, reuse it without a copy.
+enum LowText {
+    SameAsBody,
+    Distinct(Box<str>),
+}
+
+impl fleetd_infra::heap::HeapSize for LowText {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Distinct(s) => s.len(),
+            Self::SameAsBody => 0,
+        }
+    }
+}
+
+/// Sorted unique interned content-word IDs for one row (4 bytes/word instead of a per-row `BTreeSet<String>`).
+struct SeenIds(Box<[u32]>);
+
+impl SeenIds {
+    fn contains(&self, id: u32) -> bool {
+        self.0.binary_search(&id).is_ok()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, u32> {
+        self.0.iter()
+    }
+}
+
+impl fleetd_infra::heap::HeapSize for SeenIds {
+    fn heap_bytes(&self) -> usize {
+        self.0.len().saturating_mul(std::mem::size_of::<u32>())
+    }
+}
+
+/// Process-local content-word interner for one `Index`, replacing per-row `BTreeSet<String>` and `String`-keyed `df`.
+#[derive(Default)]
+struct WordVocab {
+    ids: HashMap<Box<str>, u32>,
+}
+
+impl WordVocab {
+    fn intern(&mut self, word: &str) -> u32 {
+        if let Some(&id) = self.ids.get(word) {
+            return id;
+        }
+        let id = u32::try_from(self.ids.len()).unwrap_or(u32::MAX);
+        self.ids.insert(word.into(), id);
+        id
+    }
+
+    fn get(&self, word: &str) -> Option<u32> {
+        self.ids.get(word).copied()
+    }
+
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+fleetd_infra::heap_size!(WordVocab; ids);
+
 struct Row {
-    id: String,
-    at: String,
-    seat: Option<String>,
-    session: Option<String>,
+    id: Box<str>,
+    at: Box<str>,
+    seat: Option<Box<str>>,
+    session: Option<Box<str>>,
     /// The seat he sent it to from his console (`fleetd_infra::ownerwords::sent_to`).
-    to: Option<String>,
+    to: Option<Box<str>>,
     /// Who typed it, as the record names them, and his own words in it: pasted and quoted text left out.
     speakers: Vec<String>,
-    own: Option<String>,
+    own: OwnText,
     /// The whole prompt folded: what names it (`twin_key`), never what a lookup reads as his.
-    flat: String,
+    flat: Box<str>,
     /// `body()` lowered: what he pasted is another's text, so no quote is found in it.
-    low: String,
+    low: LowText,
     /// Folded text with `<pasted_content ...>...</pasted_content>` removed when present; `None` matches `flat`.
-    body_no_paste: Option<String>,
-    /// The content words of `own`, which the nearest record is looked for by.
-    seen: BTreeSet<String>,
+    body_no_paste: Option<Box<str>>,
+    /// The interned content words of `own`, sorted unique, which the nearest record is looked for by.
+    seen: SeenIds,
     /// A DM he typed in the console (fleetd_infra::ownerwords::private): the seat that has it may quote it, no other is shown it.
     private: bool,
     /// A trusted source gives the words to a person (`fleetd_infra::ownerwords::attributed`); without one they are no order.
@@ -156,6 +234,21 @@ impl Row {
 
     fn body(&self) -> &str {
         self.body_no_paste.as_deref().unwrap_or(&self.flat)
+    }
+
+    fn low(&self) -> &str {
+        match &self.low {
+            LowText::SameAsBody => self.body(),
+            LowText::Distinct(s) => s,
+        }
+    }
+
+    fn own(&self) -> Option<&str> {
+        match &self.own {
+            OwnText::None => None,
+            OwnText::SameAsFlat => Some(&self.flat),
+            OwnText::Distinct(s) => Some(s),
+        }
     }
 }
 
@@ -268,8 +361,10 @@ struct Index {
     rows: Vec<usize>,
     /// Which of `every` hold a word, by position.
     held: WordIndex,
-    ids: HashSet<String>,
-    df: HashMap<String, usize>,
+    ids: HashSet<Box<str>>,
+    vocab: WordVocab,
+    /// Document frequency per interned word id (`df[word_id as usize]`).
+    df: Vec<u32>,
     why: Option<String>,
     corrupt: bool,
     active: HashMap<PathBuf, Active>,
@@ -289,13 +384,22 @@ impl Index {
             rows: Vec::new(),
             held: WordIndex::default(),
             ids: HashSet::new(),
-            df: HashMap::new(),
+            vocab: WordVocab::default(),
+            df: Vec::new(),
             why: None,
             corrupt: false,
             active: HashMap::new(),
             gone,
             gone_seen: None,
         }
+    }
+
+    fn bump_df(&mut self, word_id: u32) {
+        let idx = word_id as usize;
+        if idx >= self.df.len() {
+            self.df.resize(idx + 1, 0);
+        }
+        self.df[idx] = self.df[idx].saturating_add(1);
     }
 
     fn restart(&mut self) {
@@ -312,12 +416,18 @@ impl Index {
         if self.gone_seen != Some(self.gone.version) {
             self.gone_seen = Some(self.gone.version);
             self.rows.clear();
-            self.df.clear();
+            self.df.fill(0);
+            if self.df.len() < self.vocab.len() {
+                self.df.resize(self.vocab.len(), 0);
+            }
             for (n, row) in self.every.iter().enumerate() {
-                if !self.gone.ids.contains(&row.id) {
+                if !self.gone.ids.contains(row.id.as_ref()) {
                     self.rows.push(n);
-                    for w in &row.seen {
-                        *self.df.entry(w.clone()).or_default() += 1;
+                    for &w in row.seen.iter() {
+                        let idx = w as usize;
+                        if idx < self.df.len() {
+                            self.df[idx] = self.df[idx].saturating_add(1);
+                        }
                     }
                 }
             }
@@ -382,7 +492,8 @@ impl Index {
             }
         };
         let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1); // a torn tail waits for its newline
-        if self.offset == 0 {
+        let cold = self.offset == 0;
+        if cold {
             self.head = data[..end.min(64)].to_vec();
         }
         for (_, raw) in lines(&data, end).filter(|(_, l)| !l.is_empty()) {
@@ -391,6 +502,11 @@ impl Index {
                 _ => false,
             };
             self.corrupt |= !added;
+        }
+        if cold {
+            self.every.shrink_to_fit();
+            self.rows.shrink_to_fit();
+            self.df.shrink_to_fit();
         }
         self.offset += end as u64;
         self.why = if self.corrupt {
@@ -407,7 +523,7 @@ impl Index {
         else {
             return false;
         };
-        if !self.ids.insert(id.to_string()) {
+        if !self.ids.insert(id.into()) {
             return true;
         }
         let given = fleetd_infra::ownerwords::attributed(row);
@@ -417,21 +533,49 @@ impl Index {
         let flat = fold(text);
         let body_no_paste = text.contains("<pasted_content").then(|| fold(&strip_pasted(text)));
         let body = body_no_paste.as_deref().unwrap_or(&flat);
-        let low = lower_in_place(body);
-        let own = fleetd_chat::askedbefore::his_own(text);
-        let seen = words(own.as_deref().unwrap_or(""));
-        let at = row.get("at").and_then(Value::as_str).unwrap_or("").to_string();
-        let seat = row.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        let session = row.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        self.held.add(self.every.len() as u32, &low);
+        let low_str = lower_in_place(body);
+        self.held.add(self.every.len() as u32, &low_str);
+        let low = if low_str == body { LowText::SameAsBody } else { LowText::Distinct(low_str.into_boxed_str()) };
+        let own_opt = fleetd_chat::askedbefore::his_own(text);
+        let mut seen_ids: Vec<u32> = words(own_opt.as_deref().unwrap_or(""))
+            .into_iter()
+            .map(|w| self.vocab.intern(&w))
+            .collect();
+        seen_ids.sort_unstable();
+        seen_ids.dedup();
+        let seen = SeenIds(seen_ids.into_boxed_slice());
+        let own = match own_opt {
+            None => OwnText::None,
+            Some(ref s) if s == &flat => OwnText::SameAsFlat,
+            Some(s) => OwnText::Distinct(s.into_boxed_str()),
+        };
+        let at: Box<str> = row.get("at").and_then(Value::as_str).unwrap_or("").into();
+        let seat: Option<Box<str>> = row.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(Into::into);
+        let session: Option<Box<str>> = row.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(Into::into);
         if !self.gone.ids.contains(id) {
             self.rows.push(self.every.len());
-            for w in &seen {
-                *self.df.entry(w.clone()).or_default() += 1;
+            for &w in seen.iter() {
+                self.bump_df(w);
             }
         }
-        let to = fleetd_infra::ownerwords::sent_to(row).map(str::to_owned);
-        self.every.push(Row { id: id.to_string(), at, seat, session, to, speakers: fleetd_chat::askedbefore::speakers(row), own, flat, low, body_no_paste, seen, private: fleetd_infra::ownerwords::private(row), proven });
+        let to: Option<Box<str>> = fleetd_infra::ownerwords::sent_to(row).map(Into::into);
+        let mut speakers = fleetd_chat::askedbefore::speakers(row);
+        speakers.shrink_to_fit();
+        self.every.push(Row {
+            id: id.into(),
+            at,
+            seat,
+            session,
+            to,
+            speakers,
+            own,
+            flat: flat.into_boxed_str(),
+            low,
+            body_no_paste: body_no_paste.map(String::into_boxed_str),
+            seen,
+            private: fleetd_infra::ownerwords::private(row),
+            proven,
+        });
         true
     }
 
@@ -590,8 +734,9 @@ impl Index {
         let span = Span::of(span);
         let at = |n: usize| {
             let row = &self.every[n];
-            let at = span.within(&row.low).filter(|_| !self.gone.ids.contains(&row.id) && keep(row))?;
-            Some((row, row.low[..at].chars().count()))
+            let low = row.low();
+            let at = span.within(low).filter(|_| !self.gone.ids.contains(row.id.as_ref()) && keep(row))?;
+            Some((row, low[..at].chars().count()))
         };
         match self.held.may_hold(&span) {
             Some(held) => held.iter().rev().find_map(|n| at(*n as usize)),
@@ -605,8 +750,20 @@ impl Index {
             return None;
         }
         let n = self.rows.len() as f64;
-        let idf: HashMap<&str, f64> =
-            want.iter().map(|w| (w.as_str(), ((n + 1.0) / (self.df.get(w).copied().unwrap_or(0) as f64 + 1.0)).ln())).collect();
+        let mut idf: HashMap<&str, f64> = HashMap::with_capacity(want.len());
+        let mut want_ids: Vec<(u32, &str, f64)> = Vec::with_capacity(want.len());
+        for w in &want {
+            let wid = self.vocab.get(w);
+            let df = wid.and_then(|id| self.df.get(id as usize).copied()).unwrap_or(0) as f64;
+            let score = ((n + 1.0) / (df + 1.0)).ln();
+            idf.insert(w.as_str(), score);
+            if let Some(id) = wid {
+                want_ids.push((id, w.as_str(), score));
+            }
+        }
+        if want_ids.is_empty() {
+            return None;
+        }
         let lowered = fold(text).to_lowercase();
         let seq = find_words(&lowered);
         let pairs: Vec<(String, f64)> = seq
@@ -616,18 +773,22 @@ impl Index {
             .collect();
         let (mut best, mut score) = (None, 0.0f64);
         for row in self.rows.iter().map(|n| &self.every[*n]).filter(|r| !r.private) {
-            let mut got: f64 = want.iter().filter(|w| row.seen.contains(*w)).map(|w| idf[w.as_str()]).sum();
+            let mut got: f64 = want_ids.iter().filter(|(id, _, _)| row.seen.contains(*id)).map(|(_, _, s)| *s).sum();
             if got > 0.0 {
                 let low = own_low(row);
                 got += pairs.iter().filter(|(pair, _)| low.contains(pair.as_str())).map(|(_, s)| s).sum::<f64>();
             }
             // The proof is asked of a row that would be shown, never of the whole record.
-            if got >= score && got > 0.0 && whose.doubt(&row.speakers, row.own.as_deref()).is_none() {
+            if got >= score && got > 0.0 && whose.doubt(&row.speakers, row.own()).is_none() {
                 (best, score) = (Some(row), got); // rows run oldest first, so a tie goes to the newer record
             }
         }
         let best = best?;
-        let mut shared: Vec<String> = want.iter().filter(|w| best.seen.contains(*w)).cloned().collect();
+        let mut shared: Vec<String> = want_ids
+            .iter()
+            .filter(|(id, _, _)| best.seen.contains(*id))
+            .map(|(_, w, _)| (*w).to_owned())
+            .collect();
         shared.sort_by(|a, b| idf[b.as_str()].total_cmp(&idf[a.as_str()]).then_with(|| a.cmp(b)));
         Some((best, shared))
     }
@@ -635,11 +796,11 @@ impl Index {
 
 fleetd_infra::heap_size!(Row; id, at, seat, session, to, speakers, own, flat, low, body_no_paste, seen);
 fleetd_infra::heap_size!(Withdrawals; path, ids, why);
-fleetd_infra::heap_size!(Index; path, head, every, rows, held, ids, df, why, active, gone);
+fleetd_infra::heap_size!(Index; path, head, every, rows, held, ids, vocab, df, why, active, gone);
 
 /// His own words in a row, lowered one character for one.
 fn own_low(row: &Row) -> String {
-    lower_in_place(row.own.as_deref().unwrap_or(""))
+    lower_in_place(row.own().unwrap_or(""))
 }
 
 static INDEX_HELD: OnceLock<Mutex<HashMap<PathBuf, Index>>> = OnceLock::new();
@@ -690,13 +851,13 @@ fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let whose = Whose::of(&ctx.global_dir);
     // The words stand in his own prompt before another's, however new that one is.
     let look = |idx: &Index| -> Option<Value> {
-        let his = |row: &Row| whose.doubt(&row.speakers, row.own.as_deref()).is_none();
+        let his = |row: &Row| whose.doubt(&row.speakers, row.own()).is_none();
         // A row that holds the span but is not proven his is ANSWERED as what it is, never read past for another row: the
         // question is whether these words are presented as his, and a row of another's standing in the record is the
         // answer to it. Only a row no one holds is a miss, and a miss is `{hit: null, why: null}`, never the reading of a
         // row that could not be read.
         let (row, at) = idx.find_where(span, &his).or_else(|| idx.find(span))?;
-        let doubt = whose.doubt(&row.speakers, row.own.as_deref());
+        let doubt = whose.doubt(&row.speakers, row.own());
         let excerpt = if doubt.is_none() { row.shown(at, width) } else { String::new() };
         Some(json!({"id": row.id, "at": row.at, "excerpt": excerpt, "cite": cite(&row.id), "doubt": doubt,
                     "his": his(row), "unnamed": row.speakers.is_empty()}))
@@ -762,7 +923,7 @@ fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
                         " Nearest record of his (shares {}): record {short} ({}): \"{}\"",
                         names.join(", "),
                         when(&row.at),
-                        excerpt(row.own.as_deref().unwrap_or(""), at, width)
+                        excerpt(row.own().unwrap_or(""), at, width)
                     )
                 }
             }
@@ -1142,20 +1303,20 @@ fn open_directives(
                 .rows
                 .iter()
                 .map(|&pos| &idx.every[pos])
-                .filter(|row| acts.closed.contains(&row.id))
+                .filter(|row| acts.closed.contains(row.id.as_ref()))
                 .filter_map(twin)
                 .collect();
             let mut shown_twins: HashSet<String> = HashSet::new();
             for &pos in &idx.rows {
                 let row = &idx.every[pos];
-                by_id.insert(row.id.as_str(), row);
+                by_id.insert(row.id.as_ref(), row);
                 let Some(at) = UtcTimestamp::parse_iso_utc(&row.at).map(UtcTimestamp::as_unix_f64) else {
                     continue;
                 };
                 if now - at > horizon || at - now > 300.0 {
                     continue;
                 }
-                if !row.proven || !acts.typed_here(row, seat, session) || acts.closed.contains(&row.id) {
+                if !row.proven || !acts.typed_here(row, seat, session) || acts.closed.contains(row.id.as_ref()) {
                     continue;
                 }
                 if let Some(key) = twin(row) {
@@ -1167,11 +1328,11 @@ fn open_directives(
                 if ask_re.as_ref().is_some_and(|re| asks(words, min_chars, re)) {
                     let slug = acts
                         .slugs
-                        .get(&row.id)
+                        .get(row.id.as_ref())
                         .cloned()
                         .unwrap_or_else(|| take_chars(&row.id, 6));
                     found.push(OpenDirective {
-                        id: row.id.clone(),
+                        id: row.id.to_string(),
                         at,
                         words: words.to_string(),
                         slug,
@@ -1240,8 +1401,8 @@ pub(crate) fn open_directive_ids(settings: &BTreeMap<String, Value>, record: &st
         idx.refresh();
         with_acts(acts_path(record), |acts| {
             acts.refresh();
-            idx.rows.iter().map(|&pos| &idx.every[pos]).filter(|row| row.proven && !acts.closed.contains(&row.id) && asks(row.body(), min_chars, &re))
-                .map(|row| row.id.clone()).collect()
+            idx.rows.iter().map(|&pos| &idx.every[pos]).filter(|row| row.proven && !acts.closed.contains(row.id.as_ref()) && asks(row.body(), min_chars, &re))
+                .map(|row| row.id.to_string()).collect()
         })
     })
 }
@@ -1534,7 +1695,7 @@ mod hardening_tests {
                 "place": {"room": "x", "record": id}, "text": "water the beds"}).as_object().unwrap()));
         }
         let acts = DirectivesActs::new(PathBuf::from("/nonexistent/acts.jsonl"));
-        let here = |seat: &str| -> Vec<&str> { idx.every.iter().filter(|r| acts.typed_here(r, Some(seat), Some("s-1"))).map(|r| r.id.as_str()).collect() };
+        let here = |seat: &str| -> Vec<&str> { idx.every.iter().filter(|r| acts.typed_here(r, Some(seat), Some("s-1"))).map(|r| r.id.as_ref()).collect() };
         assert_eq!((here("seat-a"), here("seat-b")), (vec!["dm"], vec![]));
     }
 
@@ -1553,7 +1714,7 @@ mod hardening_tests {
             let once = || {
                 let from = fleetd_infra::time::thread_cpu().unwrap();
                 for _ in 0..50 {
-                    assert_eq!(idx.find(&hit).map(|(row, _)| row.id.clone()), Some(format!("id{}", idx.every.len() / 2)));
+                    assert_eq!(idx.find(&hit).map(|(row, _)| row.id.as_ref()), Some(format!("id{}", idx.every.len() / 2).as_str()));
                     assert!(idx.find("never let a purple walrus drive it").is_none());
                 }
                 fleetd_infra::time::thread_cpu().unwrap() - from
@@ -1561,7 +1722,7 @@ mod hardening_tests {
             (0..5).map(|_| once()).min().unwrap()
         };
         let (short, long) = (held(400), held(12_800));
-        assert_eq!(long.find("at noon").map(|(row, _)| row.id.as_str()), Some("id12799"), "the newest, and a quote of two words is still found");
+        assert_eq!(long.find("at noon").map(|(row, _)| row.id.as_ref()), Some("id12799"), "the newest, and a quote of two words is still found");
         let (few, many) = (cost(&short), cost(&long));
         assert!(many < few * 4, "a record 32 times as long made a lookup cost {many:?}, against {few:?}");
     }
@@ -1596,6 +1757,63 @@ mod hardening_tests {
         let ids = open_directive_ids(&BTreeMap::new(), &path);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ids.contains("11111111-0000") && !ids.contains("22222222-0000"), "{ids:?}");
+    }
+
+    // danger: release: hooks.ownerwords.index held 41.1 MiB on a 7.7 MiB (4.7 MiB text) owner-words.jsonl, pushing
+    // fleetd over box_fleetd_mb (2500 MiB) because Row.seen stored per-row BTreeSet<String> plus duplicate own/low copies.
+    #[test]
+    fn ownerwords_index_heap_stays_compact_and_preserves_nearest_find_withdraw() {
+        use fleetd_infra::heap::HeapSize;
+        let dir = std::env::temp_dir().join(format!("g5-ownerwords-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("owner-words.jsonl");
+        let mut idx = Index::new(rec.clone());
+        let mut raw_text_bytes = 0usize;
+        for n in 0..3_000usize {
+            let text = format!(
+                "please review scheduler module{m} worker{w} lane{n} budget memory limit cache index quota threshold retry timeout backoff monitor alert status check deploy verify green build test suite",
+                m = n % 97,
+                w = n % 53,
+            );
+            raw_text_bytes += text.len();
+            let row = json!({
+                "id": format!("row-{n:05}"),
+                "at": format!("2026-12-24T12:{:02}:{:02}Z", (n / 60) % 60, n % 60),
+                "seat": "fleet-demodc",
+                "session": "sess-main",
+                "speaker": "default",
+                "speaker_by": "console",
+                "place": {"room": "general", "record": format!("row-{n:05}")},
+                "text": text,
+            });
+            assert!(idx.add(row.as_object().unwrap()));
+        }
+        idx.every.shrink_to_fit();
+        idx.rows.shrink_to_fit();
+        idx.df.shrink_to_fit();
+        let heap = idx.heap_bytes();
+        // Before interning Row.seen / deduplicating own & low, 3,000 rows (~550 KiB text) took ~8.8 MiB (>15x raw text).
+        assert!(
+            heap < raw_text_bytes * 5,
+            "ownerwords Index heap_bytes ({heap} B) exceeded 5x raw text ({raw_text_bytes} B); ratio={:.2}x",
+            heap as f64 / raw_text_bytes as f64
+        );
+        // Functional parity: find, nearest (rare-word + adjacent-pair), and withdraw df update.
+        let whose = Whose::of(&dir);
+        assert_eq!(idx.find("worker15 lane1234 budget").map(|(r, _)| &*r.id), Some("row-01234"));
+        let (hit, shared) = idx
+            .nearest("lane1234 budget memory check", &HashSet::new(), &whose)
+            .expect("nearest finds unique lane1234");
+        assert_eq!(&*hit.id, "row-01234");
+        assert_eq!(shared.first().map(String::as_str), Some("lane1234"), "rarest word first: {shared:?}");
+        // Withdraw row-01234 and verify both find and nearest drop it cleanly.
+        std::fs::write(withdrawn_path(&rec), "{\"id\":\"row-01234\",\"act\":\"withdraw\"}\n").unwrap();
+        idx.withdraw();
+        assert!(idx.find("lane1234 budget").is_none());
+        let after = idx.nearest("lane1234", &HashSet::new(), &whose);
+        assert!(after.is_none(), "withdrawn row must not match nearest");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -729,7 +729,7 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
     for rec in records {
         let Some(obj) = rec.as_object() else { continue };
         let state = obj.get("state").and_then(Value::as_str).unwrap_or("");
-        if !LIVE_SEAT_STATES.contains(&state) {
+        if !LIVE_SEAT_STATES.contains(&state) || crate::pages_people_trace::is_inactive(state) {
             continue;
         }
         live_n += 1;
@@ -1469,12 +1469,14 @@ mod tests {
             json!({"seat": "fleet-alpha", "state": "Listening", "family": "anthropic", "traits": all_green_traits()}),
             json!({"seat": "fleet-beta", "state": "Working", "family": "codex", "traits": yellow_ok}),
             json!({"seat": "fleet-gone", "state": "Gone", "family": "codex", "traits": {"hooks": {"color": "red", "detail": "gone"}}}),
+            // A resting agent shows no sign on the Agents page, so its red hooks file is not counted.
+            json!({"seat": "fleet-rest", "state": "Paused", "family": "codex", "traits": {"hooks": {"color": "red", "detail": "old"}}}),
         ]);
         let sc = super::read_seat_culture(Some(&sp));
         let r = super::gate10_culture_reading(&sc);
         assert_eq!(r["ok"], json!(true), "0 red badges on live seats must PASS: {r}");
         assert!(
-            r["value"].as_str().unwrap_or("").contains("2 live seats of 3: 0 with a red badge"),
+            r["value"].as_str().unwrap_or("").contains("2 live seats of 4: 0 with a red badge"),
             "{r}"
         );
         let v = r["value"].as_str().unwrap_or("");

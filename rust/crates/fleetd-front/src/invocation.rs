@@ -21,8 +21,10 @@ pub const VERBS: &[&str] = &[
     "interview",
     "project-setup",
     "watch",
+    "guest",
     "desktop-wake",
     "export",
+    "row-moves-dry",
 ];
 
 /// What `fleetd --help` prints, and what follows a refusal.
@@ -66,11 +68,17 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
        fleetd project-setup GLOBAL PATH add|forget FOLDER NAME [FLAGS]
                                        find, try and set what a project's landings ask, or take it back, in the
                                        caller's terminal (exec'd by fleet projects add|forget)
+       fleetd guest gate GLOBAL SEAT   the one program a guest seat's ssh key can start: its calls, and no shell
+       fleetd guest GLOBAL STATE CHAT join|leave|list ...
+                                       let another person's agent in, or out again (exec'd by fleet seat guest)
        fleetd watch --global DIR [--to SEAT] [--dry-run] -- COMMAND [ARGS...] | --pane HANDLE [--host NAME]
                                        run COMMAND (or read a pane) in the caller's terminal and tell SEAT in chat
                                        when it errors, stalls or finishes (exec'd by fleet watch)
        fleetd desktop-wake --here --state-root DIR [--base-dir DIR]
                                        one hub desktop timer-wake & keystroke-echo probe run inside app.slice at Nice=0
+       fleetd row-moves-dry [--state-root DIR]
+                                       the rows the word measured of runnext.move_seats would move this minute (a
+                                       list; nothing is moved or written)
        fleetd export approve-spans --sha256 HEX
                                        record the operator-approved SHA-256 of reviewed_name_spans in the names table
        fleetd --version | -V           print the version

@@ -86,7 +86,6 @@ const STEP_FLAGS: [Flag; 19] = [
 
 const CRITERIA_VERBS: [&str; 6] = ["propose", "measure", "supersede", "cycle", "sync", "reconcile"];
 const CHECK_FIELDS: [&str; 5] = ["check", "bar", "repo", "inputs", "host"];
-const FORCE_UNBOUND: &str = "UNKNOWN: no custody owner is bound to fence the old holder, so nothing was forced (two writers on one row is the failure a forced move must not make)";
 const IMPORT_SENDER: &str = "goal-steps";
 pub(crate) enum Stop {
     No(String),
@@ -213,6 +212,14 @@ pub(crate) fn goal(
         let out = done(say, "fab goal round", "fab goal", got, &[]);
         return told(t, out, changed, by);
     }
+    if verb == "revise" && verbs::switch(&fields, "force") && fields.contains_key("owner") {
+        let Some(rid) = words.first() else { return say.fail(2, GOAL_USAGE) };
+        let mut say = Say::default();
+        return match revise_forced(t, rid, &fields, by, roster, &mut say) {
+            Ok(()) => told(t, say, None, by),
+            Err(why) => told(t, say.fail(1, &why), None, by),
+        };
+    }
     let (out, state_change) = t.with_record(|r| {
         r.refresh()?;
         Ok(goal_verb(r, Say::default(), verb, fields, &words, by, roster))
@@ -281,14 +288,16 @@ fn goal_verb(
     let Some(rid) = words.first() else { return (say.fail(2, GOAL_USAGE), None) };
     match verb {
         "show" => {
-            let Some(rec) = r.get(rid) else {
-                return (say.fail(1, &format!("fab goal: no follow-through record {rid}")), None);
+            let rec = match r.full(rid) {
+                Ok(Some(rec)) => rec,
+                Ok(None) => return (say.fail(1, &format!("fab goal: no follow-through record {rid}")), None),
+                Err(why) => return (say.fail(2, &format!("fab goal: native task record UNKNOWN: {why}")), None),
             };
             let out = if verbs::switch(&fields, "json") {
-                say.out(&encode(rec));
+                say.out(&encode(&rec));
                 say
             } else {
-                say_lines(say, verbs::show_lines(r, rec))
+                say_lines(say, verbs::show_lines(r, &rec))
             };
             (out, None)
         }
@@ -424,9 +433,21 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
             })
             .unwrap_or_else(|e| Say::default().fail(3, &format!("fleet step: {e}")));
     }
-    let one_task = words.len() == 1 && verbs::full_task_id(&words[0]) && !verbs::goal_id(&words[0]);
+    let task_word = if words.len() == 1 && !listed && !verbs::goal_id(&words[0]) {
+        match t.with_record(|r| {
+            r.refresh()?;
+            Ok(verbs::resolve_task_id(&words[0], r, t.root(), None))
+        }) {
+            Ok(Ok(rid)) => Some(rid),
+            Ok(Err(why)) => return say.fail(2, &format!("fleet step: {why}")),
+            Err(why) => return Say::default().fail(3, &format!("fleet step: {why}")),
+        }
+    } else {
+        None
+    };
+    let one_task = task_word.is_some();
     if on("force") && one_task && fields.contains_key("owner") && !(listed || dry || on("clear") || fields.contains_key("done") || fields.contains_key("abandon")) {
-        return step_forced(t, &words[0], &fields, by, roster).unwrap_or_else(|e| Say::default().fail(3, &format!("fleet step: {e}")));
+        return step_forced(t, task_word.as_deref().unwrap(), &fields, by, roster).unwrap_or_else(|e| Say::default().fail(3, &format!("fleet step: {e}")));
     }
     let (out, state_change) = t.with_record(|r| {
         r.refresh()?;
@@ -436,7 +457,7 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
         if !one_task {
             return Ok((say.fail(2, STEP_USAGE), None));
         }
-        Ok(step_row(r, say, &words[0], fields, by, roster, dry))
+        Ok(step_row(r, say, task_word.as_deref().unwrap(), fields, by, roster, dry))
     })
     .unwrap_or_else(|e| (Say::default().fail(3, &format!("fleet step: {e}")), None));
     if !dry {
@@ -552,10 +573,12 @@ fn step_row(
         return (answer(say, got, &[]), changed);
     }
     if ["next", "due", "recheck", "owner", "priority"].iter().all(|k| !fields.contains_key(*k)) {
-        let Some(rec) = r.get(rid) else {
-            return (say.fail(1, &format!("fleet step: {rid} has no step — `fleet step {rid} --act TEXT --due WHEN`")), None);
+        let rec = match r.full(rid) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => return (say.fail(1, &format!("fleet step: {rid} has no step — `fleet step {rid} --act TEXT --due WHEN`")), None),
+            Err(why) => return (say.fail(2, &format!("fleet step: native task record UNKNOWN: {why}")), None),
         };
-        return (say_lines(say, verbs::show_lines(r, rec)), None);
+        return (say_lines(say, verbs::show_lines(r, &rec)), None);
     }
     let force = match force_of(&fields, by) {
         Ok(force) => force,
@@ -716,7 +739,24 @@ fn list(r: &Record, mut say: Say, kind: Option<&str>, include_closed: bool, as_j
         .filter(|rec| kind.is_none_or(|k| s(rec, "kind") == k))
         .collect();
     if as_json {
-        say.out(&encode(&rows));
+        if include_closed {
+            let mut full_rows = Vec::with_capacity(rows.len());
+            for rec in rows {
+                let id = s(rec, "id");
+                if r.is_cold(id) {
+                    match r.full(id) {
+                        Ok(Some(full)) => full_rows.push(full),
+                        Ok(None) => full_rows.push(rec.clone()),
+                        Err(why) => return say.fail(2, &format!("native task record UNKNOWN: {why}")),
+                    }
+                } else {
+                    full_rows.push(rec.clone());
+                }
+            }
+            say.out(&encode(&full_rows));
+        } else {
+            say.out(&encode(&rows));
+        }
         return say;
     }
     if rows.is_empty() {
@@ -725,6 +765,18 @@ fn list(r: &Record, mut say: Say, kind: Option<&str>, include_closed: bool, as_j
     }
     let now = crate::clock::now();
     for rec in rows {
+        let full_row;
+        let rec = if include_closed && r.is_cold(s(rec, "id")) {
+            match r.full(s(rec, "id")) {
+                Ok(full) => {
+                    full_row = full;
+                    full_row.as_ref().unwrap_or(rec)
+                }
+                Err(why) => return say.fail(2, &format!("native task record UNKNOWN: {why}")),
+            }
+        } else {
+            rec
+        };
         let d = verbs::deadline(rec).map_or("-".into(), |(at, what)| {
             let stamp = iso(at);
             format!("{what} {}", stamp.get(5..16).unwrap_or(&stamp))
@@ -804,7 +856,7 @@ fn create(
             })
             .map_err(Stop::No);
     };
-    let current = r.get(rid).cloned();
+    let current = r.full(rid).map_err(Stop::No)?;
     if let Some(cur) = &current {
         if truthy(cur.get("criteria_goal")) {
             return Err(Stop::No(
@@ -842,7 +894,7 @@ fn revise(
     dry: bool,
     notes: &mut Vec<String>,
 ) -> Result<Row, Stop> {
-    let Some(rec) = r.get(rid).cloned() else {
+    let Some(rec) = r.full(rid).map_err(Stop::No)? else {
         return Err(Stop::No(format!("no follow-through record {rid}")));
     };
     if closed(&rec) {
@@ -871,15 +923,75 @@ fn revise(
     }
     new = new_row;
     if force {
-        let to = s(&new, "owner").to_owned();
-        let old = s(&rec, "owner").trim().to_owned();
-        if old.is_empty() || old.to_lowercase() == to.to_lowercase() {
-            return Err(Stop::No(format!("{rid} has no other holder to force it from; move it without --force")));
-        }
-        return Err(Stop::No(FORCE_UNBOUND.into()));
+        return Err(Stop::No(format!("{rid} was already moved through the override door; nothing else was written")));
     }
     let note = revise_note(&rec, &new, fields);
     append(r, new, "revise", by, note, Some(rec), dry)
+}
+
+/// `fab goal revise ID --owner SEAT --force --reason TEXT`: the forced leg [`step_forced`] runs for `fleet step`, so the old holder is fenced off the row and told, and the caller hears what moved rather than a stub saying that nothing could be forced.
+fn revise_forced(
+    t: &Tasks,
+    rid: &str,
+    fields: &Map<String, Value>,
+    by: &str,
+    roster: &dyn Roster,
+    say: &mut Say,
+) -> Result<(), String> {
+    let force = crate::override_door::ask(by, verbs::flag(fields, "reason"), "cli")?;
+    let st = Settings::load(t.root())?;
+    let held = t
+        .with_record(|r| {
+            r.refresh()?;
+            Ok(r.get(rid).filter(|rec| !closed(rec)).cloned())
+        })?;
+    let Some(held) = held else {
+        return Err(format!("--force moves a held row; {rid} holds no open record"));
+    };
+    let lead = verbs::may_force(t, &st, &held, &force)?;
+    let lease = t
+        .with_custody(|c| c.actuator().lease_of(rid))
+        .map_err(|why| format!("UNKNOWN: {why}"))?
+        .map_err(|why| format!("UNKNOWN: {why}"))?;
+    let read = t
+        .with_record(|r| {
+            r.refresh()?;
+            let Some(rec) = r.get(rid).filter(|rec| !closed(rec)).cloned() else {
+                return Err(format!("--force moves a held row; {rid} holds no open record"));
+            };
+            match revised(r, &rec, fields, by, roster, now(), true, &mut Vec::new()) {
+                Ok(new) => Ok((rec, new, r.path().to_path_buf())),
+                Err(Stop::No(why) | Stop::Same(why)) => Err(why),
+                Err(Stop::Held { why, .. }) => Err(why),
+            }
+        })?;
+    let (rec, mut new, source) = read;
+    let (old, to) = (s(&rec, "owner").trim().to_owned(), s(&new, "owner").to_owned());
+    if old.is_empty() || old.eq_ignore_ascii_case(&to) {
+        return Err(format!("{rid} has no other holder to force it from; move it without --force"));
+    }
+    // The old holder's claim mark goes with the row; a mark the new owner already holds stays.
+    if let Some(refs) = new.get_mut("refs").and_then(Value::as_array_mut) {
+        refs.retain(|r| r.as_str().and_then(|r| r.strip_prefix(verbs::CLAIM_REF)).is_none_or(|holder| holder.eq_ignore_ascii_case(&to)));
+    }
+    verbs::stamp(&mut new, "revise", by, Value::from(format!("forced by {}: {}", force.by, force.reason)), now());
+    crate::automeld::prepare(&mut new, "revise", by, &st);
+    let state = s(&new, "state").to_owned();
+    let ask = verbs::Forced {
+        id: rid, by, to: &to, old: &old, kind: "owner", force: &force, lead: lead.as_deref(), lease: lease.as_deref(), approve: verbs::switch(fields, "apply"),
+    };
+    match verbs::force_move(t, &ask, &rec, &source, new)? {
+        Ok(verbs::Moved::Proposed(apply)) => {
+            say.out(&format!("forced move of {rid}: proposed, nothing was written; apply it with: {apply}"));
+        }
+        Ok(verbs::Moved::Done { undo }) => {
+            let _ = crate::automeld::after_native(t, &st, rid, "revise", by);
+            say.out(&format!("{rid} revise [{state}]"));
+            say.out(&format!("  {rid} is {to}'s, forced from {old}; {old} is fenced off it and told. Undo: {undo}"));
+        }
+        Err(why) => return Err(why),
+    }
+    Ok(())
 }
 
 fn revise_note(rec: &Row, new: &Row, fields: &Map<String, Value>) -> Value {
@@ -1003,11 +1115,22 @@ pub(crate) fn revised(
         new.insert("owner".into(), Value::from(current));
     }
     if fields.contains_key("due") || fields.contains_key("recheck") {
-        let clock: Map<String, Value> = ["due", "recheck"]
+        let mut clock: Map<String, Value> = ["due", "recheck"]
             .into_iter()
             .filter_map(|k| fields.get(k).map(|v| (k.into(), v.clone())))
             .collect();
-        let (due, recheck) = verbs::clock_of(r, &clock, now)?;
+        if !clock.contains_key("priority") {
+            if let Some(p) = new.get("priority").and_then(Value::as_str) {
+                clock.insert("priority".into(), Value::from(p.to_owned()));
+            }
+        }
+        for k in ["waits_for", "because"] {
+            if let Some(v) = fields.get(k) { clock.insert(k.into(), v.clone()); }
+        }
+        let verbs::Clocks { due, recheck, near } = verbs::clock_of(r, &clock, now)?;
+        if let Some(said) = near {
+            notes.push(format!("due_far {said}"));
+        }
         if fields.contains_key("due") {
             new.insert("due".into(), due);
         }
@@ -1160,7 +1283,7 @@ fn take_refusal(r: &Record, rec: &Row, to: &str, by: &str, notes: &mut Vec<Strin
 }
 
 fn slowed(r: &mut Record, rid: &str, words: &str, by: &str) -> Result<Row, Stop> {
-    let Some(rec) = r.get(rid).cloned() else {
+    let Some(rec) = r.full(rid).map_err(Stop::No)? else {
         return Err(Stop::No(format!("no follow-through record {rid}")));
     };
     let words = field(words);
@@ -1191,7 +1314,8 @@ fn may_abandon(r: &Record, rec: &Row, by: &str) -> Result<(), String> {
         return Ok(());
     }
     if ownerwait::is_owner_ask(rec, &ownerwait::Knobs::of(&values(r.root())).label) {
-        return Err(format!("{rid} is the owner's own ask, so only he ends it: his words close it, fab task close {rid} 'owner-withdrawn \"<quote>\"'"));
+        let late = if crate::duetruth::owes_cause(rec, now()) { " --cause WORD" } else { "" };
+        return Err(format!("{rid} is the owner's own ask, so only he ends it: his words close it, fab task close {rid} 'owner-withdrawn \"<quote>\"'{late}"));
     }
     if !crate::handoff::may_move(r.root(), &r.settings, rec, by) {
         return Err(format!("only {rid}'s owner seat, its project's lead or the integrator may end it as no longer needed; put the reason to them: fab task comment {rid} TEXT"));
@@ -1208,7 +1332,7 @@ pub(crate) fn close(
     dry: bool,
     open_children_stay: bool,
 ) -> Result<Row, Stop> {
-    let rec = r.get(rid).cloned();
+    let rec = r.full(rid).map_err(Stop::No)?;
     if rec
         .as_ref()
         .is_some_and(|rec| truthy(rec.get("criteria_goal")))
@@ -1320,9 +1444,9 @@ fn observe(
         return Err(Stop::No("use a legacy goal id (goal/N), not a task id".into()));
     }
     let Some(rec) = r
-        .get(rid)
+        .full(rid)
+        .map_err(Stop::No)?
         .filter(|rec| s(rec, "kind") == "goal" && !truthy(rec.get("criteria_goal")))
-        .cloned()
     else {
         return Err(Stop::No(format!(
             "no legacy goal {rid}; criteria goals use fab goal measure and report"
@@ -1618,6 +1742,38 @@ mod take_census_tests {
             Ok(_) => panic!("a held lane refuses the take, naming its holder: the take was allowed"),
             Err(_) => panic!("a held lane refuses with a plain stop, naming its holder, not another kind of stop"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forced_goal_revise_moves_past_its_holder_instead_of_answering_the_stub() {
+        let dir = std::env::temp_dir().join(format!("g5-goals-force-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        let at = now() - 30.0;
+        let row = json!({"id": "task/1", "kind": "task", "state": "open", "owner": "seat-old", "title": "t",
+            "next": "do the work", "rev": 1, "ev": "add", "by": "seat-old", "at": at, "due": now() + 3600.0});
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        std::fs::write(dir.join("settings.json"), json!({"chat.owner_names": ["seat-owner"]}).to_string()).unwrap();
+        let t = Tasks::open(&dir).with_custody_domain(&dir, &dir.join("chat"));
+        struct Everyone;
+        impl Roster for Everyone {
+            fn known(&self, _: &str) -> Option<bool> { Some(true) }
+        }
+        let say = goal(
+            &t,
+            &["revise", "task/1", "--owner", "seat-new", "--force", "--reason", "the holder is gone"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            Some("seat-owner"),
+            &Everyone,
+            None,
+        );
+        let said = format!("{}{}", say.lines().join("\n"), say.notes().join("\n"));
+        assert!(!said.contains("nothing was forced"), "the stub answered instead of the move: {said}");
+        // A forced move proposes what it would write and names the command that commits it, as `fleet step --owner --force` does.
+        assert!(said.contains("seat-new") && said.contains("--force"), "the answer names neither the new holder nor the move that commits it: {said}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

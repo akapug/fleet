@@ -182,6 +182,21 @@ fn a_home_that_moved_under_a_process_that_may_hold_the_old_login_lifts_nothing()
     assert!(!e.resting(t("00:49:51")), "a served turn ends it: {lines:?} {:?}", e.rest());
 }
 
+/// A second move inside minutes is another login to prove: it is asked again.
+// danger: stuck: the second account is never asked for, and its seat rests to the first wall's date.
+#[test]
+fn a_home_that_moves_again_is_asked_again() {
+    let e = Estate::new(yesterday(), false);
+    e.refused(t("00:44:44"));
+    e.look(t("00:44:51"));
+    for (moved, lines) in [("00:45:26", 1), ("00:48:26", 2)] {
+        e.home_on(NEW, t(moved));
+        e.look(t(moved) + 25.0);
+        e.look(t(moved) + 85.0);
+        assert_eq!(e.lines().len(), lines, "{moved}: {} {:?}", e.entry(), e.lines());
+    }
+}
+
 #[test]
 fn a_process_that_started_after_the_move_is_on_the_new_account_so_its_rest_ends() {
     let e = Estate::new(t("00:45:40"), false);

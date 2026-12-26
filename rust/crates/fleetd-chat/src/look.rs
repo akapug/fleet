@@ -129,7 +129,7 @@ fn restart_tell(row: &Row) -> bool {
 
 /// Whether `row` is a direct order (lead control / `[ACT]`, or fleet's own long-turn restart notice) that still arrives
 /// while a seat's own restart is asked; owner messages pass by their own mark (`owner_message`).
-pub(crate) fn direct_order(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, row: &Row, now: f64) -> bool {
+pub fn direct_order(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, row: &Row, now: f64) -> bool {
     crate::restroute::admits(store, settings, seat, row, now) || restart_tell(row)
 }
 
@@ -162,6 +162,7 @@ fn open_doorbell(store: &ChatStore, seat: &str) -> Result<(crate::store::RoomLoc
     Ok((lock, st))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn look(
     store: &ChatStore,
     seat: &str,
@@ -169,6 +170,7 @@ pub fn look(
     names: &[String],
     found: &[Found],
     catch_up: bool,
+    whole_scan: bool,
     now: f64,
 ) -> Result<Look> {
     let settings = store.settings();
@@ -178,6 +180,12 @@ pub fn look(
     for f in found {
         let ev = WakeEvent { room: f.room.clone(), rows: vec![f.row.clone()], at: f.at, start: f.start, line: f.line.clone() };
         if doorbell::record(&settings, &mut st, &ev, seat, names, now) {
+            // An answer this seat waits on is not held by the gap between wakes, else two seats each wait it out.
+            if crate::delivery::answers_ask_of(store, &f.room, &f.row, seat) {
+                if let Some(entry) = st.unrung.last_mut() {
+                    entry.insert("nowait".into(), Value::Bool(true));
+                }
+            }
             let order = direct_order(store, &settings, seat, &f.row, now);
             let pace_ask = pace_rest && crate::pending::Pending { store, settings: &settings }.asks_seat(&f.row, names);
             if order || pace_ask {
@@ -219,6 +227,9 @@ pub fn look(
     let held = st.owed.len() + st.unrung.len();
     let moved = doorbell::forget_read(store, &settings, &mut st, seat, session, now);
     stale |= moved || st.owed.len() + st.unrung.len() != held;
+    let aside_keys = aside.keys();
+    let carried: BTreeSet<String> = found.iter().map(Found::key).filter(|k| !aside_keys.contains(k)).collect();
+    stale |= doorbell::settle_uncarried(store, &settings, &mut st, &carried, whole_scan);
     if !st.owed.is_empty() && st.last.is_none() {
         st.last = Some(now);
         stale = true;
@@ -226,9 +237,7 @@ pub fn look(
     let busy = turn_running(store, session, now);
     let why = doorbell::due(&settings, &st, now, catch_up, busy);
     let offer = why.map(|w| doorbell::offer(store, &settings, &mut st, seat, w, session).0);
-    let aside_keys = aside.keys();
     if let Some(rid) = offer.as_deref() {
-        let carried: BTreeSet<String> = found.iter().map(Found::key).filter(|k| !aside_keys.contains(k)).collect();
         doorbell::narrow_offer(&mut st, rid, &carried);
     }
     stale |= offer.is_some();

@@ -41,6 +41,9 @@ pub const FILE: &str = fleetd_infra::seat_name::HELPERS_FILE;
 const TAIL_INITIAL_BYTES: u64 = 32 * 1024;
 const TAIL_BYTES: u64 = 256 * 1024;
 const TAIL_MAX: u64 = 64 * 1024 * 1024;
+/// How many times wider the tail read goes on each miss: an end that holds no whole record is read four times further back,
+/// up to [`TAIL_MAX`], so one very long line costs four readings and never an unbounded scan of the transcript.
+const TAIL_GROWTH: u64 = 4;
 /// What a look for the calls still running reads: a script of code mode stays open while the helper goes on, so the record
 /// that started it is far behind the end.
 const CALLS_BYTES: u64 = 8 * 1024 * 1024;
@@ -52,6 +55,8 @@ const HEAD_BYTES: u64 = 256 * 1024;
 const BRIEF_MAX: usize = 60_000;
 const DIGEST_CACHE_CAP: usize = 1024;
 const DIGEST_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const META_CACHE_CAP: usize = 4096;
+const META_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// The tools a helper is started with (fleetd-hooks holds::DELEGATION_TOOLS, and Devin's).
 pub const SPAWNS: [&str; 4] = ["Agent", "Task", "Workflow", crate::seathooks::DEVIN_SPAWN];
 
@@ -136,6 +141,8 @@ pub struct Helper {
     pub fate: Fate,
 }
 
+fn is_false(v: &bool) -> bool { !*v }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Door {
     pub seat: String,
@@ -157,13 +164,55 @@ pub struct Door {
     #[serde(default)]
     pub unread: Vec<String>,
     pub helpers: Vec<Helper>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub counted: bool,
+    /// Helper ids already told to commit during `Phase::Cut` on a counted vendor door.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told_agents: Vec<String>,
+    /// Live helpers read on the new process after a counted vendor restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_helpers: Option<usize>,
 }
 
 impl Door {
-    /// A restart of the seat asked at `now`, taking over from `was` the helpers an earlier restart cut that never came back.
-    fn asked(was: Option<Door>, seat: &str, session: &str, by: &str, since: f64, now: f64) -> Door {
-        let helpers = was.into_iter().filter(|d| matches!(d.phase, Phase::Stopped | Phase::Started)).flat_map(|d| d.helpers).filter(|h| h.fate == Fate::Cut).collect();
-        Door { seat: seat.to_owned(), session: session.to_owned(), by: by.to_owned(), phase: Phase::Cut, asked_at: now, until: now, since, started_at: None, work: None, drain_at: None, unread: Vec::new(), helpers }
+    /// A restart of the seat asked at `now`, taking over from `was` the helpers an earlier restart cut and still owes
+    /// ([`owed`]). `dirs`: where the helpers of the process asked about stand ([`folders`]).
+    #[allow(clippy::too_many_arguments)]
+    fn asked(was: Option<Door>, seat: &str, session: &str, dirs: &[PathBuf], by: &str, since: f64, now: f64, counted: bool) -> Door {
+        let helpers = if counted {
+            Vec::new()
+        } else {
+            was.into_iter().filter(|d| !d.counted && d.phase != Phase::Done).flat_map(|d| {
+                // Until its new process is proven, `until` is when it was stopped; an abandoned Wait/Cut ask uses when it began.
+                let base = match d.phase {
+                    Phase::Stopped | Phase::Started => d.started_at.unwrap_or(d.until),
+                    Phase::Wait | Phase::Cut => d.asked_at,
+                    Phase::Done => unreachable!(),
+                };
+                let coming = d.coming();
+                d.helpers.into_iter().filter(move |h| {
+                    let stop = if coming { h.told_at.map_or(base, |t| base.max(t)) } else { base };
+                    h.fate == Fate::Cut && owed(dirs, &h.id, stop)
+                })
+            }).collect()
+        };
+        Door {
+            seat: seat.to_owned(),
+            session: session.to_owned(),
+            by: by.to_owned(),
+            phase: Phase::Cut,
+            asked_at: now,
+            until: now,
+            since,
+            started_at: None,
+            work: None,
+            drain_at: None,
+            unread: Vec::new(),
+            helpers,
+            counted,
+            told_agents: Vec::new(),
+            after_helpers: None,
+        }
     }
     /// Whether it has anything to say: helpers, or a count that did not read.
     pub fn speaks(&self) -> bool { !self.helpers.is_empty() || !self.unread.is_empty() }
@@ -300,7 +349,7 @@ fn last_records_from(path: &Path, initial: u64, require_spoke: bool) -> io::Resu
         if size >= TAIL_MAX {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its last {TAIL_MAX} bytes hold no whole record")));
         }
-        size = if size < TAIL_BYTES { TAIL_BYTES } else { (size * 4).min(TAIL_MAX) };
+        size = if size < TAIL_BYTES { TAIL_BYTES } else { (size * TAIL_GROWTH).min(TAIL_MAX) };
     }
 }
 
@@ -325,8 +374,28 @@ struct HelperTailDigest {
     note: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detail {
+    /// Only identity, metadata (`what`, `kind`, `model`, `parent`), `runs`, `fate`, and `unread`.
+    /// Never reads `head_digest` for `brief`, never walks `.git/HEAD`, and never reads `CALLS_BYTES` (8 MiB).
+    Summary,
+    /// Includes `brief`, `folder`, `lane`, `last_act`, `job`, and `note` from `TAIL_INITIAL_BYTES`/`TAIL_BYTES`,
+    /// without reading `CALLS_BYTES` (8 MiB) or scanning `running_calls`.
+    Brief,
+    /// Full restart-door detail including open `calls` from `CALLS_BYTES` (8 MiB).
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TailMode {
+    Basic,
+    Brief,
+    Full,
+}
+
 #[derive(Clone, Debug)]
 struct TailDigest {
+    mode: TailMode,
     spoke: bool,
     latest_epoch: Option<f64>,
     last_spoke_interrupted: Option<bool>,
@@ -394,7 +463,11 @@ impl DigestCache {
             Some(old) => {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
                 if old.stamp == stamp {
-                    (head.or(old.head), tail.or(old.tail))
+                    let merged_tail = match (tail, old.tail) {
+                        (Some(new), Some(prev)) => Some(if new.mode >= prev.mode { new } else { prev }),
+                        (new, prev) => new.or(prev),
+                    };
+                    (head.or(old.head), merged_tail)
                 } else {
                     (head, tail)
                 }
@@ -491,11 +564,11 @@ fn head_digest(path: &Path) -> io::Result<HeadDigest> {
     Ok(digest)
 }
 
-fn summarize_helper_tail(last: &[Value]) -> HelperTailDigest {
+fn summarize_helper_tail(last: &[Value], include_calls: bool) -> HelperTailDigest {
     // An `api-request-blob` record holds a copy of messages already recorded.
     let own_records: Vec<&Value> = last.iter().filter(|r| r.get("type").and_then(Value::as_str) != Some("api-request-blob")).collect();
     let calls: Vec<&Value> = own_records.iter().flat_map(|r| blocks(r)).filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")).collect();
-    let open_calls = running_calls(&own_records);
+    let open_calls = if include_calls { running_calls(&own_records) } else { Vec::new() };
     let cwd = last.iter().rev().find_map(|r| r.get("cwd").and_then(Value::as_str)).map(str::to_owned);
     let mut seen = BTreeSet::new();
     let mut call_paths = Vec::new();
@@ -522,16 +595,18 @@ fn summarize_helper_tail(last: &[Value]) -> HelperTailDigest {
     HelperTailDigest { calls: open_calls, last_act, cwd, call_paths, job, note }
 }
 
-fn tail_digest(path: &Path, need_helper: bool) -> io::Result<TailDigest> {
+fn tail_digest(path: &Path, mode: TailMode) -> io::Result<TailDigest> {
     let stamps = transcript_stamps(path);
     if let Some((plain, key, true)) = &stamps {
         if let Some(hit) = digest_cache().lock().unwrap_or_else(|e| e.into_inner()).get_tail(plain, *key) {
-            if !need_helper || hit.helper.is_some() {
+            if hit.mode >= mode {
                 return Ok(hit);
             }
         }
     }
-    let found = match last_records_from(path, if need_helper { CALLS_BYTES } else { TAIL_INITIAL_BYTES }, !need_helper) {
+    let initial = if mode == TailMode::Full { CALLS_BYTES } else { TAIL_INITIAL_BYTES };
+    let require_spoke = mode != TailMode::Full;
+    let found = match last_records_from(path, initial, require_spoke) {
         Err(why) if why.kind() == io::ErrorKind::NotFound => Vec::new(),
         other => other?,
     };
@@ -542,14 +617,114 @@ fn tail_digest(path: &Path, need_helper: bool) -> io::Result<TailDigest> {
         .rev()
         .find(|r| is_spoke(r))
         .map(|r| r.get("type").and_then(Value::as_str) == Some("user") && said(r).trim_start().starts_with(INTERRUPTED));
-    let helper = need_helper.then(|| summarize_helper_tail(&found));
-    let digest = TailDigest { spoke, latest_epoch, last_spoke_interrupted, helper };
+    let helper = match mode {
+        TailMode::Basic => None,
+        TailMode::Brief => Some(summarize_helper_tail(&found, false)),
+        TailMode::Full => Some(summarize_helper_tail(&found, true)),
+    };
+    let digest = TailDigest { mode, spoke, latest_epoch, last_spoke_interrupted, helper };
     if let Some((plain, key, true)) = stamps {
         if transcript_stamps(path).is_some_and(|(_, after, ok)| ok && after == key) {
             digest_cache().lock().unwrap_or_else(|e| e.into_inner()).upsert(plain, key, None, Some(digest.clone()));
         }
     }
     Ok(digest)
+}
+
+struct MetaEntry {
+    stamp: FileStamp,
+    val: Value,
+    bytes: usize,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct MetaCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<PathBuf, MetaEntry>,
+}
+
+impl MetaCache {
+    fn get(&mut self, path: &Path, stamp: FileStamp) -> Option<Value> {
+        let tick = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        self.tick = tick;
+        entry.tick = tick;
+        Some(entry.val.clone())
+    }
+
+    fn insert(&mut self, path: PathBuf, stamp: FileStamp, val: Value, raw_len: usize) {
+        let bytes = path.as_os_str().len() + raw_len.saturating_mul(2) + 128;
+        if bytes > META_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&path) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(path, MetaEntry { stamp, val, bytes, tick });
+        while self.entries.len() > META_CACHE_CAP || self.total_bytes > META_CACHE_MAX_BYTES {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some(dropped) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(dropped.bytes);
+            }
+        }
+    }
+}
+
+fn meta_cache() -> &'static Mutex<MetaCache> {
+    static CACHE: OnceLock<Mutex<MetaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "seats.helperdoor.meta",
+                "helperdoor.rs:META_CACHE",
+                "stat-keyed settled helper meta.json cache",
+            )
+            .bound(META_CACHE_CAP)
+            .bound_bytes(META_CACHE_MAX_BYTES as u64);
+            Some(vec![r.read(meta_cache(), |r, c| r.entries(c.entries.len()).bytes(c.total_bytes as u64))])
+        });
+        Mutex::new(MetaCache::default())
+    })
+}
+
+/// Read one `agent-<id>.meta.json`: hits the settled `FileStamp` cache for unchanged valid files, never caches torn or
+/// unsettled files so live writes and corrupt JSON always fail closed on the next look.
+fn read_meta_cached(path: &Path) -> io::Result<Option<Value>> {
+    let pre = std::fs::symlink_metadata(path)?;
+    let pre_stamp = pre.file_type().is_file().then(|| FileStamp::from_meta(&pre));
+    if let Some(stamp) = pre_stamp.filter(FileStamp::settled) {
+        if let Some(hit) = meta_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, stamp) {
+            return Ok(Some(hit));
+        }
+    }
+    let bytes = fleetd_infra::filecache::read_bounded(path, 1 << 20)?;
+    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+    if let (Some(val), Some(stamp)) = (&parsed, pre_stamp.filter(FileStamp::settled)) {
+        if std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| FileStamp::from_meta(&m))
+            == Some(stamp)
+        {
+            meta_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                path.to_path_buf(),
+                stamp,
+                val.clone(),
+                bytes.len(),
+            );
+        }
+    }
+    Ok(parsed)
 }
 
 /// The helpers' meta files under `dir`, None for one that does not read. A folder that is not there holds none; one that
@@ -567,9 +742,9 @@ fn metas(dir: &Path, unread: &mut Vec<String>) -> Vec<(String, Option<Value>)> {
         let entry = match entry { Ok(entry) => entry, Err(why) => { unread.push(format!("{} ({why})", dir.display())); continue } };
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(|n| n.strip_prefix("agent-")?.strip_suffix(".meta.json")) else { continue };
-        match fleetd_infra::filecache::read_bounded(&entry.path(), 1 << 20) {
+        match read_meta_cached(&entry.path()) {
             Err(why) if why.kind() == io::ErrorKind::NotFound => {}
-            read => found.push((id.to_owned(), read.ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()))),
+            read => found.push((id.to_owned(), read.ok().flatten())),
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -667,17 +842,43 @@ fn running_calls(records: &[&Value]) -> Vec<String> {
     open.into_iter().map(|c| c.2).collect()
 }
 
-fn helper(parts: &[PathBuf], id: &str, meta: &Value) -> Helper {
+fn helper_with_detail(parts: &[PathBuf], id: &str, meta: &Value, detail: Detail, pre_tail: Option<&TailDigest>) -> Helper {
     let word = |key: &str| meta.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    if detail == Detail::Summary {
+        return Helper {
+            id: id.to_owned(),
+            what: word("description").unwrap_or_else(|| "a helper".to_owned()),
+            kind: word("agentType").unwrap_or_else(|| "general-purpose".to_owned()),
+            model: word("model").unwrap_or_default(),
+            parent: word("parentAgentId"),
+            brief: String::new(),
+            folder: None,
+            lane: None,
+            last_act: None,
+            calls: Vec::new(),
+            job: None,
+            note: None,
+            told_at: None,
+            runs: Runs::Working,
+            fate: Fate::Running,
+        };
+    }
     let brief = parts.first().and_then(|p| head_digest(p).ok()).map(|d| d.brief).unwrap_or_default();
+    let tail_mode = if detail == Detail::Full { TailMode::Full } else { TailMode::Brief };
     let tail = if parts.len() == 1 {
-        tail_digest(&parts[0], true).ok().and_then(|d| d.helper).unwrap_or(HelperTailDigest {
-            calls: Vec::new(), last_act: None, cwd: None, call_paths: Vec::new(), job: None, note: None,
-        })
+        pre_tail
+            .filter(|d| d.mode >= tail_mode)
+            .and_then(|d| d.helper.clone())
+            .or_else(|| tail_digest(&parts[0], tail_mode).ok().and_then(|d| d.helper))
+            .unwrap_or(HelperTailDigest {
+                calls: Vec::new(), last_act: None, cwd: None, call_paths: Vec::new(), job: None, note: None,
+            })
     } else {
         // A part that does not read is named by whoever asked (`unread`), and [`first_turn`] then says so to the helper.
-        let last: Vec<Value> = parts.iter().filter_map(|p| last_records_from(p, CALLS_BYTES, false).ok()).flatten().collect();
-        summarize_helper_tail(&last)
+        let initial = if detail == Detail::Full { CALLS_BYTES } else { TAIL_INITIAL_BYTES };
+        let require_spoke = detail != Detail::Full;
+        let last: Vec<Value> = parts.iter().filter_map(|p| last_records_from(p, initial, require_spoke).ok()).flatten().collect();
+        summarize_helper_tail(&last, detail == Detail::Full)
     };
     let home = tail.cwd.as_deref().and_then(worktree);
     // Where it works: its own isolated tree, else the last tree its calls name that is not the seat's own.
@@ -713,13 +914,28 @@ pub type SubagentCensus = crate::atrest::ClaudeHelperRows;
 /// - WHO WAS CUT, of a process that is gone or about to be ([`ending`]; None): Claude Code's files alone, as a verdict made
 ///   from live processes calls everyone who waited for a shell ended.
 pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> Reading {
+    living_with_detail(dirs, since, census, Detail::Full)
+}
+
+/// Like [`living`], for callers that only need who runs (`id`, `what`, `kind`, `model`, `parent`, `runs`, `fate`)
+/// and `unread`: never reads `brief`, `worktree()`, or `CALLS_BYTES` (8 MiB).
+pub fn living_summary(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> Reading {
+    living_with_detail(dirs, since, census, Detail::Summary)
+}
+
+/// Like [`living`], for callers that need `brief`, `folder`, and `lane` without open `calls` (`CALLS_BYTES` = 8 MiB).
+pub fn living_brief(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> Reading {
+    living_with_detail(dirs, since, census, Detail::Brief)
+}
+
+fn living_with_detail(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>, detail: Detail) -> Reading {
     let mut seen = BTreeSet::new();
     let mut found = Reading::default();
     for dir in dirs {
         let Some(reader) = census else {
             for (id, meta) in metas(dir, &mut found.unread) {
                 if !seen.insert(id.clone()) || meta.as_ref().is_some_and(finished) { continue; }
-                collect_meta_helper(dirs, dir, since, id, meta, None, &mut found);
+                collect_meta_helper(dirs, dir, since, id, meta, None, detail, &mut found);
             }
             continue;
         };
@@ -744,34 +960,39 @@ pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> 
             if matches!(verdict, HelperVerdict::Ended) && !matches!(dir_metas.get(id), Some(None)) {
                 continue;
             }
-            if never_began(&parts(dirs, id)) { continue; }
             let file = dir.join(format!("agent-{id}.meta.json"));
             match verdict {
                 // One not written since this process began is an earlier process's, whatever it holds.
                 HelperVerdict::Unread if modified(path).is_some_and(|at| at < since) => {}
-                HelperVerdict::Unread => found.unread.push(format!("the transcript of {id} did not read")),
+                HelperVerdict::Unread => {
+                    if never_began(&parts(dirs, id)) { continue; }
+                    found.unread.push(format!("the transcript of {id} did not read"));
+                }
                 HelperVerdict::Ended => {
+                    if never_began(&parts(dirs, id)) { continue; }
                     // Census proved it ended; a torn meta file for a recent helper is still unread (fail closed).
                     if matches!(dir_metas.get(id), Some(None)) {
-                        let at = tail_digest(path, false).ok().and_then(|d| d.latest_epoch);
+                        let at = tail_digest(path, TailMode::Basic).ok().and_then(|d| d.latest_epoch);
                         if !at.is_some_and(|at| at < since) {
                             found.unread.push(file.display().to_string());
                         }
                     }
                 }
                 HelperVerdict::Runs(runs) => {
-                    let parts_vec = {
-                        let p = parts(dirs, id);
-                        if p.is_empty() { vec![path.clone()] } else { p }
-                    };
-                    let named = |meta: &Value| Helper { runs: *runs, ..helper(&parts_vec, id, meta) };
-                    let written = match parts_vec.iter().map(|p| tail_digest(p, false)).collect::<io::Result<Vec<_>>>() {
-                        Ok(all) => all.iter().filter_map(|d| d.latest_epoch).reduce(f64::max),
+                    let raw_parts = parts(dirs, id);
+                    let parts_vec = if raw_parts.is_empty() { vec![path.clone()] } else { raw_parts.clone() };
+                    let tail_mode = if detail == Detail::Brief && parts_vec.len() == 1 { TailMode::Brief } else { TailMode::Basic };
+                    let tails = match parts_vec.iter().map(|p| tail_digest(p, tail_mode)).collect::<io::Result<Vec<_>>>() {
+                        Ok(all) => all,
                         Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); continue }
                     };
+                    if !raw_parts.is_empty() && never_began_with(&raw_parts, &tails) { continue; }
+                    let written = tails.iter().filter_map(|d| d.latest_epoch).reduce(f64::max);
                     let at = written.or_else(|| modified(&file).or_else(|| modified(path)));
                     // An earlier process's, and counted then.
                     if at.is_some_and(|at| at < since) { continue; }
+                    let single_tail = (parts_vec.len() == 1).then(|| tails.into_iter().next()).flatten();
+                    let named = |meta: &Value| Helper { runs: *runs, ..helper_with_detail(&parts_vec, id, meta, detail, single_tail.as_ref()) };
                     match dir_metas.get(id) {
                         Some(Some(meta)) => found.helpers.push(named(meta)),
                         Some(None) => found.unread.push(file.display().to_string()),
@@ -798,7 +1019,7 @@ pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> 
             let own_transcript = dir.join(format!("agent-{id}.jsonl"));
             if let Ok(st) = std::fs::symlink_metadata(&own_transcript) {
                 if st.file_type().is_file() {
-                    let at = tail_digest(&own_transcript, false).ok().and_then(|d| d.latest_epoch);
+                    let at = tail_digest(&own_transcript, TailMode::Basic).ok().and_then(|d| d.latest_epoch);
                     if !at.is_some_and(|at| at < since) {
                         found.unread.push(match meta {
                             Some(_) => format!("the census gave no verdict on {id}"),
@@ -808,7 +1029,7 @@ pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> 
                     continue;
                 }
             }
-            collect_meta_helper(dirs, dir, since, id, meta, Some(reader), &mut found);
+            collect_meta_helper(dirs, dir, since, id, meta, Some(reader), detail, &mut found);
         }
     }
     found
@@ -820,17 +1041,22 @@ const NEVER_BEGAN_S: f64 = 3600.0;
 /// A FILE NOBODY WAS EVER BRIEFED IN IS NO HELPER. It holds records, none a turn of the user or the helper, and the
 /// newest is old; a file not there yet or not read is not judged by this.
 fn never_began(parts: &[PathBuf]) -> bool {
-    let mut newest: Option<f64> = None;
+    let Ok(tails) = parts.iter().map(|p| tail_digest(p, TailMode::Basic)).collect::<io::Result<Vec<_>>>() else { return false };
+    never_began_with(parts, &tails)
+}
+
+fn never_began_with(parts: &[PathBuf], tails: &[TailDigest]) -> bool {
+    if tails.iter().any(|t| t.spoke) { return false; }
+    let newest = tails.iter().filter_map(|t| t.latest_epoch).reduce(f64::max);
+    if !newest.is_some_and(|at| crate::record::now_epoch() - at > NEVER_BEGAN_S) { return false; }
     for part in parts {
         let Ok(head) = head_digest(part) else { return false };
         if head.spoke { return false; }
-        let Ok(tail) = tail_digest(part, false) else { return false };
-        if tail.spoke { return false; }
-        newest = tail.latest_epoch.into_iter().chain(newest).reduce(f64::max);
     }
-    newest.is_some_and(|at| crate::record::now_epoch() - at > NEVER_BEGAN_S)
+    true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_meta_helper(
     dirs: &[PathBuf],
     dir: &Path,
@@ -838,10 +1064,15 @@ fn collect_meta_helper(
     id: String,
     meta: Option<Value>,
     reader: Option<&SubagentCensus>,
+    detail: Detail,
     found: &mut Reading,
 ) {
     let parts_vec = parts(dirs, &id);
-    if never_began(&parts_vec) { return; }
+    let tail_mode = if detail == Detail::Brief && parts_vec.len() == 1 { TailMode::Brief } else { TailMode::Basic };
+    let tails = parts_vec.iter().map(|p| tail_digest(p, tail_mode)).collect::<io::Result<Vec<_>>>();
+    if let Ok(all) = &tails {
+        if never_began_with(&parts_vec, all) { return; }
+    }
     let mut runs = Runs::Working;
     if let (Some(reader), Some(other_dir)) = (reader, parts_vec.last().and_then(|p| p.parent()).filter(|p| *p != dir)) {
         if let Ok(other_rows) = reader(other_dir) {
@@ -855,15 +1086,17 @@ fn collect_meta_helper(
         }
     }
     let file = dir.join(format!("agent-{id}.meta.json"));
-    let written = match parts_vec.iter().map(|p| tail_digest(p, false)).collect::<io::Result<Vec<_>>>() {
+    let all = match tails {
         Ok(all) if interrupted_digests(&all) => return,
-        Ok(all) => all.iter().filter_map(|d| d.latest_epoch).reduce(f64::max),
+        Ok(all) => all,
         Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); return }
     };
+    let written = all.iter().filter_map(|d| d.latest_epoch).reduce(f64::max);
     let at = written.or_else(|| modified(&file));
     if at.is_some_and(|at| at < since) { return; }
+    let single_tail = (parts_vec.len() == 1).then(|| all.into_iter().next()).flatten();
     match meta {
-        Some(meta) => found.helpers.push(Helper { runs, ..helper(&parts_vec, &id, &meta) }),
+        Some(meta) => found.helpers.push(Helper { runs, ..helper_with_detail(&parts_vec, &id, &meta, detail, single_tail.as_ref()) }),
         None => found.unread.push(file.display().to_string()),
     }
 }
@@ -897,15 +1130,39 @@ fn unknown(unread: &[String]) -> Option<String> {
 /// cannot be looked at is named, so that reading it says why. A session made from another one can hold a helper's
 /// meta alone: then it is the newest copy under the project's other sessions. Each is named as a plain file, also
 /// one a cold-file cleaner has packed: every read here opens it by [`open_own`].
+fn split_id(id: &str) -> (Option<&str>, &str) {
+    id.split_once('/').map_or((None, id), |(flow, child)| (Some(flow), child))
+}
+
+fn helper_folder(dir: &Path, flow: Option<&str>) -> PathBuf {
+    flow.map_or_else(|| dir.to_path_buf(), |flow| dir.join("workflows").join(flow))
+}
+
 fn parts(dirs: &[PathBuf], id: &str) -> Vec<PathBuf> {
-    let (own, leaf) = (format!("agent-{id}"), format!("agent-{id}.jsonl"));
+    let (flow, child) = split_id(id);
+    let (own, leaf) = (format!("agent-{child}"), format!("agent-{child}.jsonl"));
     let held = |dir: &Path| in_folder(dir, &own).is_some();
-    let here: Vec<PathBuf> = dirs.iter().rev().filter(|dir| dir.join(&leaf).try_exists().unwrap_or(true) || held(dir)).map(|dir| dir.join(&leaf)).collect();
+    let here: Vec<PathBuf> = dirs.iter().rev().map(|dir| helper_folder(dir, flow))
+        .filter(|dir| dir.join(&leaf).try_exists().unwrap_or(true) || held(dir))
+        .map(|dir| dir.join(&leaf)).collect();
     if !here.is_empty() { return here; }
     let project = dirs.first().and_then(|own| own.parent()?.parent());
     let others = project.and_then(|p| std::fs::read_dir(p).ok()).into_iter().flatten().flatten().map(|e| e.path());
     let a_session = |folder: &PathBuf| folder.parent().zip(folder.file_name().and_then(|n| n.to_str())).is_some_and(|(project, name)| in_folder(project, name).is_some());
-    others.filter(a_session).map(|session| session.join("subagents")).filter(|dir| held(dir)).map(|dir| dir.join(&leaf)).max_by(|a, b| wrote(a).ok().flatten().unwrap_or(0.0).total_cmp(&wrote(b).ok().flatten().unwrap_or(0.0))).into_iter().collect()
+    others.filter(a_session).map(|session| helper_folder(&session.join("subagents"), flow)).filter(|dir| held(dir)).map(|dir| dir.join(&leaf)).max_by(|a, b| wrote(a).ok().flatten().unwrap_or(0.0).total_cmp(&wrote(b).ok().flatten().unwrap_or(0.0))).into_iter().collect()
+}
+
+/// Whether a helper cut by the stop at `stop` is still to be continued. It is let go when its transcript took a
+/// record since: it was answered, and it either ended or runs now, where [`living`] finds it. It is let go too when
+/// neither the present conversation nor the one the process left in place holds a file of it, where a message to
+/// its id finds no transcript. A folder or transcript that does not read lets nothing go.
+fn owed(dirs: &[PathBuf], id: &str, stop: f64) -> bool {
+    let (flow, child) = split_id(id);
+    let here = |dir: &PathBuf| {
+        let dir = helper_folder(dir, flow);
+        in_folder(&dir, &format!("agent-{child}")).is_some() || dir.join(format!("agent-{child}.meta.json")).try_exists().unwrap_or(true)
+    };
+    (dirs.is_empty() || dirs.iter().any(here)) && !parts(dirs, id).iter().any(|part| wrote(part).ok().flatten().is_some_and(|at| at > stop))
 }
 
 /// The text the harness writes as the last user record of a helper that was stopped, where the subagent census reads it too
@@ -919,21 +1176,23 @@ fn interrupted_digests(parts: &[TailDigest]) -> bool {
 /// A FOLD MOVES THE SEAT, NOT ITS HELPERS: `/resume` onto another session leaves a running helper's meta and what
 /// it wrote until then under the session that began it, and what it writes from then on goes under the new one,
 /// with no meta; a process resumed there answers "No transcript found for agent ID". With its meta and both parts
-/// in one file beside the new session it is continued. So each one still open is joined there before the next
-/// process starts. The folder it leaves is not written.
+/// in one file beside the new session it is continued. So each one still open (including an earlier stop's
+/// still-owed cut helper) is joined there before the next process starts. The folder it leaves is not written.
 // writes: <the agent's claude home>/projects/*/<its session>/subagents, its own cut helpers only; asked fleet seat relaunch
-fn carry(dirs: &[PathBuf], since: f64) -> std::io::Result<()> {
+fn carry_ids<'a>(dirs: &[PathBuf], ids: impl IntoIterator<Item = &'a str>) -> std::io::Result<()> {
     let Some((own, left)) = dirs.split_first() else { return Ok(()) };
-    for h in living(dirs, since, None).helpers {
-        let meta = own.join(format!("agent-{}.meta.json", h.id));
-        let whole = own.join(format!("agent-{}.jsonl", h.id));
-        let parts = parts(dirs, &h.id);
-        std::fs::create_dir_all(own)?;
+    for id in ids {
+        let (flow, child) = split_id(id);
+        let own_dir = helper_folder(own, flow);
+        let meta = own_dir.join(format!("agent-{child}.meta.json"));
+        let whole = own_dir.join(format!("agent-{child}.jsonl"));
+        let parts = parts(dirs, id);
+        std::fs::create_dir_all(&own_dir)?;
         // Its own folder's transcript is whole when it begins as the oldest part does: never left, copied whole, or joined
         // already. Its meta there proves nothing: a session made from another one can hold the metas alone.
         let oldest = parts.first().map(|p| first_line(p)).transpose()?;
         if oldest.is_some() && !(whole.is_file() && Some(first_line(&whole)?) == oldest) {
-            let joined = own.join(format!(".agent-{}.joining", h.id));
+            let joined = own_dir.join(format!(".agent-{child}.joining"));
             let mut out = std::fs::File::create(&joined)?;
             for part in parts {
                 let mut from = open_own(&part)?;
@@ -942,9 +1201,17 @@ fn carry(dirs: &[PathBuf], since: f64) -> std::io::Result<()> {
             std::fs::rename(&joined, &whole)?;
         }
         if meta.exists() { continue; }
-        if let Some(from) = left.iter().filter_map(|d| Some(d.join(meta.file_name()?))).find(|p| p.exists()) { std::fs::copy(from, &meta)?; }
+        if let Some(from) = left.iter().filter_map(|d| Some(helper_folder(d, flow).join(meta.file_name()?))).find(|p| p.exists()) {
+            std::fs::copy(from, &meta)?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn carry(dirs: &[PathBuf], since: f64) -> std::io::Result<()> {
+    let live = living_summary(dirs, since, None).helpers;
+    carry_ids(dirs, live.iter().map(|h| h.id.as_str()))
 }
 
 /// What [`bring`] did: the files it brought, their bytes, and what it left out and why.
@@ -1053,8 +1320,14 @@ pub fn continues_in(dir: &Path, id: &str) -> bool {
 
 /// The helper `id` as its files in `dirs` name it, ended or not.
 pub fn named(dirs: &[PathBuf], id: &str) -> Option<Helper> {
-    let read = |dir: &PathBuf| fleetd_infra::fs::read_regular(&dir.join(format!("agent-{id}.meta.json"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    dirs.iter().find_map(read).map(|meta| helper(&parts(dirs, id), id, &meta))
+    let read = |dir: &PathBuf| fleetd_infra::filecache::read_bounded(&dir.join(format!("agent-{id}.meta.json")), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    dirs.iter().find_map(read).map(|meta| helper_with_detail(&parts(dirs, id), id, &meta, Detail::Full, None))
+}
+
+/// Like [`named`], without open `calls` (`CALLS_BYTES` = 8 MiB).
+pub fn named_brief(dirs: &[PathBuf], id: &str) -> Option<Helper> {
+    let read = |dir: &PathBuf| fleetd_infra::filecache::read_bounded(&dir.join(format!("agent-{id}.meta.json")), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    dirs.iter().find_map(read).map(|meta| helper_with_detail(&parts(dirs, id), id, &meta, Detail::Brief, None))
 }
 
 /// A helper whose own files say it ENDED WITH ITS NOTE: its last call has an answer, and it wrote after it. None when its
@@ -1071,23 +1344,61 @@ fn first_line(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// When the helper's transcript last took a record, by the record's own time (a copied file keeps it).
-fn wrote(transcript: &Path) -> io::Result<Option<f64>> { tail_digest(transcript, false).map(|d| d.latest_epoch) }
+fn wrote(transcript: &Path) -> io::Result<Option<f64>> { tail_digest(transcript, TailMode::Basic).map(|d| d.latest_epoch) }
 
 // -- the steps -----------------------------------------------------------------------------------------------------
+
+pub fn counted_reading(family: &str, count: Result<usize, String>) -> Reading {
+    match count {
+        Ok(n) => Reading {
+            helpers: (1..=n)
+                .map(|i| Helper {
+                    id: format!("{family}-helper-{i}"),
+                    what: format!("{family} helper #{i}"),
+                    kind: family.to_owned(),
+                    model: String::new(),
+                    parent: None,
+                    brief: String::new(),
+                    folder: None,
+                    lane: None,
+                    last_act: None,
+                    calls: Vec::new(),
+                    job: None,
+                    note: None,
+                    told_at: None,
+                    runs: Runs::Working,
+                    fate: Fate::Running,
+                })
+                .collect(),
+            unread: Vec::new(),
+        },
+        Err(why) => Reading { helpers: Vec::new(), unread: vec![why] },
+    }
+}
 
 /// The restart of `seat` is asked: its record stands from here, and no new helper starts. Asking again keeps the first
 /// ask's clock and who was told, in another session of the same process too. A record of an earlier restart is replaced, its helpers that never came back carried into
 /// this one.
 #[allow(clippy::too_many_arguments)] // the seat, its session's folder, who asks, the bounds, clock and census
 pub fn open(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], since: f64, ask: Ask<'_>, knobs: Knobs, now: f64, census: Option<&SubagentCensus>) -> Result<Door, String> {
-    let running = living(dirs, since, census);
+    open_with(records_dir, seat, session, dirs, living(dirs, since, census), since, ask, knobs, now, false)
+}
+
+/// [`open`] for a counted vendor seat (`devin`, `agy`) whose live helpers come from [`counted_reading`] / `helper_census`.
+#[allow(clippy::too_many_arguments)]
+pub fn open_counted(records_dir: &Path, seat: &str, session: &str, running: Reading, since: f64, ask: Ask<'_>, knobs: Knobs, now: f64) -> Result<Door, String> {
+    open_with(records_dir, seat, session, &[], running, since, ask, knobs, now, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], running: Reading, since: f64, ask: Ask<'_>, knobs: Knobs, now: f64, counted: bool) -> Result<Door, String> {
     change(records_dir, seat, |was| {
         // An ask whose queue is gone was dropped: the next one starts its own clock.
-        let stands = was.as_ref().is_some_and(|d| d.of(session, dirs) && d.stands(records_dir, now));
+        let stands = was.as_ref().is_some_and(|d| d.counted == counted && d.of(session, dirs) && d.stands(records_dir, now));
         let mut door = match was {
             Some(d) if stands => d,
             was => {
-                let mut d = Door::asked(was, seat, session, ask.by, since, now);
+                let mut d = Door::asked(was, seat, session, dirs, ask.by, since, now, counted);
                 (d.phase, d.until) = (Phase::Wait, now + knobs.wait_s);
                 d
             }
@@ -1095,7 +1406,7 @@ pub fn open(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], sin
         door.session = session.to_owned();
         door.work = ask.work.map(str::to_owned);
         door.drain_at = ask.drain.then_some(now);
-        merge_waiting(&mut door, dirs, running, knobs, now);
+        merge_waiting(&mut door, dirs, running, knobs, now, false);
         if ask.at_once { (door.phase, door.until) = (Phase::Cut, now); }
         (Some(door.clone()), door)
     })
@@ -1104,10 +1415,10 @@ pub fn open(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], sin
 /// A helper already starting when the door closed may appear only at the exit question.
 /// On retry it must not inherit the earlier helpers' expired deadline. `merge` keeps
 /// finished helpers too, so a repeated reading of the same ids never extends the wait.
-fn merge_waiting(door: &mut Door, dirs: &[PathBuf], running: Reading, knobs: Knobs, now: f64) {
+fn merge_waiting(door: &mut Door, dirs: &[PathBuf], running: Reading, knobs: Knobs, now: f64, summary_only: bool) {
     let known = door.helpers.len();
-    merge(door, dirs, running);
-    if door.phase == Phase::Cut && door.drain_at.is_none() && door.helpers.len() > known {
+    merge_with(door, dirs, running, summary_only);
+    if !door.counted && door.phase == Phase::Cut && door.drain_at.is_none() && door.helpers.len() > known {
         (door.phase, door.until) = (Phase::Wait, now + knobs.wait_s);
     }
 }
@@ -1116,10 +1427,18 @@ fn merge_waiting(door: &mut Door, dirs: &[PathBuf], running: Reading, knobs: Kno
 /// stop AND its own files do not say it ended. One that ended keeps what it really did last, so that a list never
 /// calls it cut inside a call whose answer it did get. While anything does not read, one that is missing may be
 /// what did not, so it still counts as running.
-fn merge(door: &mut Door, dirs: &[PathBuf], Reading { helpers: running, unread }: Reading) {
+fn merge(door: &mut Door, dirs: &[PathBuf], running: Reading) {
+    merge_with(door, dirs, running, false);
+}
+
+fn merge_with(door: &mut Door, dirs: &[PathBuf], Reading { helpers: running, unread }: Reading, summary_only: bool) {
     door.unread = unread;
     for old in &mut door.helpers {
         if door.unread.is_empty() && old.fate == Fate::Running && !running.iter().any(|h| h.id == old.id) {
+            if door.counted {
+                old.fate = Fate::Finished;
+                continue;
+            }
             let told = old.told_at.is_some();
             match ended(dirs, &old.id) {
                 // Its own files say it ended with its note: it is named with that note and the call that got its answer.
@@ -1131,6 +1450,14 @@ fn merge(door: &mut Door, dirs: &[PathBuf], Reading { helpers: running, unread }
     }
     for mut new in running {
         match door.helpers.iter_mut().find(|h| h.id == new.id) {
+            Some(old) if summary_only => {
+                old.what = new.what;
+                old.kind = new.kind;
+                old.model = new.model;
+                old.parent = new.parent;
+                old.runs = new.runs;
+                old.fate = new.fate;
+            }
             Some(old) => { new.told_at = old.told_at; *old = new; }
             None => door.helpers.push(new),
         }
@@ -1141,11 +1468,23 @@ fn merge(door: &mut Door, dirs: &[PathBuf], Reading { helpers: running, unread }
 /// helpers' files did not all read. `busy`: other background work of the seat still runs (a shell); it is waited for by the
 /// first bound alone, as nobody can be told.
 pub fn step(records_dir: &Path, seat: &str, dirs: &[PathBuf], busy: bool, knobs: Knobs, now: f64, census: Option<&SubagentCensus>) -> Result<Step, String> {
+    // Poll uses `living_summary` (skipping 8 MiB `CALLS_BYTES` per active helper on every 30s seat-wake tick);
+    // full detail is already captured at `open` and refreshed once at `ending` when the process stops.
+    step_with(records_dir, seat, dirs, |since| living_summary(dirs, since, census), busy, knobs, now)
+}
+
+/// [`step`] for a counted vendor seat (`devin`, `agy`) using its [`counted_reading`] from `helper_census`.
+pub fn step_counted(records_dir: &Path, seat: &str, running: Reading, busy: bool, knobs: Knobs, now: f64) -> Result<Step, String> {
+    step_with(records_dir, seat, &[], |_| running, busy, knobs, now)
+}
+
+fn step_with(records_dir: &Path, seat: &str, dirs: &[PathBuf], read_live: impl FnOnce(f64) -> Reading, busy: bool, knobs: Knobs, now: f64) -> Result<Step, String> {
     change(records_dir, seat, |was| {
         let Some(mut door) = was else { return (None, Step::Due) };
         if !door.coming() { return (Some(door), Step::Due); }
-        let running = living(dirs, door.since, census);
-        merge_waiting(&mut door, dirs, running, knobs, now);
+        if door.drain_at.is_some() { door.drain_at = Some(now); }
+        let running = read_live(door.since);
+        merge_waiting(&mut door, dirs, running, knobs, now, true);
         let left = door.helpers.iter().filter(|h| h.fate == Fate::Running).count();
         if left > 0 && door.phase == Phase::Wait && now >= door.until {
             (door.phase, door.until) = (Phase::Cut, now + knobs.cut_s);
@@ -1170,15 +1509,42 @@ pub fn step(records_dir: &Path, seat: &str, dirs: &[PathBuf], busy: bool, knobs:
 pub fn ending(was: Option<Door>, seat: &str, session: &str, dirs: &[PathBuf], since: f64, now: f64) -> Door {
     let mut door = match was {
         Some(d) if d.session == session && d.phase == Phase::Stopped || d.of(session, dirs) && d.coming() => Door { session: session.to_owned(), ..d },
-        was => Door::asked(was, seat, session, "the end of its process", since, now),
+        was => Door::asked(was, seat, session, dirs, "the end of its process", since, now, false),
     };
     if door.phase != Phase::Stopped {
         let mut cut = living(dirs, door.since, None);
         let seen = |h: &&Helper| h.fate == Fate::Running && !cut.helpers.iter().any(|c| c.id == h.id) && (h.runs == Runs::Shell || !judged(dirs, &h.id));
-        let kept: Vec<Helper> = door.helpers.iter().filter(seen).cloned().collect();
+        let kept: Vec<Helper> = door.helpers.iter().filter(seen).cloned().map(|h| {
+            if h.brief.is_empty() && h.calls.is_empty() {
+                if let Some(mut full) = named(dirs, &h.id) {
+                    full.runs = h.runs;
+                    full.told_at = h.told_at;
+                    return full;
+                }
+            }
+            h
+        }).collect();
         cut.helpers.extend(kept);
         merge(&mut door, dirs, cut);
         for h in &mut door.helpers { if h.fate == Fate::Running { h.fate = Fate::Cut; } }
+        (door.phase, door.until) = (Phase::Stopped, now);
+    }
+    door
+}
+
+/// [`ending`] for a counted vendor seat (`devin`, `agy`): finalizes the record written while its process lived, turning
+/// remaining `Running` helpers into `Cut`. Once the process has exited, no per-helper transcript exists to scan afresh.
+pub fn ending_counted(was: Option<Door>, seat: &str, session: &str, since: f64, now: f64) -> Door {
+    let mut door = match was {
+        Some(d) if d.counted && (d.session == session && d.phase == Phase::Stopped || d.of(session, &[]) && d.coming()) => Door { session: session.to_owned(), ..d },
+        was => Door::asked(was, seat, session, &[], "the end of its process", since, now, true),
+    };
+    if door.phase != Phase::Stopped {
+        for h in &mut door.helpers {
+            if h.fate == Fate::Running {
+                h.fate = Fate::Cut;
+            }
+        }
         (door.phase, door.until) = (Phase::Stopped, now);
     }
     door
@@ -1190,13 +1556,14 @@ fn judged(dirs: &[PathBuf], id: &str) -> bool {
     let Some((flow, child)) = id.split_once('/') else { return dirs.iter().any(|dir| dir.join(format!("agent-{id}.meta.json")).exists()) };
     dirs.iter().map(|dir| dir.join("workflows").join(flow)).any(|dir| {
         let meta = fleetd_infra::filecache::read_bounded(&dir.join(format!("agent-{child}.meta.json")), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        meta.as_ref().is_some_and(finished) || tail_digest(&dir.join(format!("agent-{child}.jsonl")), false).is_ok_and(|d| d.last_spoke_interrupted == Some(true))
+        meta.as_ref().is_some_and(finished) || tail_digest(&dir.join(format!("agent-{child}.jsonl")), TailMode::Basic).is_ok_and(|d| d.last_spoke_interrupted == Some(true))
     })
 }
 
 /// The queued restart was taken back: its record goes, unless a node's drain still asks. -> the helpers that were told to stop
 /// for it, or that an earlier restart cut and nobody continued: what the seat must continue itself.
 pub fn called_off(records_dir: &Path, seat: &str, now: f64) -> Result<Vec<String>, String> {
+    if !path(records_dir, seat).exists() { return Ok(Vec::new()); }
     change(records_dir, seat, |was| {
         let Some(door) = was.clone().filter(|d| d.coming() && !d.stands(records_dir, now)) else { return (was, Vec::new()) };
         let left = door.helpers.iter().filter(|h| h.fate == Fate::Cut || h.fate == Fate::Running && h.told_at.is_some());
@@ -1211,12 +1578,20 @@ pub fn kept(records_dir: &Path, seat: &str, was: Option<Door>) -> Result<(), Str
 
 /// The process ended (or was found gone): the list is final and stands ([`ending`]).
 pub fn stopped(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], since: f64, now: f64) -> Result<Door, String> {
-    let carried = carry(dirs, since);
     let door = change(records_dir, seat, |was| {
         let door = ending(was, seat, session, dirs, since, now);
         (Some(door.clone()), door)
     })?;
+    let carried = carry_ids(dirs, door.helpers.iter().filter(|h| h.fate == Fate::Cut).map(|h| h.id.as_str()));
     carried.map(|()| door).map_err(|why| format!("a helper's files did not reach the session it moved to: {why}"))
+}
+
+/// [`stopped`] for a counted vendor seat (`devin`, `agy`): finalizes the door written while the process lived.
+pub fn stopped_counted(records_dir: &Path, seat: &str, session: &str, since: f64, now: f64) -> Result<Door, String> {
+    change(records_dir, seat, |was| {
+        let door = ending_counted(was, seat, session, since, now);
+        (Some(door.clone()), door)
+    })
 }
 
 /// The new process is proven: who comes back is counted from here. `now` is when it started: a start whose fleetd ended
@@ -1226,6 +1601,36 @@ pub fn started(records_dir: &Path, seat: &str, knobs: Knobs, now: f64) -> Result
         let Some(mut door) = was else { return (None, None) };
         if door.phase == Phase::Stopped { (door.phase, door.started_at, door.until) = (Phase::Started, Some(now), now + knobs.back_s); }
         (Some(door.clone()), Some(door))
+    })
+}
+
+/// Settle a counted vendor door (`devin`, `agy`) after the new process starts, recording the post-restart helper count.
+/// Returns the tally line once when settled (or `None` while waiting for a readable count or when 0 helpers ran before).
+pub fn count_counted(records_dir: &Path, seat: &str, after: Result<usize, String>, now: f64) -> Result<Option<String>, String> {
+    change(records_dir, seat, |was| {
+        let Some(mut door) = was else { return (None, None) };
+        if !door.counted || door.phase != Phase::Started {
+            return (Some(door), None);
+        }
+        if !door.speaks() {
+            door.phase = Phase::Done;
+            return (Some(door), None);
+        }
+        match after {
+            Ok(n) => {
+                door.after_helpers = Some(n);
+                door.phase = Phase::Done;
+                let line = tally(&door);
+                (Some(door), Some(line))
+            }
+            Err(_) if now >= door.until => {
+                door.after_helpers = None;
+                door.phase = Phase::Done;
+                let line = tally(&door);
+                (Some(door), Some(line))
+            }
+            Err(_) => (Some(door), None),
+        }
     })
 }
 
@@ -1277,7 +1682,13 @@ pub fn tally(door: &Door) -> String {
     let names = |fate: Fate| door.helpers.iter().filter(|h| h.fate == fate).map(|h| format!("{} ({})", h.what, h.id)).collect::<Vec<_>>().join(", ");
     let line = match door.phase {
         Phase::Wait | Phase::Cut => format!("restart asked at {} by {}: {all} helper(s), {} finished, {} still run{}; no new one starts until it is back", clock(door.asked_at), door.by, n(Fate::Finished), n(Fate::Running), silent(&door.helpers)),
+        Phase::Stopped if door.counted => format!("stopped with {all} helper(s): {} finished, {} cut", n(Fate::Finished), n(Fate::Cut)),
         Phase::Stopped => format!("stopped with {all} helper(s): {} finished, {} cut, to be continued when it is back", n(Fate::Finished), n(Fate::Cut)),
+        Phase::Started if door.counted => format!("restarted {}: {all} helper(s) before ({} finished, {} cut); counting helpers after restart", clock(door.started_at.unwrap_or(door.asked_at)), n(Fate::Finished), n(Fate::Cut)),
+        Phase::Done if door.counted => match door.after_helpers {
+            Some(after) => format!("restarted {}: {all} helper(s) before ({} finished, {} cut), {after} running after", clock(door.started_at.unwrap_or(door.asked_at)), n(Fate::Finished), n(Fate::Cut)),
+            None => format!("restarted {}: {all} helper(s) before ({} finished, {} cut); whether helpers run after is UNKNOWN", clock(door.started_at.unwrap_or(door.asked_at)), n(Fate::Finished), n(Fate::Cut)),
+        },
         Phase::Started | Phase::Done => {
             let (open, lost) = (n(Fate::Cut), n(Fate::Lost));
             let mut line = format!("restarted {}: {all} helper(s) before = {} finished + {} continued + {} restarted, lost {lost}", clock(door.started_at.unwrap_or(door.asked_at)), n(Fate::Finished), n(Fate::Continued), n(Fate::Restarted));
@@ -1298,22 +1709,46 @@ pub fn refusal(records_dir: &Path, seat: &str, tool: &str, now: f64, knobs: Knob
     let door = read(records_dir, seat).filter(|d| d.stands(records_dir, now))?;
     let end = if door.phase == Phase::Wait { door.until + knobs.cut_s } else { door.until }.max(now);
     let last = unknown(&door.unread).map_or_else(|| format!("by {} at the latest waits on none", clock(end)), |why| format!("not before their files read ({why})"));
-    Some(format!("{seat} is being restarted (asked by {} at {}), so no new helper starts now: it would be cut. The restart comes at your turn's end once your helpers have ended, and {last}. Do this yourself, or start it after the restart; every helper that runs now is listed by fleet and your first turn back names how to continue it.", door.by, clock(door.asked_at)))
+    let tail = if door.counted {
+        "every helper that runs now is waited for within the door's bounds and told to commit before the restart fires."
+    } else {
+        "every helper that runs now is listed by fleet and your first turn back names how to continue it."
+    };
+    Some(format!("{seat} is being restarted (asked by {} at {}), so no new helper starts now: it would be cut. The restart comes at your turn's end once your helpers have ended, and {last}. Do this yourself, or start it after the restart; {tail}", door.by, clock(door.asked_at)))
 }
 
 /// What the helper `agent` of `seat` is told at its next tool call once its time is up, one time.
 pub fn tell(records_dir: &Path, seat: &str, agent: &str, now: f64) -> Option<String> {
     if !path(records_dir, seat).exists() { return None; }
-    let due = |d: &Door| d.phase == Phase::Cut && !d.helpers.iter().any(|h| h.id == agent && h.told_at.is_some());
+    let due = |d: &Door| {
+        if d.phase != Phase::Cut {
+            return false;
+        }
+        if d.counted {
+            !d.told_agents.iter().any(|a| a == agent)
+        } else {
+            !d.helpers.iter().any(|h| h.id == agent && h.told_at.is_some())
+        }
+    };
     let door = read(records_dir, seat).filter(|d| due(d) && d.stands(records_dir, now))?;
     change(records_dir, seat, |was| {
         let Some(mut d) = was else { return (None, false) };
         if !due(&d) { return (Some(d), false); }
+        if d.counted {
+            d.told_agents.push(agent.to_owned());
+            if let Some(h) = d.helpers.iter_mut().find(|h| h.fate == Fate::Running && h.told_at.is_none()) {
+                h.told_at = Some(now);
+            }
+            return (Some(d), true);
+        }
         match d.helpers.iter_mut().find(|h| h.id == agent) {
             Some(h) => { h.told_at = Some(now); (Some(d), true) }
             None => (Some(d), false),
         }
     }).ok().filter(|told| *told)?;
+    if door.counted {
+        return Some(format!("Your seat {seat} restarts at {}. Commit and push what you have on your lane now, broken or not, then end your turn with a two-line note: what is done, and the very next step (name any fab job you wait for; it keeps running).", clock(door.until)));
+    }
     Some(format!("Your seat {seat} restarts at {}. Commit what you have on your lane now, broken or not, then end your turn with a two-line note: what is done, and the very next step (name any fab job you wait for; it keeps running). You are continued with your context right after the restart.", clock(door.until)))
 }
 
@@ -1324,6 +1759,22 @@ pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
     let work = door.work.as_ref().map(|w| format!("The old process also ended other background work of yours, which does not come back by itself: {w}."));
     let unread = unknown(&door.unread).map(|why| format!("Who else ran when it ended is not known ({why}): look there yourself."));
     let work = match (work, unread) { (Some(work), Some(unread)) => Some(format!("{work}\n{unread}")), (work, unread) => work.or(unread) };
+    if door.counted {
+        let finished = door.helpers.iter().filter(|h| h.fate == Fate::Finished).count();
+        let summary = if cut.is_empty() {
+            (finished > 0).then(|| format!("This restart cut none of your {} helper(s); all {finished} finished before it.", door.helpers.len()))
+        } else {
+            Some(format!(
+                "This restart ended {} of your {} helper(s) that were still running ({finished} finished before it). Check git status and your open rows for work those helpers left behind.",
+                cut.len(),
+                door.helpers.len(),
+            ))
+        };
+        return match (summary, work) {
+            (Some(s), Some(w)) => Some(format!("{s}\n{w}")),
+            (s, w) => s.or(w),
+        };
+    }
     // What one that ended did last: its words, and the call that had its answer. One told of the restart and ended with its
     // note is named here with them, never as cut inside a call (helperdoor::merge).
     let last = |h: &Helper| match (&h.note, &h.last_act) { (Some(note), Some(act)) => format!("; its note: {}; its last call: {act}", note.trim()), _ => String::new() };
@@ -1384,7 +1835,7 @@ pub fn in_pane(records_dir: &Path, handle: &str, census: Option<&SubagentCensus>
             unread = Some(format!("the pane is seat {seat}'s, and its record names no session whose transcript is found"));
             continue;
         };
-        let found = living(&dirs, since, census);
+        let found = living_summary(&dirs, since, census);
         if !found.helpers.is_empty() { return Ok(Some((seat, found.helpers.len()))); }
         if let Some(why) = found.unknown() { unread = Some(format!("the pane is seat {seat}'s: {why}")); }
     }

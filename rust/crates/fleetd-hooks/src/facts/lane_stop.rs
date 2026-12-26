@@ -34,7 +34,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("stop.reply_data", read_stop_reply_data),
     ("door.said", read_door_said),
     ("door.store_routes", read_door_store_routes), ("door.store_entries", read_door_store_entries),
-    ("door.unread_routes", |_, _| Ok(json!([]))), ("door.sensor_admit", read_door_sensor_admit),
+    ("door.unread_routes", |_, _| Ok(Value::Null)), ("door.sensor_admit", read_door_sensor_admit),
     ("store.gloss", read_store_gloss), ("registry.project", read_registry_project),
     ("registry.cwd_project", read_registry_project), ("saguide.own_projects", read_saguide_own_projects),
     ("caller.cwd", read_caller_cwd), ("caller.lineage", |c, _| Ok(caller_lineage(c.caller_pid))),
@@ -59,39 +59,68 @@ fn read_lane_rows(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
 }
 
 fn read_lane_stop_ordered(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let Some(path) = ctx.payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+    let Some(path_str) = ctx.payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         return Ok(Value::Null);
     };
+    let path = Path::new(path_str);
     let scan = ctx.settings.get("saiddone.scan_bytes").or_else(|| super::catalog_default("saiddone.scan_bytes"))
-        .and_then(Value::as_i64).filter(|n| *n > 0).unwrap_or(4 << 20);
-    let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), scan as u64, &ctx.settings) else {
-        return Ok(Value::Null);
-    };
-    let raw = tail.as_slice();
-    let begin = if tail.truncated {
-        let Some(nl) = raw.iter().position(|&b| b == b'\n') else { return Ok(Value::Null) };
-        nl + 1
-    } else {
-        0
-    };
-    let Some(end) = raw[begin..].iter().rposition(|&b| b == b'\n').map(|p| begin + p) else {
-        return Ok(Value::Null);
-    };
+        .and_then(Value::as_i64).filter(|n| *n > 0).unwrap_or(4 << 20) as u64;
     let session = ctx.payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
     let has = |line: &[u8], needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-    let newest = raw[begin..end].split(|&b| b == b'\n').rev().find_map(|line| {
-        let (user, queued) = (has(line, b"\"user\""), has(line, b"\"queued_command\""));
-        if !user && !queued {
-            return None;
+    let scan_window = |raw: &[u8], truncated: bool| -> Option<Option<String>> {
+        let begin = if truncated {
+            raw.iter().position(|&b| b == b'\n').map(|nl| nl + 1)?
+        } else {
+            0
+        };
+        let end = raw[begin..].iter().rposition(|&b| b == b'\n').map(|p| begin + p)?;
+        raw[begin..end].split(|&b| b == b'\n').rev().find_map(|line| {
+            let (user, queued) = (has(line, b"\"user\""), has(line, b"\"queued_command\""));
+            if !user && !queued {
+                return None;
+            }
+            let Value::Object(obj) = serde_json::from_slice::<Value>(line).ok()? else { return None };
+            if queued && obj.get("type").and_then(Value::as_str) == Some("attachment") {
+                return typed_midturn(obj, session, ctx);
+            }
+            is_stop_turn_opener(&obj, session).then(|| stop_owner_prompt(&obj, session, ctx))
+        })
+    };
+    let finish = |found: Option<String>| -> Result<Value, String> {
+        let Some(prompt) = found else { return Ok(Value::Null) };
+        Ok(if orders_a_stop(&prompt) { Value::String(prompt) } else { Value::Null })
+    };
+    let mut tried = 0u64;
+    if let Some(warm) = crate::transcript_tail::read_warm_suffix(path, &ctx.settings) {
+        let full = warm.as_slice();
+        let take = full.len().min(scan as usize);
+        let skip = full.len() - take;
+        let truncated = warm.file_start.saturating_add(skip as u64) > 0;
+        if let Some(found) = scan_window(&full[skip..], truncated) {
+            return finish(found);
         }
-        let Value::Object(obj) = serde_json::from_slice::<Value>(line).ok()? else { return None };
-        if queued && obj.get("type").and_then(Value::as_str) == Some("attachment") {
-            return typed_midturn(obj, session, ctx);
+        if !truncated || take as u64 >= scan {
+            return Ok(Value::Null);
         }
-        is_stop_turn_opener(&obj, session).then(|| stop_owner_prompt(&obj, session, ctx))
-    });
-    let Some(Some(prompt)) = newest else { return Ok(Value::Null) };
-    Ok(if orders_a_stop(&prompt) { Value::String(prompt) } else { Value::Null })
+        tried = take as u64;
+    }
+    for step in [256 << 10, 1 << 20, scan] {
+        let want = step.min(scan);
+        if want <= tried {
+            continue;
+        }
+        let Ok(tail) = crate::transcript_tail::read_tail(path, want, &ctx.settings) else {
+            return Ok(Value::Null);
+        };
+        if let Some(found) = scan_window(tail.as_slice(), tail.truncated) {
+            return finish(found);
+        }
+        if !tail.truncated || want >= scan {
+            return Ok(Value::Null);
+        }
+        tried = want;
+    }
+    Ok(Value::Null)
 }
 
 /// The words of a `queued_command` attachment the person typed while the turn ran, by the owner-words record's own reader
@@ -293,7 +322,7 @@ fn lane_rows(ctx: &LiveFactContext, task: Option<&str>) -> Value {
 
 fn scan_session_lane_rows(ctx: &LiveFactContext, task: Option<&str>) -> Option<Vec<Value>> {
     let tp = ctx.payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-    let base = Path::new(tp.strip_suffix(".jsonl").unwrap_or(tp)).join("subagents");
+    let base = Path::new(tp.strip_suffix(".zst").unwrap_or(tp).strip_suffix(".jsonl").unwrap_or(tp)).join("subagents");
     if !base.is_dir() {
         return None;
     }
@@ -311,15 +340,22 @@ fn scan_session_lane_rows(ctx: &LiveFactContext, task: Option<&str>) -> Option<V
     let mut rows = Vec::new();
     for (folder, prefix) in folders {
         let Ok(entries) = fs::read_dir(&folder) else { continue };
+        let mut by_stem: std::collections::BTreeMap<String, (PathBuf, bool)> = std::collections::BTreeMap::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_prefix("agent-").and_then(|s| s.strip_suffix(".jsonl")) else { continue };
+            let Some(stem) = fleetd_infra::transcript::stem(&name).and_then(|s| s.strip_prefix("agent-")).map(str::to_owned) else { continue };
+            let packed = name.ends_with(".zst");
+            match by_stem.get(&stem) {
+                Some((_, false)) if packed => continue,
+                _ => { by_stem.insert(stem, (entry.path(), packed)); }
+            }
+        }
+        for (stem, (path, _)) in by_stem {
             let agent = format!("{prefix}{stem}");
             if task.is_some_and(|task| !names_task(&agent, task)) {
                 continue;
             }
-            let path = entry.path();
-            if let Ok(meta) = entry.metadata() {
+            if let Ok(meta) = fs::metadata(&path) {
                 if let Ok(mtime) = meta.modified().and_then(|m| m.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)) {
                     if ctx.now_epoch - mtime.as_secs_f64() >= max_age_s { continue; }
                 }
@@ -872,7 +908,20 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
     let primary = stop_room(ctx);
     let session = ctx.session_id();
     let read = fleetd_chat::stopread::pending(&store, &seat, session, &primary);
-    let rows = read.rows;
+    let restarting = fleetd_chat::look::restarting(&store, &seat)
+        || fleetd_seats::relaunchqueue::promised(&ctx.front_state_root().join("seats"), &seat);
+    let rows: Vec<(String, Map<String, Value>)> = if restarting {
+        let chat_settings = fleetd_chat::settings::Settings::new(store.settings_root());
+        read.rows
+            .into_iter()
+            .filter(|(_, row)| {
+                fleetd_chat::needs_act::owner_message(row, &chat_settings)
+                    || fleetd_chat::look::direct_order(&store, &chat_settings, &seat, row, ctx.now_epoch)
+            })
+            .collect()
+    } else {
+        read.rows
+    };
     if let Some(rec) = rec {
         rec.rows("pending", &rows);
         if !read.unread.is_empty() {
@@ -1325,7 +1374,7 @@ pub(crate) fn build_reply_index_v2(ctx: &LiveFactContext) -> Arc<(Vec<Value>, Ma
     let mut df_counts: BTreeMap<String, u64> = BTreeMap::new();
     let entries = opted.iter().map(|e| {
         let probes = sr::Probes::of(e, &generic);
-        for p in probes.own.iter().map(|(p, _)| p).collect::<BTreeSet<_>>() { *df_counts.entry(p.clone()).or_insert(0) += 1; }
+        for p in probes.own.iter().map(|(p, _)| p).collect::<BTreeSet<_>>() { *df_counts.entry(p.to_owned()).or_insert(0) += 1; }
         let raw = if !e.gloss.trim().is_empty() { e.gloss.as_str() } else { e.statement.as_str() };
         let line = raw.split(is_py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
         json!({
@@ -1467,6 +1516,37 @@ fn door_sensor_not_moved(reason: &str) -> Value {
     Value::Object(map)
 }
 
+fn door_sensor_not_moved_detail(reason: &str, detail: &str) -> Value {
+    let mut map = Map::with_capacity(3);
+    map.insert("status".into(), Value::String("not_moved".into()));
+    map.insert("reason".into(), Value::String(reason.to_string()));
+    map.insert("detail".into(), Value::String(detail.to_string()));
+    Value::Object(map)
+}
+
+fn stale_board_mark(ctx: &LiveFactContext) -> String {
+    let session = ctx.session_id().filter(|s| !s.is_empty());
+    let agent = ctx.payload.get("agent_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let who = match (session, agent) {
+        (Some(s), Some(a)) => format!("session {s}\0agent {a}"),
+        (Some(s), None) => format!("session {s}"),
+        (None, Some(a)) => format!("agent {a}"),
+        (None, None) => resolved_seat(ctx).unwrap_or_default(),
+    };
+    format!("{}\0{who}\0sensor_board_stale", ctx.global_dir.display())
+}
+
+fn format_stale_age(secs: f64) -> String {
+    let total = secs.round().max(0.0) as u64;
+    if total >= 60 && total.is_multiple_of(60) {
+        format!("{} min", total / 60)
+    } else if total >= 60 {
+        format!("{}m {}s", total / 60, total % 60)
+    } else {
+        format!("{total}s")
+    }
+}
+
 /// The mark of the sensor-bound entry `args.id` for this seat (a call that names no seat: its session).
 fn sensor_mark(ctx: &LiveFactContext, args: &Value) -> Option<String> {
     let id = args.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
@@ -1502,8 +1582,29 @@ fn read_door_sensor_admit(ctx: &LiveFactContext, args: &Value) -> Result<Value, 
     let num = |key: &str| doc.get(key).and_then(Value::as_f64);
     let fresh = num("at").zip(num("max_age_s")).is_some_and(|(at, max_age)| (-max_age..=max_age).contains(&(ctx.now_epoch - at)));
     if !fresh {
-        return Ok(door_sensor_not_moved("door.sensor_board_stale"));
+        let age_note = match (num("at"), num("max_age_s")) {
+            (Some(at), Some(max_age)) => {
+                let age = ctx.now_epoch - at;
+                if age >= 0.0 {
+                    format!("the alarm board is {} old, older than {}", format_stale_age(age), format_stale_age(max_age))
+                } else {
+                    format!("the alarm board timestamp is {} ahead of the clock, limit {}", format_stale_age(-age), format_stale_age(max_age))
+                }
+            }
+            _ => "the alarm board has no valid timestamp".to_string(),
+        };
+        let quiet = ctx.settings.get("door.quiet_s").and_then(Value::as_f64).unwrap_or(86_400.0);
+        let key = stale_board_mark(ctx);
+        let already_noted = is_heard(&key, quiet, ctx.now_epoch, false);
+        if !already_noted && quiet > 0.0 {
+            record_mark(key, ctx.now_epoch);
+        }
+        return Ok(door_sensor_not_moved_detail(
+            "door.sensor_board_stale",
+            if already_noted { "quiet" } else { &age_note },
+        ));
     }
+    DOOR_MARKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&stale_board_mark(ctx));
     if let Some(readings) = doc.get("readings").and_then(Value::as_object) {
         if let Some(cells) = args.get("cells").and_then(Value::as_array) {
             for cell in cells.iter().filter_map(Value::as_str) {
@@ -2587,28 +2688,68 @@ fn read_pane_custody(ctx: &LiveFactContext, args: &Value) -> Result<Value, Strin
 }
 
 fn read_transcript_model(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let path = args.get("path").and_then(Value::as_str).ok_or("transcript.model wants {path, scan_bytes}")?;
+    let path_str = args.get("path").and_then(Value::as_str).ok_or("transcript.model wants {path, scan_bytes}")?;
     let scan = args.get("scan_bytes").and_then(Value::as_i64).ok_or("transcript.model wants {path, scan_bytes}")?;
+    let path = Path::new(path_str);
     let unread = || Ok(json!({ "model": null, "why": "the transcript did not read" }));
-    let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), scan.max(0) as u64, &ctx.settings) else {
-        return unread();
-    };
-    let buf = tail.as_slice();
-    let slice = if tail.truncated { buf.iter().position(|&b| b == b'\n').map_or(&[][..], |p| &buf[p + 1..]) } else { buf };
-    for raw in slice.split(|&b| b == b'\n').rev().filter(|r| !r.is_empty()) {
-        let text = String::from_utf8_lossy(raw);
-        if !text.contains("\"model\"") && !text.contains("\"modelId\"") { continue; }
-        let Ok(row @ Value::Object(_)) = serde_json::from_str::<Value>(&text) else { continue };
-        if row.get("isSidechain").is_some_and(super::truthy) { continue; }
-        let model = match row.get("type").and_then(Value::as_str) {
-            Some("assistant") => row.get("message").and_then(|m| m.get("model")).and_then(Value::as_str),
-            Some("attachment") => row.get("attachment").filter(|a| a.get("type").and_then(Value::as_str) == Some("model"))
-                .and_then(|a| a.get("identity")).and_then(|i| i.get("modelId")).and_then(Value::as_str),
-            _ => None,
+    let missing = || Ok(json!({ "model": null, "why": "the transcript's tail names no model" }));
+    let scan_u64 = scan.max(0) as u64;
+    if scan_u64 == 0 {
+        return match crate::transcript_tail::read_tail(path, 0, &ctx.settings) {
+            Ok(_) => missing(),
+            Err(_) => unread(),
         };
-        if let Some(m) = model.filter(|m| !m.is_empty() && !m.starts_with('<')) { return Ok(json!({ "model": m, "why": null })); }
     }
-    Ok(json!({ "model": null, "why": "the transcript's tail names no model" }))
+    let find_model = |buf: &[u8], truncated: bool| -> Option<String> {
+        let slice = if truncated { buf.iter().position(|&b| b == b'\n').map_or(&[][..], |p| &buf[p + 1..]) } else { buf };
+        for raw in slice.split(|&b| b == b'\n').rev().filter(|r| !r.is_empty()) {
+            let text = String::from_utf8_lossy(raw);
+            if !text.contains("\"model\"") && !text.contains("\"modelId\"") { continue; }
+            let Ok(row @ Value::Object(_)) = serde_json::from_str::<Value>(&text) else { continue };
+            if row.get("isSidechain").is_some_and(super::truthy) { continue; }
+            let model = match row.get("type").and_then(Value::as_str) {
+                Some("assistant") => row.get("message").and_then(|m| m.get("model")).and_then(Value::as_str),
+                Some("attachment") => row.get("attachment").filter(|a| a.get("type").and_then(Value::as_str) == Some("model"))
+                    .and_then(|a| a.get("identity")).and_then(|i| i.get("modelId")).and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(m) = model.filter(|m| !m.is_empty() && !m.starts_with('<')) {
+                return Some(m.to_owned());
+            }
+        }
+        None
+    };
+    let mut tried = 0u64;
+    if let Some(warm) = crate::transcript_tail::read_warm_suffix(path, &ctx.settings) {
+        let full = warm.as_slice();
+        let take = full.len().min(scan_u64 as usize);
+        let skip = full.len() - take;
+        let truncated = warm.file_start.saturating_add(skip as u64) > 0;
+        if let Some(m) = find_model(&full[skip..], truncated) {
+            return Ok(json!({ "model": m, "why": null }));
+        }
+        if !truncated || take as u64 >= scan_u64 {
+            return missing();
+        }
+        tried = take as u64;
+    }
+    for step in [64 << 10, 256 << 10, 1 << 20, scan_u64] {
+        let want = step.min(scan_u64);
+        if want <= tried {
+            continue;
+        }
+        let Ok(tail) = crate::transcript_tail::read_tail(path, want, &ctx.settings) else {
+            return unread();
+        };
+        if let Some(m) = find_model(tail.as_slice(), tail.truncated) {
+            return Ok(json!({ "model": m, "why": null }));
+        }
+        if !tail.truncated || want >= scan_u64 {
+            return missing();
+        }
+        tried = want;
+    }
+    missing()
 }
 
 fn utc_day(epoch: i64) -> String {
@@ -4166,5 +4307,115 @@ mod stop_ordered_tests {
             delta < 128 * 1024,
             "count_pkill_matches_in read {delta} B across 300 pids (expected < 128 KiB by checking comm before status)"
         );
+    }
+
+    #[test]
+    fn scan_session_lane_rows_reads_packed_zst_subagents_14274() {
+        use crate::facts::{FactCaps, Scalars};
+        use crate::Event;
+        use fleetd_infra::transcript::stored_frame;
+        let dir = std::env::temp_dir().join(format!("g5-lane-stop-zst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sess-1").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("agent-z1.meta.json"), json!({"description": "packed lane"}).to_string()).unwrap();
+        let row = json!({
+            "type": "assistant",
+            "timestamp": "2026-12-25T10:05:00Z",
+            "message": {"content": [{"type": "text", "text": "packed stop say"}]}
+        });
+        let packed = sub.join("agent-z1.jsonl.zst");
+        std::fs::write(&packed, stored_frame(format!("{row}\n").as_bytes())).unwrap();
+        let mut payload = Map::new();
+        payload.insert("transcript_path".to_owned(), json!(dir.join("sess-1.jsonl.zst")));
+        let scalars = Scalars::from_payload_with_seat(Event::Stop, &payload, None);
+        let ctx = LiveFactContext::new(
+            dir.clone(),
+            dir.clone(),
+            scalars,
+            payload,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            FactCaps::default(),
+            None,
+        );
+        let rows = scan_session_lane_rows(&ctx, None).expect("scan_session_lane_rows");
+        assert_eq!(rows.len(), 1, "packed subagent must be scanned: {rows:?}");
+        assert_eq!(rows[0]["agent"], json!("z1"));
+        assert_eq!(rows[0]["label"], json!("packed lane"));
+        assert_eq!(rows[0]["last_say_read"], json!(true));
+        assert_eq!(rows[0]["last_say"], json!("packed stop say"));
+        std::fs::write(&packed, b"corrupt-zst").unwrap();
+        let bad = scan_session_lane_rows(&ctx, None).expect("corrupt packed row");
+        assert_eq!(bad[0]["last_say_read"], json!(false), "corrupt .zst must fail loudly, not decode garbage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: read_transcript_model and read_lane_stop_ordered read 4-8 MiB cold tails instead of expanding progressively
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transcript_model_and_stop_ordered_expand_progressively_without_full_tail_read() {
+        use crate::facts::{FactCaps, Scalars};
+        use crate::Event;
+        let dir = std::env::temp_dir().join(format!("g5-lane-stop-prog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big-session.jsonl");
+        let pad_row = json!({
+            "type": "assistant",
+            "isSidechain": true,
+            "message": {"role": "assistant", "content": "x".repeat(4000)}
+        })
+        .to_string();
+        let mut body = String::new();
+        for _ in 0..560 {
+            body.push_str(&pad_row);
+            body.push('\n');
+        }
+        body.push_str(&json!({
+            "type": "user",
+            "sessionId": "s-prog",
+            "message": {"role": "user", "content": "regular prompt"}
+        }).to_string());
+        body.push('\n');
+        body.push_str(&json!({
+            "type": "assistant",
+            "message": {"model": "claude-opus-5-6", "content": [{"type": "text", "text": "ok"}]}
+        }).to_string());
+        body.push('\n');
+        assert!(body.len() > 2_200_000, "fixture must exceed 2.2 MB, got {}", body.len());
+        std::fs::write(&path, &body).unwrap();
+
+        let mut payload = Map::new();
+        payload.insert("transcript_path".to_owned(), json!(path.to_string_lossy()));
+        payload.insert("session_id".to_owned(), json!("s-prog"));
+        let scalars = Scalars::from_payload_with_seat(Event::PreToolUse, &payload, None);
+        let ctx = LiveFactContext::new(
+            dir.clone(),
+            dir.clone(),
+            scalars,
+            payload,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            FactCaps::default(),
+            None,
+        );
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let got_model = read_transcript_model(
+            &ctx,
+            &json!({"path": path.to_string_lossy(), "scan_bytes": 4_194_304}),
+        )
+        .expect("read_transcript_model");
+        let got_stop = read_lane_stop_ordered(&ctx, &Value::Null).expect("read_lane_stop_ordered");
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(got_model["model"], json!("claude-opus-5-6"));
+        assert_eq!(got_stop, Value::Null);
+        assert!(
+            delta < 512 * 1024,
+            "progressive read_transcript_model + read_lane_stop_ordered read {delta} B on {} B transcript (expected < 512 KiB)",
+            body.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

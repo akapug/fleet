@@ -14,7 +14,20 @@ pub(crate) const INSTALLED_TARGETS_LIMIT: usize = 16 * 1024;
 pub(crate) const USER_MANAGER_ASK: &str = "user_manager=bus";
 /// What `fab test --docker` needs of its node (`"docker": true`), beside the grant it needs of its sender.
 pub(crate) const DOCKER_ASK: &str = "docker=socket";
-const UNSANDBOXED_ASKS: &[&str] = &["sandbox=bwrap", "root=uid0", "userns=1"];
+pub(crate) const USERNS_ASK: &str = "userns=1";
+/// The ask whose job keeps fabd's sandbox and may start a sandbox of its own inside it, as a browser does. Needs the
+/// explicit grant job.userns; only that door sets the job's `userns` flag, so a need a job's source declares never does.
+pub(crate) const USERNS_SANDBOXED_ASK: &str = "userns=sandboxed";
+const USERNS_HELPER_FACT: &str = "host_fact=userns_helper";
+/// The node's program that runs bwrap where its children keep user-namespace capabilities (empty: no job gets one).
+pub(crate) const USERNS_HELPER_SETTING: &str = "node.userns_helper";
+pub(crate) const DEFAULT_USERNS_HELPER: &str = "/usr/local/libexec/fab-userns";
+/// Who can give a grant one of these asks needs: named by each refusal.
+pub(crate) const GRANT_GIVEN_BY: &str = "a domain admin gives it (admin.grant.add)";
+const UNSANDBOXED_ASKS: &[&str] = &["sandbox=bwrap", "root=uid0", USERNS_ASK];
+pub(crate) const UNSANDBOXED_USERNS_WHY: &str = "--require userns=1 puts its job in the unsandboxed class (no sandbox around it, the node login's authority), and this fabd never hands an unsandboxed job a namespace of its own: it publishes no FAB_USERNS, so the ask cannot be honoured";
+/// What a caller may do instead, named by the same refusal.
+pub(crate) const UNSANDBOXED_USERNS_WAY: &str = "drop --require userns=1 and run without the namespace, or ask --require sandbox=bwrap to stay inside Fab's own sandbox (where the helper was measured refused, so it gives no namespace either); a job that must have a user and net namespace needs the site to publish the helper's path into its env first, as the old fabd's FAB_USERNS did";
 const SCRIPT_LIMIT: usize = 64 * 1024;
 const MAX_REQUIREMENTS: usize = 64;
 
@@ -100,6 +113,16 @@ pub(crate) fn has_user_manager_ask(requires: &[String]) -> bool {
     requires.iter().any(|r| r.as_str() == USER_MANAGER_ASK)
 }
 
+/// An ask that widens what the job may do: only the sender's own ask, under its grant, ever counts.
+fn widens(ask: &str) -> bool {
+    UNSANDBOXED_ASKS.contains(&ask) || ask == USER_MANAGER_ASK || ask == USERNS_SANDBOXED_ASK
+}
+
+/// Whether the job may start a sandbox of its own inside fabd's: the flag set by the submit door after job.userns, never the ask.
+pub(crate) fn effective_userns(extra: &BTreeMap<String, Value>) -> bool {
+    extra.get("userns").and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn has_raw_requirement(extra: &BTreeMap<String, Value>, asks: &[&str]) -> bool {
     [extra.get("requires"), extra.get("placement").and_then(|p| p.get("requires"))]
         .into_iter()
@@ -137,7 +160,7 @@ pub(crate) fn requested(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCata
     if test_needs {
         let needs = selected_test_needs(req, cfg, timeout);
         // The submit door judged the sender's asks against their grants, and `requires` also says whether a job is sandboxed.
-        if let Some(ask) = needs.iter().find(|&n| UNSANDBOXED_ASKS.contains(&n.as_str()) || n == USER_MANAGER_ASK) {
+        if let Some(ask) = needs.iter().find(|n| widens(n)) {
             return Err(FabError::bad_request(format!("the source's Cargo.toml asks for {ask} in [workspace.metadata.fab.test_needs]: a source says what a node must have, never what its job may do. Take it out there; the sender asks for it with --require {ask}, under its own grant")));
         }
         out.extend(needs);
@@ -591,6 +614,12 @@ const HOST_FACTS_SH: &str = r#"  P="${FAB_PROBE_ROOT:-}"; F=
       F="$F unix_sock_diag"; break
     done < <(grep -sE '^([^:]+/)?unix_diag[.]ko([.](gz|xz|zst))?:' "$M/modules.dep")
   fi
+  UH_BIN="$UH"; if [[ -n $P && -n $UH ]]; then UH_BIN="$P$UH"; fi
+  if [[ -n $UH_BIN && -x $UH_BIN ]] && B=$(command -v bwrap) && D=$(mktemp -d -p "${R:-/tmp}" .userns-probe.XXXXXX 2>/dev/null || mktemp -d); then
+    if cp -- "$B" "$D/bwrap" && chmod 755 "$D/bwrap" && timeout 5 "$UH_BIN" "$D/bwrap" --dev-bind / / --die-with-parent --unshare-pid --proc /proc -- \
+      "$D/bwrap" --unshare-user --unshare-pid --dev-bind / / --proc /proc -- true; then F="$F userns_helper"; fi >/dev/null 2>&1
+    rm -rf -- "$D"
+  fi
   printf 'host_fact%s\n' "${F:- -}"
 "#;
 /// `lean_toolchain=VERSION` (such as v4.30.0): the login's Elan holds leanprover/lean4:VERSION, whose lean and lake a job
@@ -641,9 +670,12 @@ fn version_pair(s: &str) -> Option<(&str, &str)> {
     (literal(program) && literal(version) && !program.contains('/')).then_some((program, version))
 }
 
-/// $1 the program, $2 the version it must report: the first line of `--version`, else of `version` (what zig prints),
-/// holding only when $2 stands as a whole token of it. Bounded so no compiler can hold the probe.
-const VERSION_SH: &str = r#"  fab_probe_version() {
+/// $1 the program, $2 the version it must report: the first line of `--version`, else of `version` (what zig
+/// prints), holding only when $2 stands as a whole token of it. Bounded so no compiler can hold the probe. HOME is
+/// the node root's here, as in a job, and a job's rustup reads the login's toolchains (node_runner): without that,
+/// rustc is rustup's own program with no toolchain, and no box held a version it had.
+const VERSION_SH: &str = r#"  export RUSTUP_HOME="${RUSTUP_HOME:-$H/.rustup}"
+  fab_probe_version() {
     local V
     V=$(timeout -k 1 5 "$1" --version 2>&1 </dev/null | head -c 256 | head -n 1)
     case " $V " in *" $2 "*) return 0 ;; esac
@@ -653,13 +685,23 @@ const VERSION_SH: &str = r#"  fab_probe_version() {
   }
 "#;
 
+/// `node.userns_helper`: absent is the default, empty is off.
+pub(crate) fn valid_userns_helper(value: &Value) -> Result<&str, String> {
+    value.as_str().filter(|s| s.is_empty() || probe_path(s))
+        .ok_or_else(|| format!("policy.{USERNS_HELPER_SETTING} must be an absolute plain path (A-Z a-z 0-9 . _ / + : @ -, no '..'), or empty for none"))
+}
+
+pub(crate) fn configured_userns_helper(extra: &BTreeMap<String, Value>) -> &str {
+    extra.get(USERNS_HELPER_SETTING).map_or(DEFAULT_USERNS_HELPER, |v| valid_userns_helper(v).unwrap_or_default())
+}
+
 fn probe_path(s: &str) -> bool {
     s.starts_with('/') && s.len() <= 256 && crate::node_runner::valid_browsers_dir(s)
 }
 
 /// The probe's shell for `node.capability_probes`: one line, `probe NAME...` (the names that hold) or `probe -` (none,
 /// or no setting), so a name no node is set to probe reads absent on every answered node and refuses at submit.
-pub(crate) fn capability_probes_sh(setting: Option<&Value>) -> Result<String, String> {
+pub(crate) fn capability_probes_sh(setting: Option<&Value>, userns_helper: &str) -> Result<String, String> {
     let bad = |why: &str| format!("policy.{CAPABILITY_PROBES_SETTING} {why}");
     let mut sh = String::from("(\n  H=\"${FABD_LOGIN_HOME:-$HOME}\"; PATH=\"$H/.cargo/bin:$H/.elan/bin:$H/.local/bin:$PATH\"; L=\n");
     let probes = match setting {
@@ -708,6 +750,7 @@ pub(crate) fn capability_probes_sh(setting: Option<&Value>) -> Result<String, St
     if measured_versions { sh.push_str(VERSION_SH); }
     sh.extend(lines);
     sh.push_str("  printf 'probe%s\\n' \"${L:- -}\"\n");
+    sh.push_str(&format!("  UH='{}'\n", if probe_path(userns_helper) { userns_helper } else { "" }));
     sh.push_str(HOST_FACTS_SH);
     sh.push_str(LEAN_TOOLCHAINS_SH);
     sh.push_str(JOB_ASKS_SH);
@@ -721,6 +764,7 @@ pub(crate) fn capability_probes_sh(setting: Option<&Value>) -> Result<String, St
 pub(crate) enum Evidence { Supported, Unsupported, Unknown }
 
 pub(crate) fn evidence(node: &NodeRecord, requirement: &str) -> Evidence {
+    let requirement = if requirement == USERNS_SANDBOXED_ASK { USERNS_HELPER_FACT } else { requirement };
     let Some((kind, value)) = requirement.split_once('=') else { return Evidence::Unsupported; };
     // An inventory declaration cannot speak for a job's mount namespace, and nothing measures it: no node can hold it.
     if kind == "mount_propagation" { return Evidence::Unsupported; }

@@ -162,6 +162,8 @@ settings_struct! {
         page_window_s: f64 = 1_800.0,
         page_opens_days: u64 = 30,
         gauge_refresh_after_s: f64 = 600.0,
+        memo_idle_s: f64 = 900.0,
+        memo_hidden_idle_s: f64 = 300.0,
         max_memo_entries: usize = 2048,
         memo_max_bytes: usize = 134_217_728,
         json_cache_max_bytes: usize = 67_108_864,
@@ -176,7 +178,6 @@ settings_struct! {
         chat_rooms_shown: usize = 30,
         chat_rows_shown: usize = 40,
         chat_exchanges: usize = 5,
-        chat_presence_s: u64 = 900,
         chat_quiet_days: f64 = 1.0,
         chat_unread_cap: usize = 200,
         chat_ttl_s: f64 = 10.0,
@@ -491,12 +492,13 @@ impl ConsoleSettings {
         ov_usize_min(map, "console.max_memo_entries", 1, &mut self.max_memo_entries);
         ov_usize_min(map, "console.json_cache_max_bytes", 1024, &mut self.json_cache_max_bytes);
         ov_f64_max(map, "console.gauge_refresh_after_s", 86_400.0, &mut self.gauge_refresh_after_s);
+        ov_f64_max(map, "console.memo_idle_s", 86_400.0, &mut self.memo_idle_s);
+        ov_f64_max(map, "console.memo_hidden_idle_s", 86_400.0, &mut self.memo_hidden_idle_s);
         ov_f64_max(map, "console.page_window_s", 604_800.0, &mut self.page_window_s);
         ov_f64_max(map, "console.page_start_grace_s", 3_600.0, &mut self.page_start_grace_s);
 
         // The catalog keys the struct already holds. A value outside the catalog's bounds keeps the default.
         ov_u64_between(map, "console.page_opens_days", 0, 366, &mut self.page_opens_days);
-        ov_u64_between(map, "console.chat_presence_s", 30, 86_400, &mut self.chat_presence_s);
         ov_f64_between(map, "console.chat_quiet_days", 0.0, 365.0, &mut self.chat_quiet_days);
         ov_words(map, "console.chat_reacts", &mut self.chat_reacts);
         ov_usize_between(map, "console.chat_rooms_shown", 1, 10_000, &mut self.chat_rooms_shown);

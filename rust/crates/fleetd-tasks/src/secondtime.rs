@@ -249,7 +249,10 @@ impl Tasks {
             m.key, m.times, quote(&m.subject, TITLE_CHARS));
         self.chat_port().dm(lead, &text, by).map_err(|e| format!("{}: the lead's act was not sent: {e}", m.row))?;
         self.with_record(|record| record.locked(|r| {
-            let current = r.get(&m.row).cloned().ok_or_else(|| format!("{}: no such record", m.row))?;
+            let current = r.full(&m.row)?.ok_or_else(|| format!("{}: no such record", m.row))?;
+            if !owed(&current) {
+                return Ok(());
+            }
             let mut row = bumped(&current);
             if let Some(held) = row.get_mut(FIELD).and_then(Value::as_object_mut) {
                 let mut acted = held.get("acted").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -289,7 +292,7 @@ fn place(r: &mut record::Record, said: &Said, by: &str, rows_per_day: usize, pas
         Some((record::s(row, "id").to_owned(), record::s(row, "title").to_owned(), None))
     });
     if let Some((id, subject, slot)) = joins {
-        let current = r.get(&id).cloned().ok_or_else(|| format!("{id}: no such record"))?;
+        let current = r.full(&id)?.ok_or_else(|| format!("{id}: no such record"))?;
         let mut row = bumped(&current);
         with_saying(&mut row, said, &subject, slot, "", by, now);
         verbs::stamp(&mut row, "second-time", by, Value::from(said.id.as_str()), now);

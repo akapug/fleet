@@ -241,8 +241,22 @@ fn file_path(s: &str) -> bool {
     dot > 0 && ext.next().is_some_and(|c| c.is_ascii_alphabetic()) && ext.all(py_word)
 }
 
-/// HEX.sub("#"): every hex word of 7 to 64 characters (a tip, a tree, a digest) is `#`.
+/// The length of the UUID (8-4-4-4-12 hex) `s` starts with, if it starts with one.
+fn uuid_at(s: &str) -> Option<usize> {
+    let word = s.get(..36)?;
+    let one = word.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) });
+    (one && !s[36..].starts_with(|c| py_word(c) || c == '-')).then_some(36)
+}
+
 fn mask_hex(s: &str) -> String {
+    let mut whole = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let at = if whole.ends_with(|p| py_word(p) || p == '-') { None } else { uuid_at(rest) };
+        if at.is_some() { whole.push('#'); } else { whole.push(c); }
+        rest = &rest[at.unwrap_or(c.len_utf8())..];
+    }
+    let s = whole.as_str();
     let (mut out, mut run) = (String::with_capacity(s.len()), String::new());
     let flush = |run: &mut String, out: &mut String| {
         if (7..=64).contains(&run.chars().count()) && run.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) { out.push('#'); } else { out.push_str(run); }

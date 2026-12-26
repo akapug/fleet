@@ -25,11 +25,10 @@ const CLAIM_FLAGS: [(&str, bool); 10] = [
     ("--at", true),
     ("--because", true),
 ];
-const RELEASE_FLAGS: [(&str, bool); 12] = [
+const RELEASE_FLAGS: [(&str, bool); 11] = [
     ("--old", false),
     ("--tip", true),
     ("--by", true),
-    ("--landed", true),
     ("--lease", true),
     ("--superseded", true),
     ("--stale", false),
@@ -57,9 +56,7 @@ const CLAIM_DROPPED: [(&str, &str); 3] = [
     ),
 ];
 const CLAIM_USAGE: &str = "usage: fab work claim <lane> [--ttl N|90m|4h|1d] [--lease ID] [--task task/N [--whole|--part]] [--at SHA] [--because TEXT] [--repo PATH] | fab work claim --path <relpath> [--ttl N|90m|4h|1d] [--repo PATH]";
-/// `release --landed` before the shared checkout's trunk holds the commit (sysexits TEMPFAIL): ask again.
-const LANDED_NOT_HERE: i32 = 75;
-const RELEASE_USAGE: &str = "usage: fab work release [<lane>] [--lease ID] (a lane its own seat holds releases on its name alone; --lease is for another seat's lane) [--park] [--superseded REASON] [--generation N|none] [--repo PATH] | fab work release <lane> --stale [--repo PATH] | fab work release <branch> --superseded REASON --tip SHA --by SHA [--repo PATH] (files the receipt alone: no lease, no room) | fab work release --path <relpath> [--lease ID] [--repo PATH] | fab work release --landed SHA [--repo PATH] (the land asks this for every lane it carried) | fab work release --old [LANE...] (your own lanes that landed or are pushed and that nothing touched for work.old_lane_h)";
+const RELEASE_USAGE: &str = "usage: fab work release [<lane>] [--lease ID] (a lane its own seat holds releases on its name alone; --lease is for another seat's lane) [--park] [--superseded REASON] [--generation N|none] [--repo PATH] | fab work release <lane> --stale [--repo PATH] | fab work release <branch> --superseded REASON --tip SHA --by SHA [--repo PATH] (files the receipt alone: no lease, no room) | fab work release --path <relpath> [--lease ID] [--repo PATH] | fab work release --old [LANE...] (your own lanes that landed or are pushed and that nothing touched for work.old_lane_h)";
 
 pub enum Stop {
     Refused(String, i32),
@@ -74,6 +71,56 @@ impl From<String> for Stop {
 
 fn refused<T>(line: impl Into<String>, code: i32) -> Result<T, Stop> {
     Err(Stop::Refused(line.into(), code))
+}
+
+const CONFIG_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+const INDEX_READ_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// One git config write of a claim, waited out past another git's hold on the checkout's `.git/config.lock`.
+///
+/// A claim writes the lane's record with `git config`, and git takes `.git/config.lock` to do it: any other git in
+/// that checkout — another seat's claim, a guard installing, a `git commit` elsewhere — holds it for the length of
+/// its own write, and the claim's write then failed "could not lock config file.git/config: File exists" and
+/// refused. The hold is a moment, so the claim waits it out up to `work.config_lock_wait_s`; past that, or with the
+/// wait set to 0, the call stands as git answered it, with the lock file and its age named, so the reader knows
+/// what to clear and how long it has stood.
+fn config_write(git: &Git, root: &Path, wait: std::time::Duration, args: &[&str]) -> crate::git::Ran {
+    let mut ran = git.run(root, args);
+    let Some(lock) = config_lock_of(root) else { return ran };
+    let started = std::time::Instant::now();
+    while !ran.ok() && ran.err.contains("could not lock config file") && started.elapsed() < wait {
+        std::thread::sleep(CONFIG_LOCK_POLL.min(wait - started.elapsed()));
+        ran = git.run(root, args);
+    }
+    if ran.ok() || !ran.err.contains("could not lock config file") {
+        return ran;
+    }
+    ran.err = format!(
+        "{}; {} ({}), waited {}s of work.config_lock_wait_s {}s",
+        ran.err.trim(),
+        lock.display(),
+        lock_age(&lock).unwrap_or_else(|| "its age UNKNOWN: it does not read".to_owned()),
+        started.elapsed().as_secs(),
+        wait.as_secs(),
+    );
+    ran
+}
+
+/// The checkout's `config.lock` as it stands, when git refused to take it. None: no lock, or the git directory does
+/// not read, so nothing may be named.
+fn config_lock_of(root: &Path) -> Option<PathBuf> {
+    let (gitdir, common) = crate::vcs::common_of(root)?;
+    [gitdir, common]
+        .iter()
+        .map(|dir| dir.join("config.lock"))
+        .find(|lock| lock.is_file())
+}
+
+fn lock_age(lock: &Path) -> Option<String> {
+    let at = std::fs::metadata(lock).and_then(|m| m.modified()).ok()?;
+    let held = std::time::SystemTime::now().duration_since(at).unwrap_or_default().as_secs_f64();
+    Some(format!("stood {}", crate::clock::ago(held)))
 }
 
 /// What a git run said when it did not read: git's own line, or its exit code when it said nothing.
@@ -508,9 +555,6 @@ fn release(
     panes: Panes,
 ) -> Result<Vec<String>, Stop> {
     let (opts, pos) = parse("release", args)?;
-    if let Some(sha) = opts.get("--landed") {
-        return release_landed(tasks, book, settings, &opts, &pos, sha, cwd, caller, panes);
-    }
     if opts.contains_key("--old") {
         return old::release(tasks, settings, &opts, &pos, cwd, caller, panes);
     }
@@ -873,21 +917,63 @@ fn full_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// O(log N) loose-or-packed ref resolution via `revlist_cache` without opening `.git/config`, falling back to
+/// `git rev-parse` when loose/packed state is uncertain or when a test overrides the git binary.
+fn resolve_ref_fast(git: &Git, root: &Path, full_ref: &str) -> Option<String> {
+    if !crate::git::has_git_bin_override() {
+        if let Some(sha) = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, full_ref) {
+            return Some(sha);
+        }
+        if let Some((_, common)) = crate::vcs::common_of(root) {
+            let loose_missing = matches!(
+                std::fs::symlink_metadata(common.join(full_ref)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if loose_missing {
+                use fleetd_infra::revlist_cache::{lookup_packed_ref_status, PackedRefStatus};
+                if matches!(
+                    lookup_packed_ref_status(&common, full_ref),
+                    PackedRefStatus::Absent | PackedRefStatus::Missing
+                ) {
+                    return None;
+                }
+            }
+        }
+    }
+    let ran = git.run(root, &["rev-parse", "--verify", "-q", "--end-of-options", full_ref]);
+    ran.ok().then_some(ran.out).filter(|s| !s.is_empty())
+}
+
 /// The trunk a new room is cut from: reads ONLY this repository's trunk declaration/refs directly via `Kept::direct` (in-process `gitfiles` with live git fallback), never acquiring `tasks.board`'s shared resident lock or waiting on a `work.list` refill.
+#[cfg(test)]
 fn trunk(_tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path, lane: &str) -> Result<String, String> {
-    let reference = {
-        let (_, common) = crate::vcs::common_of(root)
-            .ok_or("the checkout's git directory does not read, so a fresh room has no base")?;
-        let mut kept = crate::kept::Kept::direct(st.board.git_file_bytes);
-        let b = &st.board;
-        let caps = crate::vcs::Caps {
-            sequence: b.sequence_cap,
-            twin_window: b.twin_window,
-            cherry: b.cherry_cap,
-        };
-        let walk = Git { timeout: b.walk_timeout };
-        let mut repo = crate::vcs::Repo::new(&mut kept, git, &walk, root.to_path_buf(), common, caps, 0);
-        repo.trunk_read(false)?.0
+    trunk_with_ref(_tasks, st, git, root, lane, None)
+}
+
+fn trunk_with_ref(
+    _tasks: &crate::Tasks,
+    st: &Settings,
+    git: &Git,
+    root: &Path,
+    lane: &str,
+    pre_ref: Option<Result<String, String>>,
+) -> Result<String, String> {
+    let reference = match pre_ref {
+        Some(res) => res?,
+        None => {
+            let (_, common) = crate::vcs::common_of(root)
+                .ok_or("the checkout's git directory does not read, so a fresh room has no base")?;
+            let mut kept = crate::kept::Kept::direct(st.board.git_file_bytes);
+            let b = &st.board;
+            let caps = crate::vcs::Caps {
+                sequence: b.sequence_cap,
+                twin_window: b.twin_window,
+                cherry: b.cherry_cap,
+            };
+            let walk = Git { timeout: b.walk_timeout };
+            let mut repo = crate::vcs::Repo::new(&mut kept, git, &walk, root.to_path_buf(), common, caps, 0);
+            repo.trunk_read(false)?.0
+        }
     };
     if reference.is_empty() {
         return Err("the trunk does not resolve here, so a fresh room has no base".into());
@@ -923,7 +1009,12 @@ fn trunk(_tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path, lane: &st
             return Err(format!("fab work claim: the trunk {reference} could not be fetched ({first}), and a room cut from this checkout's last fetch may be behind the trunk; nothing claimed. Next: git fetch {remote}"));
         }
     }
-    // Fetched above: the start every home and room shares, unless this repository declares a trunk of its own.
+    // Fetched above: resolve the exact trunk ref directly via loose/packed-refs without re-reading unsettled `.git/config`.
+    if !crate::git::has_git_bin_override() {
+        if let Some(sha) = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, &full).filter(|s| full_sha(s)) {
+            return Ok(sha);
+        }
+    }
     if let Some(start) = fleetd_infra::trunk::start_from(root, None)?.filter(|t| t.name == full && full_sha(&t.sha)) {
         return Ok(start.sha);
     }
@@ -937,26 +1028,23 @@ fn trunk(_tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path, lane: &st
 }
 
 fn occupied_claim(
-    occupied: Result<Vec<String>, Keep>,
+    occupied: Result<Option<String>, Keep>,
     holder: Option<&str>,
     seat: &str,
     path: &str,
     lane: &str,
 ) -> Result<Option<String>, String> {
-    let pids = occupied.map_err(|_| format!("fab work: occupancy of {path} is UNKNOWN (process census unreadable); nothing claimed"))?;
-    if pids.is_empty() {
-        return Ok(None);
-    }
-    let pids = pids.join(",");
+    let held = occupied.map_err(|_| format!("fab work: occupancy of {path} is UNKNOWN (process census unreadable); nothing claimed"))?;
+    let Some(held) = held else { return Ok(None) };
     if holder != Some(seat) {
         return Err(format!(
-            "fab work: room {path} is OCCUPIED by live work (pid(s) {pids}) and this lane's last recorded holder is {}, not you; claiming it is how two seats come to hold one lane. Nothing claimed: {} finishes or moves out of the room, then `fab work claim {lane}` re-opens it",
+            "fab work: room {path} is OCCUPIED by live work ({held}) and this lane's last recorded holder is {}, not you; claiming it is how two seats come to hold one lane. Nothing claimed: {} finishes or moves out of the room, then `fab work claim {lane}` re-opens it",
             holder.unwrap_or("UNKNOWN"),
             holder.unwrap_or("its holder"),
         ));
     }
     Ok(Some(format!(
-        "fab work: NOTE room {path} is OCCUPIED by live work (pid(s) {pids}); as its own recorded holder you may take it back, but if any of that work is not yours, stop and sort it out"
+        "fab work: NOTE room {path} is OCCUPIED by live work ({held}); as its own recorded holder you may take it back, but if any of that work is not yours, stop and sort it out"
     )))
 }
 
@@ -979,9 +1067,11 @@ fn task_shut(tasks: &crate::Tasks, settings: &Settings, id: &str, seat: &str) ->
 /// The first remote (name, address) whose address is this repository: its folder, its `.git`, a linked room of it,
 /// or a path that resolves to the same common git directory. A fetch from it copies our own branches under a second
 /// name that then stands still. One git call reads every address; the paths are compared from the filesystem.
-fn own_remote(git: &Git, root: &Path) -> Option<(String, String)> {
+fn own_remote(git: &Git, root: &Path, session: Option<&crate::gitfiles::Session>) -> Option<(String, String)> {
     let (_, common) = crate::vcs::common_of(root)?;
-    let read = git.run(root, &["config", "-z", "--get-regexp", r"^remote\..*\.url$"]);
+    let read = session
+        .and_then(|s| s.answer_config_get(&["config", "-z", "--get-regexp", r"^remote\..*\.url$"], How::default()))
+        .unwrap_or_else(|| git.run(root, &["config", "-z", "--get-regexp", r"^remote\..*\.url$"]));
     read.out.split('\0').find_map(|entry| {
         let (key, url) = entry.split_once('\n')?;
         let at = root.join(url.strip_prefix("file://").unwrap_or(url));
@@ -989,6 +1079,77 @@ fn own_remote(git: &Git, root: &Path) -> Option<(String, String)> {
         let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
         (theirs == common).then(|| (name.to_owned(), url.to_owned()))
     })
+}
+
+/// Resolve the repository's trunk reference from an already-open `gitfiles::Session` before `claim_lane` writes
+/// `.git/config` (avoiding post-write unsettled re-reads of a large `.git/config`).
+fn pre_read_trunk_ref(session: &crate::gitfiles::Session, root: &Path) -> Option<Result<String, String>> {
+    let listed = session.answer(&["config", "--local", "-z", "--list"], How { raw: true, unset: &crate::vcs::SELECTION_ENV, ..How::default() })?;
+    if !listed.ok() {
+        return None;
+    }
+    let mut vals: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for rec in listed.out.split('\0').filter(|r| !r.is_empty()) {
+        let (k, v) = rec.split_once('\n').unwrap_or((rec, ""));
+        vals.entry(k.to_ascii_lowercase()).or_default().push(v.to_owned());
+    }
+    let pick = |k: &str| -> Result<Option<String>, String> {
+        match vals.get(k) {
+            None => Ok(None),
+            Some(v) if v.len() == 1 => Ok(Some(v[0].trim().to_owned())),
+            Some(v) => Err(format!("the trunk declaration could not be read ({k} is ambiguous: it holds {} values)", v.len())),
+        }
+    };
+    let (ref_k, rem_k) = if vals.contains_key("fab.trunkref") || vals.contains_key("fab.trunkremote") {
+        ("fab.trunkref", "fab.trunkremote")
+    } else if vals.contains_key("fleet.trunkref") || vals.contains_key("fleet.trunkremote") {
+        ("fleet.trunkref", "fleet.trunkremote")
+    } else {
+        return None;
+    };
+    let reference = match pick(ref_k) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+    let remote = match pick(rem_k) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+    if reference.as_deref().is_none_or(str::is_empty) && remote.is_none() {
+        return None;
+    }
+    let (mut branch, mut named) = (None, None);
+    if let Some(r) = reference.as_deref().filter(|r| !r.is_empty()) {
+        if let Some(b) = r.strip_prefix("refs/heads/") {
+            branch = Some(b.to_owned());
+        } else if let Some(rest) = r.strip_prefix("refs/remotes/") {
+            let (n, b) = rest.split_once('/').unwrap_or((rest, ""));
+            named = Some(n.to_owned());
+            branch = Some(b.to_owned());
+        } else if !r.contains('/') && !r.starts_with("refs") {
+            branch = Some(r.to_owned());
+        }
+        let ok = branch.as_deref().is_some_and(|b| !b.is_empty() && crate::gitfiles::refname_ok(format!("refs/heads/{b}").as_bytes()));
+        if !ok {
+            return Some(Err(format!("fab.trunkRef {} names no branch (want refs/heads/BRANCH)", repr(r))));
+        }
+    }
+    let remote = remote.map(|r| if r.is_empty() || r == "." { ".".to_owned() } else { r }).or(named).unwrap_or_else(|| "origin".into());
+    let branch = match branch {
+        Some(b) => b,
+        None => {
+            if fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, "refs/heads/main").is_some() {
+                "main".into()
+            } else {
+                return None;
+            }
+        }
+    };
+    if remote == "." {
+        return Some(Ok(format!("refs/heads/{branch}")));
+    }
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    let rest = format!("{remote}/{branch}");
+    let out = if crate::vcs::trunk_ref_full(&rest).as_deref() == Some(tracking.as_str()) {
+        rest
+    } else {
+        format!("remotes/{rest}")
+    };
+    Some(Ok(out))
 }
 
 #[allow(clippy::too_many_arguments)] // the verb's request (opts, words, cwd, caller, notes) beside the duty it reads
@@ -1020,16 +1181,13 @@ fn claim_lane(
         Some(text) => ttl_of(text)?,
         None => settings.lease_ttl_s,
     };
-    let task = opts.get("--task");
-    if (whole || part) && task.is_none() || whole && part {
-        return refused("fab work claim: --whole or --part (one of them) goes with --task task/N; nothing claimed", 2);
+    if (whole || part) && opts.get("--task").is_none() || whole && part {
+        return refused("fab work claim: --whole or --part (one of them) goes with --task ID; nothing claimed", 2);
     }
-    if task.is_some_and(|t| !task_id(t)) {
-        return refused(
-            "fab work claim: --task takes a task id, task/N; nothing claimed",
-            2,
-        );
-    }
+    let task: Option<String> = match opts.get("--task") {
+        None => None,
+        Some(token) => Some(resolve_task(tasks, cwd, token)?),
+    };
     let because = match opts.get("--because") {
         None => None,
         Some(reason) => {
@@ -1127,13 +1285,23 @@ fn claim_lane(
             None => {}
         }
     }
+    let pre_session = crate::gitfiles::open_session(&root, settings.board.git_file_bytes);
+    let pre_cfg_path = crate::vcs::common_of(&root).map(|(_, c)| c.join("config"));
+    let pre_cfg_stamp = pre_cfg_path.as_deref().and_then(fleetd_infra::filecache::FileStamp::of_file);
     if !renewal {
-        if let Some((name, url)) = own_remote(&git, &root) {
+        if let Some((name, url)) = own_remote(&git, &root, pre_session.as_ref()) {
             let at = root.display().to_string();
             return refused(format!("fab work claim: the remote {name} of {at} is this repository itself ({url}), so {name}/main reads as main and stands still between fetches; nothing claimed. Take it out: {}", crate::vcs::shlex_join(&["git", "-C", &at, "remote", "remove", &name])), 1);
         }
     }
     let (path, room) = room_of(&git, &root, lane, renewal)?;
+    let occupied = room
+        .as_ref()
+        .and_then(|_| crate::retire::occupants(Path::new(&path)).ok().flatten());
+    let mut taken = None;
+    if room.as_ref().is_some_and(|r| r.branch.as_deref() == Some(&format!("refs/heads/{branch}"))) {
+        taken_back(settings, &git, &root, &path, notes, occupied.as_deref(), &mut taken);
+    }
     if let Some(room) = room
         .as_ref()
         .filter(|r| r.branch.as_deref() != Some(&format!("refs/heads/{branch}")))
@@ -1154,12 +1322,25 @@ fn claim_lane(
         }
     };
     let mut before: Vec<(&str, Option<String>)> = Vec::new();
-    for k in LEASE_KEYS {
-        match config_all(k) {
-            Ok(v) => before.push((k, v)),
-            Err(why) => return Err(Stop::Refused(why, 1)),
+    let pre_batched = pre_session
+        .as_ref()
+        .and_then(|s| s.read_branch_keys(&branch, &LEASE_KEYS, How::default()));
+    if let Some(vals) = pre_batched {
+        for (k, v) in LEASE_KEYS.iter().copied().zip(vals) {
+            before.push((k, v));
+        }
+    } else {
+        for k in LEASE_KEYS {
+            match config_all(k) {
+                Ok(v) => before.push((k, v)),
+                Err(why) => return Err(Stop::Refused(why, 1)),
+            }
         }
     }
+    let pre_trunk_ref = (room.is_none() && at.is_none())
+        .then(|| pre_session.as_ref().and_then(|s| pre_read_trunk_ref(s, &root)))
+        .flatten();
+    drop(pre_session);
     // The lane's record as it was before this claim, put back when the claim does not stand.
     let restore = || {
         for (key, value) in &before {
@@ -1174,7 +1355,7 @@ fn claim_lane(
         Some(_) => None,
         None => book.read()?.live(&res).and_then(|row| row.get("task")).and_then(Value::as_str).map(str::to_owned),
     };
-    let shut = task.map(String::as_str).or(held.as_deref()).and_then(|id| task_shut(tasks, settings, id, seat));
+    let shut = task.as_deref().or(held.as_deref()).and_then(|id| task_shut(tasks, settings, id, seat));
     let wrote = std::cell::Cell::new(false);
     let claimed = book.change(|g: &mut Grants| -> Result<(String, bool), Stop> {
         // Read before any custody write: a clock that does not read leaves no lane record and no grant.
@@ -1200,7 +1381,7 @@ fn claim_lane(
                 if g.rows.contains_key(&format!("landing:{res}")) {
                     return refused(format!("fab work: {res} is being landed; nothing claimed"), 1);
                 }
-                let want_tasks = crate::custody::grant_task_ids(lane, task.map(String::as_str));
+                let want_tasks = crate::custody::grant_task_ids(lane, task.as_deref());
                 if !want_tasks.is_empty() {
                     let mut candidates: Vec<(String, String)> = Vec::new();
                     for (r, existing) in g.all_live() {
@@ -1263,8 +1444,15 @@ fn claim_lane(
                 if let Some(why) = room.as_ref().and_then(|r| r.locked.as_deref()).filter(|w| !w.starts_with("lease:")) {
                     return refused(format!("fab work: room {path} is locked ({why}), not by a lease; nothing claimed"), 1);
                 }
+                let cfg_same = !crate::git::has_git_bin_override()
+                    && pre_cfg_stamp.is_some()
+                    && pre_cfg_path.as_deref().and_then(fleetd_infra::filecache::FileStamp::of_file) == pre_cfg_stamp;
+                let before_val = |k: &str| -> Option<String> {
+                    before.iter().find(|(key, _)| *key == k).and_then(|(_, v)| v.clone())
+                };
                 if room.is_some() {
-                    let holder = match config_all("fabLeaseHolder") {
+                    let holder_raw = if cfg_same { Ok(before_val("fabLeaseHolder")) } else { config_all("fabLeaseHolder") };
+                    let holder = match holder_raw {
                         Ok(v) => v.as_deref().and_then(|v| v.lines().last()).map(str::to_owned),
                         Err(why) => return refused(why, 1),
                     };
@@ -1277,11 +1465,13 @@ fn claim_lane(
                 let fresh = fleetd_infra::crypto::random_bytes::<8>().map_err(|e| format!("urandom: {e}"))?;
                 let token = fleetd_infra::crypto::hex_encode(&fresh);
                 let fence = g.next_fence();
-                let last = match config_all("fabLeaseGeneration") {
+                let last_raw = if cfg_same { Ok(before_val("fabLeaseGeneration")) } else { config_all("fabLeaseGeneration") };
+                let last = match last_raw {
                     Ok(v) => v.and_then(|v| v.lines().last().and_then(|l| l.trim().parse::<u64>().ok())).unwrap_or(0),
                     Err(why) => return refused(why, 1),
                 };
-                let was = match config_all("fabLeaseHolder") {
+                let was_raw = if cfg_same { Ok(before_val("fabLeaseHolder")) } else { config_all("fabLeaseHolder") };
+                let was = match was_raw {
                     Ok(v) => v.and_then(|v| v.lines().last().map(|l| l.trim().to_owned())).filter(|s| !s.is_empty()),
                     Err(why) => return refused(why, 1),
                 };
@@ -1292,7 +1482,7 @@ fn claim_lane(
                 }
                 wrote.set(true);
                 for (key, value) in [("fabLeaseGeneration", generation.to_string()), ("fabLeaseHolder", seat.to_owned()), ("fabLeaseId", crate::text::cut(&token, 8)), ("fabLeaseFence", fence.to_string())] {
-                    let ran = git.run(&root, &["config", "--replace-all", &record(key), &value]);
+                    let ran = config_write(&git, &root, settings.config_lock_wait, &["config", "--replace-all", &record(key), &value]);
                     if !ran.ok() {
                         return refused(format!("fab work: lane {lane}'s record did not take this grant ({}), so the grant is refused", ran.err), 1);
                     }
@@ -1332,7 +1522,7 @@ fn claim_lane(
             grant.insert("generation".into(), generation);
         }
         // What a write grant trusts (rules/file_write.ts claimedTask): the branch's fabTask is any `git config`'s to write.
-        if let Some(task) = task {
+        if let Some(task) = task.as_ref() {
             grant.insert("task".into(), json!(task));
         }
         if let Some(reason) = &because {
@@ -1378,7 +1568,7 @@ fn claim_lane(
         }
     };
     if room.is_none() {
-        let has = git.run(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok();
+        let has = resolve_ref_fast(&git, &root, &format!("refs/heads/{branch}")).is_some();
         let claim = How { env: &[("FAB_WORK_CLAIM", "1")], ..How::default() };
         let out = left_out(&settings.claim_leave_out, &token_of);
         // `--at` names the start itself: the room stands on the commit asked for and needs no trunk or remote fetch.
@@ -1387,7 +1577,7 @@ fn claim_lane(
         } else if let Some(commit) = at {
             Some(commit)
         } else {
-            Some(trunk(tasks, settings, &git, &root, lane).map_err(&give_back)?)
+            Some(trunk_with_ref(tasks, settings, &git, &root, lane, pre_trunk_ref).map_err(&give_back)?)
         };
         let spare = if out.is_empty() && settings.retire.spare_rooms > 0 { crate::vcs::common_of(&root).and_then(|(_, common)| crate::spare::take(&git, &common, notes)) } else { None };
         let mut add = vec!["worktree", "add"];
@@ -1410,8 +1600,17 @@ fn claim_lane(
             notes.push(fill_without(&git, Path::new(&path), &out));
         }
     }
-    if let Some(issue) = crate::peek::index_issue(&git, Path::new(&path)) {
-        return Err(give_back(format!("worktree add returned success but {issue}; nothing claimed")));
+    let mut issue = crate::peek::index_issue(&git, Path::new(&path));
+    let started = std::time::Instant::now();
+    while issue.is_some() && started.elapsed() < settings.index_read_wait {
+        std::thread::sleep(INDEX_READ_POLL.min(settings.index_read_wait - started.elapsed()));
+        issue = crate::peek::index_issue(&git, Path::new(&path));
+    }
+    if let Some(issue) = issue {
+        return Err(give_back(format!(
+            "worktree add returned success but {issue}; the room was read again for {}s of work.index_read_wait_s and still reads so; nothing claimed",
+            settings.index_read_wait.as_secs()
+        )));
     }
     let reason = format!("lease:{}", crate::text::cut(&token, 8));
     let Some((_, common)) = crate::vcs::common_of(&root) else {
@@ -1433,12 +1632,12 @@ fn claim_lane(
             ));
         }
     }
-    if let Some(task) = task {
+    if let Some(task) = task.as_deref() {
         for (key, value) in [
-            ("fabTask", task.as_str()),
+            ("fabTask", task),
             ("fabTaskWhole", if whole { "true" } else { "false" }),
         ] {
-            let ran = git.run(&root, &["config", "--replace-all", &record(key), value]);
+            let ran = config_write(&git, &root, settings.config_lock_wait, &["config", "--replace-all", &record(key), value]);
             if !ran.ok() {
                 return Err(give_back(format!(
                     "the room was created but its task binding did not take ({}); nothing claimed",
@@ -1446,6 +1645,9 @@ fn claim_lane(
                 )));
             }
         }
+    }
+    if let Some(Err(why)) = task.as_deref().map(|id| tasks.begun_after(id, crate::clock::now())) {
+        notes.push(format!("fab work: NOTE the task's start stamp did not write ({why}); the lease stands"));
     }
     let root_text = root.display().to_string();
     tasks.board.record_lane(
@@ -1468,7 +1670,12 @@ fn claim_lane(
     // lease as `lease:<token>`, so a label here made a reader that fed the field back produce
     // `lease:lease_to`. What was missing was never a field: it was that nothing said the third field
     // is a LEASE and not a tip. That goes in the help, where a reader looks, not in the data.
-    Ok(vec![format!("{path}\t{branch}\t{token}\t{ttl}")])
+    let mut line = vec![format!("{path}\t{branch}\t{token}\t{ttl}")];
+    // The occupied room's how-far-behind goes on the answer's own line, after the four fields that keep their shape.
+    if let Some(said) = taken {
+        line.push(said);
+    }
+    Ok(line)
 }
 
 /// The folders `work.claim_leave_out` keeps out of a new room of the checkout `name`, as sparse patterns. A row that is no
@@ -1513,18 +1720,31 @@ fn failed_grant(stop: Stop, restore: impl FnOnce()) -> Stop {
     }
 }
 
-fn task_id(word: &str) -> bool {
-    let (prefix, rest) = match word.split_once("/task/") {
-        Some((p, n)) => (Some(p), n),
-        None => (None, word.strip_prefix("task/").unwrap_or("")),
-    };
-    prefix.is_none_or(|p| {
-        !p.is_empty()
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    }) && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_digit())
+fn resolve_task(tasks: &crate::Tasks, cwd: &str, token: &str) -> Result<String, Stop> {
+    let root = tasks.root();
+    let read = |why: String| Stop::Refused(format!("fab work claim: --task {token} did not read ({why}); nothing claimed"), 1);
+    let got = tasks
+        .with_record(|record| {
+            record.refresh()?;
+            Ok(crate::verbs::resolve_task_id(token, record, root, Some(cwd)))
+        })
+        .map_err(read)?;
+    let id = got.map_err(|why| Stop::Refused(format!("fab work claim: {why}; nothing claimed"), 2))?;
+    let foreign = id.split_once('/').is_some_and(|(prefix, _)| prefix != "task") && !crate::verbs::goal_id(&id);
+    if foreign {
+        match tasks.row(&id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(Stop::Refused(format!(
+                    "fab work claim: {id} is no row any project holds; nothing claimed. Name a row your own project holds: --task task/N"
+                ), 2));
+            }
+            Err(why) => return Err(read(why)),
+        }
+    }
+    Ok(id)
 }
+
 
 #[allow(clippy::too_many_arguments)] // the call's request and the readings it acts on
 fn release_lane(
@@ -1654,10 +1874,14 @@ fn release_lane(
         // decision — retire_room's custody, retire::still, the gc's recheck) and still ends the claim over it, so the board
         // counts a seat that has shipped everything as having shipped it. A room the release retires answers for itself
         // below; this read is only for the rooms it leaves, where a census that does not read says so and keeps the room.
-        let occupied = crate::retire::occupants(Path::new(&path)).unwrap_or_default();
-        if !occupied.is_empty() {
-            let each: Vec<String> = occupied.iter().map(|p| format!("  pid {p}, {}; its owner must move out of the room", tasks.live_work(seat, p, &path))).collect();
-            lines.push(format!("fab work: {path} is OCCUPIED, and the room stays: {} The claim ends all the same — the gc or `fab work release --old` takes this room once they are gone.", each.join("\n")));
+        if let Some(held) = crate::retire::occupants(Path::new(&path)).ok().flatten() {
+            // The pids only: whose it is comes from the bound reader, which reads a pid, not an answer string.
+            let each: Vec<String> = crate::board::occupants(&[path.as_str()])
+                .pids(&path)
+                .iter()
+                .map(|p| format!("  pid {p}, {}; its owner must move out of the room", tasks.live_work(seat, p, &path)))
+                .collect();
+            lines.push(format!("fab work: {path} is OCCUPIED ({held}), and the room stays: {} The claim ends all the same — the gc or `fab work release --old` takes this room once they are gone.", each.join("\n")));
         }
         let dirt = dirty_of(&git, &path);
         dirty = dirt.kept();
@@ -1682,7 +1906,7 @@ fn release_lane(
         landedness(resident, settings, &git, &root, &lane)
     };
     let landed = [crate::vcs::LANE_LANDED, crate::vcs::LANE_UNSTARTED].contains(&verdict.state);
-    let tip = Some(git.run(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")])).filter(|r| r.ok()).map(|r| r.out);
+    let tip = resolve_ref_fast(&git, &root, &format!("refs/heads/{branch}"));
     // A lane's own room is the retirement's to remove wherever it was cut; a seat's home keeps.
     let kind = crate::workgc::release_kind(&root, tasks.root(), Path::new(&path), settings);
     // One remote named for this release, asked once and shared: the gate below reads it, and the words a kept room is
@@ -1850,106 +2074,63 @@ fn file_superseded(tasks: &crate::Tasks, settings: &Settings, opts: &Opts, pos: 
     Ok(vec![format!("fab work: {branch} at {} filed as superseded by {}; the owed line leaves it out while that commit is on main or inside a newer tip of {seat} that is still owed or queued", crate::text::cut(&tip, 12), crate::text::cut(&by, 12))])
 }
 
-/// `--landed SHA`: the land's waiter names the commit that reached the trunk. Every lane somebody still holds in it is
-/// released under its own lease where [`release_lane`] finds the room clean and empty; else its holder is named one line
-/// with the command that gives it back, once for a tip (`branch.<lane>.fabLandedTold`). Answers `TELL<tab>seat<tab>text`
-/// rows, which the waiter sends. A lane without a commit since its lease was taken is told, never taken: it may have been
-/// claimed again to go on from what landed.
-#[allow(clippy::too_many_arguments)] // the call's request and the readings it acts on
-fn release_landed(tasks: &crate::Tasks, book: &Book, settings: &Settings, opts: &Opts, pos: &[String], sha: &str, cwd: &str, caller: &Caller, panes: Panes) -> Result<Vec<String>, Stop> {
-    if !pos.is_empty() || opts.keys().any(|k| !["--landed", "--repo", "--seat"].contains(k)) {
-        return refused("fab work: --landed judges every held lane the commit carried and takes only --repo; nothing released", 2);
-    }
-    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return refused("fab work: --landed wants a full commit id; nothing released", 2);
-    }
-    actor("release", opts, caller)?;
-    let root = root_of(opts, cwd)?;
-    let git = Git { timeout: settings.git_timeout };
-    // No fetch: the front forwards the shared checkout's trunk by itself, and until it has, the waiter asks again.
-    let (main, common) = trunk_here(settings, &git, &root).map_err(Stop::Unknown)?;
-    if !git.run(&root, &["merge-base", "--is-ancestor", sha, &main]).ok() {
-        return refused(format!("fab work: {} is not on {main} here; nothing released", crate::text::cut(sha, 12)), LANDED_NOT_HERE);
-    }
-    let prefix = format!("worktree:{}:", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let held: BTreeMap<String, Grant> = book.read()?.all_live()
-        .filter_map(|(res, grant)| Some((res.strip_prefix(&prefix)?.to_owned(), grant.clone()))).collect();
-    let listed = git.run(&root, &["for-each-ref", "--merged", sha, "--format=%(objectname) %(refname) %(committerdate:unix)", "refs/heads/lane/"]);
-    if !listed.ok() {
-        return Err(Stop::Unknown(format!("the lanes in {sha} did not list: {}", listed.err)));
-    }
-    let marks = git.run(&root, &["config", "--get-regexp", r"^branch\.lane/.*\.fablandedtold$"]);
-    match marks.code {
-        0 | 1 => {}
-        _ => {
-            return Err(Stop::Unknown(format!(
-                "the lanes' told marks did not read ({}); nothing released",
-                unread_why(&marks)
-            )))
-        }
-    }
-    let told: BTreeMap<&str, &str> = marks.out.lines().filter_map(|l| {
-        let (key, tip) = l.split_once(' ')?;
-        Some((key.strip_prefix("branch.lane/")?.strip_suffix(".fablandedtold")?, tip.trim()))
-    }).collect();
-    let carried: BTreeMap<&str, (&str, f64)> = listed.out.lines().filter_map(|l| {
-        let mut words = l.split(' ');
-        let (tip, name) = (words.next()?, words.next()?.strip_prefix("refs/heads/lane/")?);
-        Some((name, (tip, words.next()?.parse().ok()?)))
-    }).filter(|(lane, (tip, _))| held.contains_key(*lane) && told.get(lane) != Some(tip)).collect();
-    let asked: std::collections::BTreeSet<String> = carried.keys().map(|l| (*l).to_owned()).collect();
-    if asked.is_empty() {
-        return Ok(vec![format!("fab work: {} carried no lane somebody still holds", crate::text::cut(sha, 12))]);
-    }
-    let verdicts = {
-        let mut kept = match tasks.board.hold_within(settings.board.warm_wait, "work.release --landed") {
-            Ok(kept) => kept,
-            Err(by) => return refused(format!("fab work: {}; nothing released", board_busy(settings, &by)), 1),
-        };
-        let resident = kept.get_or_insert_with(|| crate::board::Resident::new(settings));
-        with_repo(resident, settings, &git, &root, |repo| repo.lanes_landed(&asked, &crate::vcs::NoLandRows)).map_err(Stop::Unknown)?
+/// `occupied` is the census's own answer read before this ran. A claim NEVER moves a folder that somebody works in, clean
+/// or not: where there is an occupant the room is left exactly as it is and nothing is pushed to the notes (the occupancy
+/// arm says what has to happen first); `out` takes the one line that says how far the lane stands from the trunk, so the
+/// caller can say it on the answer's own line beside the claim's four fields.
+fn taken_back(settings: &Settings, git: &Git, root: &Path, path: &str, notes: &mut Vec<String>, occupied: Option<&str>, out: &mut Option<String>) {
+    let Ok((trunk_ref, common)) = trunk_here(settings, git, root) else {
+        return;
     };
-    let mut lines = Vec::new();
-    for (lane, (tip, made)) in carried {
-        if verdicts.get(lane).is_none_or(|v| v.state != crate::vcs::LANE_LANDED) {
-            continue;
-        }
-        let grant = &held[lane];
-        let word = |key: &str| grant.get(key).and_then(Value::as_str).unwrap_or("");
-        let (seat, lease, short) = (word("holder"), word("lease"), crate::text::cut(tip, 12));
-        // The tip is this lease's own work: made after the lease was taken, and made here, not a branch moved forward or
-        // reset to what another lane landed.
-        let own_work = crate::clock::parse_stamp(word("ts")).is_some_and(|since| made > since) && made_here(&common, lane, settings);
-        let (path, room) = room_of(&git, &root, lane, true)?;
-        let why = if room.is_some() && crate::workgc::release_kind(&root, tasks.root(), Path::new(&path), settings).is_none() {
-            "it is not a lane's own room".to_owned()
-        } else if room.as_ref().is_some_and(|r| r.branch.as_deref() != Some(&format!("refs/heads/lane/{lane}"))) {
-            "its room has something else checked out".to_owned()
-        } else if !own_work {
-            "nothing was committed in it since this lease was taken".to_owned()
-        } else {
-            let own: Opts = [("--lease", lease.to_owned()), ("--repo", root.display().to_string())].into_iter().collect();
-            let holder = Caller { principal_id: caller.principal_id, name: Some(seat), project_id: caller.project_id, session_id: None };
-            match release_lane(tasks, book, settings, &own, &[lane.to_owned()], cwd, &holder, panes) {
-                Ok(_) => {
-                    lines.push(format!("TELL\t{seat}\tlane/{lane} landed as {short}. Its room was clean and nobody was in it, so room and lease went back by themselves; the branch stays (`fab work claim {lane}` opens it again)"));
-                    continue;
-                }
-                Err(Stop::Refused(why, _)) => why.lines().next().unwrap_or("").trim_start_matches("fab work: ").to_owned(),
-                Err(Stop::Unknown(why)) => format!("UNKNOWN: {why}"),
-            }
-        };
-        // Another waiter of the same train may have been first; what it released is said by it.
-        if book.read()?.live(&format!("{prefix}{lane}")).and_then(|g| g.get("lease")).and_then(Value::as_str) != Some(lease) {
-            continue;
-        }
-        let marked = git.run(&root, &["config", "--replace-all", &format!("branch.lane/{lane}.fabLandedTold"), tip]);
-        if !marked.ok() {
-            lines.push(format!("fab work: lane/{lane} may be said again: its mark did not take ({})", marked.err));
-        }
-        lines.push(format!("TELL\t{seat}\tlane/{lane} landed as {short}, give the room back: fab work release {lane} --lease {lease} --repo {} (it did not go by itself: {})", root.display(), crate::text::cut(&why, 160)));
+    let room = Path::new(path);
+    let Some(tip) = room_of_tip(git, path) else { return };
+    let Some(trunk_sha) = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, &trunk_ref) else { return };
+    let behind = fleetd_infra::revlist_cache::count_one_way(&common, &tip, &trunk_sha, || {
+        let ran = git.run(room, &["rev-list", "--count", "--end-of-options", &format!("{tip}..{trunk_ref}")]);
+        ran.ok()
+            .then(|| ran.out.trim().parse::<u64>().ok())
+            .flatten()
+            .ok_or_else(|| "git rev-list did not answer".to_owned())
+    })
+    .ok();
+    let Some(behind) = behind else { return };
+    let on_main = behind == 0;
+    let not_on_main = fleetd_infra::revlist_cache::count_one_way(&common, &trunk_sha, &tip, || {
+        let ran = git.run(room, &["rev-list", "--count", "--end-of-options", &format!("{trunk_ref}..{tip}")]);
+        ran.ok()
+            .then(|| ran.out.trim().parse::<u64>().ok())
+            .flatten()
+            .ok_or_else(|| "git rev-list did not answer".to_owned())
+    })
+    .ok()
+    .unwrap_or(0);
+    let short = crate::vcs::trunk_ref_full(&trunk_ref).map(|r| r.trim_start_matches("refs/remotes/").to_owned()).unwrap_or_else(|| trunk_ref.clone());
+    let main_word = short.rsplit('/').next().unwrap_or(&short);
+    if let Some(held) = occupied {
+        // The folder stays where it is: nobody merges into a room a live process stands in.
+        *out = Some(format!(
+            "fab work: old lane, taken back: {behind} behind main ({short}), {not_on_main} commits not on main; the room is OCCUPIED ({held}), so the folder is left as it is and main is not merged into it: finish or move that work out, then `git -C {path} merge {short}`"
+        ));
+        return;
     }
-    Ok(lines)
+    notes.push(format!("fab work: NOTE old lane, taken back: {behind} behind main ({short}), {not_on_main} commits not on main"));
+    if on_main && !dirty_of(git, path).kept() {
+        let moved = git.run(room, &["merge", "--ff-only", &short]);
+        if moved.ok() {
+            notes.push(format!("fab work: NOTE the lane is on {main_word} and the folder was clean: moved to it by itself ({} -> {})", crate::text::cut(&tip, 12), crate::text::cut(moved.out.trim(), 12)));
+        } else {
+            notes.push(format!("fab work: NOTE the one command that merges main: git -C {path} merge {short} ({})", moved.err.trim()));
+        }
+    } else {
+        let _ = main_word;
+        notes.push(format!("fab work: NOTE the one command that merges main: git -C {path} merge {short}"));
+    }
+}
+
+/// The tip a room stands on, read from its own HEAD; None when it does not read.
+fn room_of_tip(git: &Git, path: &str) -> Option<String> {
+    let ran = git.run(Path::new(path), &["rev-parse", "--verify", "-q", "--end-of-options", "HEAD"]);
+    ran.ok().then_some(ran.out.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 /// The trunk as this checkout last saw it, with the checkout's git directory.
@@ -1960,16 +2141,6 @@ fn trunk_here(settings: &Settings, git: &Git, root: &Path) -> Result<(String, Pa
     let mut kept = crate::kept::Kept::direct(settings.board.git_file_bytes);
     let main = crate::vcs::Repo::new(&mut kept, git, &walk, root.to_path_buf(), common.clone(), caps, 0).trunk_read(false)?.0;
     Ok((main, common))
-}
-
-/// Whether the lane's branch last moved by a commit or a real merge, as its reflog says; an unreadable one is no yes.
-fn made_here(common: &Path, lane: &str, settings: &Settings) -> bool {
-    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&common.join("logs/refs/heads/lane").join(lane), settings.retire.output_bytes, true) else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let said = text.lines().last().and_then(|l| l.split_once('\t')).map_or("", |(_, said)| said);
-    said.starts_with("commit") || said.starts_with("cherry-pick") || said.contains("Merge made by")
 }
 
 fn release_stale(tasks: &crate::Tasks, book: &Book, git: &Git, root: &Path, lane: &str, res: &str, seat: &str) -> Result<(Vec<String>, bool), Stop> {
@@ -1991,8 +2162,8 @@ fn release_stale(tasks: &crate::Tasks, book: &Book, git: &Git, root: &Path, lane
         if room.is_some() {
             let found = crate::retire::occupants(Path::new(&path))
                 .map_err(|_| Stop::Refused(format!("fab work: occupancy of {path} is UNKNOWN (process census unreadable); room and lease kept"), 1))?;
-            if !found.is_empty() {
-                return refused(format!("fab work: {path} is OCCUPIED, so {holder}'s work may be live there; nothing released"), 1);
+            if let Some(held) = found {
+                return refused(format!("fab work: {path} is OCCUPIED ({held}), so {holder}'s work may be live there; nothing released"), 1);
             }
         }
     }
@@ -2114,24 +2285,45 @@ struct Dirty {
     /// The paths `git status --porcelain` named, empty when the status did not read.
     files: Vec<String>,
     read: bool,
+    /// The room's git directory holds no `index`. Git then compares against an empty index and names EVERY tracked path
+    /// as deleted, which reads as a room holding twelve thousand files of work. It holds none: the deletions are the
+    /// missing index itself. A commit made there records the deletion of the whole tree against the trunk, so this is
+    /// the one dirt that is never committed, parked or named as uncommitted work.
+    no_index: bool,
 }
 impl Dirty {
     fn kept(&self) -> bool { !self.read || !self.files.is_empty() }
+}
+
+/// A missing index's repair, in the words every refusal says: what is wrong, what to run, and that nothing was lost.
+fn no_index_why() -> String {
+    "its index is missing, so git reads every file as deleted; run `git reset` (no --hard) in the folder to write it anew, and nothing is lost".to_owned()
+}
+
+/// Whether a room's git directory holds no `index`, read with no git process of its own: the room's `.git` file alone.
+fn no_index_of(path: &Path) -> bool {
+    crate::vcs::gitdir_of(path).is_some_and(|dir| !dir.join("index").exists())
 }
 
 /// Read a room's dirt by naming its files. A bare "DIRTY" sends the reader back with nothing to act on, so every
 /// refusal that says a room is dirty names what it is dirty of.
 fn dirty_of(git: &Git, path: &str) -> Dirty {
     let status = git.run(Path::new(path), &["status", "--porcelain", "--untracked-files=all"]);
+    let no_index = no_index_of(Path::new(path));
     if !status.ok() {
-        return Dirty { files: Vec::new(), read: false };
+        return Dirty { files: Vec::new(), read: false, no_index };
     }
     let files: Vec<String> = status.out.lines().map(str::to_owned).collect();
-    Dirty { files, read: true }
+    Dirty { files, read: true, no_index }
 }
 
-/// The dirt for a refusal to speak: the named files, or the one word that says the status did not read.
+/// The dirt for a refusal to speak: what is wrong with the room, the named files, or the one word that says the status
+/// did not read. A room with no index says so first, never as a list of files: those names are the missing index, not
+/// work, and naming them sends the reader to commit the deletion of every file in the tree.
 fn dirt_words(dirty: &Dirty) -> String {
+    if dirty.no_index {
+        return no_index_why();
+    }
     if dirty.files.is_empty() {
         "the room's status did not read (dirty UNKNOWN)".to_owned()
     } else {
@@ -2142,6 +2334,11 @@ fn dirt_words(dirty: &Dirty) -> String {
 /// --park: the room's dirt WIP-committed onto its own branch, never discarded.
 fn park_room(git: &Git, path: &str, lane: &str) -> Result<String, Stop> {
     let here = Path::new(path);
+    // A room with no index reads every tracked path as deleted, so this `add -A` would stage the deletion of the whole
+    // tree and the commit would record it. The park writes an index; it never commits the one that is missing.
+    if no_index_of(here) {
+        return refused(format!("fab work: {path} has no index: {} — the park is refused, since `git add -A` here would commit the deletion of every file (lease kept, nothing touched)", no_index_why()), 1);
+    }
     let mut ran = git.run(here, &["add", "-A"]);
     if ran.ok() {
         let message = format!("wip: parked {lane} {}", crate::clock::iso(crate::clock::now()));
@@ -2224,9 +2421,8 @@ fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, kind: &'sta
     let reason = lease.map(|l| format!("lease:{}", crate::text::cut(l, 8)));
     let room = Path::new(path);
     let custody = || -> Result<(), Keep> {
-        let pids = crate::retire::occupants(room)?;
-        if !pids.is_empty() {
-            return Err(Keep::Refused("live-work", format!("OCCUPIED by pid(s) {}", pids.join(","))));
+        if let Some(held) = crate::retire::occupants(room)? {
+            return Err(Keep::Refused("live-work", format!("OCCUPIED ({held})")));
         }
         match panes().map_err(|why| Keep::Unknown(format!("cannot prove the room is pane-free: {why}")))?.at(room) {
             bound if bound.is_empty() => Ok(()),
@@ -2300,6 +2496,207 @@ mod tests {
             .expect("the work door answers")
     }
 
+    /// Lay `.git/config.lock` in the throwaway repository `estate` made and hand the claim the wait it reads: another
+    /// git's hold, as another seat's claim or a guard install lays it for the length of its own write. The lock is
+    /// laid HERE and nowhere else: one laid in a living repository stops every other agent's git on this hub.
+    ///
+    /// danger: refusal: without the teeth under it a claim refuses on that momentary hold ("could not lock config
+    /// file .git/config: File exists"), and past `work.config_lock_wait_s` it must name the lock and its age, or the
+    /// reader has nothing to clear.
+    fn hold_config_lock(root: &Path, repo: &Path, wait_s: u64) -> PathBuf {
+        let lock = repo.join(".git").join("config.lock");
+        std::fs::write(&lock, "").unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            fleetd_infra::json::encode(&json!({"work.config_lock_wait_s": wait_s})).unwrap(),
+        )
+        .unwrap();
+        lock
+    }
+
+    /// Another git's hold, lifted `after` on: a thread that looks for the lock's end through `testwait` (no wall-clock
+    /// bound of its own) and takes it away, saying so on the flag it returns.
+    fn lift_when(lock: &Path, after: std::time::Duration) -> (std::thread::JoinHandle<()>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let lifted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (lock, seen) = (lock.to_path_buf(), std::sync::Arc::clone(&lifted));
+        let lift = std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            crate::testwait::until("the hold's two seconds end", || began.elapsed() >= after);
+            // A hold that is a directory (a room's unfilled index) goes with it, not just a file's.
+            let shown = lock.display().to_string();
+            let lifted = std::fs::remove_dir(&lock).or_else(|_| std::fs::remove_file(&lock));
+            match lifted {
+                Ok(()) => seen.store(true, std::sync::atomic::Ordering::SeqCst),
+                Err(e) => panic!("the hold at {shown} did not lift: {e}"),
+            }
+        });
+        (lift, lifted)
+    }
+
+    /// Two seconds of another git's hold on `.git/config.lock` is waited out: the claim stands.
+    #[test]
+    fn a_claim_waits_out_another_gits_hold_on_the_config_lock() {
+        let (root, repo) = estate("config-lock");
+        let lock = hold_config_lock(&root, &repo, 30);
+        let (lift, lifted) = lift_when(&lock, std::time::Duration::from_secs(2));
+        let said = claim(&root, &repo);
+        lift.join().unwrap();
+        assert!(lifted.load(std::sync::atomic::Ordering::SeqCst), "the hold was never lifted");
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert!(!record(&repo).is_empty(), "the lane's record did not take");
+    }
+
+    /// Past `work.config_lock_wait_s` the hold is not waited out forever: the claim refuses, naming the lock file and how long it has stood.
+    #[test]
+    fn a_claim_past_the_config_lock_wait_refuses_naming_the_lock_and_its_age() {
+        let (root, repo) = estate("config-lock-past");
+        let lock = hold_config_lock(&root, &repo, 1);
+        let (lift, lifted) = lift_when(&lock, std::time::Duration::from_secs(2));
+        let said = claim(&root, &repo);
+        lift.join().unwrap();
+        assert!(lifted.load(std::sync::atomic::Ordering::SeqCst), "the hold was never lifted");
+        assert_ne!(said.code, 0, "{}", said.stdout());
+        let said = format!("{}{}", said.stdout(), said.stderr());
+        assert!(said.contains("config.lock"), "the refusal names no lock file: {said}");
+        assert!(said.contains("stood "), "the refusal names no age: {said}");
+    }
+
+    /// A claim of `lane` of `repo` for the row `task`, as a seat `seat` asks it.
+    fn claim_task(root: &Path, repo: &Path, seat: &str, lane: &str, task: &str) -> Say {
+        let caller = Caller { principal_id: seat, name: Some(seat), project_id: None, session_id: None };
+        let args: Vec<String> = [lane, "--task", task, "--repo", repo.to_str().unwrap()].map(String::from).into();
+        work_at(&crate::Tasks::open(root), "claim", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+            .expect("the work door answers")
+    }
+
+    /// A row of the record at `root`, the shape the task verbs read: a sibling project's own id stands as written.
+    fn seed_row(root: &Path, id: &str, owner: &str) {
+        use std::io::Write;
+        let now = crate::clock::now();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("follow.jsonl"))
+            .unwrap()
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({"id": id, "kind": "task", "state": "open", "title": "t", "owner": owner, "refs": [],
+                        "next": "do it", "due": now + 3600.0, "created": now - 60.0, "rev": 1, "ev": "add", "by": owner, "at": now - 30.0})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+
+    /// The grant a lane holds in the book, read as `fab work list` reads it.
+    fn grant_of(root: &Path, lane: &str) -> Value {
+        let book: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
+        book[format!("worktree:proj:{lane}")].clone()
+    }
+
+    /// danger: refusal: a seat pointing its lane at the row it works cannot tell a wrong name from one its claim
+    /// never learned to read.
+    #[test]
+    fn a_claim_binds_every_task_name_the_task_verbs_read() {
+        let (root, repo) = estate("task-name");
+        // A bare N names the ONE record numbered N: a goal of the same number is not one, and the reader says so.
+        seed_row(&root, "task/7", "seat-me");
+        seed_row(&root, "sibling/44", "seat-me");
+        seed_row(&root, "task/9", "seat-me");
+        std::fs::write(root.join("settings.json"), fleetd_infra::json::encode(&json!({"work.index_read_wait_s": 0})).unwrap()).unwrap();
+
+        let bound = |lane: &str| git_in(&repo, &["config", "--get", &format!("branch.lane/{lane}.fabTask")]).stdout;
+        for (lane, task, want) in [
+            ("own-project-row", "task/7", "task/7"),
+            ("sibling-project-row", "sibling/44", "sibling/44"),
+            ("bare-number", "9", "task/9"),
+            ("goal", "goal/7", "goal/7"),
+        ] {
+            let said = claim_task(&root, &repo, "seat-me", lane, task);
+            assert_eq!(said.code, 0, "{task}: {}", said.stderr());
+            assert_eq!(String::from_utf8_lossy(&bound(lane)).trim(), want, "{task} bound {want:?}");
+            assert_eq!(grant_of(&root, lane)["task"], json!(want), "{task} granted {want:?}");
+        }
+
+        // The control: a name no verb reads is still refused, and names the reader that read it.
+        let said = claim_task(&root, &repo, "seat-me", "no-such-name", "not/an/id");
+        assert_ne!(said.code, 0, "a name no verb reads stood");
+        assert!(said.stderr().contains("not a task id"), "{}", said.stderr());
+    }
+
+    /// danger: lost-data: a room that reads every path as deleted is worked in, and its first commit deletes the tree.
+    #[test]
+    fn a_room_whose_index_did_not_read_is_read_again_before_the_claim_refuses_it() {
+        let (root, repo) = estate("index-wait");
+        std::fs::write(
+            root.join("settings.json"),
+            fleetd_infra::json::encode(&json!({"work.index_read_wait_s": 2})).unwrap(),
+        )
+        .unwrap();
+        let room = repo.with_file_name("proj-wt").join("lane-x");
+        // The room as the claim finds it: registered on this lane, so room_of reads it and the claim reads its index
+        // as it stands instead of cutting a new room over it.
+        assert!(
+            git_in(&repo, &["worktree", "add", "-q", "-b", "lane/lane-x", room.to_str().unwrap(), "HEAD"]).status.success()
+        );
+        // A room whose index does not read: an index that is a directory, so `ls-files` fails on it, the first arm of
+        // the read. The lift takes the directory away mid-wait, as a fill landing would.
+        let dot = std::fs::read_to_string(room.join(".git")).unwrap();
+        let dir = dot.strip_prefix("gitdir: ").unwrap().trim();
+        let index = Path::new(dir).join("index");
+        assert!(index.is_file(), "{} holds no index to fault ({dir})", room.display());
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        let (lift, lifted) = lift_when(&index, std::time::Duration::from_millis(500));
+        let said = claim(&root, &repo);
+        lift.join().unwrap();
+        assert!(lifted.load(std::sync::atomic::Ordering::SeqCst), "the empty index was never lifted");
+        let why = format!("{}{}", said.stdout(), said.stderr());
+        // The room that did not read is read again, and the claim stands on it.
+        assert_eq!(said.code, 0, "{why}");
+        assert!(why.contains("index"), "the room that read after the lift is not the one that did not: {why}");
+        assert!(!why.contains("index_read_wait_s"), "the claim refused a room that read: {why}");
+    }
+
+    /// danger: lost-data: a room whose index is gone reads every file as deleted, and its first commit deletes the tree.
+    /// The park is the one move that commits that reading, so it is refused and names the repair. RED before: the park
+    /// ran `git add -A` over the empty index and committed the deletion of every file in the room.
+    #[test]
+    fn a_room_with_no_index_is_never_parked_and_is_told_to_reset_it() {
+        let (_root, repo) = estate("no-park-index");
+        let room = repo.with_file_name("proj-wt").join("lane-x");
+        assert!(git_in(&repo, &["worktree", "add", "-q", "-b", "lane/lane-x", room.to_str().unwrap(), "HEAD"]).status.success());
+        // A file the room holds, so the missing index has something to read as deleted: this is the whole tree.
+        std::fs::write(room.join("tree.txt"), "tree\n").unwrap();
+        assert!(git_in(&room, &["add", "tree.txt"]).status.success());
+        assert!(git_in(&room, &["commit", "-q", "-m", "tree"]).status.success());
+        let dot = std::fs::read_to_string(room.join(".git")).unwrap();
+        let index = Path::new(dot.strip_prefix("gitdir: ").unwrap().trim()).join("index");
+        assert!(index.is_file(), "{} holds no index to fault", room.display());
+        std::fs::remove_file(&index).unwrap();
+        let git = Git { timeout: std::time::Duration::from_secs(30) };
+        let dirt = dirty_of(&git, room.to_str().unwrap());
+        assert!(dirt.no_index, "the room's missing index did not read as missing");
+        // The status still names every file as deleted; that is what the park would have committed.
+        assert!(dirt.files.iter().any(|f| f.starts_with("D ")), "the empty index did not read as deletions: {:?}", dirt.files);
+        assert!(dirt_words(&dirt).contains("git reset"), "the room with no index was not told to reset it: {}", dirt_words(&dirt));
+        assert!(!dirt_words(&dirt).contains("tree.txt"), "the room with no index was named as a list of its files: {}", dirt_words(&dirt));
+        // The park is the move that would commit those deletions. It is refused, and the room is untouched.
+        let tip = git_in(&room, &["rev-parse", "HEAD"]);
+        let parked = park_room(&git, room.to_str().unwrap(), "lane-x");
+        let why = match parked {
+            Err(Stop::Refused(line, _)) => line,
+            Err(_) => panic!("the park stopped on a room with no index without refusing it"),
+            Ok(line) => panic!("the park went through on a room with no index: {line}"),
+        };
+        assert!(why.contains("git reset"), "the park did not name the repair: {why}");
+        assert!(!why.contains("commit in the room"), "the park told the seat to commit there: {why}");
+        let after = git_in(&room, &["rev-parse", "HEAD"]);
+        assert_eq!(String::from_utf8_lossy(&after.stdout), String::from_utf8_lossy(&tip.stdout), "the park committed on a room with no index");
+        assert!(room.join(".git").is_file(), "the park removed the room's registration");
+    }
+
     /// The lane's git lease record, every key that holds a value.
     fn record(repo: &Path) -> Vec<String> {
         LEASE_KEYS
@@ -2361,38 +2758,38 @@ mod tests {
             work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
                 .expect("the work door answers")
         };
-        assert_eq!(ask("fleet-demobc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
+        assert_eq!(ask("fleet-demodc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
 
-        let second = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14583"]);
+        let second = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14583"]);
         assert_ne!(second.code, 0, "second lane without --because must be refused");
         assert!(second.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", second.stderr());
         assert!(second.stderr().contains("task/24583"), "{}", second.stderr());
         assert!(second.stderr().contains("--because"), "{}", second.stderr());
-        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demobc-task-14583").exists());
+        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demodc-task-14583").exists());
 
-        assert_eq!(ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14583", "--because", "   "]).code, 2);
+        assert_eq!(ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14583", "--because", "   "]).code, 2);
 
-        let sliced = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14583", "--because", "slice 2: docs"]);
+        let sliced = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14583", "--because", "slice 2: docs"]);
         assert_eq!(sliced.code, 0, "{}", sliced.stderr());
         assert!(sliced.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", sliced.stderr());
         assert!(sliced.stderr().contains("slice 2: docs"), "{}", sliced.stderr());
         let claims: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
-        assert_eq!(claims["worktree:proj:helper-fleet-demobc-task-14583"]["because"], "slice 2: docs");
+        assert_eq!(claims["worktree:proj:helper-fleet-demodc-task-14583"]["because"], "slice 2: docs");
 
-        assert_eq!(ask("fleet-demofc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
+        assert_eq!(ask("fleet-demohc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
 
-        assert_eq!(ask("fleet-demobc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
-        let dup_task = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14582"]);
+        assert_eq!(ask("fleet-demodc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
+        let dup_task = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14582"]);
         assert_ne!(dup_task.code, 0);
         assert!(dup_task.stderr().contains("custom-slice"), "{}", dup_task.stderr());
 
-        assert_eq!(ask("fleet-demofc-qwen-2", "claim", &["helper-fleet-demofc-qwen-2-task-14564"]).code, 0);
-        assert_eq!(ask("fleet-demofc-qwen-2", "claim", &["helper-fleet-demofc-qwen-2-task-14565"]).code, 0);
-        assert_eq!(ask("fleet-demobc", "claim", &["neon-alpha-1224"]).code, 0);
-        assert_eq!(ask("fleet-demobc", "claim", &["neon-beta-1224"]).code, 0);
+        assert_eq!(ask("fleet-demohc-qwen-2", "claim", &["helper-fleet-demohc-qwen-2-task-14564"]).code, 0);
+        assert_eq!(ask("fleet-demohc-qwen-2", "claim", &["helper-fleet-demohc-qwen-2-task-14565"]).code, 0);
+        assert_eq!(ask("fleet-demodc", "claim", &["neon-alpha-1224"]).code, 0);
+        assert_eq!(ask("fleet-demodc", "claim", &["neon-beta-1224"]).code, 0);
 
-        assert_eq!(ask("fleet-demobc", "release", &["custom-slice"]).code, 0);
-        assert_eq!(ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14582"]).code, 0);
+        assert_eq!(ask("fleet-demodc", "release", &["custom-slice"]).code, 0);
+        assert_eq!(ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14582"]).code, 0);
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -2423,7 +2820,7 @@ mod tests {
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
 
-        assert_eq!(ask("fleet-demobc", "claim", &["neon-14721-first"]).code, 0);
+        assert_eq!(ask("fleet-demodc", "claim", &["neon-14721-first"]).code, 0);
         let room = repo.with_file_name("proj-wt").join("neon-14721-first");
         std::fs::write(room.join("done.txt"), b"done\n").unwrap();
         git_at_date(&room, &["add", "done.txt"]);
@@ -2431,22 +2828,22 @@ mod tests {
         git_at_date(&repo, &["merge", "-q", "--no-ff", "--no-edit", "lane/neon-14721-first"]);
 
         // Follow-up helper lane for the same task must be admitted without --because.
-        let followup = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14721"]);
+        let followup = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14721"]);
         assert_eq!(followup.code, 0, "landed lane must not block follow-up claim: {}", followup.stderr());
 
         // A freshly cut lane with no commit yet must still block a second claim without --because.
-        assert_eq!(ask("fleet-demobc", "claim", &["neon-14722-fresh"]).code, 0);
-        let blocked_fresh = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14722"]);
+        assert_eq!(ask("fleet-demodc", "claim", &["neon-14722-fresh"]).code, 0);
+        let blocked_fresh = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14722"]);
         assert_ne!(blocked_fresh.code, 0, "fresh lane without commits must still block duplicate claim");
         assert!(blocked_fresh.stderr().contains("neon-14722-fresh"), "{}", blocked_fresh.stderr());
 
         // An unlanded lane with a commit not on main must still block a second claim without --because.
-        assert_eq!(ask("fleet-demobc", "claim", &["neon-14723-wip"]).code, 0);
+        assert_eq!(ask("fleet-demodc", "claim", &["neon-14723-wip"]).code, 0);
         let wip_room = repo.with_file_name("proj-wt").join("neon-14723-wip");
         std::fs::write(wip_room.join("wip.txt"), b"wip\n").unwrap();
         git_at_date(&wip_room, &["add", "wip.txt"]);
         git_at_date(&wip_room, &["commit", "-q", "-m", "wip 14723"]);
-        let blocked_wip = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14723"]);
+        let blocked_wip = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14723"]);
         assert_ne!(blocked_wip.code, 0, "unlanded lane must still block duplicate claim");
         assert!(blocked_wip.stderr().contains("neon-14723-wip"), "{}", blocked_wip.stderr());
 
@@ -2749,6 +3146,52 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_taken_back_lane_says_how_far_it_stands_and_moves_itself_when_it_can() {
+        let (root, repo) = estate("taken-back");
+
+        // Build a bare upstream with one commit on main so `origin/main` exists.
+        let upstream = repo.with_file_name("upstream.git");
+        assert!(git_in(&repo, &["init", "-q", "--bare", "-b", "main", upstream.to_str().unwrap()]).status.success());
+        let seed = repo.with_file_name("seed");
+        assert!(git_in(&repo, &["init", "-q", "-b", "main", seed.to_str().unwrap()]).status.success());
+        assert!(git_in(&repo, &["-C", seed.to_str().unwrap(), "config", "user.name", "t"]).status.success());
+        assert!(git_in(&repo, &["-C", seed.to_str().unwrap(), "config", "user.email", "t@t"]).status.success());
+        std::fs::write(seed.join("init.txt"), b"init\n").unwrap();
+        assert!(git_in(&repo, &["-C", seed.to_str().unwrap(), "add", "init.txt"]).status.success());
+        assert!(git_in(&repo, &["-C", seed.to_str().unwrap(), "commit", "-qm", "init"]).status.success());
+        assert!(git_in(&repo, &["-C", seed.to_str().unwrap(), "push", "-q", upstream.to_str().unwrap(), "main"]).status.success());
+        assert!(git_in(&repo, &["remote", "add", "origin", upstream.to_str().unwrap()]).status.success());
+        assert!(git_in(&repo, &["fetch", "-q", "origin", "main"]).status.success());
+
+        // Claim a fresh lane first (new lane: no taken-back message, starts on fetched main).
+        let fresh = claim(&root, &repo);
+        assert_eq!(fresh.code, 0, "fresh claim must succeed: {}", fresh.stderr());
+        assert!(!fresh.stderr().contains("old lane, taken back"), "a new lane must not print the taken-back line: {}", fresh.stderr());
+
+        // Move main forward by one commit on the upstream so the lane falls behind.
+        std::fs::write(seed.join("advance.txt"), b"advance\n").unwrap();
+        assert!(git_in(&repo, &["-C", seed.to_str().unwrap(), "add", "advance.txt"]).status.success());
+        assert!(git_in(&repo, &["-C", seed.to_str().unwrap(), "commit", "-qm", "advance main"]).status.success());
+        assert!(git_in(&repo, &["-C", seed.to_str().unwrap(), "push", "-q", upstream.to_str().unwrap(), "main"]).status.success());
+
+        // Fetch so origin/main moves, then make the lane behind by committing on its branch.
+        assert!(git_in(&repo, &["fetch", "-q", "origin", "main"]).status.success());
+        let room_path = repo.with_file_name("proj-wt").join("lane-x");
+        assert!(room_path.is_dir(), "the fresh claim must have made the room");
+        std::fs::write(room_path.join("work.txt"), b"work\n").unwrap();
+        assert!(git_in(&repo, &["-C", room_path.to_str().unwrap(), "add", "work.txt"]).status.success());
+        assert!(git_in(&repo, &["-C", room_path.to_str().unwrap(), "commit", "-qm", "lane work"]).status.success());
+
+        // Now main has moved ahead: the lane is behind. Claim again (renewal) and expect the taken-back line.
+        let again = claim(&root, &repo);
+        assert_eq!(again.code, 0, "renewal claim must succeed: {}", again.stderr());
+        let err = again.stderr();
+        assert!(err.contains("old lane, taken back"), "an old lane must print the taken-back line: {err}");
+        assert!(err.contains("behind main"), "the line must say behind main: {err}");
+        assert!(err.contains("commits not on main"), "the line must say commits not on main: {err}");
+    }
 }
 
 #[cfg(test)]
@@ -3000,13 +3443,12 @@ mod claim_occupancy_tests {
         let unknown = occupied_claim(Err(Keep::Unknown("census".into())), Some("alice"), "bob", "/r-wt/x", "x").unwrap_err();
         assert_eq!(unknown, "fab work: occupancy of /r-wt/x is UNKNOWN (process census unreadable); nothing claimed");
         // Nobody in the room: a plain fresh grant.
-        assert_eq!(occupied_claim(Ok(Vec::new()), Some("alice"), "bob", "/r-wt/x", "x"), Ok(None));
-        // Live work in the room and a second seat: refused naming pid(s) and the last recorded holder.
-        let pids = || Ok(vec!["42".to_owned(), "7".to_owned()]);
+        assert_eq!(occupied_claim(Ok(None), Some("alice"), "bob", "/r-wt/x", "x"), Ok(None));
+        let pids = || Ok(Some("occupied: pid 42,7 hold a file in it open (unit c1-night.service)".to_owned()));
         let refused_msg = occupied_claim(pids(), Some("alice"), "bob", "/r-wt/x", "x").unwrap_err();
         assert_eq!(
             refused_msg,
-            "fab work: room /r-wt/x is OCCUPIED by live work (pid(s) 42,7) and this lane's last recorded holder is alice, not you; claiming it is how two seats come to hold one lane. Nothing claimed: alice finishes or moves out of the room, then `fab work claim x` re-opens it"
+            "fab work: room /r-wt/x is OCCUPIED by live work (occupied: pid 42,7 hold a file in it open (unit c1-night.service)) and this lane's last recorded holder is alice, not you; claiming it is how two seats come to hold one lane. Nothing claimed: alice finishes or moves out of the room, then `fab work claim x` re-opens it"
         );
         // No recorded holder at all is not the room's own: refused with UNKNOWN named.
         let no_holder = occupied_claim(pids(), None, "bob", "/r-wt/x", "x").unwrap_err();
@@ -3016,7 +3458,101 @@ mod claim_occupancy_tests {
         let note = occupied_claim(pids(), Some("alice"), "alice", "/r-wt/x", "x").unwrap();
         assert_eq!(
             note.as_deref(),
-            Some("fab work: NOTE room /r-wt/x is OCCUPIED by live work (pid(s) 42,7); as its own recorded holder you may take it back, but if any of that work is not yours, stop and sort it out")
+            Some("fab work: NOTE room /r-wt/x is OCCUPIED by live work (occupied: pid 42,7 hold a file in it open (unit c1-night.service)); as its own recorded holder you may take it back, but if any of that work is not yours, stop and sort it out")
         );
+    }
+
+    #[test]
+    fn claim_index_issue_and_retire_snapshot_avoid_repeat_config_and_ls_files_rchar() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("fleetd-work-rchar-{}-{nanos}", std::process::id()));
+        let (root, repo) = (dir.join("state"), dir.join("proj"));
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-C", cwd.to_str().unwrap()])
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        for i in 0..300 {
+            std::fs::write(repo.join(format!("tracked_{i:03}_long_padding_segment_for_ls_files_probe.txt")), b"x\n").unwrap();
+        }
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        git(&repo, &["config", "--local", "fab.trunkRemote", "."]);
+        git(&repo, &["config", "--local", "fab.trunkRef", "refs/heads/main"]);
+        let cfg_path = repo.join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        for i in 0..2200 {
+            cfg.push_str(&format!(
+                "[branch \"lane/old-{i:04}\"]\n\tfabLeaseHolder = seat-old\n\tfabLeaseId = aabbccdd\n\tfabLeaseGeneration = 1\n\tfabLeaseFence = {i}\n"
+            ));
+        }
+        std::fs::write(&cfg_path, &cfg).unwrap();
+        let cfg_len = cfg.len() as u64;
+        assert!(cfg_len > 250_000, "fixture config must be large: {cfg_len}");
+
+        let tasks = crate::Tasks::open(&root);
+        let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+        let args: Vec<String> = ["lane-fast", "--repo", repo.to_str().unwrap()].map(String::from).into();
+        // Unsupported git commands must decline in gitfiles::answer BEFORE Repo::open (0 B of unsettled config).
+        let umark = fleetd_infra::proc::thread_read_mark();
+        assert!(crate::gitfiles::answer(&repo, &["config", "--replace-all", "branch.lane/x.fabLeaseId", "12345678"], How::default(), 64 << 20).is_none());
+        assert!(crate::gitfiles::answer(&repo, &["worktree", "add", "a", "b"], How::default(), 64 << 20).is_none());
+        assert!(crate::gitfiles::answer(&repo, &["ls-files"], How::default(), 64 << 20).is_none());
+        let unsupported_delta = fleetd_infra::proc::thread_read_delta(umark).unwrap_or(0);
+        assert!(unsupported_delta < 4096, "unsupported gitfiles::answer queries read {unsupported_delta} B (expected < 4096 B)");
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let said = work_at(&tasks, "claim", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+            .expect("claim answers");
+        let claim_delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert_eq!(said.code, 0, "claim failed: {}", said.stderr());
+        let room_str = said.stdout().split('\t').next().unwrap().to_owned();
+        let room = PathBuf::from(&room_str);
+        // Before cure: 11.03 MB (41.6x cfg_len) due to 32 redundant in-process .git/config reads; after: ~2.53 MB
+        // (1 in-process read + child git writes/worktree add reaped into thread rchar).
+        assert!(
+            claim_delta < cfg_len * 12 + 256 * 1024,
+            "fresh claim on unsettled {cfg_len} B config read {claim_delta} B (expected < {} B)",
+            cfg_len * 12 + 256 * 1024
+        );
+
+        let g = Git { timeout: std::time::Duration::from_secs(30) };
+        let issue = crate::peek::index_issue(&g, &room);
+        assert!(issue.is_none(), "clean room index must be healthy: {issue:?}");
+
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let cx = crate::retire::Cx::new(&st, &root);
+        let stdout = said.stdout();
+        let lease_id = stdout.split('\t').nth(2).unwrap();
+        let lock_reason = format!("lease:{}", crate::text::cut(lease_id, 8));
+        let want = crate::retire::Want { kind: "lane", phantom: false, lease_lock: Some(&lock_reason) };
+        let (admin, _) = crate::vcs::common_of(&room).unwrap();
+        let index_len = std::fs::metadata(admin.join("index")).unwrap().len();
+        // Re-touch config so it is guaranteed unsettled before snapshot.
+        std::fs::write(&cfg_path, &cfg).unwrap();
+        let smark = fleetd_infra::proc::thread_read_mark();
+        let snap = crate::retire::snapshot(&cx, &repo, &room, &want);
+        let snap_delta = fleetd_infra::proc::thread_read_delta(smark).unwrap_or(0);
+        assert!(snap.is_ok(), "retire::snapshot must succeed: {snap:?}");
+        // Single gitfiles::Session + single-worktree porcelain avoids 5+ repeat .git/config reads inside snapshot.
+        assert!(
+            snap_delta < cfg_len * 4 + index_len * 4 + 512 * 1024,
+            "retire::snapshot on unsettled {cfg_len} B config + {index_len} B index read {snap_delta} B (expected < {} B)",
+            cfg_len * 4 + index_len * 4 + 512 * 1024
+        );
+
+        // Corrupt the index and verify index_issue still fails closed.
+        std::fs::write(admin.join("index"), b"not-a-dirc-index").unwrap();
+        assert!(crate::peek::index_issue(&g, &room).is_some(), "corrupt index must still fail closed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

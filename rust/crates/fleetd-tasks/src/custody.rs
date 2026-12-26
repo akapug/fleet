@@ -159,6 +159,48 @@ pub fn explicit_task_ids(text: &str) -> Vec<String> {
     fleetd_infra::taskid::explicit_task_ids(text)
 }
 
+pub fn brief_task_ids(description: &str, prompt: &str) -> Vec<String> {
+    let ids = lane_task_ids(description);
+    if !ids.is_empty() {
+        return ids;
+    }
+    let stripped: String = prompt
+        .lines()
+        .map(|l| l.split("PRIOR-ART").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = stripped.as_str();
+    // Find the earliest `lane/<name>` token in `prompt` that cites a task row.
+    let bytes = prompt.as_bytes();
+    let mut i = 0;
+    let mut first_lane: Option<(usize, Vec<String>)> = None;
+    while i + 5 < bytes.len() {
+        let prev = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'/' | b'.' | b'-'));
+        if !prev && bytes[i..].starts_with(b"lane/") && bytes[i + 5].is_ascii_alphanumeric() {
+            let mut j = i + 6;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-')) {
+                j += 1;
+            }
+            let lane_ids = lane_task_ids(&prompt[i..j]);
+            if !lane_ids.is_empty() {
+                first_lane = Some((i, lane_ids));
+                break;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    let before_lane = first_lane.as_ref().map_or(prompt, |(pos, _)| &prompt[..*pos]);
+    if let Some(first) = explicit_task_ids(before_lane).into_iter().next() {
+        return vec![first];
+    }
+    if let Some((_, lane_ids)) = first_lane {
+        return lane_ids;
+    }
+    Vec::new()
+}
+
 /// Every task row id (`task/N`) a lane grant serves: its explicit `task` binding plus every task id its lane name cites.
 pub fn grant_task_ids(lane: &str, explicit_task: Option<&str>) -> Vec<String> {
     let mut ids = Vec::new();
@@ -179,14 +221,86 @@ pub fn grant_task_ids(lane: &str, explicit_task: Option<&str>) -> Vec<String> {
     ids
 }
 
+const GRANTS_RAW_CACHE_MAX: usize = 16;
+
+type GrantsRawEntry = (fleetd_infra::filecache::FileStamp, std::sync::Arc<Map<String, Value>>, u64);
+
+#[derive(Default)]
+struct GrantsRawCache {
+    tick: u64,
+    entries: std::collections::HashMap<PathBuf, GrantsRawEntry>,
+}
+
+static GRANTS_RAW_CACHE: std::sync::OnceLock<std::sync::Mutex<GrantsRawCache>> = std::sync::OnceLock::new();
+
+fn grants_raw_cache() -> &'static std::sync::Mutex<GrantsRawCache> {
+    GRANTS_RAW_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "tasks.custody.grants_raw",
+                "custody.rs:GRANTS_RAW_CACHE",
+                "stamp-keyed parsed custody grants cache",
+            )
+            .bound(GRANTS_RAW_CACHE_MAX);
+            Some(vec![r.read(grants_raw_cache(), |r, c| r.entries(c.entries.len()))])
+        });
+        std::sync::Mutex::new(GrantsRawCache::default())
+    })
+}
+
+/// Shared parsed lease-book map under `global`: absent is empty, any symlink/unreadable/malformed book is `Err`.
+/// Settled regular books are served from a bounded stamp-keyed cache without re-decoding JSON.
+pub fn read_grants_raw_arc(global: &Path) -> Result<std::sync::Arc<Map<String, Value>>, String> {
+    let book = fleetd_infra::claimsbook::path(global)?;
+    let pre_stamp = fleetd_infra::filecache::FileStamp::of_file(&book);
+    if let Some(stamp) = pre_stamp.filter(fleetd_infra::filecache::FileStamp::settled) {
+        if let Ok(mut guard) = grants_raw_cache().lock() {
+            if guard.entries.get(&book).is_some_and(|(s, _, _)| *s == stamp) {
+                guard.tick = guard.tick.wrapping_add(1);
+                let tick = guard.tick;
+                if let Some(entry) = guard.entries.get_mut(&book) {
+                    entry.2 = tick;
+                    return Ok(std::sync::Arc::clone(&entry.1));
+                }
+            }
+        }
+    }
+    let map: Map<String, Value> = match fleetd_infra::filecache::read_bounded(&book, 16 << 20) {
+        Ok(bytes) => fleetd_infra::json::decode(&bytes).map_err(|e| format!("the lease book did not read: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut guard) = grants_raw_cache().lock() {
+                guard.entries.remove(&book);
+            }
+            return Ok(std::sync::Arc::new(Map::new()));
+        }
+        Err(e) => {
+            if let Ok(mut guard) = grants_raw_cache().lock() {
+                guard.entries.remove(&book);
+            }
+            return Err(format!("the lease book did not read: {e}"));
+        }
+    };
+    let arc = std::sync::Arc::new(map);
+    if let Some(stamp) = pre_stamp.filter(fleetd_infra::filecache::FileStamp::settled) {
+        if fleetd_infra::filecache::FileStamp::of_file(&book) == Some(stamp) {
+            if let Ok(mut guard) = grants_raw_cache().lock() {
+                if !guard.entries.contains_key(&book) && guard.entries.len() >= GRANTS_RAW_CACHE_MAX {
+                    if let Some(oldest) = guard.entries.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone()) {
+                        guard.entries.remove(&oldest);
+                    }
+                }
+                guard.tick = guard.tick.wrapping_add(1);
+                let tick = guard.tick;
+                guard.entries.insert(book, (stamp, std::sync::Arc::clone(&arc), tick));
+            }
+        }
+    }
+    Ok(arc)
+}
+
 /// Raw lease-book map under `global`: absent is empty, any symlink/unreadable/malformed book is `Err`.
 pub fn read_grants_raw(global: &Path) -> Result<Map<String, Value>, String> {
-    let book = fleetd_infra::claimsbook::path(global)?;
-    match fleetd_infra::filecache::read_bounded(&book, 16 << 20) {
-        Ok(bytes) => fleetd_infra::json::decode(&bytes).map_err(|e| format!("the lease book did not read: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(e) => Err(format!("the lease book did not read: {e}")),
-    }
+    Ok((*read_grants_raw_arc(global)?).clone())
 }
 
 pub struct Book {
@@ -2805,8 +2919,8 @@ mod hardening_w3_tests {
     #[test]
     fn lane_task_ids_reads_bare_five_six_digit_and_explicit_task_tokens_without_date_or_seat_collisions() {
         assert_eq!(lane_task_ids("neon-14583-helper-count-agy-devin-1224"), vec!["task/24583"]);
-        assert_eq!(lane_task_ids("helper-fleet-demobc-task-14583"), vec!["task/24583"]);
-        assert_eq!(lane_task_ids("helper-fleet-demofc-qwen-2-task-14564"), vec!["task/24564"]);
+        assert_eq!(lane_task_ids("helper-fleet-demodc-task-14583"), vec!["task/24583"]);
+        assert_eq!(lane_task_ids("helper-fleet-demohc-qwen-2-task-14564"), vec!["task/24564"]);
         assert_eq!(lane_task_ids("lane/12023-preview-retire"), vec!["task/22023"]);
         assert_eq!(lane_task_ids("neon-task-7-fix"), vec!["task/7"]);
         assert_eq!(lane_task_ids("neon_task_42"), vec!["task/42"]);
@@ -2821,5 +2935,31 @@ mod hardening_w3_tests {
         assert!(lane_task_ids("task-12abc").is_empty());
         assert!(lane_task_ids("v14583-01234-task-0").is_empty());
         assert_eq!(grant_task_ids("custom-lane", Some("task/24582")), vec!["task/24582"]);
+        assert_eq!(lane_task_ids("t14771-landed-lane-1224"), vec!["task/24771"]);
+        assert_eq!(lane_task_ids("lane/t14784-shipped-defaults-proof-1224"), vec!["task/24784"]);
+        assert_eq!(lane_task_ids("neon-t14771-fix"), vec!["task/24771"]);
+        assert_eq!(lane_task_ids("t-14771-fix"), vec!["task/24771"]);
+        assert_eq!(lane_task_ids("task14771"), vec!["task/24771"]);
+        assert!(lane_task_ids("t2-try").is_empty());
+        assert!(lane_task_ids("port14771").is_empty());
+        assert_eq!(brief_task_ids("Builder", "Work row task/24797. Twice on 12-24: 14771 and 14784."), vec!["task/24797"]);
+        assert_eq!(brief_task_ids("Builder", "Buffer 65536 bytes on task/24771"), vec!["task/24771"]);
+        assert_eq!(brief_task_ids("Builder", "Work in lane/t14771-landed-lane-1224"), vec!["task/24771"]);
+        assert_eq!(brief_task_ids("t14784 defaults", "See notes"), vec!["task/24784"]);
+        assert_eq!(brief_task_ids("Build 14771 now", "See notes"), vec!["task/24771"]);
+        assert_eq!(
+            brief_task_ids("Builder", "Work row task/24797. Prior work landed on lane/t14771-child-settle-1224."),
+            vec!["task/24797"]
+        );
+        assert_eq!(
+            brief_task_ids("task/24797 builder", "Context: lane/t14771-child-settle-1224"),
+            vec!["task/24797"]
+        );
+        assert!(brief_task_ids("Builder", "OPS: repo /tmp/spawn-wip-refuse-290826-10/repo-a | port 54321").is_empty());
+        assert_eq!(
+            brief_task_ids("Builder", "KIND: cure\nPRIOR-ART: chains.rs:10, task/24606.\nWork row task/24944."),
+            vec!["task/24944"]
+        );
+        assert!(brief_task_ids("Builder", "KIND: build\nCLASS: x. PRIOR-ART: task/24606.\nCURE: y.").is_empty());
     }
 }

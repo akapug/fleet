@@ -506,7 +506,11 @@ where
 /// constructing `Console`). Stops cleanly when the returned handle is stopped or dropped.
 pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: ListenerKind) -> io::Result<HttpServerHandle> {
     let (timeout, max_workers) = (console.settings().request_timeout(), console.settings().max_connections.saturating_add(4).max(4));
-    if kind == ListenerKind::Loopback { console.warm_on_start(); }
+    if kind == ListenerKind::Loopback {
+        // A new front comes with every version: what the settings no longer keep goes with it.
+        console.sweep_voice_recordings();
+        console.warm_on_start();
+    }
     let metrics = Arc::clone(console.metrics());
     serve_tcp_pool(listener, "fleetd-console-http", "fleetd-console-req", max_workers, timeout,
         move |mut s, _ip, closing, serving_port| { if let Ok(peer) = s.peer_addr() { let _ = console.serve_peer(&mut s, peer, kind, closing, serving_port); } },

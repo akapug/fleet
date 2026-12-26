@@ -129,6 +129,7 @@ fi
     [ ! -e "$dest/plugins/fleet-carry" ] && [ ! -L "$dest/plugins/fleet-carry" ] &&
     [ ! -e "$dest/plugins/fleet-orca-status" ] && [ ! -L "$dest/plugins/fleet-orca-status" ] &&
     [ ! -e "$dest/lander" ] && [ ! -L "$dest/lander" ] &&
+    [ ! -e "$dest/bin/mac-job" ] && [ ! -L "$dest/bin/mac-job" ] &&
     [ ! -e "$dest/contrib/cultures" ] && [ ! -L "$dest/contrib/cultures" ] &&
     [ ! -e "$dest/docs/fleet/NEW_AGENT_GUIDE.md" ] && [ ! -L "$dest/docs/fleet/NEW_AGENT_GUIDE.md" ] &&
     [ ! -e "$dest/docs/fleet/CONSTITUTION.md" ] && [ ! -L "$dest/docs/fleet/CONSTITUTION.md" ] || {
@@ -220,12 +221,20 @@ mkdir -p -- "$dest/plugins"
 cp -R -- "$repo/plugins/fleet-carry" "$dest/plugins/fleet-carry"
 cp -R -- "$repo/plugins/fleet-orca-status" "$dest/plugins/fleet-orca-status"
 cp -R -- "$repo/contrib/cultures" "$dest/contrib/cultures"
+# What fleet seat guest sends another person's agent, filtered once here. A test's release has none.
+if [ -z "${CARGO_MANIFEST_DIR:-}" ]; then
+    python3 -I "$repo/scripts/stage-guest-culture" "$repo" "$dest/guest-culture"
+fi
 install -m 0644 -- "$repo/docs/fleet/NEW_AGENT_GUIDE.md" "$dest/docs/fleet/NEW_AGENT_GUIDE.md"
 install -m 0644 -- "$repo/docs/fleet/CONSTITUTION.md" "$dest/docs/fleet/CONSTITUTION.md"
 # The follower's cost measurement of a staged release (release_follow_cost.rs), run from the release it judges.
 if [ -f "$repo/scripts/release-cost-live" ]; then
     mkdir -p -- "$dest/lander"
     install -m 0755 -- "$repo/scripts/release-cost-live" "$dest/lander/release-cost-live"
+fi
+# The program a visited Mac's jobs go through (fleetd-fab visit.rs): executors.<name>.command names the live release's copy.
+if [ -f "$repo/scripts/mac-job" ]; then
+    install -m 0755 -- "$repo/scripts/mac-job" "$dest/bin/mac-job"
 fi
 # Hard-link a regular executable on the same filesystem ONLY under test runs (CARGO_MANIFEST_DIR set by cargo test
 # and scripts/cargo-test-par) so test fixtures avoid copying large debug binaries; production callers and cross-fs

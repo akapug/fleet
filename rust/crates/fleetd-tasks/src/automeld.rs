@@ -37,6 +37,8 @@ const NOTICE_SENDER: &str = "goal-steps";
 pub const PENDING: &str = "meld_pending";
 /// Per-row ref opting out of auto-opened melds.
 pub const OPT_OUT: &str = "meld:off";
+/// The history note of a `meld_pending` cleared without a room.
+const NO_MELD: &str = "no meld: only one seat to invite";
 const PRIOR_KEY: &str = "prior-asks-v1";
 const PRIORITIES: [&str; 2] = ["P0", "P1"];
 /// The trigger whose acting seat is handing the row away, so its meld does not invite that seat.
@@ -132,6 +134,10 @@ pub fn prepare(row: &mut Row, event: &str, actor: &str, st: &Settings) {
     {
         return;
     }
+    // A mark that names one seat only is dropped first, so this event's seat is counted, not the old one's.
+    if lone(row, actor, event, st) {
+        row.remove(PENDING);
+    }
     let id = s(row, "id").to_owned();
     let already = row
         .get(PENDING)
@@ -148,6 +154,9 @@ pub fn prepare(row: &mut Row, event: &str, actor: &str, st: &Settings) {
                 "trigger": event,
             }),
         );
+    }
+    if lone(row, actor, event, st) {
+        row.remove(PENDING);
     }
 }
 
@@ -203,15 +212,21 @@ fn peers_for(row: &Row, actor: &str, event: &str, st: &Settings) -> Vec<String> 
     peers
 }
 
+/// Whether fewer than two different seats would be invited: then no meld is opened.
+fn lone(row: &Row, actor: &str, event: &str, st: &Settings) -> bool {
+    peers_for(row, actor, event, st).iter().collect::<BTreeSet<_>>().len() < 2
+}
+
 fn page_seats(store: &fleetd_chat::ChatStore, st: &Settings, rid: &str, actor: &str, kind: &str, text: &str) {
     let mut targets: Vec<String> = Vec::new();
     let actor = actor.trim();
     if !actor.is_empty() && actor != SENDER {
         targets.push(actor.to_owned());
     }
-    let alert = st.auto_meld.alert_seat.trim();
-    if !alert.is_empty() && !targets.iter().any(|t| t == alert) {
-        targets.push(alert.to_owned());
+    let alert = fleetd_seats::realms::keeper_of(store.settings_root(), None, &[SENDER, fleetd_seats::here!()])
+        .unwrap_or_else(|| st.auto_meld.alert_seat.trim().to_owned());
+    if !alert.is_empty() && !targets.contains(&alert) {
+        targets.push(alert);
     }
     if targets.is_empty() {
         return;
@@ -762,7 +777,7 @@ fn prior_asks_cv(st: &Settings) -> Result<Option<String>, String> {
 fn confirm_native(t: &Tasks, rid: &str, room: &str, comment: &str) -> Result<(), String> {
     t.with_record(|record| {
         record.locked(|r| {
-            let Some(latest) = r.get(rid).cloned() else {
+            let Some(latest) = r.full(rid)? else {
                 return Err(format!("{rid} disappeared before its meld link was written"));
             };
             if existing(&latest).is_some() {
@@ -835,6 +850,39 @@ fn confirm_legacy(
     Ok(())
 }
 
+/// Drop a `meld_pending` that no room will answer, unless the row's mark or owner moved since `seen`.
+fn unmark_native(t: &Tasks, rid: &str, seen: &Row) -> Result<(), String> {
+    t.with_record(|record| {
+        record.locked(|r| {
+            let Some(latest) = r.get(rid).cloned() else {
+                return Ok(());
+            };
+            if latest.get(PENDING) != seen.get(PENDING) || latest.get("owner") != seen.get("owner") {
+                return Ok(());
+            }
+            let mut new = latest.clone();
+            new.remove(PENDING);
+            let rev = latest.get("rev").and_then(Value::as_u64).unwrap_or(0);
+            new.insert("rev".into(), Value::from(rev + 1));
+            verbs::stamp(&mut new, "automeld", SENDER, Value::from(NO_MELD), now());
+            r.publish(new, Expect::Row(&latest))?;
+            Ok(())
+        })
+    })
+}
+
+fn unmark_legacy(t: &Tasks, st: &Settings, target: &LegacyTarget<'_>, seen: &Row) -> Result<(), String> {
+    t.legacy_amend(st, target.ledger, target.held, |prev| {
+        if prev.get(PENDING) != seen.get(PENDING) || prev.get("owner") != seen.get("owner") {
+            return Ok(None);
+        }
+        let mut new = legacy::derived(prev, now());
+        new.remove(PENDING);
+        Ok(Some(new))
+    })?;
+    Ok(())
+}
+
 fn should_reconcile(current: &Row, event: &str, st: &Settings) -> bool {
     if crate::record::closed(current) || is_clock_only_update(current, event) {
         return false;
@@ -854,13 +902,20 @@ pub fn after_native(t: &Tasks, st: &Settings, rid: &str, event: &str, actor: &st
     let current = t
         .with_record(|r| {
             r.refresh()?;
-            Ok(r.get(rid).cloned())
+            r.full(rid)
         })
         .ok()??;
     if let Some(room) = existing(&current) {
         return Some(format!("{rid} already has converge meld {room}"));
     }
     if !should_reconcile(&current, event, st) {
+        return None;
+    }
+    if lone(&current, actor, event, st) {
+        if current.contains_key(PENDING) {
+            // A mark that stays is retried by the row's next event.
+            let _ = unmark_native(t, rid, &current);
+        }
         return None;
     }
     let room = room_name(rid);
@@ -900,6 +955,12 @@ pub fn after_legacy(
         return Some(format!("{rid} already has converge meld {room}"));
     }
     if !should_reconcile(committed, event, st) {
+        return None;
+    }
+    if lone(committed, actor, event, st) {
+        if committed.contains_key(PENDING) {
+            let _ = unmark_legacy(t, st, target, committed);
+        }
         return None;
     }
     let room = room_name(rid);
@@ -991,6 +1052,7 @@ mod tests {
                 "owner": "seat-b", "refs": []
             }))
         };
+        st.auto_meld.peers = vec!["peer-x".into()];
         let mut handed = fresh();
         prepare(&mut handed, "handoff", "seat-a", &st);
         assert!(!handed.contains_key(PENDING), "a handoff is not a shipped trigger: {handed:?}");
@@ -1001,7 +1063,6 @@ mod tests {
         st.auto_meld.triggers.push("handoff".into());
         prepare(&mut handed, "handoff", "seat-a", &st);
         assert_eq!(handed[PENDING]["trigger"], "handoff");
-        st.auto_meld.peers = vec!["peer-x".into()];
         assert_eq!(peers_for(&handed, "seat-a", "handoff", &st), ["peer-x", "seat-b"]);
         // A handoff's pending meld reconciled by a later claim invites the claimant, not the handing seat.
         assert_eq!(peers_for(&handed, "seat-c", "claim", &st), ["peer-x", "seat-c", "seat-b"]);
@@ -1241,7 +1302,7 @@ mod tests {
             "title": "Clock-only reschedule",
             "priority": "P1",
             "about": "fleet",
-            "owner": "seat-a",
+            "owner": "seat-b",
             "refs": [],
             "note": "clock move: rescheduled due date",
         }));

@@ -41,9 +41,6 @@ pub(crate) struct Line<'a> {
     /// The model its record names; empty when none is read.
     pub model: &'a str,
     pub last: String,
-    pub held: bool,
-    /// Its mood icon's cell, the row's first column.
-    pub mood: String,
 }
 
 /// An agent's helpers in words, as the signed-in reader has them: "5 of 8 helpers", "1 helper", "helpers not read".
@@ -59,7 +56,7 @@ pub(crate) struct Places {
     pub said: String,
     /// Tasks wait, and the board asks it for more helpers.
     pub warn: bool,
-    /// What only its own page adds: the places held back beside those free now, or what did not read.
+    /// What stands after the clause: the places held back beside those free now, or what did not read.
     pub more: String,
 }
 
@@ -107,20 +104,19 @@ pub(crate) fn places(read: &Value, running: Option<u64>, now: f64, zone: &fleetd
     })
 }
 
-/// The helpers of one agent, and beside them the press that opens its limit's form on this page (crate::owner_forms).
-/// `own`: the page is that agent's own. Without a sign-in the numbers stand alone.
-fn helpers_cell(l: &Line<'_>, own: bool, hand: Hand<'_>) -> String {
+/// The helpers of one agent, and beside them the press that opens its limit's form on its own page (crate::owner_forms).
+/// Without a sign-in the numbers stand alone.
+pub(crate) fn helpers_cell(l: &Line<'_>, hand: Hand<'_>) -> String {
     if !hand.signed_in { return esc(&l.helpers); }
     let mut said = esc(&helpers_said(&l.helpers));
     if let Some(p) = &l.places {
         let comma = |s: &str| if s.is_empty() { "" } else { ", " };
         if !p.said.is_empty() { let _ = write!(said, r#"<span class="fp{}"><i>, </i>{}</span>"#, if p.warn { " warn" } else { "" }, esc(&p.said)); }
-        if own { let _ = write!(said, "{}{}", comma(&p.more), esc(&p.more)); }
+        let _ = write!(said, "{}{}", comma(&p.more), esc(&p.more));
     }
     if hand.door.is_none() { return said; }
     let seat = qenc(l.seat);
-    let page = if own { format!("seat={seat}&amp;") } else { String::new() };
-    format!(r##"{said} <a class="pill" href="?{page}cap={seat}#form">Change</a>"##)
+    format!(r##"{said} <a class="pill" href="?seat={seat}&amp;cap={seat}#form">Change</a>"##)
 }
 
 /// "no agent is working", "1 agent is working", "3 agents are working"; without a noun, "none is", "1 is", "3 are".
@@ -146,7 +142,8 @@ pub(crate) fn words(said: &Value, face: &str, now: f64, cap: usize) -> (String, 
         };
         return (shown, age, true);
     }
-    (said.get("why").and_then(Value::as_str).unwrap_or("its words were not read").to_owned(), String::new(), false)
+    let why = said.get("why").and_then(Value::as_str).unwrap_or("its words were not read");
+    (if why.starts_with("unknown keeps no") { "no transcript to read" } else { why }.to_owned(), String::new(), false)
 }
 
 /// Whether the acts are pressed on this page. A page the route is not mounted beside links to the agent's own page instead.
@@ -162,7 +159,7 @@ pub(crate) fn acts(seat: &str, state: &str, held: bool, hand: Hand<'_>) -> Strin
     }
     let is = |words: &[&str]| words.iter().any(|s| s.eq_ignore_ascii_case(state));
     // A start he pressed is under way: a second press has nothing to do.
-    if hand.door.is_none() || is(&[STARTING]) { return out; }
+    if hand.door.is_none() || is(&[STARTING, fleetd_seats::state::RESTARTING]) { return out; }
     // The words the seat rule gives a program that runs (fleetd_seats::state); a rest that stands over one reads Paused.
     let up = is(&["Working", "Listening", "Not listening", "Stuck", "Frozen", "Cut off", "Unattended"]);
     let mut act = |key: &str, word: &str| {
@@ -231,45 +228,6 @@ pub(crate) fn more(seat: &str, state: &str, held: bool, hand: Hand<'_>, query: &
     out
 }
 
-/// The Now tab's rows under their column names. Without a sign-in the two columns of words are left out.
-pub(crate) fn now_rows(lines: &[Line<'_>], now: f64, hand: Hand<'_>) -> String {
-    let (plain, told) = if hand.signed_in { ("", "<span>Doing now</span><span>Last words</span>") } else { (" plain", "") };
-    let mut out = format!(r#"<div class="now{plain}"><div class="nowh"><span title="Mood"></span><span>Agent</span><span>State</span>{told}<span class="hp">Helpers</span><span>Last turn</span><span></span></div>"#);
-    for l in lines {
-        let (said, age, own) = words(l.said, l.face, now, 260);
-        let href = format!("?seat={}", qenc(l.seat));
-        let face = if l.face.is_empty() { String::new() } else { format!("<i>{}</i> ", esc(l.face)) };
-        // Why it is stuck comes before the work it holds up.
-        let (state, doing, named) = match &l.stuck {
-            Some(why) if !hand.signed_in => (format!(r#"<b class="bad">Stuck: {}</b>"#, esc(why)), String::new(), true),
-            Some(why) => (r#"<b class="bad">Stuck</b>"#.to_owned(), format!(r#"<b class="bad">{}</b> {}"#, esc(why), l.doing.0), true),
-            None => (state_words(l), l.doing.0.clone(), l.doing.1),
-        };
-        let told = if hand.signed_in {
-            format!(
-                r#"<span class="do{}">{doing}</span><a class="wd{}" href="{href}">{}{}</a>"#,
-                if named { "" } else { " none" },
-                if own { "" } else { " none" },
-                esc(&said),
-                if age.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&age)) },
-            )
-        } else { String::new() };
-        let _ = write!(
-            out,
-            r#"<div class="nr{}" data-seat="{}">{}<a class="n" href="{href}">{face}<b>{}</b></a><span class="st">{state}</span>{told}<span class="hp">{}</span><span class="lt">{}</span><span class="ag-act">{}</span></div>"#,
-            if l.stuck.is_some() { " stuck" } else if l.state.eq_ignore_ascii_case("working") { "" } else { " idle" },
-            esc(l.seat),
-            l.mood,
-            esc(l.seat),
-            helpers_cell(l, false, hand),
-            esc(l.last.trim_end_matches(" ago")),
-            acts(l.seat, l.state, l.held, hand),
-        );
-    }
-    out.push_str("</div>");
-    out
-}
-
 /// The state word, with the computer a seat on another computer runs on and when it was last heard from.
 fn state_words(l: &Line<'_>) -> String {
     if !l.rest.is_empty() { return l.rest.clone(); }
@@ -277,18 +235,14 @@ fn state_words(l: &Line<'_>) -> String {
     format!("{} <small>{}</small>", esc(l.state), esc(&l.heard))
 }
 
-/// A line that sums up agents the tab does not list, with a link to them.
-pub(crate) fn folded(n: usize, words: &str, href: &str, note: &str) -> String {
-    format!(r#"<a href="{}">{n} {}</a> <small>{}</small>"#, esc(href), esc(words), esc(note))
-}
-
 fn lane_row(row: &str) -> (&str, &str) {
     let parts = row.split_once(" (dm): ").and_then(|(head, text)| Some((head.split_whitespace().nth(3)?, text)));
     parts.unwrap_or(("", row))
 }
 
-/// One agent's page: its last words whole, its work, his lane with it and the box to answer in; "setup" stays folded.
-pub(crate) fn pane(l: &Line<'_>, work: &str, lane: &Value, setup: &str, now: f64, hand: Hand<'_>) -> String {
+/// One agent's page: `about`, which its opened row shows too, its last words whole, its work, his lane with it and the box to
+/// answer in; "setup" stays folded.
+pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &str, now: f64, hand: Hand<'_>) -> String {
     let (said, age, own) = if hand.signed_in { words(l.said, l.face, now, usize::MAX) } else { ("Hidden until you sign in.".into(), String::new(), false) };
     let face = if l.face.is_empty() { String::new() } else { format!("<i>{}</i> ", esc(l.face)) };
     let state = match &l.stuck {
@@ -296,10 +250,8 @@ pub(crate) fn pane(l: &Line<'_>, work: &str, lane: &Value, setup: &str, now: f64
         None => state_words(l),
     };
     let mut out = format!(
-        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {} · {}{}</small></h2><span class="ag-act">{}{}</span></div><div class="pg"><div><h3>Last words{}</h3>"#,
-        esc(l.seat), esc(l.seat), if l.model.is_empty() { String::new() } else { format!(" · {}", esc(l.model)) }, esc(&l.last), if hand.signed_in { "" } else { "helpers " }, helpers_cell(l, true, hand),
-        // Its box is on this page, so no Message link here.
-        acts(l.seat, l.state, l.held, Hand { can_dm: false, ..hand }), if l.state == fleetd_seats::state::ELSEWHERE { String::new() } else { model_act(l.seat, l.model, hand) },
+        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {}</small></h2><span class="ag-act">{}</span></div>{about}<div class="pg"><div><h3>Last words{}</h3>"#,
+        esc(l.seat), esc(l.seat), if l.model.is_empty() { String::new() } else { format!(" · {}", esc(l.model)) }, esc(&l.last), if l.state == fleetd_seats::state::ELSEWHERE { String::new() } else { model_act(l.seat, l.model, hand) },
         if age.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&age)) },
     );
     let _ = write!(out, r#"<div class="words{}">{}</div>"#, if own { "" } else { " none" }, esc(&said));
@@ -391,10 +343,10 @@ mod tests {
     fn an_unreadable_lane_is_never_drawn_as_empty() {
         let line = Line {
             seat: "seat-a", face: "", state: "Working", stuck: None, heard: String::new(), rest: String::new(), doing: (String::new(), false),
-            said: &Value::Null, helpers: "0".into(), places: None, model: "", last: "1m".into(), held: false, mood: String::new(),
+            said: &Value::Null, helpers: "0".into(), places: None, model: "", last: "1m".into(),
         };
         let unread = serde_json::json!({"name": "dm-seat-a", "not_read": true, "lines": []});
-        let html = pane(&line, "", &unread, "", 100.0, Hand { door: None, can_dm: true, can_picture: false, signed_in: true, missing: None });
+        let html = pane(&line, "", "", &unread, "", 100.0, Hand { door: None, can_dm: true, can_picture: false, signed_in: true, missing: None });
         assert!(html.contains("The lane could not be read."), "{html}");
         assert!(!html.contains("Nothing written in it yet."), "{html}");
     }

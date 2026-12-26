@@ -23,6 +23,8 @@ pub const ROUTED_TO: &str = "routed_to";
 pub const ROUTED_FROM: &str = "routed_from";
 /// The stamp a routed copy carries naming the original row's id.
 pub const ROUTED_ROW: &str = "routed_row";
+/// The stamp a copy shared by several originals carries: the digest of the text they share.
+pub const ROUTED_DIGEST: &str = "routed_digest";
 /// The machine sender a routed copy is written by: the one that pages a held seat's lead (deafwake.rs).
 pub const SENDER: &str = crate::beaconcensus::SENDER;
 /// The most characters of the original text a routed copy carries.
@@ -160,9 +162,24 @@ pub(crate) fn stamp(store: &ChatStore, lane: &str, row: &mut ChatRow, now: f64) 
     routed
 }
 
+/// The key of `to`'s routed copy of the DM-lane row `original` in `lane`, which [`deliver`] writes under and the census (beaconcensus.rs) rebuilds as its proof.
+pub(crate) fn copy_key<'a>(lane: &str, to: &str, original: &'a Map<String, Value>) -> (String, Option<(String, &'a str)>) {
+    let word = |k: &str| original.get(k).and_then(Value::as_str).unwrap_or("");
+    let to = to.to_lowercase();
+    if word("origin") != "fleetd" {
+        return (format!("rest-route:{lane}:{}:{to}", word("id")), None);
+    }
+    let text = word("text").trim_start();
+    let said = text.strip_prefix('@').and_then(|t| t.split_once(char::is_whitespace)).map_or(text, |(_, rest)| rest.trim_start());
+    let digest = fleetd_infra::crypto::sha256_hex(said.as_bytes())[..24].to_string();
+    let hour = word("ts").get(..13).unwrap_or("");
+    (format!("rest-route:shared:{to}:{}:{digest}:{hour}", word("from").to_lowercase()), Some((digest, said)))
+}
+
 /// The routed copy of a DM-lane row `stored` (as it was written to `lane`) that names a `routed_to` seat: one beacons
-/// row in that seat's own lane, stamped `routed_from` (the lane's seat) and `routed_row`, keyed by the original so a
-/// retry writes nothing new. None when the row names no route.
+/// row in that seat's own lane, stamped `routed_from` (the lane's seat) and `routed_row`, keyed by [`copy_key`] so a
+/// retry writes nothing new; a shared copy already there is the answer, naming its first original. None when the row
+/// names no route.
 pub(crate) fn deliver(store: &ChatStore, lane: &str, stored: &Map<String, Value>) -> Option<crate::error::Result<ChatRow>> {
     let to = stored.get(ROUTED_TO).and_then(Value::as_str).filter(|t| !t.trim().is_empty())?;
     if !lane.starts_with(DM_PREFIX) {
@@ -177,23 +194,36 @@ pub(crate) fn deliver(store: &ChatStore, lane: &str, stored: &Map<String, Value>
         })
         .unwrap_or_else(|| lane.trim_start_matches(DM_PREFIX).to_owned());
     let original = stored.get("text").and_then(Value::as_str).unwrap_or("");
-    let mut quoted: String = original.chars().take(COPY_TEXT_MAX).collect();
-    if quoted.len() < original.len() {
+    let (key, shared) = copy_key(lane, to, stored);
+    let said = shared.as_ref().map_or(original, |(_, said)| said);
+    let mut quoted: String = said.chars().take(COPY_TEXT_MAX).collect();
+    if quoted.len() < said.len() {
         quoted.push_str(" [clipped]");
     }
-    let text = format!("@{to} routed to you from @{seat}, which rests (seats.rest_rows_to is lead); {from} wrote to @{seat} (row {id}): {quoted}");
+    let text = match shared {
+        Some(_) => format!("@{to} routed to you: {from} wrote this to resting agents (first: @{seat}): {quoted}"),
+        None => format!("@{to} routed to you from @{seat}, which rests (seats.rest_rows_to is lead); {from} wrote to @{seat} (row {id}): {quoted}"),
+    };
     let opts = crate::post::PostOptions {
         sign_seed: crate::agreement::load_machine_seed(store).ok().flatten(),
         origin: Some("fleetd".into()),
-        row_key: Some(format!("rest-route:{lane}:{id}:{}", to.to_lowercase())),
+        row_key: Some(key.clone()),
         ..Default::default()
     };
+    let copy_id = crate::post::keyed_id(SENDER, &key);
+    let there = || crate::span_index::find_last_by_id(store, &dm_room(to), &copy_id).ok().flatten();
+    if let Some(copy) = shared.as_ref().and_then(|_| there()) {
+        return Some(Ok(copy));
+    }
     let mut row = ChatRow::new(now_ts(), SENDER, text);
-    row.id = Some(crate::post::keyed_id(SENDER, opts.row_key.as_deref().unwrap_or_default()));
+    row.id = Some(copy_id.clone());
     row.to = Some(vec![to.to_lowercase()]);
     row.origin = opts.origin.clone();
     row.extra.insert("dm".into(), json!(to));
     row.extra.insert(ROUTED_FROM.into(), json!(seat));
     row.extra.insert(ROUTED_ROW.into(), json!(id));
-    Some(crate::post::commit_row(store, &dm_room(to), row, &opts))
+    let Some((digest, _)) = shared else { return Some(crate::post::commit_row(store, &dm_room(to), row, &opts)) };
+    row.extra.insert(ROUTED_DIGEST.into(), json!(digest));
+    // Two originals at once: the second finds the first's words under the key.
+    Some(crate::post::commit_row(store, &dm_room(to), row, &opts).or_else(|e| there().ok_or(e)))
 }

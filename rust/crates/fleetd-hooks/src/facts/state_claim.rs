@@ -159,9 +159,14 @@ fn with_session(ctx: &LiveFactContext, mut answer: Value, subject: &str, paths: 
     answer
 }
 
+const SESSION_COLD_MAX_BYTES: u64 = 1 << 20;
+
 /// The first needle a tool call of this session read: a tool_use input of a reading tool (never a brief's or a
 /// message's words, never the asking call's own tool_use) or a tool_result, in the transcript's last
-/// `SESSION_SCAN_BYTES`. None when the transcript does not read or holds none.
+/// `SESSION_SCAN_BYTES`. None when the transcript does not read, holds none, or — past
+/// `SESSION_COLD_MAX_BYTES` with a cold tail — is not read at all: the sibling rungs' wider windows hold the
+/// same transcript tail, so the warm answer costs ~0 bytes and a cold one is skipped, the claim then said
+/// UNREAD rather than wrongly.
 fn session_read(ctx: &LiveFactContext, needles: &[&str], deadline: Option<Instant>) -> Option<String> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return None;
@@ -173,7 +178,18 @@ fn session_read(ctx: &LiveFactContext, needles: &[&str], deadline: Option<Instan
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())?;
     let own = ctx.payload.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
-    let tail = crate::transcript_tail::read_tail(Path::new(path), SESSION_SCAN_BYTES, &ctx.settings).ok()?;
+    let tail = match crate::transcript_tail::read_tail_if_warm(Path::new(path), SESSION_SCAN_BYTES, &ctx.settings) {
+        Some(tail) => tail,
+        None => {
+            let small = fs::symlink_metadata(path)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() <= SESSION_COLD_MAX_BYTES);
+            if !small {
+                return None;
+            }
+            crate::transcript_tail::read_tail(Path::new(path), SESSION_SCAN_BYTES, &ctx.settings).ok()?
+        }
+    };
     let raw = tail.as_slice();
     let slice = if tail.truncated {
         raw.iter().position(|&b| b == b'\n').map_or(raw, |i| &raw[i + 1..])
@@ -672,8 +688,8 @@ fn read_stuck(ctx: &LiveFactContext, subject: &str) -> Result<Value, String> {
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(600.0);
     let path = ctx.global_dir.join(".state/rulehost/seat-facts.json");
-    let bytes = match fleetd_infra::fs::read_no_follow(&path, SEAT_FACTS_MAX_BYTES, false) {
-        Ok((bytes, _)) => bytes,
+    let bytes = match fleetd_infra::filecache::read_bounded(&path, SEAT_FACTS_MAX_BYTES) {
+        Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(holds(None, format!("seat-facts.json is absent: the seats duty's last verdict is unread, so {subject} is unchecked")))
         }
@@ -1645,6 +1661,80 @@ mod tests {
                 .any(|r| r.owner == "hooks.state_claim.remote_config_cache"),
             "remote_config_cache must register with heap census"
         );
+        let _ = fs::remove_dir_all(&fixture);
+    }
+
+    #[test]
+    fn session_and_stuck_reads_hit_warm_caches() {
+        let fixture = scratch("warm-reads");
+        let global = fixture.join("global");
+        fs::create_dir_all(global.join(".state/rulehost")).unwrap();
+        // seat-facts verdict file, padded so its first read is unmistakable in rchar.
+        let pad = "x".repeat(256 << 10);
+        fs::write(
+            global.join(".state/rulehost/seat-facts.json"),
+            json!({"at": 9_999_999_999.0_f64, "pad": pad, "seats": {"seat-x": {"live": "Working"}}}).to_string(),
+        )
+        .unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+
+        // a transcript bigger than SESSION_SCAN_BYTES, its last window holding the needle.
+        let transcript = fixture.join("t.jsonl");
+        {
+            let mut t = String::new();
+            let pad = "x".repeat(2000);
+            for i in 0..2600u32 {
+                t.push_str(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":format!("tu_{i}"),"name":"Read","input":{"file_path":format!("/p/{i}"),"pad":pad}}]}}).to_string());
+                t.push('\n');
+            }
+            t.push_str(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_hit","name":"Read","input":{"file_path":"NEEDLE-PATH"}}]}}).to_string());
+            t.push('\n');
+            fs::write(&transcript, t).unwrap();
+        }
+        assert!(fs::metadata(&transcript).unwrap().len() > SESSION_SCAN_BYTES);
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("agent_transcript_path".into(), json!(transcript.to_string_lossy()));
+        payload.insert("tool_use_id".into(), json!("tu_own"));
+        let scalars = super::super::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &payload, Some("seat-alpha"));
+        let ctx = LiveFactContext::new(
+            global.clone(),
+            fixture.join("state"),
+            scalars,
+            payload,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            super::super::FactCaps::default(),
+            None,
+        );
+        let dl = || Some(Instant::now() + Duration::from_secs(10));
+        // a debug build's first catalog_default reads the shipped tables once per process — warm it
+        // unmeasured so the byte ceilings below see only the rung's own reads.
+        let _ = crate::facts::catalog_default("punt.tail_hold_bytes");
+
+        // cold tail: skipped rather than paid a multi-MiB read.
+        let c0 = thread_rchar();
+        assert_eq!(session_read(&ctx, &["NEEDLE-PATH"], dl()), None);
+        let cold = c0.zip(thread_rchar()).map(|(a, b)| b.saturating_sub(a)).unwrap_or(0);
+        assert!(cold < (1 << 20), "a cold transcript tail must not be read for the advisory note: {cold} B");
+
+        // warm tail (a sibling rung's wider window): the needle answers with ~0 bytes.
+        crate::transcript_tail::read_tail(&transcript, SESSION_SCAN_BYTES, &ctx.settings).unwrap();
+        let w0 = thread_rchar();
+        assert_eq!(session_read(&ctx, &["NEEDLE-PATH"], dl()).as_deref(), Some("NEEDLE-PATH"));
+        let warm = w0.zip(thread_rchar()).map(|(a, b)| b.saturating_sub(a)).unwrap_or(0);
+        assert!(warm < (1 << 20), "a warm transcript tail must answer without re-reading: {warm} B");
+
+        // seat-facts: the first read pays the file once, the settled second read pays ~0.
+        let s0 = thread_rchar();
+        let first = read_stuck(&ctx, "seat-x").unwrap();
+        let s1 = thread_rchar();
+        let paid = s0.zip(s1).map(|(a, b)| b.saturating_sub(a)).unwrap_or(0);
+        let s2 = thread_rchar();
+        assert_eq!(read_stuck(&ctx, "seat-x").unwrap(), first);
+        let s3 = thread_rchar();
+        let again = s2.zip(s3).map(|(a, b)| b.saturating_sub(a)).unwrap_or(0);
+        assert!(paid > (64 << 10) && again < (32 << 10), "seat-facts.json must be read once then served settled: paid={paid} B again={again} B");
         let _ = fs::remove_dir_all(&fixture);
     }
 }

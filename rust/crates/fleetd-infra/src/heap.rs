@@ -644,6 +644,8 @@ pub struct Malloc {
     pub mmap_count: u64,
     pub free_chunks: u64,
     pub keepcost: u64,
+    /// jemalloc only: the part of `in_use` that is freed pieces the threads keep for themselves (glibc does not say).
+    pub thread_caches: u64,
 }
 
 /// A heap in three parts that add up to what the allocator holds resident (jemalloc `resident + muzzy`; glibc its
@@ -688,6 +690,7 @@ pub fn mallinfo() -> Option<Malloc> {
             mmap_count: 0,
             free_chunks: 0,
             keepcost: keepcost as u64,
+            thread_caches: j.thread_caches as u64,
         });
     }
     // SAFETY: mallinfo2 takes no arguments and returns a struct by value; it reads glibc's own arena records under
@@ -702,6 +705,7 @@ pub fn mallinfo() -> Option<Malloc> {
         mmap_count: info.hblks as u64,
         free_chunks: info.ordblks as u64,
         keepcost: info.keepcost as u64,
+        thread_caches: 0,
     })
 }
 

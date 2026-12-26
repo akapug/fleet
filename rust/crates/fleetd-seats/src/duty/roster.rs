@@ -416,6 +416,7 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             for key in ["harness", "pane_host", "handle", "role", "worktree"] {
                 row.insert(key.into(), v.record.get(key).cloned().unwrap_or(Value::Null));
             }
+            row.insert("realm".into(), v.record.get("area").cloned().unwrap_or(Value::Null));
             row.insert("state".into(), json!(v.state));
             row.insert("reason".into(), json!(v.reason));
             row.insert("family_unset".into(), json!(family_unset(v)));
@@ -435,7 +436,11 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         let w = crate::seatwords::five_words(&v.seat, &v.record);
         let new = never_started(v);
         let flag = if family_unset(v) { format!("  FAMILY UNSET: `fleet seat set {} --family WORD` records it", v.seat) } else { String::new() };
-        lines.push(format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10} {}; {}{flag}",
+        let realm = match crate::keycheck::area_word(&v.record) {
+            Some(realm) => format!("  REALM: {realm:?}"),
+            None => String::new(),
+        };
+        lines.push(format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10} {}; {}{realm}{flag}",
             v.seat,
             w["family"].as_str().unwrap_or("-"),
             w["model"].as_str().unwrap_or("-"),
@@ -621,6 +626,7 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     };
     let prefix = match &renamed { Some(f) => format!("{f} was renamed {bound}"), None => asked.to_owned() };
     let mut line = format!("{prefix}: {head} — {live}; role {role}; state {state}");
+    if facts.details.contains_key("restart") { line.push_str(&format!(" ({reason})")); }
     for k in ["harness", "worktree", "room"] {
         if let Some(v) = record.get(k).and_then(Value::as_str) { line.push_str(&format!("; {k} {v}")); }
     }
@@ -629,11 +635,19 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, [line, format!("  does: {does}")].into_iter().chain(helpers).collect())
 }
 
-/// What the seat does and why, every trait of `seats.role_traits` (fleetd_infra::role_traits, the one resolver).
 fn does(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Vec<(&'static str, fleetd_infra::role_traits::Said)> {
-    use fleetd_infra::role_traits::{Traits, TRAITS};
-    let traits = Traits::new(&role_trait_rows(&duty.global_dir), seat, record.get("role").and_then(Value::as_str));
-    TRAITS.iter().map(|(name, ..)| (*name, traits.get(name))).collect()
+    use fleetd_infra::role_traits::{Traits, EFFORT, KEY, TRAITS};
+    let settings_map = start_settings_map(&duty.global_dir).unwrap_or_else(|_| super::settings::shipped_defaults().clone());
+    let rows = setting_words(&settings_map, KEY);
+    let traits = Traits::new(&rows, seat, record.get("role").and_then(Value::as_str));
+    TRAITS.iter().map(|(name, ..)| {
+        let said = if *name == EFFORT {
+            super::start::seat_effort(duty, seat, record, &settings_map).said
+        } else {
+            traits.get(name)
+        };
+        (*name, said)
+    }).collect()
 }
 
 pub(super) fn catalog(register: &Register, rest: &[String]) -> CliAnswer {

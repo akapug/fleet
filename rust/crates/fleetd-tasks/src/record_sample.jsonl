@@ -1,0 +1,18 @@
+{"id":"task/1","kind":"task","state":"open","ev":"add","at":1700000000,"created":1700000000,"by":"a","owner":"x","next":"n1","note":"first","labels":["waits:owner"]}
+{"id":"task/1","kind":"task","state":"open","ev":"comment","at":1700000001,"by":"a","owner":"x","next":"n1","note":"second","labels":["waits:owner"]}
+{"id":"task/1","kind":"task","state":"active","ev":"claim","at":1700000002,"by":"x","owner":"x","next":"n2","note":"second: why","clock_move":{"because":"why","at":1700000002}}
+{"id":"task/1","kind":"task","state":"active","ev":"update","at":1700000003,"by":"x","owner":"y","refs":["owner-only"],"waits":"owner"}
+{"id":"task/2","kind":"task","state":"late","ev":"add","at":1700000004,"by":"a","owner":"UNOWNED","placed":{"seat":"z"}}
+{"id":"task/2","kind":"task","state":"late","ev":"comment","by":"a","owner":"-","note":"no time"}
+{"id":"task/3","kind":"task","state":"open","ev":"handoff","at":1700000005.25,"by":"fleetd","owner":"lead-1","note":"its owner seat-1 rests on boss's order; lead-1 is its project lead"}
+{"id":"task/4","kind":"task","state":"open","ev":"handoff","at":1700000006,"by":"fleetd","owner":"lead-1","note":"its owner seat-2 rests on boss's order; lead-1 is its project lead"}
+{"id":"task/4","kind":"task","state":"open","ev":"move","at":1700000007,"by":"b","owner":"seat-2","note":"back"}
+{"id":"task/5","kind":"task","state":"open","ev":"report-add","at":1700000008,"by":"p","report_event":{"key":"k1","request":"abababababababababababababababababababababababababababababababab"}}
+{"id":"task/5","kind":"task","state":"open","ev":"report-count","at":1700000009,"by":"p","report_event":{"key":"k2","request":"no digest"}}
+{"id":"goal/1","kind":"goal","state":"met","ev":"round","at":1700000010,"by":"g","owner":"x","round":3,"criteria":["c"]}
+{"id":"task/6","kind":"task","state":"orphaned","ev":"observed","at":1700000011,"by":"o","observed":{"rank":"measured","prior_act":{"at":1700000000}}}
+{"id":"task/6","kind":"task","state":"done","ev":"close","at":1700000012,"by":"o","note":"closed"}
+{"id":"task/7","kind":"task","state":"abandoned","ev":"close","at":1700000013,"by":"o"}
+{"id":"task/8","kind":"note","state":"open","at":1700000014}
+{"id":"task/9","kind":"task","state":"nowhere","at":1700000015}
+{"kind":"task","state":"open","at":1700000016}

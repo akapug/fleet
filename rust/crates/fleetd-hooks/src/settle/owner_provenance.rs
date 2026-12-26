@@ -424,6 +424,32 @@ impl StopTurn {
             .count()
     }
 
+    /// Whether words proven his stand in the turn (its opening, or typed into it while it ran) and no text the agent wrote
+    /// after the last of them is more than `marker`. Words that cannot be proven his say nothing here.
+    pub(crate) fn leaves_owner_unanswered(&self, global: &Path, settings: &Settings, marker: &str) -> bool {
+        let ledgers = Ledgers::new(global, settings);
+        let here = |d: &&Object| d.get("sessionId").and_then(Value::as_str) == Some(self.session.as_str()) && !d.get("isSidechain").is_some_and(truthy);
+        let since = match self.after.iter().rposition(|d| here(&d) && ledgers.delivered_owner(d).is_some()) {
+            Some(typed) => typed + 1,
+            None if ledgers.is_proven_owner(&self.open) => 0,
+            None => return false,
+        };
+        !self.after[since..].iter().filter(here)
+            .filter(|d| {
+                d.get("type").and_then(Value::as_str) == Some("assistant")
+                    && !["isMeta", "isSynthetic", "isCompactSummary", "isApiErrorMessage", "agentId", "agent_id"]
+                        .iter()
+                        .any(|k| d.get(*k).is_some_and(truthy))
+            })
+            .filter_map(|d| d.get("message").and_then(Value::as_object))
+            .filter(|m| m.get("model").and_then(Value::as_str) != Some("<synthetic>"))
+            .filter_map(|m| m.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str).map(str::trim))
+            .any(|said| !said.is_empty() && said != marker)
+    }
+
     /// Whether the turn is owner-present or machine-opened. When `admit_midturn` is true (`away.midturn_owner_present`),
     /// a proven owner `queued_command` attachment delivered inside the turn upgrades a machine-opened turn to `Owner`.
     pub(crate) fn provenance(&self, global: &Path, settings: &Settings, admit_midturn: bool) -> StopTurnProvenance {

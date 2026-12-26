@@ -226,6 +226,7 @@ fn addressees(row: &Map<String, Value>, sender: &str, text: &str) -> Vec<String>
     out
 }
 
+/// `CLASS:` / `CURE:` structured field labels, or an `INSTANCE-BRIDGE: <why> -> <the class row>` line.
 fn names_its_class(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut pos = 0;
@@ -242,16 +243,36 @@ fn names_its_class(text: &str) -> bool {
     let mut pos = 0;
     while let Some(i) = keyword_at(bytes, pos, b"CLASS") {
         pos = i + "CLASS".len();
-        if !field_ok(class_field(&text[pos..], false)) {
+        if preceded_by_prose_determiner(&text[..i]) {
             continue;
         }
-        if let Some(j) = keyword_at(bytes, pos, b"CURE") {
-            if field_ok(class_field(&text[j + "CURE".len()..], true)) {
+        if !label_field(&text[pos..]).is_some_and(field_ok) {
+            continue;
+        }
+        let mut cpos = pos;
+        while let Some(j) = keyword_at(bytes, cpos, b"CURE") {
+            cpos = j + "CURE".len();
+            if preceded_by_prose_determiner(&text[..j]) {
+                continue;
+            }
+            if label_field(&text[cpos..]).is_some_and(field_ok) {
                 return true;
             }
         }
     }
     false
+}
+
+/// Whether `prefix` ends with an English article/determiner immediately before `CLASS:`/`CURE:`
+/// on the same line (e.g. `THE CLASS: ...` or `SAME CLASS: ...`), marking prose rather than a brief field.
+fn preceded_by_prose_determiner(prefix: &str) -> bool {
+    let line = prefix.rsplit('\n').next().unwrap_or(prefix).trim_end_matches([' ', '\t', '*', '_', '`']);
+    let word = line.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "the" | "a" | "an" | "this" | "that" | "same" | "its" | "our" | "your" | "my" | "one"
+            | "his" | "her" | "their" | "no" | "any" | "every" | "each" | "another" | "word" | "words"
+    )
 }
 
 fn keyword_at(bytes: &[u8], from: usize, keyword: &[u8]) -> Option<usize> {
@@ -270,14 +291,12 @@ fn keyword_at(bytes: &[u8], from: usize, keyword: &[u8]) -> Option<usize> {
     None
 }
 
-fn class_field(rest: &str, cure: bool) -> &str {
-    let t = if cure {
-        rest.trim_start_matches([' ', '\t', ',', ':', '|'])
-    } else {
-        let t = rest.trim_start_matches([' ', '\t']);
-        t.strip_prefix(':').unwrap_or(t).trim_start_matches([' ', '\t'])
-    };
-    t.split('\n').next().unwrap_or("")
+/// The field declared by a `CLASS:` or `CURE:` label: requires an explicit `:` separator right after
+/// the keyword (allowing optional spaces/tabs or markdown `*`/`\`` before `:`), returning the rest of the line.
+fn label_field(rest: &str) -> Option<&str> {
+    let line = rest.split('\n').next().unwrap_or("");
+    let after_colon = line.trim_start_matches([' ', '\t', '*', '`']).strip_prefix(':')?;
+    Some(after_colon.trim_start_matches([' ', '\t', '*', '`']))
 }
 
 fn field_ok(field: &str) -> bool {
@@ -286,12 +305,20 @@ fn field_ok(field: &str) -> bool {
 }
 
 fn asks_nothing(head: &str) -> bool {
-    let lead = fleetd_chat::address::lead_tokens(head);
+    let clean = head.trim_start_matches([' ', '\t', '*', '_', '`']);
+    let lead = fleetd_chat::address::lead_tokens(clean);
     if fleetd_chat::address::has_tag(&lead, "ACT") {
         return false;
     }
     let declared = |tag: &str| fleetd_chat::address::has_tag(&lead, tag);
-    declared("FYI") || declared("DONE") || declared("ABORT") || report_trailer(head)
+    if declared("FYI") || declared("DONE") || declared("ABORT") || report_trailer(head) {
+        return true;
+    }
+    let after_lead = clean[lead.len()..].trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '*' | '_' | '`' | ':' | '-' | '—' | ',' | ';')
+    });
+    let first_word = after_lead.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    first_word.eq_ignore_ascii_case("withdrawn")
 }
 
 fn report_trailer(head: &str) -> bool {

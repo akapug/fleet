@@ -394,6 +394,56 @@ pub fn replace_object_member(
     Ok((out, previous))
 }
 
+/// Incremental character-by-character skipper for a streamed JSON object (`{...}`),
+/// tracking string quoting, escapes, and nested object depth across chunk boundaries.
+#[derive(Clone, Debug, Default)]
+pub struct JsonObjectSkipper {
+    depth: usize,
+    in_str: bool,
+    escape: bool,
+}
+
+impl JsonObjectSkipper {
+    /// Start skipping at an opening `{`.
+    pub fn start(&mut self) {
+        self.depth = 1;
+        self.in_str = false;
+        self.escape = false;
+    }
+
+    /// True while inside an unclosed JSON object.
+    pub fn active(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Feed one character while [`Self::active`]; returns `true` when the closing `}` finishes the object.
+    pub fn step(&mut self, ch: char) -> bool {
+        if self.depth == 0 {
+            return false;
+        }
+        if self.in_str {
+            if self.escape {
+                self.escape = false;
+            } else if ch == '\\' {
+                self.escape = true;
+            } else if ch == '"' {
+                self.in_str = false;
+            }
+            return false;
+        }
+        match ch {
+            '"' => self.in_str = true,
+            '{' => self.depth += 1,
+            '}' => {
+                self.depth = self.depth.saturating_sub(1);
+                return self.depth == 0;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

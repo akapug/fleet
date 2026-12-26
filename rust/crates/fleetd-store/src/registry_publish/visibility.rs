@@ -1,5 +1,5 @@
 //! Scheduled registry pass: discover owned repositories, then check due cache entries the listing missed.
-//! Hooks share the file reader and expiry rule, never the forge call.
+//! Hooks share the file reader, expiry rule, and bounded exact-slug live check, never the owner-listing refresh.
 
 use crate::settings::{catalog::Catalog, products::Product, val};
 use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic_checked, LockGuard, ReplaceOptions};
@@ -63,13 +63,35 @@ fn valid_slug(slug: &str) -> bool {
 }
 
 fn api(endpoint: &str, timeout: Duration) -> Option<Value> {
+    api_with_env(endpoint, &[], timeout)
+}
+
+fn api_with_env(endpoint: &str, env: &[(String, String)], timeout: Duration) -> Option<Value> {
     let mut cmd = Command::new("gh");
     cmd.env("GH_NO_UPDATE_NOTIFIER", "1").env("GH_PROMPT_DISABLED", "1")
         .args(["api", "--hostname", "github.com", endpoint]);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let cap = if endpoint.starts_with("user/repos?") { 4 << 20 } else { 64 << 10 };
     let result = fleetd_infra::child::capped(&mut cmd, None, timeout, cap).ok()?;
     if !result.ok() || result.out.len() >= cap { return None; }
     decode_strict(&result.out).ok()
+}
+
+/// Bounded live exact-slug REST check (`gh api --hostname github.com repos/<owner>/<repo>`).
+/// Rejects redirects / renamed slugs (`full_name` must match `slug` case-insensitively) and
+/// requires `visibility` and `private` to agree. Returns `Ok(true)` for private, `Ok(false)` for public.
+pub fn live_exact_slug(slug: &str, env: &[(String, String)], timeout: Duration) -> Result<bool, String> {
+    if !valid_slug(slug) {
+        return Err("invalid GitHub slug".into());
+    }
+    let reply = api_with_env(&format!("repos/{slug}"), env, timeout)
+        .ok_or_else(|| "gh api repos check failed".to_owned())?;
+    let Some((_, vis)) = answer(&reply).filter(|(s, _)| s.eq_ignore_ascii_case(slug)) else {
+        return Err("gh api repos gave mismatched or invalid visibility".to_owned());
+    };
+    Ok(vis == "private")
 }
 
 fn answer(repo: &Value) -> Option<(&str, &'static str)> {

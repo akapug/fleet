@@ -49,6 +49,7 @@ pub const PUSH_OVERRIDE_FIELDS: &[&str] = &[
     "docker",
     "user_manager",
     "unsandboxed",
+    "userns",
     "placement",
     "isolated_sockets",
     "isolated_toolchain",

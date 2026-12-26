@@ -164,7 +164,7 @@ pub fn helper_census(global: &Path) -> fleetd_seats::atrest::HelperCensus {
                 let since = record.get("started_at").and_then(Value::as_f64).unwrap_or(now - 86_400.0);
                 let dirs = fleetd_seats::helperdoor::folders(record, session, since)
                     .ok_or("no transcript of its session is found")?;
-                let reading = fleetd_seats::helperdoor::living(&dirs, since, Some(&claude_rows));
+                let reading = fleetd_seats::helperdoor::living_summary(&dirs, since, Some(&claude_rows));
                 if let Some(why) = reading.unknown() {
                     return Err(why);
                 }
@@ -215,7 +215,7 @@ pub fn background_censuses(global: &Path) -> fleetd_seats::foldswitch::Censuses 
     fleetd_seats::foldswitch::Censuses {
         alive: std::sync::Arc::new(move |transcript, agent| {
             let k = alive_knobs()?;
-            alive_census.lock().ok()?.agent_alive(transcript, agent, &k)
+            alive_census.lock().ok()?.helper_alive(transcript, agent, &k)
         }),
         settle: std::sync::Arc::new(move |transcript, sessions| {
             let k = knobs()?;
@@ -810,6 +810,8 @@ pub struct Census {
     agy_tails: HashMap<PathBuf, (FileStamp, u64, (bool, bool))>,
     /// Unchanged agy subagent kill descriptors (`agy_killed`), keyed by descriptor path.
     agy_killed: HashMap<PathBuf, (FileStamp, bool)>,
+    /// Each Workflow run's journal: its stamp, the bytes read, and the helpers it says ended (`flow_ended`).
+    flows: HashMap<PathBuf, (FileStamp, u64, HashSet<String>)>,
 }
 
 /// A reader that did not read: its phase's words, or the walk's budget.
@@ -1285,8 +1287,8 @@ impl Census {
                 if read != Some(true) {
                     continue;
                 }
-                // The room's path whole, at its END: `fleet-demowb-glm-2` is a room of its own and must not be answered for
-                // `fleet-demowb-glm` by a prefix of its path, whatever the command words around it.
+                // The room's path whole, at its END: `fleet-demozb-glm-2` is a room of its own and must not be answered for
+                // `fleet-demozb-glm` by a prefix of its path, whatever the command words around it.
                 let room_path = Path::new(room);
                 let at_end = |text: &str| {
                     let got = Path::new(text);
@@ -1325,6 +1327,15 @@ impl Census {
                 keep(&mut self.settled, path.to_path_buf(), (s, waiting));
                 return Some((false, waiting, Vec::new()));
             }
+            // The harness's own finish flag ends the helper without reading its tail: the flag is the proof the tail search
+            // was only ever asked to confirm. Reading the 64 KiB tail first and asking here after it is the order that made a
+            // cold census read every transcript of the seat's corpus.
+            if finished_record(path, meta) {
+                self.tails.remove(path);
+                evict_planner_tail(path);
+                keep(&mut self.settled, path.to_path_buf(), (s, false));
+                return Some((false, false, Vec::new()));
+            }
         }
         let walk = match stamp.and_then(|s| {
             self.tails.get(path).filter(|m| {
@@ -1358,7 +1369,7 @@ impl Census {
                 w
             }
         };
-        let done = walk.running && finished_record(path, meta);
+        let done = walk.running && (finished_record(path, meta) || self.flow_ended(path, meta));
         let running = if !walk.running || done || self.before_harness_cached(sess, path, meta, k) == Some(true) {
             false
         } else {
@@ -1378,6 +1389,86 @@ impl Census {
             self.settled.remove(path);
         }
         Some((running, walk.waiting, walk.open))
+    }
+
+    /// Did the Workflow run that started this helper write that it ended (`result` or `failed` in the `journal.jsonl` beside
+    /// its transcript)? Such a helper hands back its answer by a tool, so its transcript ends on a tool's result and reads
+    /// as running until `live_max_age_s`; its `.meta.json` never carries `finished`. Only a row's kind and helper id are
+    /// kept, and only what the journal gained is read.
+    fn flow_ended(&mut self, path: &Path, meta: Option<&fs::Metadata>) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            r#type: String,
+            #[serde(rename = "agentId")]
+            agent: String,
+        }
+        const FLOW_JOURNAL_CHUNK: usize = 64 << 10;
+        const FLOW_JOURNAL_LINE_MAX: usize = 256 << 10;
+        let Some(flow) = path.parent().filter(|d| d.parent().and_then(Path::file_name).is_some_and(|n| n == "workflows")) else { return false };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some(id) = name.strip_prefix("agent-").and_then(fleetd_infra::transcript::stem) else { return false };
+        let journal = flow.join("journal.jsonl");
+        let Ok((mut f, st)) = open_regular(&journal) else { return false };
+        // A helper whose transcript was written past the journal's mtime + slack is still alive (mirrors finished_record).
+        let own = match meta {
+            Some(s) => mtime(s),
+            None => match fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file()) {
+                Some(s) => mtime(&s),
+                None => return false,
+            },
+        };
+        if own > mtime(&st) + META_SLACK_S {
+            return false;
+        }
+        let stamp = file_stamp(&st);
+        if self.flows.get(&journal).is_none_or(|(kept, ..)| *kept != stamp) {
+            let (mut read, mut ended) = match self.flows.remove(&journal) {
+                Some((kept, read, ended)) if (kept.dev, kept.ino) == (stamp.dev, stamp.ino) && st.len() > kept.len => (read, ended),
+                _ => (0, HashSet::new()),
+            };
+            if f.seek(SeekFrom::Start(read)).is_err() {
+                return false;
+            }
+            let mut left = st.len().saturating_sub(read);
+            let mut chunk = vec![0u8; FLOW_JOURNAL_CHUNK];
+            let mut line = Vec::new();
+            let mut overflow = false;
+            let mut line_bytes: u64 = 0;
+            while left > 0 {
+                let want = (left as usize).min(chunk.len());
+                let Ok(n) = f.read(&mut chunk[..want]) else { return false };
+                if n == 0 {
+                    break;
+                }
+                left -= n as u64;
+                for &b in &chunk[..n] {
+                    line_bytes += 1;
+                    if b == b'\n' {
+                        if !overflow {
+                            if let Ok(row) = serde_json::from_slice::<Row>(&line) {
+                                match row.r#type.as_str() {
+                                    "result" | "failed" => ended.insert(row.agent),
+                                    _ => ended.remove(&row.agent),
+                                };
+                            }
+                        }
+                        read += line_bytes;
+                        line.clear();
+                        overflow = false;
+                        line_bytes = 0;
+                    } else if !overflow {
+                        if line.len() < FLOW_JOURNAL_LINE_MAX {
+                            line.push(b);
+                        } else {
+                            line.clear();
+                            overflow = true;
+                        }
+                    }
+                }
+            }
+            keep(&mut self.flows, journal.clone(), (stamp, read, ended));
+        }
+        self.flows.get(&journal).is_some_and(|(.., ended)| ended.contains(id))
     }
 
     /// Cached earliest start time of any live harness holding `sess`: reuses the lookup within `k.shell_snapshot_s`,
@@ -1594,6 +1685,30 @@ impl Census {
         let agent = agent.filter(|a| !a.is_empty())?;
         let (path, st) = fleetd_infra::transcript::in_folder(&sess.join("subagents"), &format!("agent-{agent}"))?;
         self.is_running(&sess, agent, &path, Some(&st), k).map(|r| r.0)
+    }
+
+    /// [`Census::agent_alive`] as a restart or a fold switch waits on it: a helper is also gone once it shows no sign
+    /// of life. With no transcript left, its `agent-<id>.meta.json` says so by `finished`, or by standing unwritten for
+    /// `subagent_cap.live_max_age_s`. A transcript that stood that long reads as ended too, unless a call or background
+    /// shell of it is open. None (UNKNOWN) with no file of the helper at all, or a fresh meta alone.
+    pub fn helper_alive(&mut self, transcript: &Path, agent: Option<&str>, k: &Knobs) -> Option<bool> {
+        let plain = fleetd_infra::transcript::plain_name(transcript);
+        let sess = plain.to_str()?.strip_suffix(".jsonl").map(PathBuf::from)?;
+        let agent = agent.filter(|a| !a.is_empty())?;
+        let dir = sess.join("subagents");
+        let now = fleetd_infra::time::UtcTimestamp::now()?.as_unix_f64();
+        let silent = |st: &fs::Metadata| k.live_max_age_s > 0.0 && now - mtime(st) >= k.live_max_age_s;
+        let Some((path, st)) = fleetd_infra::transcript::in_folder(&dir, &format!("agent-{agent}")) else {
+            let meta = dir.join(format!("agent-{agent}.meta.json"));
+            let st = fs::symlink_metadata(&meta).ok().filter(|m| m.file_type().is_file())?;
+            let done = fleetd_infra::filecache::read_bounded(&meta, FINISHED_META_MAX_BYTES).ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|d| d.get("finished") == Some(&Value::Bool(true)));
+            return (done || silent(&st)).then_some(false);
+        };
+        let (running, waiting, open) = self.is_running(&sess, agent, &path, Some(&st), k)?;
+        let parked = waiting || self.tails.get(&path).is_some_and(|m| !m.walk.shells.is_empty());
+        Some(running && !(open.is_empty() && !parked && silent(&st)))
     }
 
     pub fn prefix_census(&mut self, transcript: &Path, sessions: &BTreeSet<String>, k: &Knobs, proc: &Path) -> Option<Vec<String>> {
@@ -3879,10 +3994,39 @@ fn agy_killed(parent_dir: &Path, cid: &str) -> bool {
     doc.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|d| d["state"] == "SUBAGENT_STATE_KILLED")
 }
 
+/// Progressive tail probe sizes for [`agy_is_running`]: most AGY transcript records sit well inside 4 KiB,
+/// so probing 4 KiB -> 16 KiB -> `k.tail_bytes` cuts cold/evicted reads up to 16x and shrinks `PLANNER_TAIL_CACHE`
+/// entry size while returning the mathematically identical last complete JSON object.
+const AGY_TAIL_STEPS: [u64; 2] = [4 * 1024, 16 * 1024];
+
 /// An agy child's (running, waiting) verdict.
 fn agy_is_running(path: &Path, k: &Knobs, deadline: Option<Instant>) -> Result<(bool, bool), Unread> {
-    let lines = tail(path, k.tail_bytes).ok_or_else(|| Unread("transcript.jsonl did not read".into()))?;
-    let last = lines.iter().rev().filter(|l| !l.trim().is_empty()).find_map(|l| serde_json::from_str::<Value>(l).ok().filter(Value::is_object));
+    let mut steps = [0u64; 3];
+    let mut n_steps = 0usize;
+    for &s in &AGY_TAIL_STEPS {
+        if s < k.tail_bytes {
+            steps[n_steps] = s;
+            n_steps += 1;
+        }
+    }
+    steps[n_steps] = k.tail_bytes;
+    n_steps += 1;
+
+    let mut last: Option<Value> = None;
+    for &step in &steps[..n_steps] {
+        let lines = tail(path, step).ok_or_else(|| Unread("transcript.jsonl did not read".into()))?;
+        last = lines
+            .iter()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .find_map(|l| serde_json::from_str::<Value>(l).ok().filter(Value::is_object));
+        if last.is_some() || step >= k.tail_bytes {
+            break;
+        }
+        if fs::symlink_metadata(path).is_ok_and(|m| m.len() <= step) {
+            break;
+        }
+    }
     let falsy = |v: &Value| match v {
         Value::Null | Value::Bool(false) => true,
         Value::Array(a) => a.is_empty(),
@@ -3992,8 +4136,11 @@ impl Census {
             return Err(("agy-transcript", "the agy conversation transcript", format!("{parent} is not there")));
         }
         let brain = up(&parent, 4);
+        // A live PID can release this conversation, and an unheld lock can be acquired before the next count.
+        // Share proof across the tree, never across walks; no lock-table read for an empty tree.
+        let started = std::cell::LazyCell::new(|| fleetd_tasks::lane_census::agy_process(&parent).map(|(_, at, _)| at));
         let (mut out, mut working, mut seen) = (Vec::new(), 0u64, BTreeSet::new());
-        let mut parents = vec![(parent, 0usize)];
+        let mut parents = vec![(parent.clone(), 0usize)];
         while let Some((parent, depth)) = parents.pop() {
             let parent_dir = up(&parent, 3);
             let ids = self.agy_ids(Path::new(&parent), Some(deadline)).map_err(|Unread(how)| walk(how))?;
@@ -4016,7 +4163,7 @@ impl Census {
                 if depth < AGY_NEST_MAX && brain.join(&cid).join(".system_generated/subagents").is_dir() {
                     parents.push((child.to_string_lossy().into_owned(), depth + 1));
                 }
-                let verdict = if self.agy_killed_cached(&parent_dir, &cid) {
+                let verdict = if self.agy_killed_cached(&parent_dir, &cid) || started.is_some_and(|at| mtime(&st) < at) {
                     Some((false, false))
                 } else {
                     match self.agy_is_running_cached(&child, k, Some(deadline)) {
@@ -4113,7 +4260,7 @@ mod tests {
         assert_eq!(census.live(&payload, None, now, &k)["live"], json!(1), "the disk count alone");
         // Two launches have taken lanes and their subagent records are not on disk yet.
         let path = fleetd_infra::spawnreserve::path(&root);
-        let take = |id: &str| fleetd_infra::spawnreserve::Take { id: id.into(), at: now, session: None, seat: None, root: Some(subs.to_string_lossy().into_owned()) };
+        let take = |id: &str| fleetd_infra::spawnreserve::Take { id: id.into(), at: now, session: None, seat: None, root: Some(subs.to_string_lossy().into_owned()), rows: Vec::new(), kind: None };
         fleetd_infra::spawnreserve::under_lock(&path, |takes| {
             takes.insert("toolu_1".into(), take("toolu_1"));
             takes.insert("toolu_2".into(), take("toolu_2"));
@@ -4574,6 +4721,39 @@ mod tests {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
     }
 
+    /// A Workflow helper that hands back its answer by a tool ends on that tool's result, which reads as running; the
+    /// run's own journal says it ended, or failed. One it only started still lives, whatever other ids the journal ends.
+    #[test]
+    fn a_workflow_helper_its_run_journal_ended_is_not_alive() {
+        let fixture = PrefixFixture::new();
+        fixture.write_child("tool_use");
+        let journal = |rows: &[(&str, &str)]| {
+            let text: String = rows.iter().map(|(kind, id)| format!("{}\n", json!({"type": kind, "agentId": id, "key": "k"}))).collect();
+            fs::write(fixture.flow.join("journal.jsonl"), text).unwrap();
+        };
+        journal(&[("launched", ""), ("started", "worker"), ("started", "other"), ("result", "other")]);
+        let live = fixture.work_and_count();
+        for end in ["result", "failed"] {
+            fixture.census.borrow_mut().settled.clear();
+            journal(&[("launched", ""), ("started", "worker"), (end, "worker")]);
+            assert_eq!((live, fixture.work_and_count()), ((Some(1), Some(1)), (Some(0), Some(0))), "{end}");
+        }
+    }
+
+    // danger: stuck: a Workflow helper that keeps writing turns after an earlier journal result/failed row was marked dead forever.
+    /// When the helper's transcript is newer than the Workflow journal (past META_SLACK_S), the helper is still alive.
+    #[test]
+    fn a_workflow_helper_written_after_its_journal_result_stays_alive() {
+        let fixture = PrefixFixture::new();
+        let jpath = fixture.flow.join("journal.jsonl");
+        let text = format!("{}\n{}\n", json!({"type": "started", "agentId": "worker"}), json!({"type": "result", "agentId": "worker"}));
+        fs::write(&jpath, text).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+        fs::OpenOptions::new().write(true).open(&jpath).unwrap().set_modified(old).unwrap();
+        fixture.write_child("tool_use");
+        assert_eq!(fixture.work_and_count(), (Some(1), Some(1)), "transcript newer than journal must stay alive");
+    }
+
     #[test]
     fn prefix_settle_counts_live_workflow_and_releases_when_completed() {
         let fixture = PrefixFixture::new();
@@ -4882,8 +5062,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demowb-glm-2` is a room of its own. A helper
-    /// of `seat` whose open command names `fleet-demowb-glm-2`'s path is asked for the room `fleet-demowb-glm`: the room at the END of
+    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demozb-glm-2` is a room of its own. A helper
+    /// of `seat` whose open command names `fleet-demozb-glm-2`'s path is asked for the room `fleet-demozb-glm`: the room at the END of
     /// its path is the one answered, so the other room's pid is named as nobody's rather than as this helper's.
     #[test]
     fn a_room_of_its_own_is_not_named_as_a_shorter_room_it_starts_like() {
@@ -5339,7 +5519,7 @@ mod tests {
         };
         assert_eq!((censuses.started)(&transcript), Some(started_ms / 1000.0), "the stand-in harness is the live one");
         let record = json!({"config_home": home.display().to_string(), "session": own});
-        let ask = || fleetd_seats::relaunchqueue::live_work(record.as_object().unwrap(), None, &[], Some(&censuses), Some((&proc, &[42])));
+        let ask = || fleetd_seats::relaunchqueue::live_work(record.as_object().unwrap(), None, &[], Some(&censuses), Some((&proc, &[42])), false);
         let lineage: BTreeSet<String> = sources.iter().cloned().chain([own.to_owned()]).collect();
         let settle = || census.lock().unwrap().prefix_census(&transcript, &lineage, &k, &proc);
         assert_eq!(settle(), Some(Vec::new()), "the waiter, the notified subagents and the sources' orphan shell are not live work");
@@ -5359,6 +5539,138 @@ mod tests {
         assert_eq!(names, [("toolu_live", "example-org live lane"), ("copied-prefix", prefix_item.as_str())]);
         let refused = ask().unwrap_err();
         assert!(refused.starts_with("live background work (agent example-org live lane; copied 1 live call(s)") && refused.contains(live_id), "{refused}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // danger: stuck: a finished helper sent a SendMessage that never woke holds a seat's restart forever
+    #[test]
+    fn a_finished_helper_sent_a_message_releases_restart_unless_under_grace_or_log_moved() {
+        use fleetd_infra::time::{epoch_ts_f64, now_epoch, safe_system_time};
+        use fleetd_seats::foldswitch::Censuses;
+        use std::io::Write;
+
+        let root = temp_dir("send-unwoken-e2e");
+        let (home, own, aid) = (root.join("home"), "4a4444ad-e60f-4dd8-8451-d878e72a8718", "aca3f1dc175d44d18");
+        let folder = home.join("projects/-w-sample");
+        let subs = folder.join(own).join("subagents");
+        fs::create_dir_all(&subs).unwrap();
+        let now = now_epoch();
+        let ts = |d: f64| epoch_ts_f64(now + d);
+        let ln = |v: Value| format!("{v}\n");
+        let call = |at: &str, id: &str, name: &str, input: Value, res: Value| {
+            ln(json!({"timestamp": at, "type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}}))
+                + &ln(json!({"timestamp": at, "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}, "toolUseResult": res}))
+        };
+        let child_log = subs.join(format!("agent-{aid}.jsonl"));
+        let child_meta = subs.join(format!("agent-{aid}.meta.json"));
+        let end_ts = ts(-600.0);
+        fs::write(&child_log, ln(json!({"timestamp": end_ts, "type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}}))).unwrap();
+        fs::write(&child_meta, json!({"description": "fault scan", "finished": true}).to_string()).unwrap();
+        let touch = |p: &Path, d: f64| fs::File::options().write(true).open(p).unwrap().set_modified(safe_system_time(now + d)).unwrap();
+        touch(&child_log, -600.0);
+        touch(&child_meta, -600.0);
+
+        let transcript = folder.join(format!("{own}.jsonl"));
+        let note = ln(json!({"timestamp": end_ts, "type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt":
+            format!("<task-notification><task-id>{aid}</task-id><tool-use-id>toolu_h</tool-use-id><status>completed</status><summary>done</summary></task-notification>")}}));
+        let base = call(&ts(-900.0), "toolu_h", "Agent", json!({"description": "fault scan"}), json!({"isAsync": true, "status": "async_launched", "agentId": aid})) + &note;
+        let send = |d: f64| call(&ts(d), "toolu_sm", "SendMessage", json!({"to": aid, "message": "go on"}), json!({"success": true, "message": "Message queued"}));
+
+        let mut k = knobs();
+        k.stop_statuses = vec!["completed".into()];
+        let census = std::sync::Arc::new(std::sync::Mutex::new(Census::default()));
+        let censuses = Censuses {
+            alive: std::sync::Arc::new(move |t, agent| census.lock().unwrap().agent_alive(t, agent, &k)),
+            settle: std::sync::Arc::new(|_, _| Some(Vec::new())),
+            started: std::sync::Arc::new(move |_| Some(now - 1200.0)),
+        };
+        let record = json!({"config_home": home.display().to_string(), "session": own});
+        let ask = || fleetd_seats::relaunchqueue::live_work(record.as_object().unwrap(), None, &[], Some(&censuses), None, false);
+
+        fs::write(&transcript, format!("{base}{}", send(-60.0))).unwrap();
+        assert!(ask().unwrap_err().contains("fault scan"), "message under two minutes holds");
+
+        fs::write(&transcript, format!("{base}{}", send(-300.0))).unwrap();
+        assert_eq!(ask(), Ok(()), "untouched helper log past two minutes releases restart");
+
+        fs::OpenOptions::new().append(true).open(&child_log).unwrap()
+            .write_all(ln(json!({"timestamp": ts(-295.0), "type": "user", "message": {"role": "user", "content": "go on"}})).as_bytes()).unwrap();
+        touch(&child_log, -295.0);
+        assert!(ask().unwrap_err().contains("fault scan"), "helper whose own log moved after the message holds");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // danger: stuck: a helper that no longer exists holds its seat's restart to the end of the door's bounds
+    /// The read is the one a restart takes: the bound censuses over the transcript.
+    #[test]
+    fn a_restart_waits_only_for_a_helper_with_no_end_record_and_a_sign_of_life() {
+        use fleetd_infra::time::{epoch_ts_f64, now_epoch, safe_system_time};
+
+        let root = temp_dir("dead-helper-restart");
+        let (home, own, aid) = (root.join("home"), "62c8595f-2e8c-4b34-9d87-1702fecc5ced", "accc87d928b34c262");
+        let folder = home.join("projects/-w-sample");
+        let subs = folder.join(own).join("subagents");
+        fs::create_dir_all(&subs).unwrap();
+        let now = now_epoch();
+        let ts = |d: f64| epoch_ts_f64(now + d);
+        let ln = |v: Value| format!("{v}\n");
+        let call = |at: &str, id: &str, name: &str, input: Value, res: Value| {
+            ln(json!({"timestamp": at, "type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}}))
+                + &ln(json!({"timestamp": at, "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}, "toolUseResult": res}))
+        };
+        let notice = |status: &str, summary: &str| ln(json!({"timestamp": ts(-90_000.0), "type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt":
+            format!("<task-notification><task-id>{aid}</task-id><tool-use-id>toolu_h</tool-use-id><status>{status}</status><summary>{summary}</summary></task-notification>")}}));
+        let launch = call(&ts(-100_000.0), "toolu_h", "Agent", json!({"description": "decode lane"}), json!({"isAsync": true, "status": "async_launched", "agentId": aid}));
+        let send = |id: &str, ok: bool| call(&ts(-80_000.0), id, "SendMessage", json!({"to": aid, "message": "go on"}), json!({"success": ok}));
+        let transcript = folder.join(format!("{own}.jsonl"));
+        fs::write(&transcript, format!("{launch}{}{}{}", notice("failed", "failed: API error"), send("toolu_s1", true), send("toolu_s2", false))).unwrap();
+
+        let record = json!({"config_home": home.display().to_string(), "session": own});
+        let censuses = background_censuses(&root.join("_global"));
+        let ask = || fleetd_seats::relaunchqueue::live_work(record.as_object().unwrap(), None, &[], Some(&censuses), None, false);
+        let meta = subs.join(format!("agent-{aid}.meta.json"));
+        let log = subs.join(format!("agent-{aid}.jsonl"));
+        let touch = |p: &Path, d: f64| fs::File::options().write(true).open(p).unwrap().set_modified(safe_system_time(now + d)).unwrap();
+        let mut wrong = Vec::new();
+        let mut want = |case: &str, held: bool| {
+            let got = ask();
+            if got.is_err() != held { wrong.push(format!("{case}: {got:?}")); }
+        };
+
+        fs::write(&meta, json!({"description": "decode lane", "finished": true}).to_string()).unwrap();
+        want("its meta says finished and it has no transcript", false);
+
+        fs::write(&meta, json!({"description": "decode lane"}).to_string()).unwrap();
+        want("just messaged, no transcript yet, no end record", true);
+        touch(&meta, -90_000.0);
+        want("no end record, no transcript, nothing written for a day", false);
+
+        // A helper that waited on its own work: held while it shows life.
+        fs::write(&transcript, format!("{launch}{}", notice("completed", "is waiting on its own background work"))).unwrap();
+        fs::write(&log, ln(json!({"timestamp": ts(-30.0), "type": "user", "message": {"role": "user", "content": "go on"}}))).unwrap();
+        want("its transcript moved just now", true);
+        touch(&log, -90_000.0);
+        want("its transcript stood a day with no shell call open", false);
+        fs::write(&log, ln(json!({"timestamp": ts(-90_000.0), "type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "make all"}}]}}))).unwrap();
+        touch(&log, -90_000.0);
+        want("its transcript stood a day inside a shell call", true);
+
+        // A helper parked on its own background shell has closed tool_use (open is empty) and ended its turn waiting for
+        // <task-notification>: it still works until that background shell ends, even past subagent_cap.live_max_age_s.
+        let bg_wait = ln(json!({"timestamp": ts(-90_000.0), "type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "bg1", "name": "Bash", "input": {"command": "long-watch", "run_in_background": true}}]}}))
+            + &ln(json!({"timestamp": ts(-90_000.0), "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "bg1", "content": "Command running in background with ID: bshell01."}]}, "toolUseResult": {"backgroundTaskId": "bshell01"}}))
+            + &ln(json!({"timestamp": ts(-90_000.0), "type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "waiting for bshell01"}]}}));
+        fs::write(&log, &bg_wait).unwrap();
+        touch(&log, -90_000.0);
+        want("its transcript stood a day parked on its own background shell", true);
+        let bg_done = bg_wait
+            + &ln(json!({"timestamp": ts(-90_000.0), "type": "user", "message": {"content": "<task-notification><task-id>bshell01</task-id><status>completed</status></task-notification>"}}))
+            + &ln(json!({"timestamp": ts(-90_000.0), "type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}}));
+        fs::write(&log, bg_done).unwrap();
+        touch(&log, -90_000.0);
+        want("its background shell ended and it finished its turn", false);
+
+        assert!(wrong.is_empty(), "{wrong:#?}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -6151,7 +6463,12 @@ mod hardening_tests {
         let mut census = Census::default();
         assert_eq!(census.agent_alive(&parent_packed, Some("a1"), &k), Some(false), "packed finished subagent is not running");
 
-        // Corrupt packed subagent must return None (UNKNOWN), never false.
+        // Corrupt packed subagent must return None (UNKNOWN), never false. The harness's finish
+        // flag goes away first: is_running asks finished_record before it reads the tail (the
+        // order that made a cold census cheap), so with `finished: true` still in
+        // agent-a1.meta.json a broken file correctly answers "not running" and this half would
+        // prove nothing about a broken file alone.
+        fs::remove_file(subs.join("agent-a1.meta.json")).unwrap();
         fs::write(&sub_packed, b"corrupt-zst").unwrap();
         assert_eq!(Census::held_tokens(&payload, &k), None);
         assert_eq!(census.agent_alive(&parent_packed, Some("a1"), &k), None);
@@ -6282,6 +6599,49 @@ mod hardening_tests {
         let both = make("#7406 running for 4m 30s, and its Bash call hasn&#39;t started after 0s (it may be waiting for the user to answer a permission prompt); #7407 running for 3m, and its Bash call hasn&#39;t started after 2m 5s (it may be waiting for the user to answer a permission prompt).");
         let got = asked_in(&both, &names, &scripts, 30.0).expect("must match second eval past threshold");
         assert_eq!((got.eval.as_str(), got.cmd.as_str(), got.stood), ("7407", "rm -rf $D", 125.0));
+    }
+
+    /// danger: stuck: agy_is_running reads full 64 KiB tail_bytes upfront on every cold AGY child transcript instead of probing 4 KiB -> 16 KiB -> tail_bytes
+    #[test]
+    fn agy_is_running_probes_progressively_before_full_tail_bytes() {
+        let dir = std::env::temp_dir().join(format!("census-agy-prog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let done_path = dir.join("done.jsonl");
+        let live_path_a = dir.join("live-a.jsonl");
+        let live_path_b = dir.join("live-b.jsonl");
+        let wide_path = dir.join("wide.jsonl");
+        let pad = "p".repeat(1000);
+        let mut prefix = String::with_capacity(140_000);
+        for i in 0..130usize {
+            prefix.push_str(&json!({"type": "TOOL", "i": i, "pad": pad}).to_string());
+            prefix.push('\n');
+        }
+        let done_line = json!({"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": []}).to_string();
+        let live_line = json!({"type": "PLANNER_RESPONSE", "status": "RUNNING", "tool_calls": ["x"]}).to_string();
+        let wide_line = json!({"type": "PLANNER_RESPONSE", "status": "RUNNING", "tool_calls": ["x"], "blob": "w".repeat(9_000)}).to_string();
+        fs::write(&done_path, format!("{prefix}{done_line}\n")).unwrap();
+        fs::write(&live_path_a, format!("{prefix}{live_line}\n")).unwrap();
+        fs::write(&live_path_b, format!("{prefix}{live_line}\n")).unwrap();
+        fs::write(&wide_path, format!("{prefix}{wide_line}\n")).unwrap();
+
+        let k = Knobs::of(&Settings::empty());
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let live_a = agy_is_running(&live_path_a, &k, None).map_err(|Unread(s)| s).unwrap();
+        let live_b = agy_is_running(&live_path_b, &k, None).map_err(|Unread(s)| s).unwrap();
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("thread_read_delta");
+        let wide_v = agy_is_running(&wide_path, &k, None).map_err(|Unread(s)| s).unwrap();
+        let done_v = agy_is_running(&done_path, &k, None).map_err(|Unread(s)| s).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(live_a, (true, false));
+        assert_eq!(live_b, (true, false));
+        assert_eq!(wide_v, (true, false));
+        assert_eq!(done_v, (false, false));
+        assert!(
+            delta < 24 * 1024,
+            "cold agy_is_running over two 130 KiB transcripts must probe progressively (< 24 KiB), read {delta} B"
+        );
     }
 }
 

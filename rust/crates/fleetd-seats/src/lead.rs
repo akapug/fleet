@@ -17,7 +17,7 @@ pub fn candidates(global: &Path, chat_dir: Option<&Path>, record: &Map<String, V
     let roster = chat_dir.and_then(|dir| record::read_roster_view(dir, now as i64).ok());
     let mut out: Vec<String> = Vec::new();
     for name in project_leads.chain(text("seats.integrator_seat")) {
-        if let Some(live) = standing_in(global, roster.as_ref(), &name, now) {
+        if let Some(live) = standing_in(global, roster.as_ref(), &name, now, false) {
             if !out.iter().any(|o| o.eq_ignore_ascii_case(&live)) {
                 out.push(live);
             }
@@ -52,10 +52,21 @@ pub fn away(global: &Path, chat_dir: &Path, name: &str, now: f64) -> Option<Stri
     standing(global, name, now).map(|(word, _)| word).or_else(gone).map(str::to_owned)
 }
 
-fn standing_in(global: &Path, roster: Option<&RosterView>, name: &str, now: f64) -> Option<String> {
+/// `name` if it can answer now, else the live seat that stands in for it ([`standing_in`]): who a line for `name` is written to.
+pub fn reached(global: &Path, chat_dir: Option<&Path>, name: &str, now: f64) -> Option<String> {
+    let roster = chat_dir.and_then(|dir| record::read_roster_view(dir, now as i64).ok());
+    standing_in(global, roster.as_ref(), name, now, true)
+}
+
+fn standing_in(global: &Path, roster: Option<&RosterView>, name: &str, now: f64, check_gone: bool) -> Option<String> {
     let (mut seen, mut current) = (Vec::new(), name.to_owned());
     loop {
-        let Some((_, because)) = standing(global, &current, now) else { return Some(current) };
+        let gone = check_gone && roster.is_some_and(|r| !r.live.is_empty() && !r.live.iter().any(|s| s.eq_ignore_ascii_case(&current)));
+        let because = match standing(global, &current, now) {
+            Some((_, because)) => because,
+            None if gone => String::new(),
+            None => return Some(current),
+        };
         seen.push(current.to_lowercase());
         let roster = roster?;
         if seen.len() > STAND_IN_HOPS {

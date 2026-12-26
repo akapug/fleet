@@ -62,13 +62,13 @@ func localUsage(verb string) (usage string) {
 			"streaming reader takes its output: arm it as a Monitor, never as a Bash background redirect, whose file is read only on " +
 			"exit and a follower never exits."
 	case "fleet chat ack":
-		usage = "usage: fleet chat ack ID [ID ...] [done|blocked] [--note TEXT]\nMarks rows sent to you as handled (done by default). Nothing is acked by help."
+		usage = "usage: fleet chat ack ID [ID ...] [done|blocked] [--reply ROWID|--sha SHA|--task ID] [--note TEXT]\nMarks rows sent to you as handled (done by default). A done on an [ACT] ask needs one of --reply, --sha or --task, and closes one ask.\nNothing is acked by help."
 	case "fleet chat react":
 		usage = "usage: fleet chat react ID EMOJI [--room R] [--no-ack] [--sha SHA] [--task ID] [--reply ROWID] [--seat S]\nToggles a reaction (literal emoji or :shortcode:) on a chat or DM row, and settles addressed non-[ACT] rows as done unless --no-ack is set (an [ACT] ask still requires --sha/--task/--reply to settle). Nothing is reacted by help."
 	case "fleet chat redact":
 		usage = "usage: fleet chat redact ID --because TEXT\nReplaces the row's body with a tombstone in the store, delivery queues, caches, indexes, and journal, keeping the row id and recording who redacted and why. Nothing is redacted by help."
 	case "fleet chat search":
-		usage = "usage: fleet chat search PATTERN [--room R] [--seat S] [--since DUR|ISO] [--full]\nPut -- before a pattern that starts with -. Search changes nothing."
+		usage = "usage: fleet chat search PATTERN [--room R] [--seat S] [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full]\nPut -- before a pattern that starts with -. Search changes nothing. --until drops every row at or after that instant; --count seat,day prints one line per seat and day over ALL matching rows, past the read budget, and a total; --limit N is this client's own cap on the lines it prints, and never drops the total."
 	case "fleet chat verify":
 		usage = "usage: fleet chat verify [--room R]\nRecomputes each row's signed payload and checks its key signature, a bot row's under this machine's key; exits 1 on any MISMATCH or BAD-SIG, 3 (UNKNOWN) when a row could not be read. Verify changes nothing."
 	case "fleet chat transport":
@@ -127,7 +127,7 @@ func localUsage(verb string) (usage string) {
 	case "fleet chat claims":
 		usage = "usage: fleet chat claims [--json]\nThe live lease board: each held resource, its holder, the seconds left on its lease and its fence, with a mark when the holder is dead (STALE, and the release that clears it) or unprovable (UNKNOWN, not releasable). The `lease` field is YOUR OWN token, shown only on rows this seat holds. --json is the same rows without the token. Help is local and reads nothing."
 	case "fab task standdown":
-		usage = "usage: fab task standdown ID REASON... --until WHEN | standdown ID --end WHY\nHold a task until a future duration or UTC date/timestamp without changing its state; the hold is written where the row lives, in the native record or in its own ledger.\nOr end a hold and keep its reason in the row's history.\nBoth need the row's owner, its project's lead or the integrator. For an end, the owner himself may end any hold, and a hold he set himself is his alone to end."
+		usage = "usage: fab task standdown ID REASON... --until WHEN | standdown ID --end WHY | standdown ID REASON... --ends TEXT\nHold a task until a future duration or UTC date/timestamp without changing its state; the hold is written where the row lives, in the native record or in its own ledger.\nOr end a hold and keep its reason in the row's history.\nOr stand it down with no end and record what ends it (--ends TEXT), in the words you said.\nBoth need the row's owner, its project's lead or the integrator. For an end, the owner himself may end any hold, and a hold he set himself is his alone to end."
 	case "fab task place":
 		usage = "usage: fab task place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY\nThe placement door: a listed row goes to a seat with room as the row's own claim, or is held or released; a hold may name the one seat it waits for, and holds only while that seat rests. A refusal is named and writes nothing."
 	case "fab owed":

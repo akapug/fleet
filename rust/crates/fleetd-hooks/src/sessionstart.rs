@@ -658,9 +658,11 @@ fn session_started(global_dir: &Path, sid: &str, pane: Option<&str>, source: &st
     crate::settle::invalidate_counters_cache(&path);
 }
 
-/// Drop `<seen_dir>/<slug>.json` under its lock. On contention defer the drop, not the epoch:
-/// PostCompact must never overwrite a vouched SessionStart marker or modify a busy seen file.
+/// Drop `<seen_dir>/<slug>.json` under its lock and clear any prior post-compact tool claim.
+/// On contention defer the drop, not the epoch: PostCompact must never overwrite a vouched
+/// SessionStart marker or modify a busy seen file.
 fn drop_seen_file(seen_dir: &Path, session: &str) -> bool {
+    crate::settle::prompt::release_post_compact_tool_claim(seen_dir, session);
     let slug = fleetd_infra::text::pk_slug(session, 60);
     let (seen, lock) = (seen_dir.join(format!("{slug}.json")), seen_dir.join(format!("{slug}.json.lock")));
     if !seen_dir.is_dir() {
@@ -711,6 +713,24 @@ pub(crate) fn forget_seen_only(
     drop_seen_file(&seen_dir, session)
 }
 
+/// Promote `<seen_dir>/<slug>.json.epoch` to `{"source":"compact","vouch":"postcompact"}` on
+/// `PostCompact`, without overwriting an already-vouched `SessionStart(compact)` marker.
+pub(crate) fn promote_postcompact_epoch(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    daemon_home: Option<&str>,
+    session: &str,
+) {
+    if session.is_empty() {
+        return;
+    }
+    let seen_dir = crate::settle::inject_seen_dir(global_dir, settings, daemon_home);
+    if !crate::settle::prompt::is_vouched_compact_epoch(&seen_dir, session) {
+        let epoch = json!({"source": "compact", "vouch": "postcompact"});
+        mark_epoch(&seen_dir, session, Some(&epoch));
+    }
+}
+
 fn forget_session(seen_dir: &Path, session: &str, epoch: Option<&Value>) -> bool {
     if !drop_seen_file(seen_dir, session) {
         return false;
@@ -720,6 +740,7 @@ fn forget_session(seen_dir: &Path, session: &str, epoch: Option<&Value>) -> bool
 }
 
 fn mark_epoch(seen_dir: &Path, session: &str, epoch: Option<&Value>) {
+    crate::settle::prompt::release_post_compact_tool_claim(seen_dir, session);
     let path = seen_dir.join(format!("{}.json.epoch", fleetd_infra::text::pk_slug(session, 60)));
     let _ = fs::remove_file(&path);
     let Some(Value::Object(map)) = epoch else { return };
@@ -735,7 +756,8 @@ fn sweep_epochs(seen_dir: &Path) {
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.to_string_lossy().ends_with(".epoch") { continue; }
+        let name = path.to_string_lossy();
+        if !name.ends_with(".epoch") && !name.ends_with(".tool-claim") { continue; }
         let old = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok());
         if old.is_some_and(|age| age.as_secs() > SEEN_TTL_S) { let _ = fs::remove_file(&path); }
     }

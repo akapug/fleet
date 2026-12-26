@@ -29,6 +29,7 @@ func TestStatusWaitsAsksTheWindowAndPrintsTheSummary(t *testing.T) {
 					"node": nil, "submitted_at": 1796748000.0, "admitted_at": nil, "started_at": nil, "finished_at": nil,
 					"wait_s": nil, "submitted_by": "fleet/other"},
 			},
+			"outside_view":     map[string]any{"jobs": 9, "paths": map[string]any{"/srv/data": map[string]any{"jobs": 2, "last_job": "job_aaaaaaaaaaaaaaaaaaaaaaaa"}}},
 			"summary": map[string]any{
 				"p0":     map[string]any{"jobs": 1, "started": 1, "unstarted": 0, "unstarted_oldest_s": nil, "wait_p50_s": 14.0, "wait_p95_s": 14.0, "wait_max_s": 14.0},
 				"normal": map[string]any{"jobs": 1, "started": 0, "unstarted": 1, "unstarted_oldest_s": 1100.5, "wait_p50_s": nil, "wait_p95_s": nil, "wait_max_s": nil},
@@ -51,6 +52,7 @@ func TestStatusWaitsAsksTheWindowAndPrintsTheSummary(t *testing.T) {
 		"normal     jobs=1 started=0 p50=- p95=- max=- unstarted=1 (oldest 1101s)",
 		"job_aaaaaaaaaaaaaaaaaaaaaaaa p0         TEST  SUCCEEDED n001     submitted=",
 		"wait=14s serves=fleet/neon",
+		"outside job.view /srv/data jobs=2 of 9 last=job_aaaaaaaaaaaaaaaaaaaaaaaa",
 		"job_bbbbbbbbbbbbbbbbbbbbbbbb normal     -     ACCEPTED  -        submitted=",
 	} {
 		if !strings.Contains(out, want) {

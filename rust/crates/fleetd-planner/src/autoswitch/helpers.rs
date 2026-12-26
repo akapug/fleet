@@ -304,14 +304,14 @@ pub(super) fn before_copy(p: &Pass, rec: &Value, session: &str, lines: &mut Vec<
     let rec = rec.as_object()?;
     let since = rec.get("started_at").and_then(Value::as_f64).unwrap_or(0.0).max(p.now - p.num("autoswitch.resume_lookback_s"));
     let dirs = helperdoor::folders(rec, session, since).filter(|dirs| dirs[0].is_dir())?;
-    let found = helperdoor::living(&dirs, since, None);
+    let found = helperdoor::living_brief(&dirs, since, None);
     if let Some(why) = found.unknown() { lines.push(format!("helpers of session {session} before its copy: {why}")); }
     let home = Path::new(rec.get("config_home").and_then(Value::as_str).unwrap_or_default());
     let paths = Pass::session_files(&real(home).unwrap_or_else(|| home.to_path_buf()), session, false);
     let mut ran: Vec<Value> = found.helpers.iter().map(|h| json!({"id": h.id, "what": h.what, "lane": h.lane})).collect();
     for d in ended(&p.s, p.now, &paths, &|_, _| false) {
         if ran.iter().any(|h| h["id"] == d.id.as_str()) { continue; }
-        ran.push(json!({"id": d.id, "what": d.name, "lane": helperdoor::named(&dirs, &d.id).and_then(|h| h.lane)}));
+        ran.push(json!({"id": d.id, "what": d.name, "lane": helperdoor::named_brief(&dirs, &d.id).and_then(|h| h.lane)}));
     }
     Some(json!(ran))
 }

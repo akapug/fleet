@@ -89,7 +89,12 @@ pub fn refresher_with_homes(
     shared_homes: SharedHomes,
 ) -> Arc<PrecomputeRefresher> {
     let setting = crate::residentpasses::Setting::from_duty(settings);
-    let setting: SettingsFn = Arc::new(move |key: &str| setting.found(key));
+    let keeper_global = global.to_path_buf();
+    // The seat a line names and the seat it is sent to are this one reading: the keeper of precompute, else the seat named.
+    let setting: SettingsFn = Arc::new(move |key: &str| {
+        let keeper = (key == "precompute.notify_seat").then(|| fleetd_seats::realms::keeper_of(&keeper_global, None, &["precompute", "rust/crates/fleetd-bones/src/precompute.rs"]));
+        keeper.flatten().map(Value::String).or_else(|| setting.found(key))
+    });
     let helper_duty = Arc::clone(&seats);
     let helper_census = seats
         .helper_census()

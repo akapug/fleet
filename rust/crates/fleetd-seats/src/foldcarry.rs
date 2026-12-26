@@ -181,6 +181,24 @@ pub(crate) fn launch_home(agent_cmd: &str) -> Option<PathBuf> {
     None
 }
 
+/// Like [`launch_home`], also expanding `HOME=~` / `HOME=~/...` against `user_home`.
+pub fn launch_home_for(agent_cmd: &str, user_home: &Path) -> Option<PathBuf> {
+    let words = split_words(agent_cmd).ok()?;
+    let from = if words.first().is_some_and(|w| w == "cd") && words.get(2).is_some_and(|w| w == "&&") { 3 } else { 0 };
+    for word in words.into_iter().skip(from) {
+        match word.split_once('=') {
+            Some(("HOME", home)) if home.starts_with('/') => return Some(PathBuf::from(home)),
+            Some(("HOME", home)) if home == "~" || home.starts_with("~/") => {
+                return Some(crate::home::expand_tilde(home, user_home));
+            }
+            Some(_) => continue,
+            None if matches!(word.as_str(), "env" | "exec") => continue,
+            None => return None,
+        }
+    }
+    None
+}
+
 /// The homes a family store is looked for under, in order: the one its launch line sets (the account it runs on now),
 /// then fleet's own (the default account, where a seat ran before a switch moved it).
 pub fn homes(record: &Map<String, Value>) -> Vec<PathBuf> {

@@ -115,8 +115,11 @@ fn resolve_settings_at(raw: std::sync::Arc<Map<String, Value>>, now: f64) -> std
     if now.is_finite() {
         let (valid_from, valid_until) = until_window(&raw, now);
         let mut held = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
+        // A file version only this list still holds is one no read asks for again: kept to the cap, 128 of them and
+        // their merged copies were 60 MiB of the front.
         held.retain(|e| {
-            !(std::sync::Arc::ptr_eq(&e.raw, &raw) && e.valid_from == valid_from && e.valid_until == valid_until)
+            std::sync::Arc::strong_count(&e.raw) > 1
+                && !(std::sync::Arc::ptr_eq(&e.raw, &raw) && e.valid_from == valid_from && e.valid_until == valid_until)
         });
         while held.len() >= SETTINGS_CACHE_CAP {
             held.remove(0);
@@ -208,7 +211,11 @@ pub(super) fn fleet_setting(file: &Map<String, Value>, key: &str, state_root: &P
     let value = own_setting(file, key).or_else(|| shipped_defaults().get(key));
     crate::bootproof::note(key, value);
     if let Some(v) = value {
-        return Ok(v.clone());
+        if !(matches!(key, "seats.headless_state_root" | "seats.state_root")
+            && v.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            return Ok(v.clone());
+        }
     }
     match key {
         "seats.headless_state_root" | "seats.state_root" => Ok(json!(state_root.to_string_lossy())),
@@ -251,6 +258,34 @@ fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Opt
             None => map.remove(key),
         };
     }
+    // The status line's switch and the folder its command writes to (seathooks::place_statusline).
+    match fleet_setting(&map, crate::seathooks::STATUSLINE_KEY, global_dir).ok().filter(Value::is_boolean) {
+        Some(on) => map.insert(crate::seathooks::STATUSLINE_KEY.to_owned(), on),
+        None => map.remove(crate::seathooks::STATUSLINE_KEY),
+    };
+    match fleet_setting(&map, crate::seathooks::STATUSLINE_DIR_KEY, global_dir).ok().and_then(|v| v.as_str().map(|w| w.trim().replace("{global}", &global))) {
+        Some(dir) if dir.starts_with('/') => map.insert(crate::seathooks::STATUSLINE_DIR_KEY.to_owned(), json!(dir)),
+        _ => map.remove(crate::seathooks::STATUSLINE_DIR_KEY),
+    };
+    match fleet_setting(&map, crate::seathooks::STATUSLINE_REFRESH_KEY, global_dir).ok().filter(Value::is_u64) {
+        Some(every) => map.insert(crate::seathooks::STATUSLINE_REFRESH_KEY.to_owned(), every),
+        None => map.remove(crate::seathooks::STATUSLINE_REFRESH_KEY),
+    };
+    // Where the planner keeps them (planner.slots_dir; its default, `.state`, is no catalog row).
+    let memos = fleet_setting(&map, "planner.slots_dir", global_dir).ok().and_then(|v| v.as_str().map(|w| w.trim().replace("{global}", &global)));
+    let memos = global_dir.join(memos.as_deref().unwrap_or(".state"));
+    map.insert(crate::seathooks::STATUSLINE_MEMOS.to_owned(), json!(memos.to_string_lossy()));
+    // The named seats as their records' homes, `*` as the switch: the writer decides by the file it holds.
+    let named = words_from_setting(&map, crate::seathooks::STATUSLINE_SEATS_KEY, global_dir);
+    if named.iter().any(|seat| seat == "*") {
+        map.insert(crate::seathooks::STATUSLINE_KEY.to_owned(), json!(true));
+    }
+    let register = crate::record::Register::new(global_dir.join("fleetd-front/seats"), global_dir.join("seats"));
+    let homes: Vec<Value> = named.iter()
+        .filter_map(|seat| register.get_map(seat).ok().flatten()?.get("config_home").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()).map(PathBuf::from))
+        .map(|home| json!(std::fs::canonicalize(&home).unwrap_or(home).to_string_lossy()))
+        .collect();
+    map.insert(crate::seathooks::STATUSLINE_HOMES.to_owned(), Value::Array(homes));
     let user = global_dir.parent().and_then(Path::parent);
     let hooks_files: Vec<Value> = fleet_setting(&map, crate::seathooks::AGY_FILE_KEY, global_dir).ok()
         .and_then(|v| v.as_array().cloned())
@@ -279,7 +314,7 @@ fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Opt
     map
 }
 
-pub(super) fn launch_release_commit(global_dir: &Path, seat: &str) -> Option<String> {
+pub(crate) fn launch_release_commit(global_dir: &Path, seat: &str) -> Option<String> {
     let (estate_root, artifact_root) = release_roots(global_dir)?;
     crate::record::seat_release_commit_at(&estate_root, artifact_root.as_deref(), seat)
 }
@@ -288,6 +323,11 @@ pub(super) fn launch_release_commit(global_dir: &Path, seat: &str) -> Option<Str
 pub fn live_release_commit(global_dir: &Path) -> Option<String> {
     let (estate_root, _) = release_roots(global_dir)?;
     crate::record::estate_live_release_commit(&estate_root)
+}
+
+/// The estate root whose `live` link [`live_release_commit`] reads.
+pub fn live_estate_root(global_dir: &Path) -> Option<PathBuf> {
+    release_roots(global_dir).map(|(estate_root, _)| estate_root)
 }
 
 /// The estate root (`release.follow.estate_root`) and the door's artifact root (`seats.artifact_root`) as the
@@ -332,11 +372,15 @@ fn running_release_estate() -> Option<PathBuf> {
 pub fn converge_seat_config(global_dir: &Path, state_root: &Path, release_root: Option<&Path>) -> String {
     let homes = converge_hook_homes(global_dir).line();
     let hook_words = hook_settings(global_dir);
+    let duty = super::SeatsDuty::new(global_dir, state_root, None);
     let opencode = crate::seathooks::converge_opencode(&global_dir.join("seats"), &hook_words);
     let devin = crate::seathooks::converge_devin(&global_dir.join("seats"), &hook_words);
-    let codex = crate::seathooks::converge_codex(&hook_words);
+    let codex = if super::lifecycle::has_enrolled_codex_seat(&duty) {
+        crate::seathooks::converge_codex(&hook_words)
+    } else {
+        "no codex seat enrolled".to_owned()
+    };
     let agy = crate::seathooks::converge_agy(&hook_words);
-    let duty = super::SeatsDuty::new(global_dir, state_root, None);
     let (skills, roles, guides) = match super::lifecycle::seat_homes(&duty) {
         Ok(seat_homes) => {
             let skills = super::lifecycle::skills_sync_in(&duty, &seat_homes, "skills sync", true);
@@ -596,6 +640,11 @@ pub(crate) fn read_setting(global_dir: &Path, key: &str) -> Option<Value> {
     read_settings_cached(global_dir).ok()?.get(key).cloned()
 }
 
+/// [`fleet_setting`] for a caller outside the duty.
+pub(crate) fn setting_or_shipped(global_dir: &Path, key: &str) -> Result<Value, String> {
+    fleet_setting(read_settings_cached(global_dir)?.as_ref(), key, global_dir)
+}
+
 pub(super) fn setting_words(map: &Map<String, Value>, key: &str) -> Vec<String> {
     map.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
@@ -667,8 +716,8 @@ fn code_mode_homes_state(global_dir: &Path, state_root: &Path, file: &Map<String
 /// Converge `env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` on one non-proxy Claude seat's `config_home/settings.json`
 /// at seat start: sets `"1"` when the seat or any seat sharing its canonical home is in `seatconfig.code_mode_seats`,
 /// strips a stale word when the home is in `seatconfig.claude_homes` and no listed seat names it, and leaves proxy
-/// homes under `_global/seats/` untouched.
-pub(super) fn converge_seat_code_mode(global_dir: &Path, state_root: &Path, seat: &str, rec: &Map<String, Value>) -> Result<(), String> {
+/// homes under `_global/seats/` untouched. Without `apply`, checks every refusal without writing.
+pub(super) fn converge_seat_code_mode(global_dir: &Path, state_root: &Path, seat: &str, rec: &Map<String, Value>, apply: bool) -> Result<(), String> {
     if rec.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_PROXY) {
         return Ok(());
     }
@@ -688,7 +737,7 @@ pub(super) fn converge_seat_code_mode(global_dir: &Path, state_root: &Path, seat
         return Ok(());
     }
     let words = hook_settings(global_dir);
-    let backups = crate::seathooks::backups_dir(&words)?;
+    let backups = apply.then_some(crate::seathooks::backups_dir(&words)?);
     let listed = words_from_setting(&file, crate::seathooks::CODE_MODE_SEATS_KEY, global_dir);
     if listed.iter().any(|s| s == seat) {
         crate::seathooks::converge_code_mode_file(&anchored, true, true, backups)?;

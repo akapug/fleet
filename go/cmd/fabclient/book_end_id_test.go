@@ -70,8 +70,8 @@ func TestBookVerbsNameTheirBooking(t *testing.T) {
 	if out := run("--hours", "1", "--whole", "a run", "--started"); got["started"] != true || strings.Contains(out, "mark the start") {
 		t.Fatalf("--started sent %v: %q", got, out)
 	}
-	if out := run("--hours", "1", "--whole", "a run"); !strings.Contains(out, "fab book n002 started --id b2") {
-		t.Fatalf("the start's own command names the booking: %q", out)
+	if out := run("--hours", "1", "--whole", "a run"); !strings.Contains(out, "fab lends none of it") || strings.Contains(out, "releases it") || !strings.Contains(out, "end --id b2") {
+		t.Fatalf("a whole booking stands until it ends, and says how: %q", out)
 	}
 }
 

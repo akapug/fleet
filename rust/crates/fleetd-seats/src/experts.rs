@@ -4,26 +4,28 @@
 //! strictly ([`read_strict`]: a registry that will not parse is refused, never rewritten as `{}`, which would erase every
 //! other expert) and replaces it whole (fleetd_infra::fs::replace_atomic). A busy registry writes nothing.
 //!
-//! Served: `expert list | for-files | expire | build | rebuild | open | ask | ask --status | ask --dry-run`, and `session
+//! Served: `expert list | who | for-files | expire | build | rebuild | open | ask | ask --status | ask --dry-run`, and `session
 //! experts` bare, `--register`, `--refresh`, `--retire`, `--drift-apply`. A live `ask` runs on a fork of the session
 //! ([`crate::expert_fork`]), never on the session itself. Refused by name with nothing written (rc 2): `open --at` (the
-//! elder door), `open --apply` on the Claude --bg host, a cross-family `ask`, and `build --session`.
+//! elder door), `open --apply` on the Claude --bg host, and a cross-family `ask`.
 
 use crate::pytext::{clip, epoch_ts, py_repr, truthy};
 use fleetd_infra::duty::CliAnswer;
+use fleetd_infra::filecache::{hold_newest, touch, FileStamp};
 use fleetd_infra::fs::{LockGuard, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const FILE: &str = "session-experts.json";
 pub const BUSY_RC: i32 = 75;
 
-pub const USAGE: &str = "usage: fleet expert list [--json]\n       fleet expert ask <topic|session> <question...> [--repo PATH] [--family FAMILY] [--cold] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--json]\n       fleet expert open <topic> [--repo PATH] [--family FAMILY] [--at SHA] [--apply] [--json]\n       fleet expert build <topic> [--session SID] [--repo PATH] [--files F1,F2] [--rows R1,R2] [--tasks T1,T2] [--seat NAME] [--limit N] [--dry-run] [--json]\n       fleet expert for-files <path...> [--json]\n       fleet expert expire [--topic TOPIC] [--apply] [--json]\n       fleet expert rebuild <topic> [--repo PATH] [--dry-run] [--json]";
+pub const USAGE: &str = "usage: fleet expert list [--json]\n       fleet expert ask <topic|session>[,TOPIC[,TOPIC]] <question...> [--wait] [--repo PATH] [--family FAMILY] [--cold] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--wait] [--json]\n       fleet expert open <topic> [--repo PATH] [--family FAMILY] [--at SHA] [--json]\n       fleet expert open <topic> --goal TEXT [--apply] [--dry-run]\n       fleet expert build <topic> [--session SID] [--repo PATH] [--files F1,F2] [--rows R1,R2] [--tasks T1,T2] [--seat NAME] [--limit N] [--dry-run] [--json]\n       fleet expert who <path|words...> [--json]\n       fleet expert for-files <path...> [--json]\n       fleet expert expire [--topic TOPIC] [--apply] [--json]\n       fleet expert rebuild <topic> [--repo PATH] [--dry-run] [--json]";
 pub const SESSION_USAGE: &str = "usage: fleet session experts [--register <sid> --domain D [--note N] [--face G]] [--refresh <sid>] [--retire <sid> [--to <sid2>]] [--drift-apply '<row json>']";
 pub const SESSION_WRITES: [&str; 4] = ["--register", "--refresh", "--retire", "--drift-apply"];
 
@@ -76,8 +78,16 @@ pub struct Knobs {
     pub cv_tmpdir: Option<String>,
     pub(crate) ask_model: String,
     pub(crate) ask_timeout_s: f64,
+    /// `experts.awake_max_s`: the longest an expert woken for a goal runs.
+    pub(crate) awake_max_s: f64,
+    /// `experts.build_receipt_wait_s`: how long `fleet expert build` packs before it answers its number. A pack not
+    /// over in this time runs on under its record, and the build answers its build_id instead.
+    pub(crate) build_receipt_wait_s: f64,
     /// `experts.ask_warm_ttl_s`: the ceiling on the prompt-cache TTL a session is judged warm against.
     pub(crate) ask_warm_ttl_s: f64,
+    /// `experts.ask_max_tokens`: the context past which an ask, which writes all of it to the cache again, wants
+    /// `--cold`. 0 is no line.
+    pub(crate) ask_max_tokens: i64,
     /// `seats.claude_exe`: the Claude Code program a fork runs.
     pub(crate) claude_exe: String,
     /// `experts.ask_allowed_tools`: the tools an ask's fork may run; it is refused every other call.
@@ -133,6 +143,28 @@ impl Knobs {
                 t
             }
         };
+        let ask_max_tokens = match get("experts.ask_max_tokens") {
+            Ok(Value::Null) | Err(_) => 350_000,
+            Ok(_) => {
+                let t = num("experts.ask_max_tokens")?;
+                if t < 0.0 {
+                    return Err(format!("experts.ask_max_tokens must not be negative ({t})"));
+                }
+                t as i64
+            }
+        };
+        let awake_max_s = num("experts.awake_max_s")?.max(60.0);
+        // A receipt wait is a bound on how long the caller is held, so 0 is honest: answer the number at once.
+        let build_receipt_wait_s = match get("experts.build_receipt_wait_s") {
+            Ok(Value::Null) | Err(_) => 5.0,
+            Ok(_) => {
+                let t = num("experts.build_receipt_wait_s")?;
+                if t < 0.0 {
+                    return Err(format!("experts.build_receipt_wait_s must not be negative ({t})"));
+                }
+                t
+            }
+        };
         let claude_exe = match get("seats.claude_exe") {
             Ok(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
             Ok(Value::String(_)) | Ok(Value::Null) | Err(_) => "claude".to_owned(),
@@ -177,6 +209,9 @@ impl Knobs {
             ask_model,
             ask_timeout_s,
             ask_warm_ttl_s,
+            ask_max_tokens,
+            awake_max_s,
+            build_receipt_wait_s,
             claude_exe,
             ask_allowed_tools,
             ask_stream_keep_kib,
@@ -263,8 +298,51 @@ pub fn read_strict(bytes: &[u8]) -> Result<Table, String> {
     Ok(map.into_iter().collect())
 }
 
-/// The registry as it stands: empty when the file is absent, Err when it does not read strictly.
-pub fn read(global: &Path) -> Result<Table, String> {
+const REGISTRY_CACHE_CAP: usize = 8;
+const REGISTRY_CACHE_BOUND_BYTES: u64 = 32 << 20;
+
+#[derive(Clone)]
+struct CachedRegistry {
+    path: PathBuf,
+    stamp: FileStamp,
+    raw_bytes: u64,
+    table: Arc<Table>,
+}
+
+static REGISTRY_CACHE: OnceLock<Mutex<Vec<CachedRegistry>>> = OnceLock::new();
+
+fn registry_cache() -> &'static Mutex<Vec<CachedRegistry>> {
+    REGISTRY_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "seats.experts.registry",
+                "experts.rs:REGISTRY_CACHE",
+                "settled FileStamp cache for session-experts.json",
+            )
+            .bound(REGISTRY_CACHE_CAP)
+            .bound_bytes(REGISTRY_CACHE_BOUND_BYTES);
+            let Some(held) = REGISTRY_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, v| {
+                let bytes: u64 = v.iter().map(|e| e.raw_bytes).sum();
+                r.entries(v.len()).bytes(bytes)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn evict_registry_cache(path: &Path) {
+    if let Some(cache) = REGISTRY_CACHE.get() {
+        if let Ok(mut held) = cache.lock() {
+            held.retain(|e| e.path != path);
+        }
+    }
+}
+
+fn read_uncached(global: &Path) -> Result<Table, String> {
     let path = registry_path(global);
     match fleetd_infra::fs::read_regular(&path) {
         Ok(bytes) => read_strict(&bytes),
@@ -273,20 +351,93 @@ pub fn read(global: &Path) -> Result<Table, String> {
     }
 }
 
+/// The registry as it stands: empty when the file is absent, Err when it does not read strictly.
+/// Settled regular files hit the bounded `FileStamp` cache (0 B disk read).
+pub fn read(global: &Path) -> Result<Table, String> {
+    let path = registry_path(global);
+    let cache = registry_cache();
+    let pre_stamp = FileStamp::of_file(&path);
+    if let Some(stamp) = pre_stamp {
+        if stamp.settled() {
+            if let Ok(mut held) = cache.lock() {
+                if let Some(pos) = held.iter().position(|e| e.path == path && e.stamp == stamp) {
+                    let table = Arc::clone(&held[pos].table);
+                    touch(&mut held, pos);
+                    return Ok((*table).clone());
+                }
+            }
+        }
+    } else {
+        evict_registry_cache(&path);
+    }
+    let bytes = match fleetd_infra::fs::read_regular(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            evict_registry_cache(&path);
+            return Ok(Table::new());
+        }
+        Err(e) => {
+            evict_registry_cache(&path);
+            return Err(format!("{}: {e}", path.display()));
+        }
+    };
+    let table = match read_strict(&bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            evict_registry_cache(&path);
+            return Err(e);
+        }
+    };
+    if let Some(stamp) = pre_stamp {
+        if FileStamp::of_file(&path) == Some(stamp) {
+            if let Ok(mut held) = cache.lock() {
+                hold_newest(
+                    &mut held,
+                    REGISTRY_CACHE_CAP,
+                    CachedRegistry {
+                        path: path.clone(),
+                        stamp,
+                        raw_bytes: bytes.len() as u64,
+                        table: Arc::new(table.clone()),
+                    },
+                    |a, b| a.path == b.path,
+                );
+            }
+        }
+    }
+    Ok(table)
+}
+
+fn prune_seed_text(table: &mut Table) {
+    for row in table.values_mut() {
+        for key in ["seed_rows", "seed_tasks"] {
+            let Some(Value::Array(seeds)) = row.get_mut(key) else { continue };
+            for seed in seeds.iter_mut() {
+                if let Some(seed) = seed.as_object_mut() {
+                    seed.remove("text");
+                }
+            }
+        }
+    }
+}
+
 // writes: fleet's own
 fn write(global: &Path, table: &Table) -> Result<(), String> {
     let path = registry_path(global);
     let doc = serde_json::to_string_pretty(table).map_err(|e| e.to_string())?;
-    fleetd_infra::fs::replace_atomic(&path, doc.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()))
+    let res = fleetd_infra::fs::replace_atomic(&path, doc.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()));
+    evict_registry_cache(&path);
+    res
 }
 
 /// One read-modify-write under the lock: `edit` answers its result and whether it changed the table; a changed table is
 /// written whole, an unchanged one is not touched.
-fn with_table<T>(global: &Path, wait_s: f64, edit: impl FnOnce(&mut Table) -> Result<(T, bool), Fault>) -> Result<T, Fault> {
+pub(crate) fn with_table<T>(global: &Path, wait_s: f64, edit: impl FnOnce(&mut Table) -> Result<(T, bool), Fault>) -> Result<T, Fault> {
     let _guard = lock(global, wait_s)?;
-    let mut table = read(global)?;
+    let mut table = read_uncached(global)?;
     let (out, changed) = edit(&mut table)?;
     if changed {
+        prune_seed_text(&mut table);
         write(global, &table)?;
     }
     Ok(out)
@@ -343,6 +494,33 @@ pub fn size_class_of(tokens: f64) -> &'static str {
     } else {
         "large"
     }
+}
+
+pub(crate) fn transcript_tokens(bytes: u64) -> i64 {
+    (bytes / 4) as i64
+}
+
+/// A session's transcript size in tokens, read from the file it stands on: the row's own `transcript` field first, else the newest transcript under the Claude config homes `homes` names (the ask's own [`crate::expert_fork::locate`] door, minus its restore).
+pub(crate) fn transcript_tokens_of(row: &Map<String, Value>, homes: &[PathBuf], sid: &str) -> Option<i64> {
+    let named = text(row, "transcript").map(Path::new);
+    let found = named
+        .as_ref()
+        .and_then(|p| fleetd_infra::transcript::in_folder(p.parent()?, sid))
+        .or_else(|| {
+            homes.iter().find_map(|home| {
+                fleetd_infra::transcript::newest_transcript(&home.display().to_string(), sid)
+                    .and_then(|path| fleetd_infra::transcript::in_folder(path.parent()?, sid))
+            })
+        })
+        .map(|(path, meta)| {
+            // A packed twin reads its plain bytes: the size the plain file would hold.
+            if fleetd_infra::transcript::is_packed(&path) {
+                std::fs::symlink_metadata(fleetd_infra::transcript::plain_name(&path)).map(|m| m.len()).unwrap_or_else(|_| meta.len())
+            } else {
+                meta.len()
+            }
+        });
+    found.map(transcript_tokens)
 }
 
 pub fn parse_iso(stamp: Option<&Value>) -> Option<f64> {
@@ -618,14 +796,19 @@ pub fn resolve_pack_harness(state_root: Option<&Path>, seat: Option<&str>, row: 
     }
 }
 
-pub fn build_topic_session(k: &Knobs, topic: &str, repo: Option<&str>, out_dir: &Path, limit: i64, harness: &str) -> Result<(String, Option<String>, i64), String> {
+pub fn build_topic_session(k: &Knobs, topic: &str, repo: Option<&str>, out_dir: &Path, limit: i64, harness: &str, source: Option<&str>) -> Result<(String, Option<String>, i64), String> {
     let cv = k.cv()?;
     std::fs::create_dir_all(out_dir).map_err(|e| format!("cv pack --format session failed: {}: {e}", out_dir.display()))?;
     let mut cmd = Command::new(cv);
     cmd.args(["pack", "--format", "session", "--harness", harness, "--limit"])
         .arg(limit.max(1).to_string())
-        .arg("--out").arg(out_dir)
-        .args(["--json", "--", topic])
+        .arg("--out").arg(out_dir);
+    // `--session`: the pack reads that session alone, read-only, focused by the topic. Spelled with `=`, so a value
+    // that starts with a dash stays a value.
+    if let Some(src) = source {
+        cmd.arg(format!("--session={src}"));
+    }
+    cmd.args(["--json", "--", topic])
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
     if let Some(dir) = repo.map(Path::new).filter(|p| p.is_dir()).and_then(|p| std::fs::canonicalize(p).ok()) {
         cmd.current_dir(dir);
@@ -785,8 +968,6 @@ pub fn expire_idle(global: &Path, e: Expiry, apply: bool, topic: Option<&str>, n
     })
 }
 
-const MAX_SEED_CHARS: usize = 16_000;
-
 pub struct SeedRow {
     pub value: Value,
     pub text: String,
@@ -797,19 +978,10 @@ pub struct SeedTask {
     pub text: String,
 }
 
-fn bounded_seed(text: String) -> String {
-    if text.chars().count() > MAX_SEED_CHARS {
-        let cut: String = text.chars().take(MAX_SEED_CHARS).collect();
-        format!("{cut}\n... [seed truncated to {MAX_SEED_CHARS} chars]")
-    } else {
-        text
-    }
-}
-
+/// The seeds as the registry row stamps them, in order: the ids and their names alone.
 fn seed_texts(rows: &[SeedRow], tasks: &[SeedTask]) -> (Vec<Value>, Vec<Value>) {
-    let row = |r: &SeedRow| json!({"id": r.value.get("id"), "room": r.value.get("room"), "from": r.value.get("from"),
-        "ts": r.value.get("ts"), "text": bounded_seed(r.text.clone())});
-    let task = |t: &SeedTask| json!({"id": t.value.get("id"), "title": t.value.get("title"), "text": bounded_seed(t.text.clone())});
+    let row = |r: &SeedRow| json!({"id": r.value.get("id"), "room": r.value.get("room"), "from": r.value.get("from"), "ts": r.value.get("ts")});
+    let task = |t: &SeedTask| json!({"id": t.value.get("id"), "title": t.value.get("title")});
     (rows.iter().map(row).collect(), tasks.iter().map(task).collect())
 }
 
@@ -968,7 +1140,7 @@ pub fn rebuild_expert(global: &Path, k: &Knobs, sid: &str, row: &Map<String, Val
     let topic = topic_of(row);
     let session_cwd = repo.or_else(|| text(row, "session_cwd")).or_else(|| text(row, "repo")).map(str::to_owned);
     let config_home = text(row, "config_home").map(str::to_owned).or_else(|| claude_config_dir_for(global, text(row, "transcript")));
-    let (new_sid, transcript, tokens) = build_topic_session(k, &topic, session_cwd.as_deref(), &session_out_dir(global), 8, harness)?;
+    let (new_sid, transcript, tokens) = build_topic_session(k, &topic, session_cwd.as_deref(), &session_out_dir(global), 8, harness, None)?;
     let new_cfg = claude_config_dir_for(global, transcript.as_deref()).or(config_home);
     let recipe = Recipe {
         repo: text(row, "repo").map(str::to_owned).or_else(|| session_cwd.clone()),
@@ -1011,6 +1183,21 @@ pub struct Ctx<'a> {
     /// one's own `CLAUDE_CONFIG_DIR`, else its HOME's `.claude`). Every config home may share one `projects/` folder, so
     /// where a transcript lies does not by itself say whose login the session uses. Unbound, no census was read.
     pub session_home: Option<Box<SessionHomeReader<'a>>>,
+    /// Whose each of these is ([`crate::realms::Realms::answer`]), the second word asking how each named seat stands now.
+    /// Unbound (a tooth of the library alone), `who` refuses and `for-files` names no keeper.
+    pub whose: Option<Box<WhoseReader<'a>>>,
+    /// Who asks: an expert's turns are paid by the asker's account, never by whoever once held the conversation.
+    pub asker: Asker,
+}
+
+/// [`Ctx::whose`]: one answer an ask, in their order.
+pub type WhoseReader<'a> = dyn Fn(&[String], bool) -> Vec<Value> + 'a;
+
+/// The seat behind one expert call, as its record files it; empty for a caller that is no seat.
+#[derive(Debug, Clone, Default)]
+pub struct Asker {
+    pub home: Option<String>,
+    pub project: Option<String>,
 }
 
 /// [`Ctx::session_home`]: a session id to every live process holding it, in census order (empty when none does), or why
@@ -1140,6 +1327,7 @@ pub fn serve(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
     let rest = &args[1..];
     match args[0].as_str() {
         "list" => list(ctx, rest),
+        "who" => who(ctx, rest),
         "for-files" => for_files(ctx, rest),
         "expire" => expire(ctx, k, rest),
         "rebuild" => rebuild(ctx, k, rest),
@@ -1153,21 +1341,27 @@ fn list(ctx: &Ctx<'_>, rest: &[String]) -> CliAnswer {
     let Some(a) = parse(rest, &[], &["--json"], &[]).filter(|a| a.words.is_empty()) else {
         return refused(2, "usage: fleet expert list [--json]");
     };
+    let k = match &ctx.knobs {
+        Ok(k) => k,
+        Err(why) => return refused(1, format!("fleet expert list: its settings did not read: {why}")),
+    };
     let table = match read(ctx.global) {
         Ok(t) => t,
         Err(why) => return refused(1, format!("fleet expert list: {why}")),
     };
     let mut rows = active(&table);
     rows.sort_by_key(|(_, r)| topic_of(r));
+    let homes = crate::home::config_homes(&k.hook_homes, ctx.global.parent().unwrap_or(ctx.global));
     let items: Vec<Value> = rows.iter().map(|(sid, r)| {
-        let tokens = got(r, "tokens").cloned().unwrap_or(json!(0));
+        let stamped = got(r, "tokens").and_then(Value::as_i64).unwrap_or(0);
+        let tokens = std::cmp::max(stamped, transcript_tokens_of(r, &homes, sid).unwrap_or(0));
         json!({
             "topic": got(r, "topic").or_else(|| r.get("domain")).cloned().unwrap_or(Value::Null),
             "sid": sid,
             "state": state_of(r),
             "built_at_commit": opt(r.get("built_at_commit")),
             "last_used": opt(used_of(r)),
-            "size_class": got(r, "size_class").cloned().unwrap_or_else(|| json!(size_class_of(tokens.as_f64().unwrap_or(0.0)))),
+            "size_class": got(r, "size_class").cloned().unwrap_or_else(|| json!(size_class_of(tokens as f64))),
             "tokens": tokens,
             "files": got(r, "files").cloned().unwrap_or(json!([])),
             "seat": opt(r.get("seat")),
@@ -1193,6 +1387,17 @@ fn list(ctx: &Ctx<'_>, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
+/// `fleet expert who PATH|WORDS`: the one seat to ask, by the claims in the seat records. Zero and two are said out loud.
+fn who(ctx: &Ctx<'_>, rest: &[String]) -> CliAnswer {
+    let Some(a) = parse(rest, &[], &["--json"], &[]).filter(|a| !a.words.is_empty()) else {
+        return refused(2, "usage: fleet expert who <path|words...> [--json]");
+    };
+    let Some(answer) = ctx.whose.as_ref().and_then(|whose| whose(&[a.words.join(" ")], true).pop()) else {
+        return refused(1, "fleet expert who: no seat records are bound to this call");
+    };
+    if a.flag("--json") { json_answer(&answer) } else { CliAnswer::out(0, vec![s_of(&answer, "said")]) }
+}
+
 fn for_files(ctx: &Ctx<'_>, rest: &[String]) -> CliAnswer {
     let Some(a) = parse(rest, &[], &["--json"], &[]).filter(|a| !a.words.is_empty()) else {
         return refused(2, "usage: fleet expert for-files <path...> [--json]");
@@ -1205,13 +1410,17 @@ fn for_files(ctx: &Ctx<'_>, rest: &[String]) -> CliAnswer {
         "topic": topic_of(&row), "sid": sid, "score": score, "matched": matched, "state": state_of(&row),
         "built_at_commit": opt(row.get("built_at_commit")),
     })).collect();
+    let kept = ctx.whose.as_ref().map(|whose| whose(&a.words, false)).unwrap_or_default();
     if a.flag("--json") {
-        return json_answer(&json!({"matches": out}));
+        let keeper: Map<String, Value> = a.words.iter().cloned().zip(kept.iter().map(|k| k["keeper"].clone())).collect();
+        return json_answer(&json!({"matches": out, "keeper": keeper}));
     }
+    let mut lines: Vec<String> = a.words.iter().zip(&kept).map(|(path, k)| format!("{path}: {}", s_of(k, "said"))).collect();
     if out.is_empty() {
-        return CliAnswer::out(0, vec![format!("fleet expert for-files: no registered expert matches {}", a.words.join(", "))]);
+        lines.push(format!("fleet expert for-files: no registered expert matches {}", a.words.join(", ")));
+        return CliAnswer::out(0, lines);
     }
-    let mut lines = vec![format!("fleet expert for-files ({}):", out.len())];
+    lines.push(format!("fleet expert for-files ({}):", out.len()));
     for m in &out {
         let matched: Vec<&str> = m["matched"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         lines.push(format!("  {:<18} {}  score={}  matched={}", s_of(m, "topic"), sid12(&s_of(m, "sid")), m["score"], matched.join(",")));
@@ -1276,6 +1485,10 @@ fn rebuild(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
         return refused(1, format!("fleet expert rebuild: {want} ({}) was registered before the library and has no recipe to rebuild from; build one with fleet expert build {} --repo PATH --files ...", sid12(&sid), py_repr(want)));
     }
     let topic = topic_of(&row);
+    // A topic repack would drop the session fold, chat rows and tasks this expert was seeded with, then retire it.
+    if ["source_session", "seed_rows", "seed_tasks"].iter().any(|key| got(&row, key).is_some_and(truthy)) {
+        return refused(1, format!("fleet expert rebuild: {want} ({}) was built from a seeded recipe (a source session, chat rows or tasks) this verb cannot replay; the existing expert is unchanged", sid12(&sid)));
+    }
     if a.flag("--dry-run") {
         let repo = a.val("--repo").or_else(|| text(&row, "session_cwd")).or_else(|| text(&row, "repo"));
         let payload = json!({"topic": topic, "sid": sid, "repo": repo, "files": files_of(&row), "retires": sid});
@@ -1298,6 +1511,11 @@ fn rebuild(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
 const BUILD_USAGE: &str = "usage: fleet expert build <topic> [--session SID] [--repo PATH] [--files F1,F2] [--rows R1,R2] [--tasks T1,T2] [--seat NAME] [--limit N] [--dry-run] [--json]";
 
 fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
+    // `fleet expert build --status ID` reads the record a build that outlived its receipt wait left. It is a read:
+    // it never packs, and `writes` says so, so the front's attempts memo never holds it.
+    if let Some(id) = rest.iter().position(|w| w == "--status").and_then(|at| rest.get(at + 1)) {
+        return build_status(ctx, id, rest.iter().any(|w| w == "--json"));
+    }
     let Some(a) = parse(rest, &["--session", "--repo", "--seat", "--limit"], &["--dry-run", "--json"], &["--files", "--rows", "--tasks"])
         .filter(|a| a.words.len() == 1) else {
         return refused(2, BUILD_USAGE);
@@ -1324,9 +1542,11 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
     };
     let rows = csv(a.multi.get("--rows"));
     let tasks = csv(a.multi.get("--tasks"));
-    if let Some(src) = a.val("--session") {
-        return refused(2, format!("fleet expert build: --session {src} folds a source session's topic into the expert's seed and this verb does not run that read yet; nothing ran"));
-    }
+    // --session: the source session the pack folds into the new expert, read-only. The pack mints a fresh session, and
+    // the source is never registered as the expert.
+    let source = a.val("--session");
+    // The pack and the row are two halves of one build: a build that runs on carries these to the thread that ends it.
+    let pack = Pack { repo: repo.clone(), files: files.clone(), seat: seat.clone(), harness: harness.clone(), source: source.map(str::to_owned) };
     let (seeds, task_seeds) = if rows.is_empty() && tasks.is_empty() {
         (Vec::new(), Vec::new())
     } else {
@@ -1338,30 +1558,241 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
     let out_dir = session_out_dir(ctx.global);
     if a.flag("--dry-run") {
         let payload = json!({"topic": topic, "mode": "cv-pack-session", "harness": harness, "limit": limit, "out_dir": out_dir.display().to_string(),
-            "repo": repo, "files": files, "seed_rows": rows.len(), "seed_tasks": tasks.len()});
+            "repo": repo, "files": files, "seed_rows": rows.len(), "seed_tasks": tasks.len(), "source_session": source});
         return if a.flag("--json") { json_answer(&payload) } else {
-            CliAnswer::out(0, vec![format!("fleet expert build (dry-run): cv pack --format session --harness {harness} --limit {limit} --out {} --json {} ({} rows, {} tasks)",
+            let from = source.map(|s| format!(" --session {s}")).unwrap_or_default();
+            CliAnswer::out(0, vec![format!("fleet expert build (dry-run): cv pack --format session --harness {harness} --limit {limit} --out {}{from} --json {} ({} rows, {} tasks)",
                 out_dir.display(), py_repr(topic), rows.len(), tasks.len())])
         };
     }
-    let (sid, transcript, mut tokens) = match build_topic_session(k, topic, repo.as_deref(), &out_dir, limit, &harness) {
-        Ok(built) => built,
-        Err(why) => return refused(1, format!("fleet expert build: {why}")),
+    let build_id = build_key(topic, repo.as_deref(), source, &harness, limit);
+    let record = build_record_path(ctx.global, &build_id);
+    let running = json!({"build_id": build_id, "topic": topic, "source_session": source, "status": "running",
+        "started_at": epoch_ts(ctx.now), "owner_pid": std::process::id(),
+        "owner_start": json!(fleetd_infra::proc::process_starttime(std::process::id()))});
+    // A record that says the build is running, and a build still under way by the probe below, is one this ask joins
+    // instead of packing a second expert for the same words.
+    if let Ok(rec) = read_build_record(&record) {
+        if rec["status"] == json!("running") && build_is_running(&record) {
+            return running_answer(&rec, a.flag("--json"));
+        }
+    }
+    // The record exists before its lock is taken, the way an ask takes its own ([`ask`]): a lock on a path with no
+    // directory under it refuses, and a reader must never find a record whose worker never held it.
+    if let Err(why) = write_build_record(&record, &running) {
+        return refused(1, format!("fleet expert build: its record did not write ({why}); nothing ran"));
+    }
+    let worker = match LockGuard::try_existing(&record) {
+        Ok(guard) => guard,
+        Err(e) => return refused(1, format!("fleet expert build: cannot hold its record ({e}); nothing ran")),
     };
+    // The pack runs on a thread of its own either way, and the caller waits at most `experts.build_receipt_wait_s` for
+    // it: a pack over inside that wait answers its row on this thread exactly as a short build always has, and a pack
+    // still going answers its number and the line that reads its end.
+    let run = Run { knobs: k.clone(), id: build_id.clone(), record: record.clone(), worker, out_dir: out_dir.clone(), now: ctx.now,
+        plan: Plan { topic: topic.to_owned(), limit, seeds, task_seeds, pack } };
+    let (answer_tx, answer_rx) = std::sync::mpsc::sync_channel::<CliAnswer>(1);
+    let started = spawn_build(ctx.global.to_path_buf(), run, answer_tx);
+    match started {
+        Ok(handle) => keep_build(&build_id, handle),
+        Err(e) => {
+            let _ = write_build_record(&record, &json!({"build_id": build_id, "topic": topic, "status": "error",
+                "error": format!("the build's thread did not start: {e}")}));
+            return refused(1, format!("fleet expert build: the build's thread did not start ({e}); nothing ran"));
+        }
+    }
+    if let Ok(answer) = answer_rx.recv_timeout(safe_duration_secs(k.build_receipt_wait_s, 0.0)) {
+        return answer;
+    }
+    running_answer(&running, a.flag("--json"))
+}
+
+/// What the thread that ends a build runs on: the pack's own words, the knobs and the clock it packs under, the record
+/// it writes its end to, and the lock that tells `build --status` the build is still going.
+struct Run {
+    knobs: Knobs,
+    id: String,
+    record: PathBuf,
+    worker: LockGuard,
+    out_dir: PathBuf,
+    now: f64,
+    plan: Plan,
+}
+
+/// What one build call names: the topic and the limit its answer is told in, the seeds that join the transcript, and
+/// the pack the row is stamped with.
+struct Plan {
+    topic: String,
+    limit: i64,
+    seeds: Vec<SeedRow>,
+    task_seeds: Vec<SeedTask>,
+    pack: Pack,
+}
+
+/// Whether a build this process started is still going: its record says so and its owner process is alive. The worker
+/// lock is not asked: its terminal replacement unlinks the very inode it locked (crate::fleetd_infra::fs's own words:
+/// "a lock file its holder unlinked or replaced after this call opened it"), so a build that ended a moment ago would
+/// still read as running, and a second try would join nothing and pack a second expert.
+fn build_is_running(record: &Path) -> bool {
+    match read_build_record(record) {
+        Ok(rec) if rec["status"] == json!("running") => owner_alive(&rec),
+        _ => false,
+    }
+}
+
+/// What the row a build registers is stamped with: everything the call named, carried from the caller to whichever
+/// thread ends the build, so a build that runs on registers the row its caller asked for and no other.
+#[derive(Clone)]
+struct Pack {
+    repo: Option<String>,
+    files: Vec<String>,
+    seat: Option<String>,
+    harness: String,
+    source: Option<String>,
+}
+
+/// The pack and the row it registers: one thread, one record, one answer. The record is written before the answer goes
+/// back, so a caller that hears "done" reads a record that already says done; the answer itself goes back only when the
+/// pack ends inside the receipt wait, and a caller that waits past it answers the build's number instead.
+fn spawn_build(global: PathBuf, run: Run, answer_tx: std::sync::mpsc::SyncSender<CliAnswer>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let Run { knobs, id, record, worker, out_dir, now, plan } = run;
+    let duty_name = format!("expert-build-{}", clip(&id, 8));
+    let started = std::thread::Builder::new().name(duty_name).spawn(move || {
+        let _worker = worker;
+        let ctx = Ctx { global: &global, knobs: Ok(knobs.clone()), cwd: None, now, state_root: None, seed_rows: None,
+            seed_tasks: None, session_home: None, whose: None, asker: Asker::default() };
+        let (topic, repo, harness, source) = (plan.topic.clone(), plan.pack.repo.clone(), plan.pack.harness.clone(), plan.pack.source.clone());
+        let packed = build_topic_session(&knobs, &topic, repo.as_deref(), &out_dir, plan.limit, &harness, source.as_deref());
+        let packed_sid = packed.as_ref().ok().map(|(sid, _, _)| sid.clone());
+        let done = match packed {
+            Ok(packed) => build_answer(&ctx, &knobs, false, &id, packed, plan, now),
+            Err(why) => {
+                let _ = write_build_record(&record, &json!({"build_id": id, "topic": topic, "status": "error", "error": why}));
+                refused(1, format!("fleet expert build: {why}"))
+            }
+        };
+        // Even if the replacement fails, dropping the worker lock tells --status this build ended.
+        let end = match (&done.rc, &packed_sid) {
+            (0, Some(sid)) => json!({"build_id": id, "topic": topic, "status": "done", "sid": sid}),
+            _ => json!({"build_id": id, "topic": topic, "status": "error", "error": done.notes.join(" ")}),
+        };
+        if let Err(why) = write_build_record(&record, &end) {
+            eprintln!("fleet expert build {id}: terminal record did not write: {why}");
+        }
+        let _ = answer_tx.send(done);
+    });
+    started
+}
+
+/// What a build that is running answers: its number, and the line that reads its end.
+fn running_answer(rec: &Value, flag_json: bool) -> CliAnswer {
+    let id = s_of(rec, "build_id");
+    if flag_json {
+        return json_answer(rec);
+    }
+    CliAnswer::out(0, vec![
+        format!("fleet expert build {id} is already running for {}", py_repr(&s_of(rec, "topic"))),
+        format!("  `fleet expert build --status {id}` reads its end"),
+    ])
+}
+
+/// `fleet expert build --status ID`: the record a build left. A read, never a pack (`writes` says so), so the front's
+/// attempts memo never holds it.
+fn build_status(ctx: &Ctx<'_>, id: &str, a_json: bool) -> CliAnswer {
+    let Some(path) = build_record_path_opt(ctx.global, id) else {
+        return refused(2, format!("fleet expert build --status: invalid build_id {}", py_repr(id)));
+    };
+    match read_build_record(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => refused(1, format!("fleet expert build --status: unknown build_id {}", py_repr(id))),
+        Err(e) => refused(1, format!("fleet expert build --status: unreadable record {id}: {e}")),
+        Ok(mut rec) => {
+            // The worker holds the running inode through its terminal replacement. If it let that inode go, the build
+            // ended without writing its end: say so by name rather than report a build that never finishes.
+            if rec["status"] == json!("running") && LockGuard::try_existing(&path).is_err() {
+                rec["status"] = json!("lost");
+            }
+            if a_json {
+                return json_answer(&rec);
+            }
+            let mut lines = vec![format!("fleet expert build {}: {} (topic={})", field_str(&rec, "build_id"), field_str(&rec, "status"), field_str(&rec, "topic"))];
+            match rec["status"].as_str() {
+                Some("done") => lines.push(format!("  sid {}", s_of(&rec, "sid"))),
+                Some("error") => lines.push(format!("  {}", field_str(&rec, "error"))),
+                _ => lines.push(format!("  `fleet expert build --status {}` reads its end", field_str(&rec, "build_id"))),
+            }
+            CliAnswer::out(0, lines)
+        }
+    }
+}
+
+/// The build's own identity: a hash of everything that makes the call the call, so a build asked again while it runs
+/// computes the same id and finds the record its first run left. It never reads the clock or random bytes: an id that
+/// changes between two runs of one call is an id that starts a second expert.
+fn build_key(topic: &str, repo: Option<&str>, source: Option<&str>, harness: &str, limit: i64) -> String {
+    let parts = [topic, repo.unwrap_or(""), source.unwrap_or(""), harness, &limit.to_string()].join("\0");
+    fleetd_infra::crypto::sha256_hex(parts.as_bytes())[..16].to_owned()
+}
+
+/// A build's record: `<global>/.state/experts/builds/<build_id>.json`, the shape [`ask_record_path`] gives an ask.
+fn build_record_path(global: &Path, build_id: &str) -> PathBuf {
+    global.join(".state").join("experts").join("builds").join(format!("{build_id}.json"))
+}
+
+/// [`build_record_path`] over an id a caller named: `None` for one no record could be filed under.
+fn build_record_path_opt(global: &Path, build_id: &str) -> Option<PathBuf> {
+    let ok = (4..=64).contains(&build_id.len()) && build_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    ok.then(|| build_record_path(global, build_id))
+}
+
+fn read_build_record(path: &Path) -> std::io::Result<Value> {
+    let bytes = fleetd_infra::fs::read_regular(path)?;
+    fleetd_infra::json::decode(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// A build's record written atomically. The worker holds the path's lock through it, so a reader never sees a half
+/// record and never mistakes a running build for an ended one.
+// writes: fleet's own
+fn write_build_record(path: &Path, payload: &Value) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let doc = serde_json::to_string_pretty(payload).map_err(|e| e.to_string())?;
+    fleetd_infra::fs::replace_atomic(path, doc.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The record's one string, as py text.
+fn field_str(rec: &Value, key: &str) -> String {
+    crate::pytext::py_str(rec.get(key))
+}
+
+/// The rest of a build once its pack is done: the seeds join the transcript, and the row is registered. Every build
+/// ends here: on this thread when the pack is over inside the receipt wait, on the thread [`spawn_build`] hands it to
+fn build_answer(ctx: &Ctx<'_>, k: &Knobs, flag_json: bool, build_id: &str,
+    packed: (String, Option<String>, i64), plan: Plan, now: f64) -> CliAnswer {
+    let record = build_record_path(ctx.global, build_id);
+    let Plan { topic, seeds, task_seeds, pack, .. } = plan;
+    let Pack { repo, files, seat, harness, source } = pack;
+    let (sid, transcript, mut tokens) = packed;
     let seed_tokens = seed_tokens(&seeds, &task_seeds);
-    let (seed_rows, seed_tasks) = match append_seeds(transcript.as_deref(), &sid, seeds, task_seeds, repo.as_deref(), ctx.now) {
+    let (seed_rows, seed_tasks) = match append_seeds(transcript.as_deref(), &sid, seeds, task_seeds, repo.as_deref(), now) {
         Ok(seeds) => seeds,
-        Err(why) => return refused(1, format!("fleet expert build: {why}")),
+        Err(why) => {
+            let _ = write_build_record(&record, &json!({"build_id": build_id, "status": "error", "error": why}));
+            return refused(1, format!("fleet expert build: {why}"));
+        }
     };
     tokens = tokens.max(seed_tokens);
     let n_rows = seed_rows.len();
     let n_tasks = seed_tasks.len();
-    let recipe = Recipe { repo, files, tokens, transcript, seat, config_home: None, session_cwd: None, harness: Some(harness), seed_rows, seed_tasks, source_session: None };
-    match register(ctx.global, k.expiry.lock_wait_s, &sid, topic, &recipe, "archived", ctx.now) {
-        Ok(row) if a.flag("--json") => json_answer(&json!({"sid": sid, "expert": row})),
+    let recipe = Recipe { repo, files, tokens, transcript, seat, config_home: None, session_cwd: None, harness: Some(harness.to_owned()), seed_rows, seed_tasks, source_session: source };
+    match register(ctx.global, k.expiry.lock_wait_s, &sid, topic.as_str(), &recipe, "archived", now) {
+        Ok(row) if flag_json => json_answer(&json!({"build_id": build_id, "status": "done", "sid": sid, "expert": row})),
         Ok(row) => CliAnswer::out(0, vec![format!("fleet expert build: registered {} -> {} (commit {}, {} files, {} rows, {} tasks)",
-            py_repr(topic), sid12(&sid), sha12(row.get("built_at_commit")), files_of(&row).len(), n_rows, n_tasks)]),
-        Err(why) => refused(1, format!("fleet expert build: {why}")),
+            py_repr(&topic), sid12(&sid), sha12(row.get("built_at_commit")), files_of(&row).len(), n_rows, n_tasks)]),
+        Err(why) => {
+            let _ = write_build_record(&record, &json!({"build_id": build_id, "status": "error", "error": why.to_string()}));
+            refused(1, format!("fleet expert build: {why}"))
+        }
     }
 }
 
@@ -1373,31 +1804,45 @@ fn pack_harness(ctx: &Ctx<'_>, row: &Map<String, Value>, seat: Option<&str>) -> 
 
 fn resolve_seeds(ctx: &Ctx<'_>, rows: &[String], tasks: &[String]) -> Result<(Vec<SeedRow>, Vec<SeedTask>), String> {
     let mut seeds: Vec<SeedRow> = Vec::new();
-    for token in rows {
-        let Some(id) = normalize_row_id(token) else {
-            return Err(format!("--rows {token:?} is not a valid 8-40 hex chat row id"));
+    if !rows.is_empty() {
+        let mut ids = Vec::with_capacity(rows.len());
+        for token in rows {
+            let Some(id) = normalize_row_id(token) else {
+                return Err(format!("--rows {token:?} is not a valid 8-40 hex chat row id"));
+            };
+            ids.push(id);
+        }
+        let Some(reader) = ctx.seed_rows.as_ref() else {
+            return Err("--rows needs the chat row reader, which this front did not bind".into());
         };
-        match ctx.seed_rows.as_ref() {
-            None => return Err("--rows needs the chat row reader, which this front did not bind".into()),
-            Some(reader) => match reader(std::slice::from_ref(&id)).into_iter().next() {
+        let mut answers = reader(&ids).into_iter();
+        for id in &ids {
+            match answers.next() {
                 Some(Ok(row)) => seeds.push(row),
                 Some(Err(why)) => return Err(format!("--rows {id}: {why}")),
                 None => return Err(format!("--rows {id}: the chat row reader answered nothing")),
-            },
+            }
         }
     }
     let mut task_seeds: Vec<SeedTask> = Vec::new();
-    for token in tasks {
-        let Some(id) = normalize_task_id(token) else {
-            return Err(format!("--tasks {token:?} is not a valid task id (want task/<id>, #<id>, or <id>)"));
+    if !tasks.is_empty() {
+        let mut ids = Vec::with_capacity(tasks.len());
+        for token in tasks {
+            let Some(id) = normalize_task_id(token) else {
+                return Err(format!("--tasks {token:?} is not a valid task id (want task/<id>, #<id>, or <id>)"));
+            };
+            ids.push(id);
+        }
+        let Some(reader) = ctx.seed_tasks.as_ref() else {
+            return Err("--tasks needs the task reader, which this front did not bind".into());
         };
-        match ctx.seed_tasks.as_ref() {
-            None => return Err("--tasks needs the task reader, which this front did not bind".into()),
-            Some(reader) => match reader(std::slice::from_ref(&id)).into_iter().next() {
+        let mut answers = reader(&ids).into_iter();
+        for id in &ids {
+            match answers.next() {
                 Some(Ok(row)) => task_seeds.push(row),
                 Some(Err(why)) => return Err(format!("--tasks {id}: {why}")),
                 None => return Err(format!("--tasks {id}: the task reader answered nothing")),
-            },
+            }
         }
     }
     Ok((seeds, task_seeds))
@@ -1458,62 +1903,153 @@ fn ask_record_path(global: &Path, ask_id: &str) -> Option<PathBuf> {
     ok.then(|| global.join(".state").join("experts").join("asks").join(format!("{ask_id}.json")))
 }
 
-fn ask_status(ctx: &Ctx<'_>, a: &Args, ask_id: &str) -> CliAnswer {
-    if !a.words.is_empty() {
-        return refused(2, "usage: fleet expert ask --status <ask_id> [--json]");
-    }
+/// The record of `ask_id` as it stands now, or why it does not read. A record still `running` whose worker is gone reads
+/// `lost`; a finished one says its seconds and tokens; one that joins several topics' asks holds each of theirs.
+fn load_ask(ctx: &Ctx<'_>, ask_id: &str) -> Result<Value, CliAnswer> {
     let Some(path) = ask_record_path(ctx.global, ask_id) else {
-        return refused(2, format!("fleet expert ask --status: invalid ask_id {}", py_repr(ask_id)));
+        return Err(refused(2, format!("fleet expert ask --status: invalid ask_id {}", py_repr(ask_id))));
     };
     let read_ask_record = |path: &Path| -> std::io::Result<Value> {
         let bytes = fleetd_infra::fs::read_regular(path)?;
         fleetd_infra::json::decode(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     };
-    let rec = match read_ask_record(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return refused(1, format!("fleet expert ask --status: unknown ask_id {}", py_repr(ask_id))),
-        Err(e) => return refused(1, format!("fleet expert ask --status: unreadable record {ask_id}: {e}")),
+    let unreadable = |e: std::io::Error| refused(1, format!("fleet expert ask --status: unreadable record {ask_id}: {e}"));
+    let mut rec = match read_ask_record(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(refused(1, format!("fleet expert ask --status: unknown ask_id {}", py_repr(ask_id)))),
+        Err(e) => return Err(unreadable(e)),
         Ok(rec) => rec,
     };
+    if rec["asks"].is_array() {
+        return joined_ask(ctx, rec);
+    }
     // The worker holds the running inode through terminal replacement. If it released that inode, re-read
     // the path: the answer may have replaced our first read while we were checking the lock. Older records
     // have only the resident identity, as in crate::foldjob.
-    let mut rec = rec;
     if rec["status"] == "running" {
         if rec["worker_lock"] == true {
             match LockGuard::try_existing(&path) {
                 Ok(_guard) => {
-                    rec = match read_ask_record(&path) {
-                        Ok(value) => value,
-                        Err(e) => return refused(1, format!("fleet expert ask --status: unreadable record {ask_id}: {e}")),
-                    };
+                    rec = read_ask_record(&path).map_err(unreadable)?;
                     if rec["status"] == "running" {
                         rec["status"] = json!("lost");
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return refused(1, format!("fleet expert ask --status: cannot check worker for {ask_id}: {e}")),
+                Err(e) => return Err(refused(1, format!("fleet expert ask --status: cannot check worker for {ask_id}: {e}"))),
             }
         } else if !owner_alive(&rec) {
             rec["status"] = json!("lost");
         }
     }
+    if let Some(u) = rec.get("usage").filter(|u| u.is_object()) {
+        let of = |key: &str| u.get(key).and_then(Value::as_i64).unwrap_or(0);
+        rec["tokens"] = json!({"cache_read": of("cache_read_input_tokens"), "cache_written": of("cache_creation_input_tokens"), "out": of("output_tokens")});
+    }
+    if let Some(seconds) = rec.get("elapsed_s").cloned() {
+        rec["seconds"] = seconds;
+    }
+    Ok(rec)
+}
+
+/// The record that joins several topics' asks, with each one's record in its place, the sum of their tokens and the
+/// longest of their seconds (they ran side by side). Running while one runs; else done when one answered.
+fn joined_ask(ctx: &Ctx<'_>, mut rec: Value) -> Result<Value, CliAnswer> {
+    let mut asks = Vec::new();
+    for entry in rec["asks"].as_array().cloned().unwrap_or_default() {
+        asks.push(match entry.get("ask_id").and_then(Value::as_str) {
+            Some(id) => load_ask(ctx, id)?,
+            None => entry,
+        });
+    }
+    let status = |want: &str| asks.iter().any(|a| a["status"] == want);
+    rec["status"] = json!(if status("running") { "running" } else if status("done") { "done" } else { "error" });
+    let sum = |key: &str| asks.iter().filter_map(|a| a["tokens"][key].as_i64()).sum::<i64>();
+    rec["tokens"] = json!({"cache_read": sum("cache_read"), "cache_written": sum("cache_written"), "out": sum("out")});
+    rec["seconds"] = json!(asks.iter().filter_map(|a| a["seconds"].as_f64()).fold(0.0, f64::max));
+    rec["asks"] = Value::Array(asks);
+    Ok(rec)
+}
+
+/// `--wait`: hold the call until the ask (every topic of a joined one) is over, or `experts.ask_timeout_s` has passed.
+/// The caller's client asks again with the same attempt past the front's handler deadline, as it does for a land.
+fn wait_for(ctx: &Ctx<'_>, k: &Knobs, ask_id: &str) {
+    let until = std::time::Instant::now() + safe_duration_secs(k.ask_timeout_s, 0.0);
+    while std::time::Instant::now() < until && load_ask(ctx, ask_id).is_ok_and(|rec| rec["status"] == "running") {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn ask_status(ctx: &Ctx<'_>, k: &Knobs, a: &Args, ask_id: &str) -> CliAnswer {
+    if !a.words.is_empty() {
+        return refused(2, "usage: fleet expert ask --status <ask_id> [--wait] [--json]");
+    }
+    if a.flag("--wait") {
+        wait_for(ctx, k, ask_id);
+    }
+    ask_show(ctx, a, ask_id)
+}
+
+fn ask_show(ctx: &Ctx<'_>, a: &Args, ask_id: &str) -> CliAnswer {
+    let rec = match load_ask(ctx, ask_id) {
+        Ok(rec) => rec,
+        Err(why) => return why,
+    };
     if a.flag("--json") {
         return json_answer(&rec);
     }
+    let Some(asks) = rec["asks"].as_array() else {
+        return CliAnswer::out(0, ask_lines(&rec));
+    };
+    let answered = asks.iter().filter(|a| a["status"] == "done").count();
+    let mut lines = vec![format!("fleet expert ask {}: {} ({answered} of {} answered)", s_of(&rec, "ask_id"), s_of(&rec, "status"), asks.len())];
+    for one in asks {
+        lines.push(format!("== {}", s_of(one, "topic")));
+        if one.get("ask_id").is_some() {
+            lines.extend(ask_lines(one));
+        } else {
+            lines.push(format!("  not asked: {}", s_of(one, "error")));
+        }
+    }
+    let tokens = |key: &str| rec["tokens"][key].as_i64().unwrap_or(0);
+    lines.push(format!("sum: {} read from cache, {} written, {} out; longest {:.1}s", tokens("cache_read"), tokens("cache_written"), tokens("out"), rec["seconds"].as_f64().unwrap_or(0.0)));
+    if rec["status"] == "running" {
+        lines.push(format!("  still running: `fleet expert ask --status {ask_id} --wait` reads the rest"));
+    }
+    CliAnswer::out(0, lines)
+}
+
+/// One ask's record, as `--status` shows it: its state and cost first, then the answer or why there is none.
+fn ask_lines(rec: &Value) -> Vec<String> {
     let elapsed = rec.get("elapsed_s").and_then(Value::as_f64).map_or_else(|| "-".to_owned(), |e| format!("{e:.1}s"));
     let topic = rec.get("topic").and_then(Value::as_str).map_or_else(|| "None".to_owned(), py_repr);
     let field = |k: &str| crate::pytext::py_str(rec.get(k));
-    let mut lines = vec![format!("fleet expert ask {}: {} (topic={topic}, sid={}, elapsed={elapsed})", field("ask_id"), field("status"), sid12(&s_of(&rec, "sid")))];
-    match s_of(&rec, "status").as_str() {
-        "done" if !s_of(&rec, "answer").is_empty() => {
-            lines.extend(s_of(&rec, "answer").lines().map(str::to_owned));
+    let mut lines = vec![format!("fleet expert ask {}: {} (topic={topic}, sid={}, elapsed={elapsed})", field("ask_id"), field("status"), sid12(&s_of(rec, "sid")))];
+    if rec["status"] != "running" {
+        let tokens = |key: &str| rec["tokens"][key].as_i64().unwrap_or(0);
+        lines.push(if rec["tokens"].is_object() {
+            format!("  cost: {elapsed}; tokens: {} read from cache, {} written, {} out", tokens("cache_read"), tokens("cache_written"), tokens("out"))
+        } else {
+            format!("  cost: {elapsed}; tokens: the fork reported no total")
+        });
+    }
+    match s_of(rec, "status").as_str() {
+        "done" if !s_of(rec, "answer").is_empty() => {
+            lines.extend(s_of(rec, "answer").lines().map(str::to_owned));
             let usage = |key: &str| rec["first_usage"].get(key).and_then(Value::as_i64).unwrap_or(0);
-            lines.push(format!("  first request: cache read {}, cache write {}, input {}; the author's transcript {}",
-                usage("cache_read_input_tokens"), usage("cache_creation_input_tokens"), usage("input_tokens"),
+            let read = usage("cache_read_input_tokens");
+            let written = usage("cache_creation_input_tokens");
+            let init = s_of(rec, "init_model");
+            let cache = if read == 0 {
+                format!("cache read 0, cache write {written}: this fork's prompt shared no cache prefix, so it paid for the whole context; a later ask reads the {written} tokens this fork wrote when its prompt prefix matches")
+            } else {
+                format!("cache read {read}, cache write {written}: a later ask reads this fork's cache write when its prompt prefix matches")
+            };
+            let model = if init.is_empty() { String::new() } else { format!(" model={init},") };
+            lines.push(format!("  first request:{model} {cache}; the author's transcript {}",
                 if rec["author_untouched"].as_bool() == Some(true) { "is untouched" } else { "CHANGED under the ask" }));
         }
-        "error" if !s_of(&rec, "error").is_empty() => {
-            lines.push(format!("  error: {}", s_of(&rec, "error")));
+        "error" if !s_of(rec, "error").is_empty() => {
+            lines.push(format!("  error: {}", s_of(rec, "error")));
             if rec["author_untouched"].as_bool() == Some(false) {
                 lines.push("  the author's transcript CHANGED under the ask".to_owned());
             }
@@ -1525,7 +2061,7 @@ fn ask_status(ctx: &Ctx<'_>, a: &Args, ask_id: &str) -> CliAnswer {
     if let Some(stream) = rec.get("stream").and_then(Value::as_str) {
         lines.push(format!("  stream: {stream}"));
     }
-    CliAnswer::out(0, lines)
+    lines
 }
 
 /// Whether the resident that started a running ask (its pid and start time) is still alive.
@@ -1535,15 +2071,17 @@ fn owner_alive(rec: &Value) -> bool {
     matches!((pid, start), (Some(pid), Some(start)) if fleetd_infra::proc::process_starttime(pid) == Some(start))
 }
 
-const ASK_USAGE: &str = "usage: fleet expert ask <topic|session> <question...> [--repo PATH] [--family FAMILY] [--cold] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--json]";
+const ASK_USAGE: &str = "usage: fleet expert ask <topic|session>[,TOPIC[,TOPIC]] <question...> [--wait] [--repo PATH] [--family FAMILY] [--cold] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--wait] [--json]";
+/// The most topics one `ask A,B,C` names.
+const ASK_MOST_TOPICS: usize = 3;
 
 fn ask_open(ctx: &Ctx<'_>, k: &Knobs, sub: &str, rest: &[String]) -> CliAnswer {
     if sub == "ask" {
-        let Some(a) = parse(rest, &["--repo", "--family", "--status"], &["--dry-run", "--json", "--cold"], &[]) else {
+        let Some(a) = parse(rest, &["--repo", "--family", "--status"], &["--dry-run", "--json", "--cold", "--wait"], &[]) else {
             return refused(2, ASK_USAGE);
         };
         if let Some(id) = a.val("--status") {
-            return ask_status(ctx, &a, id);
+            return ask_status(ctx, k, &a, id);
         }
         return ask(ctx, k, &a);
     }
@@ -1572,7 +2110,7 @@ fn ask_open(ctx: &Ctx<'_>, k: &Knobs, sub: &str, rest: &[String]) -> CliAnswer {
     let bg = mode != "bounded-pack" && k.expiry.bg_host && is_claude_harness(&row);
     let dry = a.flag("--dry-run");
     if bg && a.flag("--apply") && !dry {
-        return refused(2, "fleet expert open --apply: waking the expert on the Claude --bg host (experts.claude_bg_host) is not supported in fleet 0.1 yet; resume it with the line `fleet expert open TOPIC` prints; nothing ran");
+        return refused(2, "fleet expert open --apply: an expert is woken for one goal: `fleet expert open TOPIC --goal TEXT --apply`; nothing ran");
     }
     let cmd = if mode == "bounded-pack" {
         let fam = a
@@ -1616,26 +2154,102 @@ fn ask_open(ctx: &Ctx<'_>, k: &Knobs, sub: &str, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// `fleet expert ask <topic|session> <question...>`: the question asked on a fork of the session a registered topic names, or
-/// of the session id given, while that session may still be working ([`crate::expert_fork`]). A cold session is refused by
-/// name, with its age, unless --cold is given; --dry-run shows the plan and runs nothing.
+/// `fleet expert ask TOPIC[,TOPIC[,TOPIC]] <question...>`: the question asked of each at the same moment
+/// ([`ask_one`]), under one ask id when there are several. A topic that cannot be asked says why and does not hold the
+/// others. `--wait` answers once they are over ([`wait_for`]); joining the answers is the asker's work.
 fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
     if a.words.len() < 2 {
         return refused(2, ASK_USAGE);
     }
-    let target = a.words[0].clone();
+    let topics: Vec<&str> = a.words[0].split(',').collect();
     let question = a.words[1..].join(" ");
+    let mut started = None;
+    if let [target] = topics[..] {
+        let answer = ask_one(ctx, k, a, target, &question, &mut started);
+        return match started {
+            Some(id) if a.flag("--wait") => {
+                wait_for(ctx, k, &id);
+                ask_show(ctx, a, &id)
+            }
+            _ => answer,
+        };
+    }
+    let twice = topics.iter().enumerate().any(|(i, t)| topics[..i].contains(t));
+    if topics.len() > ASK_MOST_TOPICS || twice || topics.iter().any(|t| t.is_empty()) {
+        return refused(2, format!("fleet expert ask: name 1 to {ASK_MOST_TOPICS} topics, each once, joined by commas; nothing ran"));
+    }
+    let (mut lines, mut asks, mut notes) = (Vec::new(), Vec::new(), Vec::new());
+    for topic in topics {
+        let mut id = None;
+        let answer = ask_one(ctx, k, a, topic, &question, &mut id);
+        if a.flag("--dry-run") {
+            lines.extend(answer.lines);
+            notes.extend(answer.notes);
+            continue;
+        }
+        match id {
+            Some(id) => {
+                // The last line of a text answer names its own --status call: the joined id stands in its place.
+                if !a.flag("--json") {
+                    lines.extend(answer.lines[..answer.lines.len().saturating_sub(1)].iter().cloned());
+                }
+                asks.push(json!({"topic": topic, "ask_id": id}));
+            }
+            None => {
+                let why = answer.notes.join("; ");
+                lines.push(format!("fleet expert ask {}: not asked: {why}", py_repr(topic)));
+                notes.push(why.clone());
+                asks.push(json!({"topic": topic, "status": "error", "error": why}));
+            }
+        }
+    }
+    if a.flag("--dry-run") {
+        return CliAnswer { lines, notes, rc: 0 };
+    }
+    if !asks.iter().any(|one| one.get("ask_id").is_some()) {
+        return CliAnswer { lines: Vec::new(), notes, rc: 1 };
+    }
+    let id = crate::fold::uuid4();
+    let mut record = json!({"ask_id": id, "asked_at": epoch_ts(ctx.now), "asks": asks});
+    if let Err(why) = write_ask_record(ctx.global, &id, &record) {
+        lines.push(format!("  the joined record did not write ({why}): read each ask id above with `fleet expert ask --status`"));
+        return CliAnswer { lines, notes, rc: 1 };
+    }
+    if a.flag("--wait") {
+        wait_for(ctx, k, &id);
+        return ask_show(ctx, a, &id);
+    }
+    if a.flag("--json") {
+        record["status"] = json!("running");
+        return json_answer(&record);
+    }
+    lines.push(format!("asked together as {id}; `fleet expert ask --status {id} --wait` reads every answer"));
+    CliAnswer::out(0, lines)
+}
+
+/// One topic's (or session id's) ask: the question asked on a fork of its session ([`crate::expert_fork`]), while that
+/// session may still be working. Warm or cold, a context over `experts.ask_max_tokens` is refused by name and price
+/// unless --cold is given; --dry-run shows the plan and runs nothing. `started` takes the id of an ask that runs.
+fn ask_one(ctx: &Ctx<'_>, k: &Knobs, a: &Args, target: &str, question: &str, started: &mut Option<String>) -> CliAnswer {
+    let (target, question) = (target.to_owned(), question.to_owned());
     let table = match read(ctx.global) {
         Ok(t) => t,
         Err(why) => return refused(1, format!("fleet expert ask: {why}")),
     };
-    let homes = crate::home::config_homes(&k.hook_homes, ctx.global.parent().unwrap_or(ctx.global));
+    let mut homes = crate::home::config_homes(&k.hook_homes, ctx.global.parent().unwrap_or(ctx.global));
     // A registered topic names its expert's session; any other word is read as a session id.
     let (sid, row) = match find_expert(&table, &target) {
         Some((sid, row)) => (sid, Some(row)),
         None if crate::expert_fork::valid_session(&target) => (target.clone(), None),
         None => return refused(1, format!("fleet expert ask: no expert registered for topic {} and it is no session id (run `fleet expert list`)", py_repr(&target))),
     };
+    // A conversation begun by `fleet expert open` is filed under its own login home, whatever door.hook_homes names.
+    if let Some(ch) = row.as_ref().and_then(|r| text(r, "config_home")).or_else(|| table.get(&sid).and_then(Value::as_object).and_then(|r| text(r, "config_home"))) {
+        let p = PathBuf::from(ch);
+        if !homes.contains(&p) {
+            homes.push(p);
+        }
+    }
     let transcript = crate::expert_fork::locate(&homes, &sid).or_else(|why| {
         row.as_ref().and_then(|r| text(r, "transcript")).map(PathBuf::from).filter(|p| p.is_file()).ok_or(why)
     });
@@ -1656,27 +2270,40 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
         prompt = format!("Context update — commits landed since your snapshot ({}..{}):\n{}\n\nDiff:\n{patch}\n\nQuestion:\n{question}",
             clip(text(row, "built_at_commit").unwrap_or(""), 12), clip(plan["head"].as_str().unwrap_or(""), 12), s_of(&plan["diff"], "stat"));
     }
-    let warmth = transcript.as_ref().ok().and_then(|t| crate::expert_fork::read_warmth(t, ctx.now, k.ask_warm_ttl_s).ok());
     let live = match ctx.session_home.as_ref() {
         Some(read) => read(sid.as_str()),
         None => Err("no process census is bound to this call".to_owned()),
     };
     let launch = live.as_ref().map_or_else(|_| Ok((Vec::new(), None)), |holders| ask_launch(holders));
-    let owner = ask_home(live, transcript.as_ref().ok().map(PathBuf::as_path), &homes);
+    let (launch_words, launch_pid) = launch.as_ref().map_or_else(|_| (Vec::new(), None), |(words, pid)| (words.clone(), *pid));
+    // The model the fork would ask with: the live process's own model (it names a window, such as `[1m]`, its
+    // transcript's records do not), else the transcript's, else the setting.
+    let launched = crate::expert_fork::launch_model(&launch_words);
+    let warmth = if launched.as_deref().is_some_and(|m| !crate::expert_fork::is_claude_model(m)) {
+        None
+    } else {
+        transcript.as_ref().ok().and_then(|t| crate::expert_fork::read_warmth(t, ctx.now, k.ask_warm_ttl_s, launched.is_none()).ok())
+    };
+    let model = launched
+        .or_else(|| warmth.as_ref().and_then(|w| w.model.clone()))
+        .unwrap_or_else(|| k.ask_model.clone());
+    let label = if row.is_some() { py_repr(&target) } else { sid.clone() };
+    if !crate::expert_fork::is_claude_model(&model) {
+        return refused(2, format!("fleet expert ask: {label} is a conversation of another vendor (model {}); only Claude conversations can be asked this way; nothing ran", py_repr(&model)));
+    }
+    // The home the registry filed for this session: what names the owner of a sleeping one in a shared projects folder.
+    let filed_home = table.get(&sid).and_then(Value::as_object).and_then(|r| text(r, "config_home"));
+    let held = held_out(ctx.global, ctx.asker.project.as_deref());
+    let owner = ask_home(live, transcript.as_ref().ok().map(PathBuf::as_path), filed_home, &ctx.asker, &held);
     let (config_home, config_home_via) = match &owner {
         Ok((home, via)) => (Some(home.clone()), Some(*via)),
         Err(_) => (None, None),
     };
-    let (launch_words, launch_pid) = launch.as_ref().map_or_else(|_| (Vec::new(), None), |(words, pid)| (words.clone(), *pid));
     let mut run = crate::expert_fork::Run {
         claude_exe: k.claude_exe.clone(),
         config_home,
         cwd: warmth.as_ref().and_then(|w| w.cwd.clone()).or_else(|| ctx.cwd.clone()),
-        // The live process's own model (it names a window, such as `[1m]`, its transcript's records do not), else the
-        // transcript's, else the setting.
-        model: crate::expert_fork::launch_model(&launch_words)
-            .or_else(|| warmth.as_ref().and_then(|w| w.model.clone()))
-            .unwrap_or_else(|| k.ask_model.clone()),
+        model,
         launch: launch_words,
         allowed_tools: k.ask_allowed_tools.clone(),
         settings_file: PathBuf::new(),
@@ -1684,7 +2311,6 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
         stream_keep_bytes: k.ask_stream_keep_kib.saturating_mul(1024),
         timeout_s: k.ask_timeout_s,
     };
-    let label = if row.is_some() { py_repr(&target) } else { sid.clone() };
     let heat = match &warmth {
         Some(w) => match w.age_s {
             Some(age) => format!("{} session, last request {age:.0}s ago of a {:.0}s cache TTL", if w.warm { "warm" } else { "cold" }, w.ttl_s),
@@ -1692,6 +2318,7 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
         },
         None => "no transcript".to_owned(),
     };
+    let price = warmth.as_ref().map(|w| format!("price: the fork's first request reads only the prefix its prompt shares with the live session (its system text and tools) and pays for the whole context (about {} tokens) again, writing it to the prompt cache; a later ask reads a cache only when its prompt prefix matches one an earlier fork wrote", w.context_tokens));
     let chars = prompt.chars().count();
     let mut payload = json!({
         "topic": row.as_ref().map(|_| target.clone()), "sid": sid, "mode": mode, "reason": reason,
@@ -1700,6 +2327,7 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
         "transcript": transcript.as_ref().ok().map(|t| t.display().to_string()),
         "warm": warmth.as_ref().map(|w| w.warm), "cache_age_s": warmth.as_ref().and_then(|w| w.age_s),
         "ttl_s": warmth.as_ref().map(|w| w.ttl_s), "context_tokens": warmth.as_ref().map(|w| w.context_tokens),
+        "price": price.clone(),
         "cmd": run.line(&sid),
         "config_home": run.config_home, "config_home_via": config_home_via, "claude_exe": run.claude_exe,
         "config_home_refused": owner.as_ref().err(),
@@ -1710,7 +2338,13 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
         if a.flag("--json") {
             return json_answer(&payload);
         }
-        return CliAnswer::out(0, vec![format!("fleet expert ask (dry-run) {label} -> {} [{mode}: {reason}] prompt={chars} chars, {heat}", sid12(&sid))]);
+        let pays = owner.as_ref().map_or_else(|why| format!("  refused: {why}"), |(home, via)| format!("  it would run {}", payer_words(home, via)));
+        let mut lines = vec![format!("fleet expert ask (dry-run) {label} -> {} [{mode}: {reason}] prompt={chars} chars, {heat}", sid12(&sid))];
+        if let Some(price) = &price {
+            lines.push(format!("  {price}"));
+        }
+        lines.push(pays);
+        return CliAnswer::out(0, lines);
     }
     if mode == "bounded-pack" {
         return refused(2, format!("fleet expert ask: {reason}; asking another family from a bounded pack is not supported in fleet 0.1 yet, and this verb forks Claude sessions only; nothing ran"));
@@ -1722,9 +2356,9 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
     let Some(warmth) = warmth else {
         return refused(1, format!("fleet expert ask: {} did not read; nothing ran", transcript.display()));
     };
-    if !warmth.warm && !a.flag("--cold") {
-        let age = warmth.age_s.map_or_else(|| "no model request is on record".to_owned(), |s| format!("its last request was {s:.0}s ago"));
-        return refused(1, format!("fleet expert ask: session {sid} is cold: {age}, past the {:.0}s prompt-cache TTL (experts.ask_warm_ttl_s), so a fork would pay for its whole context again ({} tokens); pass --cold to ask anyway; nothing ran", warmth.ttl_s, warmth.context_tokens));
+    // Warm or cold, the fork writes the whole context again: the line is on what the ask pays, not on the cache's age.
+    if k.ask_max_tokens > 0 && warmth.context_tokens > k.ask_max_tokens && !a.flag("--cold") {
+        return refused(1, format!("fleet expert ask: session {sid} holds {} tokens of context, which this ask pays to write again, over the line of {} (experts.ask_max_tokens); pass --cold to ask anyway; nothing ran", warmth.context_tokens, k.ask_max_tokens));
     }
     if let Err(why) = &owner {
         return refused(1, format!("fleet expert ask: {why}; nothing ran"));
@@ -1759,7 +2393,7 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
     let fork = run.clone();
     let fork_sid = sid.clone();
     let duty_name = format!("expert-ask-{}", clip(&ask_id, 8));
-    let started = std::thread::Builder::new().name(duty_name.clone()).spawn(move || {
+    let spawned = std::thread::Builder::new().name(duty_name.clone()).spawn(move || {
         let _worker = worker;
         let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold(&duty_name, || crate::expert_fork::ask(&transcript, &fork_sid, &prompt, &fork, &id))))
             .unwrap_or_else(|_| Err("the fork's thread panicked".to_owned().into()));
@@ -1770,6 +2404,8 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
                 done["elapsed_s"] = json!(ans.elapsed_s);
                 done["prep_s"] = json!(ans.prep_s);
                 done["first_usage"] = ans.first_usage;
+                done["usage"] = ans.usage;
+                done["init_model"] = json!(ans.init_model);
                 done["fork_session"] = json!(ans.fork_session);
                 done["author_untouched"] = json!(ans.author_untouched);
             }
@@ -1790,7 +2426,7 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
             eprintln!("fleet expert ask {id}: terminal record did not write: {why}");
         }
     });
-    match started {
+    match spawned {
         Ok(handle) => keep_ask(&ask_id, handle),
         Err(e) => {
             payload["status"] = json!("error");
@@ -1799,13 +2435,18 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
             return refused(1, format!("fleet expert ask: the fork's thread did not start ({e}); nothing ran"));
         }
     }
+    *started = Some(ask_id.clone());
     if a.flag("--json") {
         return json_answer(&payload);
     }
-    CliAnswer::out(0, vec![
+    let mut lines = vec![
         format!("fleet expert ask {label} -> {} [fork of a {heat}] model={}: asked as {ask_id}", sid12(&sid), run.model),
-        format!("  the fork runs under the resident for up to {:.0}s (experts.ask_timeout_s); `fleet expert ask --status {ask_id}` reads its answer", k.ask_timeout_s),
-    ])
+    ];
+    if let Some(price) = &price {
+        lines.push(format!("  {price}"));
+    }
+    lines.push(format!("  the fork runs under the resident for up to {:.0}s (experts.ask_timeout_s); `fleet expert ask --status {ask_id}` reads its answer", k.ask_timeout_s));
+    CliAnswer::out(0, lines)
 }
 
 /// An ask's fork thread is detached; tests keep its handle so [`join_ask`] can wait for it.
@@ -1824,6 +2465,27 @@ fn keep_ask(ask_id: &str, handle: std::thread::JoinHandle<()>) {
 #[cfg(test)]
 pub(crate) fn join_ask(ask_id: &str) {
     let handle = ASK_THREADS.lock().unwrap_or_else(|p| p.into_inner()).remove(ask_id);
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+/// A build's pack thread is detached like an ask's fork; tests keep its handle so [`join_build`] can wait for it.
+#[cfg(not(test))]
+fn keep_build(_build_id: &str, _handle: std::thread::JoinHandle<()>) {}
+
+#[cfg(test)]
+static BUILD_THREADS: std::sync::Mutex<BTreeMap<String, std::thread::JoinHandle<()>>> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn keep_build(build_id: &str, handle: std::thread::JoinHandle<()>) {
+    BUILD_THREADS.lock().unwrap_or_else(|p| p.into_inner()).insert(build_id.to_owned(), handle);
+}
+
+/// Tests: wait for the pack the build `build_id` handed to its thread to end and its record to be written.
+#[cfg(test)]
+pub(crate) fn join_build(build_id: &str) {
+    let handle = BUILD_THREADS.lock().unwrap_or_else(|p| p.into_inner()).remove(build_id);
     if let Some(handle) = handle {
         let _ = handle.join();
     }
@@ -1854,14 +2516,14 @@ fn ask_launch(holders: &[Holder]) -> Result<(Vec<String>, Option<i32>), String> 
     }
 }
 
-/// The Claude config home a fork of a session signs in from, and how it was proven, or why it is not. A fork runs only in
-/// a home that owns the session, never a default one:
+/// The Claude config home a fork of a session signs in from, and why that one, or why none. The home is who PAYS, and
+/// every home may link `projects/` to one folder, so where a transcript lies or who once held it says nothing:
 /// - the census did not read whole: unknown, refused (a process it missed may hold the session);
-/// - live processes hold the session: the one home they all run in, read from each; a holder whose home is unproven, or
-///   two distinct homes in any census order, refuse;
-/// - no live process holds it: the one configured home whose `projects/` folder really holds the transcript. Homes
-///   commonly link `projects/` to one shared folder, and a folder two homes share names no owner.
-fn ask_home(live: Result<Vec<Holder>, String>, transcript: Option<&Path>, homes: &[PathBuf]) -> Result<(String, &'static str), String> {
+/// - live processes hold the session: the one home they all run in; a holder whose home is unproven, or two distinct
+///   homes in any census order, refuse, and so does a home `held` out for an asker who is not on it;
+/// - no live process holds it: the asker's own home, else the home the registry row names, each only when its
+///   `projects/` reaches the transcript and it is not `held` out; else refused.
+pub(crate) fn ask_home(live: Result<Vec<Holder>, String>, transcript: Option<&Path>, filed_home: Option<&str>, asker: &Asker, held: &dyn Fn(&str) -> Option<String>) -> Result<(String, &'static str), String> {
     let holders = live.map_err(|why| format!("the process census did not read whole ({why}), so whether a live process holds this session is unknown"))?;
     let mut unproven: Vec<String> = holders.iter().filter_map(|h| h.home.as_ref().err().map(|why| format!("pid {}: {why}", h.pid))).collect();
     if !unproven.is_empty() {
@@ -1880,26 +2542,57 @@ fn ask_home(live: Result<Vec<Holder>, String>, transcript: Option<&Path>, homes:
     });
     match seen.len() {
         0 => {}
-        1 => return Ok((seen.remove(0), "live process")),
+        1 => {
+            let home = seen.remove(0);
+            let own = asker.home.as_deref().is_some_and(|a| crate::rehome::same_dir(Path::new(a), Path::new(&home)));
+            return match held(&home) {
+                Some(why) if !own => Err(format!("the live process holding this session runs in {home}, and {why}; ask from a seat on that home, or build a new expert from your own (`fleet expert build`)")),
+                _ => Ok((home, "live process")),
+            };
+        }
         n => return Err(format!("live processes hold this session in {n} config homes ({}), so its login home is unproven", seen.join(", "))),
     }
     let Some(transcript) = transcript else {
         return Err("no live process holds this session and no transcript names its home".to_owned());
     };
     let real = std::fs::canonicalize(transcript).map_err(|e| format!("{}: {e}", transcript.display()))?;
-    let Some(folder) = real.parent().and_then(Path::parent) else {
-        return Err(format!("{} lies in no projects folder", real.display()));
-    };
-    let mut owners: Vec<String> = homes.iter()
-        .filter(|h| std::fs::canonicalize(h.join("projects")).is_ok_and(|p| p == folder))
-        .map(|h| h.display().to_string())
-        .collect();
-    owners.sort();
-    match owners.len() {
-        1 => Ok((owners.remove(0), "transcript path")),
-        0 => Err(format!("no live process holds this session and its transcript {} lies under no configured home's projects folder (door.hook_homes)", real.display())),
-        n => Err(format!("no live process holds this session and its transcript's projects folder {} is shared by a link between {n} config homes ({}), so it names no owner", folder.display(), owners.join(", "))),
+    let mut no = Vec::new();
+    for (home, via) in [(asker.home.as_deref(), "yours"), (filed_home, "registry row")] {
+        let Some(home) = home else { continue };
+        if !same_file_under(Path::new(home), &real) {
+            no.push(format!("{via} ({home}) does not reach the transcript"));
+        } else if let Some(why) = held(home) {
+            no.push(format!("{via} ({home}): {why}"));
+        } else {
+            return Ok((home.to_owned(), via));
+        }
     }
+    let tried = if no.is_empty() { "you are no seat with a config home and the registry row names none".to_owned() } else { no.join("; ") };
+    Err(format!("no account may pay for this session ({tried}); ask from a seat whose allowed home reaches it, or build a new expert from your own (`fleet expert build`)"))
+}
+
+/// Why a home does not pay for a turn a seat of `project` asks for ([`crate::accountpage::Closed::not_payer`], over this
+/// global dir's settings; unread settings let no home pay).
+pub(crate) fn held_out<'a>(global: &Path, project: Option<&'a str>) -> impl Fn(&str) -> Option<String> + 'a {
+    let closed = crate::duty::read_settings_cached(global).and_then(|map| crate::accountpage::Closed::of(|key| map.get(key).cloned()));
+    move |home: &str| match &closed {
+        Ok(closed) => closed.not_payer(project, crate::rehome::account_of(Path::new(home)).as_deref()),
+        Err(why) => Some(format!("the account settings did not read: {why}")),
+    }
+}
+
+/// "on <home> (<account>): <why that one>", as a plan says who pays.
+pub(crate) fn payer_words(home: &str, via: &str) -> String {
+    let account = crate::rehome::account_of(Path::new(home)).map_or_else(String::new, |a| format!(" ({a})"));
+    format!("on {home}{account}: {via}")
+}
+
+/// Whether `home`'s projects folder reaches the transcript `real`: the same file (device and inode), whatever links
+/// spell the way there.
+fn same_file_under(home: &Path, real: &Path) -> bool {
+    let (Some(slug), Some(name)) = (real.parent().and_then(Path::file_name), real.file_name()) else { return false };
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    id(&home.join("projects").join(slug).join(name)).is_some_and(|found| Some(found) == id(real))
 }
 
 /// The ask's record under `<global>/.state/experts/asks/<ask_id>.json`, which `ask --status` reads.
@@ -1922,8 +2615,12 @@ pub fn writes(args: &[String]) -> bool {
         return false;
     }
     match args.first().map(String::as_str) {
-        Some("build" | "rebuild" | "open") => true,
-        Some("ask") => !has("--status"),
+        // `build --status ID` reads the record a build left and packs nothing, so the front's attempts memo never
+        // holds it: the line a running build tells its caller to run must answer every time it is run.
+        Some("build") => !has("--status"),
+        Some("rebuild" | "open") => true,
+        // `--wait` is held past the handler deadline: its retries must join the one body, never start a second.
+        Some("ask") => !has("--status") || has("--wait"),
         Some("expire") => has("--apply"),
         _ => false,
     }
@@ -2000,9 +2697,12 @@ fn fresh(stamp: Option<&Value>, now: f64) -> String {
     if days < 0.04 { "now".into() } else if days < 1.0 { format!("{}h", (days * 24.0) as i64) } else { format!("{}d", days as i64) }
 }
 
-fn project_registered(global: &Path, name: &str) -> bool {
-    let Ok(bytes) = fleetd_infra::fs::read_regular(&global.join("registry.json")) else { return false };
-    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return false };
+fn project_registry(global: &Path) -> Option<Value> {
+    let bytes = fleetd_infra::filecache::read_bounded(&global.join("registry.json"), u64::MAX).ok()?;
+    fleetd_infra::json::decode::<Value>(&bytes).ok()
+}
+
+fn project_registered(doc: &Value, name: &str) -> bool {
     doc.get("projects").and_then(|p| p.get(name)).and_then(|r| r.get("path")).is_some_and(truthy)
 }
 
@@ -2026,6 +2726,7 @@ fn session_read(ctx: &Ctx<'_>, k: &Knobs) -> CliAnswer {
     if rows.is_empty() {
         return CliAnswer::out(0, vec!["no experts registered".into()]);
     }
+    let registry = project_registry(ctx.global);
     let mut lines = vec![format!("fleet session experts ({}):", rows.len())];
     for (sid, row) in rows {
         let stamp = got(row, "last_refreshed").or_else(|| row.get("registered"));
@@ -2033,7 +2734,7 @@ fn session_read(ctx: &Ctx<'_>, k: &Knobs) -> CliAnswer {
         let stale = if age.ends_with('d') && age.trim_end_matches('d').parse::<i64>().unwrap_or(0) > k.stale_d { "  STALE" } else { "" };
         let domain = text(row, "domain").unwrap_or("?");
         // The recorded-commit count needs fab's post-land log, which is not here: a registered project's reads unknown.
-        let drift = if project_registered(ctx.global, domain) { ", commit drift unknown" } else { "" };
+        let drift = if registry.as_ref().is_some_and(|doc| project_registered(doc, domain)) { ", commit drift unknown" } else { "" };
         let mut worn: Vec<String> = text(row, "face").map(str::to_owned).into_iter().collect();
         if let Some(sources) = got(row, "source_faces").and_then(Value::as_object) {
             worn.extend(sources.iter().map(|(seat, face)| format!("{seat} {}", face.as_str().unwrap_or(""))));
@@ -2248,7 +2949,7 @@ mod tests {
         if let (Ok(k), Some(cv)) = (knobs.as_mut(), cv) {
             k.cv_exe = cv.display().to_string();
         }
-        Ctx { global, knobs, cwd: None, now, state_root: Some(state_root), seed_rows: rows, seed_tasks: tasks, session_home: None }
+        Ctx { global, knobs, cwd: None, now, state_root: Some(state_root), seed_rows: rows, seed_tasks: tasks, session_home: None, whose: None, asker: Asker::default() }
     }
 
     fn rows_reader(rows: Vec<(&'static str, &'static str, &'static str, &'static str, &'static str)>) -> SeedRowReader {
@@ -2296,6 +2997,55 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
 
     fn table(global: &Path) -> Table {
         read(global).unwrap()
+    }
+
+    #[test]
+    fn build_session_packs_from_that_session_and_the_fold_is_kept() {
+        let global = scratch("buildsession");
+        let cv = fake_cv(&global);
+        let script = std::fs::read_to_string(&cv).unwrap() + "printf '%s\\n' \"$@\" > \"$out/argv.txt\"\n";
+        std::fs::write(&cv, script).unwrap();
+        let c = ctx(&global, Some(&cv), 1_800_000_000.0);
+        let built = serve(&c, &words(&["build", "x", "--session", "abc123", "--repo", "/nowhere"]));
+        assert_eq!(built.rc, 0, "{built:?}");
+        let argv = std::fs::read_to_string(session_out_dir(&global).join("argv.txt")).unwrap();
+        assert!(argv.lines().any(|l| l == "--session=abc123"), "{argv}");
+        assert_eq!(table(&global)["s-built"]["source_session"], json!("abc123"));
+        // The repacking verb would pack by topic alone and retire this one.
+        let again: Vec<&str> = "fleet expert rebuild x".split_whitespace().skip(2).collect();
+        let refused = serve(&c, &words(&again));
+        assert_eq!(refused.rc, 1, "{refused:?}");
+        assert!(refused.notes[0].contains("seeded recipe"), "{refused:?}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    // danger: false-green: "no answer" to a build that works makes a second, paid-for copy
+    #[test]
+    fn a_long_build_answers_its_number_and_a_second_try_joins_it() {
+        let global = scratch("buildlong");
+        std::fs::write(global.join("settings.json"), r#"{"experts.build_receipt_wait_s": 0}"#).unwrap();
+        let cv = fake_cv(&global);
+        let (packs, open) = (global.join("packs"), global.join("open"));
+        // Each pack is counted, and works until the test opens it (or 20 s went by).
+        let gate = format!("#!/bin/sh\necho one >> '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 1000 ]; do n=$((n+1)); sleep 0.02; done\n", packs.display(), open.display());
+        let script = std::fs::read_to_string(&cv).unwrap().replacen("#!/bin/sh\n", &gate, 1);
+        std::fs::write(&cv, script).unwrap();
+        let c = ctx(&global, Some(&cv), 1_800_000_000.0);
+        let ask = |args: &[&str]| -> Value {
+            let said = serve(&c, &words(args));
+            assert_eq!(said.rc, 0, "{said:?}");
+            serde_json::from_str(&said.lines.join("\n")).unwrap()
+        };
+        let first = ask(&["build", "history", "--session", "abc123", "--json"]);
+        let id = first["build_id"].as_str().unwrap_or_else(|| panic!("the build held its caller to the end and names no number: {first}")).to_owned();
+        let second = ask(&["build", "history", "--session", "abc123", "--json"]);
+        assert_eq!((first["status"].as_str(), second["build_id"].as_str()), (Some("running"), Some(id.as_str())), "{first} {second}");
+        std::fs::write(&open, "").unwrap();
+        join_build(&id);
+        crate::testwait::until("the build's end", || ask(&["build", "--status", &id, "--json"])["status"] == "done");
+        assert_eq!(ask(&["build", "--status", &id, "--json"])["sid"], "s-built");
+        assert_eq!(std::fs::read_to_string(&packs).unwrap().lines().count(), 1, "one build, one pack");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
     #[test]
@@ -2386,8 +3136,8 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         assert!(built.lines[0].contains("1 rows, 1 tasks"), "{built:?}");
         let t = table(&global);
         let row = t["s-built"].as_object().unwrap();
-        assert_eq!(row["seed_rows"], json!([{"id": "aabbccddee", "room": "room-a", "from": "lead", "ts": "2027-01-15T07:00:00Z", "text": "the first row"}]));
-        assert_eq!(row["seed_tasks"], json!([{"id": "task/23144", "title": "Folded roles", "text": "the first task"}]));
+        assert_eq!(row["seed_rows"], json!([{"id": "aabbccddee", "room": "room-a", "from": "lead", "ts": "2027-01-15T07:00:00Z"}]));
+        assert_eq!(row["seed_tasks"], json!([{"id": "task/23144", "title": "Folded roles"}]));
         // The seed texts are appended to the transcript cv wrote, as one user record keyed to the last record's uuid.
         let transcript = std::fs::read_to_string(row["transcript"].as_str().unwrap()).unwrap();
         let last: Value = serde_json::from_str(transcript.lines().last().unwrap()).unwrap();
@@ -2396,6 +3146,18 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         assert_eq!(last["message"]["content"], "the first row\n\nthe first task");
         // The seeds are part of the digest: a row whose seeds change is not the digest of the one before.
         assert_eq!(row["sources_digest"].as_str().unwrap().len(), 16);
+
+        let mut old = table(&global);
+        let planted_row = old.get_mut("s-built").unwrap();
+        planted_row["seed_rows"][0]["text"] = json!("the first row");
+        planted_row["seed_tasks"][0]["text"] = json!("the first task");
+        std::fs::write(registry_path(&global), serde_json::to_string(&old).unwrap()).unwrap();
+        let planted: Value = serde_json::from_str(&std::fs::read_to_string(registry_path(&global)).unwrap()).unwrap();
+        assert_eq!(planted["s-built"]["seed_rows"][0]["text"], json!("the first row"), "control: the old line is on the file");
+        touch_used(&global, 1.0, "s-built", "warm", 1_800_000_001.0).unwrap();
+        let row = table(&global)["s-built"].clone();
+        assert!(row["seed_rows"][0].get("text").is_none() && row["seed_tasks"][0].get("text").is_none(),
+            "the next write drops the old texts: {row}");
 
         // A dry run names the harness and the ids without packing or writing.
         let dry = serve(&c, &words(&["build", "dry", "--rows", "aabbccddee", "--dry-run"]));
@@ -2408,6 +3170,84 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         let missing = serve(&c, &words(&["build", "missing", "--rows", "ffffffff"]));
         assert_eq!(missing.rc, 1, "{missing:?}");
         assert_eq!(table(&global).len(), 1, "a refusal wrote nothing");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    // danger: false-green: a token column reading the stamp says "small" for a session that is now large
+    #[test]
+    fn the_list_shows_the_transcripts_real_size_and_never_less_than_the_stamp() {
+        let global = scratch("listsize");
+        let home = global.parent().unwrap().join("fleet-claude-home");
+        let project = home.join("projects").join("-w");
+        std::fs::create_dir_all(&project).unwrap();
+        // A grown transcript: 40 KiB, so 10240 tokens at four bytes a token, against a stamp of 1024.
+        let grown = "a1b2c3d4-0000-4000-8000-000000000061";
+        let grown_path = project.join(format!("{grown}.jsonl"));
+        std::fs::write(&grown_path, "x".repeat(40 * 1024)).unwrap();
+        // A row whose stamp stands above any estimate reads its stamp.
+        let stamped_high = "b1b2c3d4-0000-4000-8000-000000000062";
+        let high_path = project.join(format!("{stamped_high}.jsonl"));
+        std::fs::write(&high_path, "x".repeat(100)).unwrap();
+        // A row with no transcript anywhere keeps its stamp as it stands.
+        let no_transcript = "c1b2c3d4-0000-4000-8000-000000000063";
+        std::fs::write(
+            registry_path(&global),
+            json!({
+                grown: {"domain": "land", "topic": "land", "state": "warm", "tokens": 1024, "size_class": "small", "transcript": grown_path.display().to_string()},
+                stamped_high: {"domain": "sea", "topic": "sea", "state": "warm", "tokens": 7777, "transcript": high_path.display().to_string()},
+                no_transcript: {"domain": "sky", "topic": "sky", "state": "warm", "tokens": 555},
+            }).to_string(),
+        ).unwrap();
+        let mut c = ctx(&global, None, 1_800_000_000.0);
+        if let Ok(k) = c.knobs.as_mut() {
+            k.hook_homes = vec![home.display().to_string()];
+        }
+        let listed = serve(&c, &words(&["list", "--json"]));
+        assert_eq!(listed.rc, 0, "{listed:?}");
+        let doc: Value = serde_json::from_str(&listed.lines.join("\n")).unwrap();
+        let row = |sid: &str| doc["experts"].as_array().unwrap().iter().find(|e| e["sid"] == sid).cloned().unwrap_or(Value::Null);
+        // The grown transcript reads its real size; the stamp never shows when it stands behind.
+        assert_eq!(row(grown)["tokens"], 10_240, "the listing reads the transcript's real size: {doc}");
+        assert_eq!(row(grown)["size_class"], "small", "10240 tokens is still small");
+        // A stamp above the estimate wins: the listing never shows less than the row holds.
+        assert_eq!(row(stamped_high)["tokens"], 7777, "a stamp above the estimate wins: {doc}");
+        // A row with no transcript anywhere keeps its stamp.
+        assert_eq!(row(no_transcript)["tokens"], 555, "no transcript: the stamp stands: {doc}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    // danger: false-green: a price of 0 says the fork pays nothing, and an asker keeps asking warm big sessions
+    #[test]
+    fn an_ask_prices_itself_when_the_last_requests_usage_carries_no_tokens() {
+        let global = scratch("askprice0");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000064";
+        let home = global.parent().unwrap().join("fleet-claude-home");
+        let project = home.join("projects").join("-w");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = global.parent().unwrap().join("w");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let t = project.join(format!("{sid}.jsonl"));
+        // A transcript whose newest request's usage carries no tokens: the price reads the file's size instead.
+        std::fs::write(&t, format!(
+            "{}\n{}\n",
+            json!({"type": "user", "cwd": cwd.display().to_string(), "sessionId": sid, "message": {"role": "user", "content": "hello"}}),
+            json!({"type": "assistant", "timestamp": "2026-12-18T09:00:00Z", "cwd": cwd.display().to_string(), "sessionId": sid,
+                "message": {"model": "claude-test-1", "usage": {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 0}}}})
+        )).unwrap();
+        let at = parse_iso(Some(&json!("2026-12-18T09:00:00Z"))).unwrap();
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let mut c = ctx_with_claude(&global, &claude, at + 60.0);
+        c.asker.home = Some(global.parent().unwrap().join("fleet-claude-home").display().to_string());
+        let expect = (std::fs::metadata(&t).unwrap().len() / 4) as i64;
+        // The dry run prices the fork's first request at the transcript's real size, never at 0.
+        let dry = serve(&c, &words(&["ask", sid, "what word?", "--dry-run"]));
+        assert_eq!(dry.rc, 0, "{dry:?}");
+        let price = dry.lines.iter().find(|l| l.contains("price:")).cloned().unwrap_or_default();
+        assert!(price.contains(&expect.to_string()), "the price says what the fork pays, from the transcript's size ({expect}): {dry:?}");
+        assert!(!price.contains("about 0 tokens"), "the price is never 0 while a transcript stands: {dry:?}");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
@@ -2451,10 +3291,6 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         assert!(ask.notes[0].contains("no transcript of session s1") && ask.notes[0].contains("nothing ran"), "{ask:?}");
         // The flags the detached worker took are gone: an unknown flag is the usage.
         assert_eq!(serve(&c, &words(&["ask", "land", "why?", "--reply-to", "x"])).rc, 2);
-        // `--session` is a read this verb does not run yet, and refuses by name rather than folding one.
-        let session = serve(&c, &words(&["build", "x", "--session", "abc"]));
-        assert_eq!(session.rc, 2, "{session:?}");
-        assert!(session.notes[0].contains("does not run that read yet"), "{session:?}");
         // `--rows`/`--tasks` fail closed on a reader the front did not bind, each naming what is missing, and neither
         // writes a row.
         let no_rows = serve(&c, &words(&["build", "x", "--rows", "deadbeef"]));
@@ -2472,10 +3308,80 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         assert!(bad_task.notes[0].contains("not a valid task id"), "{bad_task:?}");
         assert_eq!(std::fs::read(registry_path(&global)).unwrap(), before, "a seed refusal wrote nothing");
         let plan = serve(&c, &words(&["ask", "land", "why?", "--dry-run"]));
-        assert_eq!(plan.lines, vec!["fleet expert ask (dry-run) 'land' -> s1 [resume: no built_at_commit stamp; resuming archived session] prompt=4 chars, no transcript".to_owned()]);
+        assert_eq!(plan.lines[0], "fleet expert ask (dry-run) 'land' -> s1 [resume: no built_at_commit stamp; resuming archived session] prompt=4 chars, no transcript");
+        assert!(plan.lines[1].starts_with("  refused: "), "a plan says who would pay, or why nobody: {plan:?}");
         assert_eq!(std::fs::read(registry_path(&global)).unwrap(), before);
         assert_eq!(serve(&c, &words(&[])).rc, 0, "bare is the usage");
         assert_eq!(serve(&c, &words(&["nope"])).rc, 2);
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn an_ask_of_a_conversation_of_another_vendor_refuses_in_one_plain_sentence() {
+        let global = scratch("askvendor");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000041";
+        // A conversation whose transcript names a model of another vendor: a seat of another family.
+        let (_, transcript, last) = author_session_with_model(&global, sid, "gpt-6.2-sol");
+        let before = std::fs::read(&transcript).unwrap();
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let mut c = ctx_with_claude(&global, &claude, last + 60.0);
+        c.asker.home = Some(global.parent().unwrap().join("fleet-claude-home").display().to_string());
+
+        let asked = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_eq!(asked.rc, 2, "{asked:?}");
+        assert!(asked.notes[0].contains("is a conversation of another vendor (model 'gpt-6.2-sol')")
+            && asked.notes[0].contains("only Claude conversations can be asked this way")
+            && asked.notes[0].contains("nothing ran"), "{asked:?}");
+        // It refuses before anything runs: no fork, and the conversation's transcript holds.
+        assert!(!logs.join("args").exists(), "a refused ask ran Claude Code");
+        assert_eq!(std::fs::read(&transcript).unwrap(), before, "a refused ask touched the conversation");
+
+        // A dry run says the same, and runs nothing.
+        let dry = serve(&c, &words(&["ask", sid, "what word?", "--dry-run"]));
+        assert_eq!(dry.rc, 2, "{dry:?}");
+        assert!(dry.notes[0].contains("only Claude conversations can be asked this way"), "{dry:?}");
+        assert!(!logs.join("args").exists(), "a refused dry run ran Claude Code");
+
+        // A Claude model is still asked: the refusal names the vendor's model, never a Claude one.
+        let (_, _, claude_last) = author_session(&global, "a1b2c3d4-0000-4000-8000-000000000042");
+        let c2 = ctx_with_claude(&global, &claude, claude_last + 60.0);
+        let ok = serve(&c2, &words(&["ask", "a1b2c3d4-0000-4000-8000-000000000042", "what word?", "--dry-run"]));
+        assert_eq!(ok.rc, 0, "{ok:?}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn an_ask_prints_the_price_first_and_the_status_the_cache_read_and_written() {
+        let global = scratch("askprice");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000051";
+        let (_, _, last) = author_session(&global, sid);
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let mut c = ctx_with_claude(&global, &claude, last + 60.0);
+        c.asker.home = Some(global.parent().unwrap().join("fleet-claude-home").display().to_string());
+
+        // The dry-run prints the price: the fork's first request pays for the whole context.
+        let dry = serve(&c, &words(&["ask", sid, "what word?", "--dry-run"]));
+        assert_eq!(dry.rc, 0, "{dry:?}");
+        assert!(dry.lines.iter().any(|l| l.contains("price:") && l.contains("first request") && l.contains("36350")), "the dry run says what the fork's first request pays: {dry:?}");
+
+        // The ask prints the price too, before it hands back its id.
+        let asked = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        assert!(asked.lines.iter().any(|l| l.contains("price:") && l.contains("first request")), "the ask says what the fork's first request pays: {asked:?}");
+        let ask_id = settle(&asked);
+
+        // The status prints the cache read and written once the fork ends, and what a fork after this one reads.
+        let answered = serve(&c, &words(&["ask", "--status", &ask_id]));
+        assert!(answered.lines.iter().any(|l| l.contains("cache read 36348") && l.contains("cache write 3646")), "the status says what the fork read and wrote: {answered:?}");
+        // The whole run's cost stands at first look, in the text and in the JSON.
+        assert!(answered.lines[1].starts_with("  cost: ") && answered.lines[1].ends_with("tokens: 72696 read from cache, 3700 written, 57 out"), "{answered:?}");
+        let rec = status_of(&c, &ask_id);
+        assert_eq!(rec["tokens"], json!({"cache_read": 72696, "cache_written": 3700, "out": 57}), "{rec}");
+        assert!(rec["seconds"].is_number(), "{rec}");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
@@ -2498,6 +3404,25 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         (std::fs::canonicalize(&home).unwrap(), std::fs::canonicalize(&t).unwrap(), at)
     }
 
+    /// A session's transcript under a scratch fleet home's Claude config home whose last request names `model` — the
+    /// shape a conversation of another vendor leaves on disk (its seat's model, not a Claude one).
+    fn author_session_with_model(global: &Path, sid: &str, model: &str) -> (PathBuf, PathBuf, f64) {
+        let home = global.parent().unwrap().join("fleet-claude-home");
+        let project = home.join("projects").join("-w");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = global.parent().unwrap().join("w");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let t = project.join(format!("{sid}.jsonl"));
+        let lines = [
+            json!({"type": "user", "cwd": cwd.display().to_string(), "sessionId": sid, "message": {"role": "user", "content": "hello"}}).to_string(),
+            json!({"type": "assistant", "timestamp": "2026-12-18T09:00:00Z", "cwd": cwd.display().to_string(), "sessionId": sid, "message": {"model": model,
+                "usage": {"input_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 100, "cache_creation": {"ephemeral_1h_input_tokens": 100, "ephemeral_5m_input_tokens": 0}}}}).to_string(),
+        ];
+        std::fs::write(&t, format!("{}\n", lines.join("\n"))).unwrap();
+        let at = parse_iso(Some(&json!("2026-12-18T09:00:00Z"))).unwrap();
+        (std::fs::canonicalize(&home).unwrap(), std::fs::canonicalize(&t).unwrap(), at)
+    }
+
     /// A Claude Code double that logs what it was run with into `dir` and, like Claude Code, appends to the transcript it
     /// resumed unless it runs as an unsaved fork (`--fork-session --no-session-persistence`): if an ask ever resumed the
     /// author's session without both, the author's bytes would change.
@@ -2508,7 +3433,7 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
     /// The stream a fork that answers PERSIMMON prints.
     const ANSWERS: &str = r#"{"type":"system","subtype":"init","session_id":"f-new"}
 {"type":"assistant","message":{"model":"claude-test-1","usage":{"input_tokens":2,"cache_read_input_tokens":36348,"cache_creation_input_tokens":3646}}}
-{"type":"result","subtype":"success","is_error":false,"result":"PERSIMMON","session_id":"f-new"}"#;
+{"type":"result","subtype":"success","is_error":false,"result":"PERSIMMON","session_id":"f-new","usage":{"input_tokens":4,"cache_read_input_tokens":72696,"cache_creation_input_tokens":3700,"output_tokens":57}}"#;
 
     /// [`fake_claude`] that, once it has logged its argv, waits for a writer to open the fifo `gate` before it answers.
     fn fake_claude_gated(dir: &Path, gate: Option<&Path>) -> PathBuf {
@@ -2547,6 +3472,7 @@ cat <<'STREAM'
     /// any session.
     fn ctx_with_claude(global: &Path, claude: &Path, now: f64) -> Ctx<'static> {
         let mut c = ctx(global, None, now);
+        c.asker.home = Some(global.parent().unwrap().join("fleet-claude-home").display().to_string()).filter(|h| Path::new(h).is_dir()).and_then(|h| std::fs::canonicalize(h).ok()).map(|h| h.display().to_string());
         c.session_home = Some(Box::new(|_: &str| Ok(Vec::new())));
         if let Ok(k) = c.knobs.as_mut() {
             k.claude_exe = claude.display().to_string();
@@ -2554,6 +3480,7 @@ cat <<'STREAM'
         c
     }
 
+    // danger: lost-data: an ask that writes its author's conversation changes what that session remembers.
     #[test]
     fn ask_answers_on_a_fork_and_leaves_the_author_transcript_unchanged() {
         let global = scratch("askfork");
@@ -2569,8 +3496,8 @@ cat <<'STREAM'
         assert_eq!(plan.rc, 0, "{plan:?}");
         let doc: Value = serde_json::from_str(&plan.lines.join("\n")).unwrap();
         assert_eq!((doc["warm"].clone(), doc["model"].clone(), doc["ttl_s"].clone()), (json!(true), json!("claude-test-1"), json!(3600.0)), "{doc}");
-        // No live process holds it, and its projects folder is one home's own: that home is proven.
-        assert_eq!((doc["config_home"].as_str(), doc["config_home_via"].as_str()), (Some(home.display().to_string().as_str()), Some("transcript path")), "{doc}");
+        // No live process holds it: the asker's own home reaches it, so the asker pays.
+        assert_eq!((doc["config_home"].as_str(), doc["config_home_via"].as_str()), (Some(home.display().to_string().as_str()), Some("yours")), "{doc}");
         assert!(!logs.join("args").exists(), "a dry run runs nothing");
 
         let asked = serve(&c, &words(&["ask", sid, "what", "word?"]));
@@ -2605,12 +3532,37 @@ cat <<'STREAM'
         // A registered topic naming the same session asks the same way.
         let mut registry = serde_json::Map::new();
         registry.insert(sid.to_string(), json!({"domain": "land", "topic": "land", "state": "warm"}));
-        std::fs::write(registry_path(&global), serde_json::Value::Object(registry).to_string()).unwrap();
+        std::fs::write(registry_path(&global), serde_json::Value::Object(registry.clone()).to_string()).unwrap();
         let by_topic = serve(&c, &words(&["ask", "land", "what word?"]));
         assert_eq!(by_topic.rc, 0, "{by_topic:?}");
         settle(&by_topic);
         assert!(by_topic.lines[0].starts_with("fleet expert ask 'land' -> a1b2c3d4-000"), "{by_topic:?}");
         assert_eq!(std::fs::read(&transcript).unwrap(), before);
+        // Two topics in one call, waited for: each answer under its topic, the program's sum, one id, and neither
+        // author's conversation written. A topic that cannot be asked says why and holds no other.
+        let other = "a1b2c3d4-0000-4000-8000-000000000003";
+        let (_, second, _) = author_session(&global, other);
+        let second_before = std::fs::read(&second).unwrap();
+        registry.insert(other.to_string(), json!({"domain": "memory", "topic": "memory", "state": "warm"}));
+        std::fs::write(registry_path(&global), serde_json::Value::Object(registry).to_string()).unwrap();
+        let both = serve(&c, &words(&["ask", "land,memory", "what word?", "--wait"]));
+        assert_eq!(both.rc, 0, "{both:?}");
+        assert!(both.lines[0].ends_with(": done (2 of 2 answered)"), "{both:?}");
+        for topic in ["== land", "== memory"] {
+            assert!(both.lines.iter().any(|l| l == topic), "{both:?}");
+        }
+        assert_eq!(both.lines.iter().filter(|l| *l == "PERSIMMON").count(), 2, "{both:?}");
+        assert!(both.lines.last().is_some_and(|l| l.starts_with("sum: 145392 read from cache, 7400 written, 114 out")), "{both:?}");
+        let joined = both.lines[0].split_whitespace().nth(3).unwrap().trim_end_matches(':').to_owned();
+        assert_eq!(status_of(&c, &joined)["asks"].as_array().map(Vec::len), Some(2));
+        assert!(writes(&words(&["ask", "--status", &joined, "--wait"])) && !writes(&words(&["ask", "--status", &joined])), "a waited read joins its retries");
+        let one_missing = serve(&c, &words(&["ask", "land,nobody", "what word?", "--wait"]));
+        assert_eq!(one_missing.rc, 0, "{one_missing:?}");
+        assert!(one_missing.lines[0].ends_with(": done (1 of 2 answered)") && one_missing.lines.iter().any(|l| l == "PERSIMMON")
+            && one_missing.lines.iter().any(|l| l.starts_with("  not asked: ") && l.contains("nobody")), "{one_missing:?}");
+        assert_eq!(serve(&c, &words(&["ask", "land,land", "q"])).rc, 2);
+        assert_eq!(std::fs::read(&transcript).unwrap(), before, "a joined ask changed an author's transcript");
+        assert_eq!(std::fs::read(&second).unwrap(), second_before, "a joined ask changed an author's transcript");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
@@ -2899,6 +3851,47 @@ cat <<'STREAM'
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
+    // danger: money: a fork signs in as the account of the home it is given, so an asker's question must never be paid
+    // by whoever once held the conversation.
+    #[test]
+    fn an_expert_filed_under_an_excluded_home_is_paid_by_the_asker_or_not_at_all() {
+        let global = scratch("askpays");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000021";
+        let (held, _, last) = author_session(&global, sid);
+        let mine = global.parent().unwrap().join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::os::unix::fs::symlink(held.join("projects"), mine.join("projects")).unwrap();
+        for (home, email) in [(&held, "team@example.org"), (&mine, "me@example.org")] {
+            std::fs::write(home.join(".claude.json"), json!({"oauthAccount": {"emailAddress": email}}).to_string()).unwrap();
+        }
+        std::fs::write(global.join("settings.json"), json!({"switchrule.excluded_homes": ["team@example.org"]}).to_string()).unwrap();
+        let (held, mine) = (held.display().to_string(), mine.display().to_string());
+        std::fs::write(registry_path(&global), json!({ (sid): {"domain": "d", "config_home": held} }).to_string()).unwrap();
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let mut c = ctx_with_claude(&global, &claude, last + 60.0);
+        let plan = |c: &Ctx<'_>| -> Value { serde_json::from_str(&serve(c, &words(&["ask", sid, "what word?", "--dry-run", "--json"])).lines.join("\n")).unwrap() };
+
+        c.asker = Asker { home: Some(mine.clone()), project: None };
+        let doc = plan(&c);
+        assert_eq!((doc["config_home"].as_str(), doc["config_home_via"].as_str()), (Some(mine.as_str()), Some("yours")), "{doc}");
+        for asker in [None, Some(held.clone())] {
+            c.asker = Asker { home: asker, project: None };
+            let doc = plan(&c);
+            assert_eq!(doc["config_home"], Value::Null, "an excluded account is never chosen: {doc}");
+            assert!(doc["config_home_refused"].as_str().is_some_and(|w| w.contains("team@example.org")), "{doc}");
+        }
+        // A live holder's fork on that home is refused too, unless the asker is of that same home.
+        let live = held.clone();
+        c.session_home = Some(Box::new(move |_: &str| Ok(vec![Holder { pid: 101, home: Ok(live.clone()), argv: Ok(Vec::new()) }])));
+        c.asker = Asker { home: Some(mine), project: None };
+        assert_eq!(plan(&c)["config_home"], Value::Null);
+        c.asker = Asker { home: Some(held.clone()), project: None };
+        assert_eq!(plan(&c)["config_home"].as_str(), Some(held.as_str()));
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
     #[test]
     fn ask_forks_in_the_home_its_live_session_runs_in_when_every_home_shares_one_projects_folder() {
         // The estate's homes each link `projects/` to one folder, so the transcript is found under the first home the
@@ -2953,17 +3946,27 @@ cat <<'STREAM'
         let (lo, hi) = if other < own { (&other, &own) } else { (&own, &other) };
         assert!(notes[0].contains(&format!("{lo}, {hi}")), "{}", notes[0]);
 
-        // No live process, and the transcript's projects folder is shared by a link between two homes: refused, no fork,
-        // and never the default home.
+        // No live process, a caller that is no seat and no registry row: nobody to pay, so refused, no fork, and never the
+        // default home nor whichever home the shared folder lies in.
+        c.asker = Asker::default();
         c.session_home = Some(Box::new(|_: &str| Ok(Vec::new())));
         let refused = serve(&c, &words(&["ask", sid, "what word?"]));
         assert_ne!(refused.rc, 0, "{refused:?}");
         assert!(!ran(&logs), "a fork ran with no proven home: {refused:?}");
         let note = refused.notes.join("\n");
-        assert!(note.contains("shared") && note.contains(&own) && note.contains(&other), "{note}");
+        assert!(note.contains("no account may pay") && note.contains("fleet expert build"), "{note}");
         let plan = serve(&c, &words(&["ask", sid, "what word?", "--dry-run", "--json"]));
         let doc: Value = serde_json::from_str(&plan.lines.join("\n")).unwrap();
         assert_eq!((doc["config_home"].clone(), doc["config_home_refused"].is_string()), (Value::Null, true), "{doc}");
+
+        // The registry row files the sleeping session under one of them, which reaches the same file: asked there.
+        let registry = json!({ (sid): {"domain": "d", "config_home": own} });
+        std::fs::write(registry_path(c.global), registry.to_string()).unwrap();
+        let asked = serve(&c, &words(&["ask", sid, "what word?", "--json"]));
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        settle(&asked);
+        let doc: Value = serde_json::from_str(&asked.lines.join("\n")).unwrap();
+        assert_eq!((doc["config_home"].as_str(), doc["config_home_via"].as_str()), (Some(own.as_str()), Some("registry row")), "{doc}");
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -3010,8 +4013,9 @@ cat <<'STREAM'
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
+    // danger: refusal: a line on the wrong measure refuses the cheap ask and lets the dear one through.
     #[test]
-    fn ask_refuses_a_cold_session_by_name_unless_told_cold() {
+    fn ask_refuses_by_what_it_pays_not_by_age_unless_told_cold() {
         let global = scratch("askcold");
         let sid = "a1b2c3d4-0000-4000-8000-000000000002";
         let (_, transcript, last) = author_session(&global, sid);
@@ -3019,13 +4023,15 @@ cat <<'STREAM'
         let logs = global.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let claude = fake_claude(&logs);
-        let c = ctx_with_claude(&global, &claude, last + 3601.0);
-        let cold = serve(&c, &words(&["ask", sid, "what word?"]));
-        assert_eq!(cold.rc, 1, "{cold:?}");
-        let note = &cold.notes[0];
-        assert!(note.contains(&format!("session {sid} is cold")) && note.contains("3601s ago") && note.contains("3600s prompt-cache TTL") && note.contains("--cold"), "{note}");
-        assert!(note.contains("36350 tokens"), "{note}");
-        assert!(!logs.join("args").exists(), "a cold refusal runs nothing");
+        let mut c = ctx_with_claude(&global, &claude, last + 3601.0);
+        if let Ok(k) = c.knobs.as_mut() {
+            k.ask_max_tokens = 36_000;
+        }
+        let dear = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_eq!(dear.rc, 1, "{dear:?}");
+        let note = &dear.notes[0];
+        assert!(note.contains("36350 tokens") && note.contains("36000 (experts.ask_max_tokens)") && note.contains("--cold"), "{note}");
+        assert!(!logs.join("args").exists(), "a refusal runs nothing");
         // An unknown word that is no topic and has no transcript refuses by name.
         let none = serve(&c, &words(&["ask", "no-such-session", "q"]));
         assert_eq!(none.rc, 1, "{none:?}");
@@ -3034,6 +4040,13 @@ cat <<'STREAM'
         assert_eq!(forced.rc, 0, "{forced:?}");
         assert!(forced.lines[0].contains("[fork of a cold session, last request 3601s ago of a 3600s cache TTL]"), "{forced:?}");
         settle(&forced);
+        // Under the line a cold session is asked with no flag.
+        if let Ok(k) = c.knobs.as_mut() {
+            k.ask_max_tokens = 350_000;
+        }
+        let under = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_eq!(under.rc, 0, "{under:?}");
+        settle(&under);
         assert_eq!(std::fs::read(&transcript).unwrap(), before);
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
@@ -3071,10 +4084,65 @@ cat <<'STREAM'
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
+    // danger: revert: without it the per-row project-registry read returns unseen — the cli.run:session listing's read-rate lever.
+    #[test]
+    fn session_experts_reads_the_project_registry_once_per_listing() {
+        let global = scratch("sessreg");
+        let resolve = |_: &Knobs, p: &str| -> Result<String, String> { Ok(format!("{p}-0000-full")) };
+        let c = ctx(&global, None, 1_800_000_000.0);
+        for i in 0..8 {
+            let sid = format!("e{i:05}");
+            let domain = format!("proj{i}");
+            let out = serve_session(&c, &words(&["--register", sid.as_str(), "--domain", domain.as_str()]), &resolve);
+            assert_eq!(out.rc, 0, "{out:?}");
+        }
+        // proj0..proj3 are registered projects (proj0's entry carries the pad that keeps the file registry-sized);
+        // proj4..proj7 are not, so the listing still discriminates registered from unregistered domains.
+        let mut projects = Map::new();
+        for i in 0..4 {
+            let pad = if i == 0 { json!("x".repeat(96 * 1024)) } else { json!("") };
+            projects.insert(format!("proj{i}"), json!({"path": format!("/p{i}"), "pad": pad}));
+        }
+        let registry_file = global.join("registry.json");
+        std::fs::write(&registry_file, json!({"projects": projects}).to_string()).unwrap();
+        let registry_len = std::fs::metadata(&registry_file).unwrap().len();
+        assert!(registry_len > 96 * 1024, "the fixture registry is {registry_len} B");
+        // Settle every stamp past the racy window, then warm both file caches.
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let warm = serve_session(&c, &[], &resolve);
+        assert_eq!(warm.lines[0], "fleet session experts (8):", "{warm:?}");
+        assert!(warm.lines.iter().any(|l| l.contains("proj0") && l.contains("commit drift unknown")), "{warm:?}");
+        assert!(warm.lines.iter().any(|l| l.contains("proj7")) && !warm.lines.iter().any(|l| l.contains("proj7") && l.contains("commit drift unknown")), "{warm:?}");
+        let rchar = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .expect("/proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+        // The repeat listing reads neither the expert registry nor the project registry off disk.
+        let before = rchar();
+        let again = serve_session(&c, &[], &resolve);
+        let read = rchar().saturating_sub(before);
+        assert!(read < 48 * 1024, "a repeat listing read {read} B — the {registry_len} B project registry was paid again");
+        assert!(again.lines.iter().any(|l| l.contains("proj7") && !l.contains("commit drift unknown")), "{again:?}");
+        // Control: a changed registry.json is read again — the hold proves real input, not a dead read.
+        let mut changed = projects.clone();
+        changed.insert("proj7".to_owned(), json!({"path": "/p7"}));
+        std::fs::write(&registry_file, json!({"projects": changed}).to_string()).unwrap();
+        let before = rchar();
+        let moved = serve_session(&c, &[], &resolve);
+        let reread = rchar().saturating_sub(before);
+        assert!(reread > registry_len / 2, "control: a changed {registry_len} B registry read only {reread} B");
+        assert!(moved.lines.iter().any(|l| l.contains("proj7") && l.contains("commit drift unknown")), "{moved:?}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
     #[test]
     fn writes_names_each_registry_write() {
         assert!(writes(&words(&["build", "t"])));
         assert!(!writes(&words(&["build", "t", "--dry-run"])));
+        assert!(!writes(&words(&["build", "--status", "abcd"])));
         assert!(writes(&words(&["expire", "--apply"])));
         assert!(!writes(&words(&["expire"])));
         assert!(writes(&words(&["open", "t"])));
@@ -3084,6 +4152,36 @@ cat <<'STREAM'
         assert!(!writes(&words(&["list"])));
         assert!(session_writes(&words(&["--register", "x", "--domain", "d"])));
         assert!(!session_writes(&[]));
+    }
+
+    // danger: refusal: a born expert has no transcript path on its row, so `fleet expert ask` must also search the row's
+    // own config_home when that login home is outside door.hook_homes
+    #[test]
+    fn ask_finds_a_born_expert_in_its_own_config_home_outside_hook_homes() {
+        let global = scratch("born-ask-home");
+        let sid = "b1c2d3e4-0000-4000-8000-000000000099";
+        let (home, transcript, last) = author_session(&global, sid);
+        let reg = json!({
+            (sid): {
+                "domain": "land",
+                "topic": "land",
+                "state": "warm",
+                "harness": "claude",
+                "config_home": home.display().to_string(),
+                "built_from": "00000000-0000-4000-8000-000000000001"
+            }
+        });
+        std::fs::write(registry_path(&global), reg.to_string()).unwrap();
+        let mut c = ctx(&global, None, last + 60.0);
+        c.knobs.as_mut().unwrap().hook_homes = Vec::new();
+        c.session_home = Some(Box::new(|_| Ok(Vec::new())));
+        c.asker = Asker { home: Some(home.display().to_string()), project: None };
+        let ans = serve(&c, &words(&["ask", "land", "what stops the queue?", "--dry-run", "--json"]));
+        assert_eq!(ans.rc, 0, "{ans:?}");
+        let doc: Value = serde_json::from_str(&ans.lines.join("\n")).unwrap();
+        assert_eq!(doc["transcript"].as_str(), Some(transcript.to_str().unwrap()), "ask must find born expert via row config_home: {doc}");
+        assert_eq!(doc["warm"], json!(true), "{doc}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 }
 
@@ -3165,12 +4263,15 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
             ask_model: "claude-opus-5-5".into(),
             ask_timeout_s: 180.0,
             ask_warm_ttl_s: 3600.0,
+            ask_max_tokens: 350_000,
+            awake_max_s: 3600.0,
+            build_receipt_wait_s: 5.0,
             ask_allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
             ask_stream_keep_kib: 256,
             claude_exe: "claude".into(),
             hook_homes: Vec::new(),
         };
-        let (sid, _, _) = build_topic_session(&knobs, "--evil-flag", None, &out_dir, 4, DEFAULT_HARNESS).unwrap();
+        let (sid, _, _) = build_topic_session(&knobs, "--evil-flag", None, &out_dir, 4, DEFAULT_HARNESS, None).unwrap();
         assert_eq!(sid, "s-opt");
         let argv = std::fs::read_to_string(out_dir.join("argv.txt")).unwrap();
         let args: Vec<&str> = argv.lines().collect();
@@ -3201,6 +4302,7 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
                     "experts.ask_model" => json!("claude-opus-5-5"),
                     "experts.ask_timeout_s" => json!(180),
                     "experts.ask_allowed_tools" => json!(["Read", "Grep", "Glob"]),
+                    "experts.awake_max_s" => json!(3600),
                     other => return Err(format!("unexpected key {other}")),
                 })
             }
@@ -3227,7 +4329,7 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
         let reg = registry_path(&dry_global);
         std::fs::create_dir_all(reg.parent().unwrap()).unwrap();
         std::fs::write(&reg, r#"{"s1":{"domain":"land","topic":"land","state":"archived"}}"#).unwrap();
-        let dry_ctx = Ctx { global: &dry_global, cwd: None, now: 1_800_000_000.0, knobs: Ok(custom), state_root: None, seed_rows: None, seed_tasks: None, session_home: None };
+        let dry_ctx = Ctx { global: &dry_global, cwd: None, now: 1_800_000_000.0, knobs: Ok(custom), state_root: None, seed_rows: None, seed_tasks: None, session_home: None, whose: None, asker: Asker::default() };
         let dry_args: Vec<String> = ["ask", "land", "why?", "--dry-run", "--json"].into_iter().map(str::to_owned).collect();
         let dry_json = serve(&dry_ctx, &dry_args);
         assert_eq!(dry_json.rc, 0, "{dry_json:?}");
@@ -3241,5 +4343,60 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
         assert!(lock(&root, f64::INFINITY).is_ok());
         assert!(lock(&root, f64::NAN).is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: resolve_seeds must batch all --rows/--tasks into one reader call and warm experts::read must not re-read session-experts.json
+    #[test]
+    fn slice99_resolve_seeds_batches_readers_and_registry_read_is_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let global = scratch_dir("slice99-batch");
+        let row_calls = Arc::new(AtomicUsize::new(0));
+        let task_calls = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&row_calls);
+        let rows_r: SeedRowReader = Arc::new(move |ids: &[String]| {
+            rc.fetch_add(1, Ordering::SeqCst);
+            ids.iter().map(|id| Ok(SeedRow { value: json!({"id": id, "room": "r", "from": "a", "ts": "", "text": "x"}), text: "x".into() })).collect()
+        });
+        let tc = Arc::clone(&task_calls);
+        let tasks_r: SeedTaskReader = Arc::new(move |ids: &[String]| {
+            tc.fetch_add(1, Ordering::SeqCst);
+            ids.iter().map(|id| Ok(SeedTask { value: json!({"id": id, "title": "t"}), text: "t".into() })).collect()
+        });
+        let c = Ctx {
+            global: &global, cwd: None, now: 1_800_000_000.0, knobs: Err("unused".into()),
+            state_root: Some(&global), seed_rows: Some(&rows_r), seed_tasks: Some(&tasks_r),
+            session_home: None, whose: None, asker: Asker::default(),
+        };
+        let rids: Vec<String> = (0..20u32).map(|i| format!("{i:010x}")).collect();
+        let tids: Vec<String> = (0..10u32).map(|i| format!("task/{i}")).collect();
+        let (got_r, got_t) = resolve_seeds(&c, &rids, &tids).expect("batched seeds");
+        assert_eq!(got_r.len(), 20);
+        assert_eq!(got_t.len(), 10);
+        assert_eq!(row_calls.load(Ordering::SeqCst), 1, "resolve_seeds must call seed_rows once for 20 ids");
+        assert_eq!(task_calls.load(Ordering::SeqCst), 1, "resolve_seeds must call seed_tasks once for 10 ids");
+
+        let mut big = Map::new();
+        let pad = "p".repeat(16_000);
+        for i in 0..80u32 {
+            big.insert(format!("sid-{i:03}"), json!({"domain": "culture", "topic": "culture", "state": "archived", "note": &pad}));
+        }
+        let reg = registry_path(&global);
+        std::fs::write(&reg, Value::Object(big).to_string()).unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        assert_eq!(read(&global).unwrap().len(), 80);
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..5 {
+            assert_eq!(read(&global).unwrap().len(), 80);
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
+        assert_eq!(delta, 0, "settled warm experts::read must read 0 B, read {delta} B");
+        let mut small = Table::new();
+        small.insert("sid-only".into(), json!({"domain": "land", "topic": "land", "state": "archived"}));
+        write(&global, &small).unwrap();
+        assert_eq!(read(&global).unwrap().len(), 1);
+        std::fs::remove_file(&reg).unwrap();
+        assert!(read(&global).unwrap().is_empty());
+        assert!(fleetd_infra::heap::registered().iter().any(|st| st.owner == "seats.experts.registry"));
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

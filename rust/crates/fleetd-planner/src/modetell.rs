@@ -161,9 +161,7 @@ fn told_of<'a>(seats: &'a [Known], m: &Mode, s: &Settings) -> (BTreeSet<&'a str>
                                                     &m.not_projects, s, false))
 }
 
-/// A refill (modes.rs reading_events' `windfall`: room rose past capacity.mode.band_tol_pct with no dated reset passed) is
-/// said ONCE, to `incidents.lead_seat` and each lead who draws the pool: the row that carries it is always recorded, so the
-/// next pass compares with the refilled reading. -> (key, words).
+/// A refill (modes.rs reading_events' `windfall`: room rose past capacity.mode.band_tol_pct with no dated reset passed) is said ONCE, to `incidents.lead_seat`, the keeper of the tokens layer and each lead who draws the pool: the row that carries it is always recorded, so the next pass compares with the refilled reading.
 fn refill_page(m: &Mode) -> Option<(String, String)> {
     let said: Vec<&str> = m.events.iter().filter(|e| e.0 == "windfall").map(|e| e.1.as_str()).collect();
     if said.is_empty() {
@@ -172,7 +170,7 @@ fn refill_page(m: &Mode) -> Option<(String, String)> {
     let lanes = m.lanes.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string());
     let by = if m.auto { "worked out from the new number".to_owned() } else { format!("still the hand word's: {}", m.why) };
     Some((format!("capacity-refill/{}@{}", m.family, m.at as i64),
-          format!("[capacity refill {}] {}. Mode {}, lanes {lanes}, {by}.", m.family, said.join("; "), m.mode)))
+          format!("[ACT] [capacity refill {}] {}. Mode {}, lanes {lanes}, {by}.", m.family, said.join("; "), m.mode)))
 }
 
 /// The sensor incident a lane jump raises (modes.rs step_lanes): the lanes moved past capacity.lane_step_max in one pass,
@@ -207,11 +205,14 @@ pub struct Pass {
     unread: BTreeMap<String, f64>,
     told: BTreeMap<String, Delivery>,
     said: BTreeMap<String, Announced>,
+    /// A page whose tell failed, by (key, seat) -> (family, words): owed to the next pass, under the same key.
+    owed: BTreeMap<(String, String), (String, String)>,
 }
 
 impl Pass {
     pub(crate) fn new(root: &Path, tell: Option<crate::agentcost::Tell>) -> Pass {
-        Pass { root: root.to_path_buf(), tell, prev: None, unread: BTreeMap::new(), told: BTreeMap::new(), said: BTreeMap::new() }
+        Pass { root: root.to_path_buf(), tell, prev: None, unread: BTreeMap::new(), told: BTreeMap::new(), said: BTreeMap::new(),
+               owed: BTreeMap::new() }
     }
 
     fn every(s: &Settings) -> Duration {
@@ -246,6 +247,9 @@ impl Pass {
         let seats = known(&self.root, &inputs, &room, &s, now);
         let mut sent = 0;
         let lead_seat = s.text("incidents.lead_seat");
+        let keeper = crate::settings::read_doc_raw(&self.root).ok()
+            .and_then(|doc| fleetd_bones::holder::Holders::read(&doc, now).named("layer:tokens").map(str::to_owned));
+        let mut due = std::mem::take(&mut self.owed);
         for (m, _, _) in rows.iter().filter(|r| r.1) {
             for (kind, page) in [("capacity.refill", refill_page(m)), ("capacity.lane_jump", jump_page(m))] {
                 let Some((key, words)) = page else { continue };
@@ -253,20 +257,31 @@ impl Pass {
                     "" => BTreeSet::new(),
                     seat => BTreeSet::from([seat.to_owned()]),
                 };
-                // A refill is also the pool's users' news; a jump goes to them only where no lead seat is named.
+                // A refill is also the pool's users' and the tokens keeper's news; a jump goes to the users only where no
+                // lead seat is named.
+                if kind == "capacity.refill" {
+                    to.extend(keeper.clone());
+                }
                 if kind == "capacity.refill" || to.is_empty() {
                     to.extend(told_of(&seats, m, &s).1.into_iter().map(str::to_owned));
                 }
                 ctx.emit(kind, &m.family, json!({"key": key, "to": to.iter().cloned().collect::<Vec<_>>().join(", "), "why": words}));
-                for name in &to {
-                    let result = match &self.tell {
-                        Some(tell) => tell(name, &words, &key),
-                        None => Err("no delivery is bound".to_owned()),
-                    };
-                    match result {
-                        Ok(()) => sent += 1,
-                        Err(why) => ctx.emit("capacity.mode.delivery_failed", name, json!({"family": m.family, "page": key, "why": why})),
-                    }
+                // A newer page of one kind and family supersedes the one still owed.
+                let same = key.split_once('@').map_or(key.as_str(), |k| k.0);
+                due.retain(|owed, _| owed.0.split_once('@').map_or(owed.0.as_str(), |k| k.0) != same);
+                due.extend(to.into_iter().map(|name| ((key.clone(), name), (m.family.clone(), words.clone()))));
+            }
+        }
+        for ((key, name), (family, words)) in due {
+            let result = match &self.tell {
+                Some(tell) => tell(&name, &words, &key),
+                None => Err("no delivery is bound".to_owned()),
+            };
+            match result {
+                Ok(()) => sent += 1,
+                Err(why) => {
+                    ctx.emit("capacity.mode.delivery_failed", &name, json!({"family": family, "page": key, "why": why}));
+                    self.owed.insert((key, name), (family, words));
                 }
             }
         }
@@ -333,7 +348,8 @@ fn record(path: &Path, modes: BTreeMap<String, Mode>, prev: &mut BTreeMap<String
         let saved = last["applied"].as_object().cloned().unwrap_or_default();
         // A lane step is a decision too: its count and clock are the next pass's step base.
         let changed = moved || pending || last["kinds"] != json!(kinds) || m.applied != saved || last["lanes"] != json!(m.lanes)
-            || last["lanes_asking"] != json!(m.lanes_asking);
+            || last["lanes_asking"] != json!(m.lanes_asking)
+            || m.loop_test.as_ref().map_or(!last["loop_test"].is_null(), |t| t.news(&last["loop_test"]));
         let was = moved.then(|| last["mode"].as_str().map(str::to_owned)).flatten();
         let hold_room = if m.mode == "UNKNOWN" {
             None

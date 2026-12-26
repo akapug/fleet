@@ -134,6 +134,7 @@ pub fn reload(front: &Front) -> Reload {
     let mut cmd = Command::new("/bin/sh");
     // The unit's environment as its files say it now, under the handover's own words below: an allocator or profiling
     // change in a drop-in takes effect at a reload, with no restart and its gap.
+    cmd.envs(fleetd_infra::alloc::own_words().iter().map(|(k, v)| (*k, v)));
     match &next.env {
         Ok(env) => {
             env.apply(&mut cmd);
@@ -741,6 +742,10 @@ impl Replaced {
         Some(Replaced { pid, start })
     }
 
+    pub fn pid_and_start(&self) -> (u32, i64) {
+        (self.pid, self.start)
+    }
+
     /// Past [`store_wait`] the front this one replaces still runs, so it is past its drain and its exit tail: stuck. End
     /// it (its exit lets the store go) and say so. -> whether it was ended.
     pub fn end_stuck(&self) -> bool {
@@ -812,6 +817,7 @@ impl Fallback {
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .current_dir(cwd)
+            .envs(fleetd_infra::alloc::own_words().iter().map(|(k, v)| (*k, v)))
             .env_remove(ACCEPT_GATE_ENV)
             .env("LISTEN_PID", std::process::id().to_string())
             .env("LISTEN_FDS", "1")

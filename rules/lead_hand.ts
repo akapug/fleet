@@ -258,6 +258,13 @@ interface Day {
   answered: number;
 }
 
+interface HandHold {
+  readonly at: number;
+  readonly until: number;
+  readonly asks: readonly string[];
+  readonly rows: readonly string[];
+}
+
 interface Row {
   own: number;
   since: number | null;
@@ -267,11 +274,32 @@ interface Row {
   times: number;
   looked: number | null;
   told: number | null;
+  /** Active 10-minute one-place hold for waiting `[ACT]` or P0/P1 orders named in the last `[fleet hand]` hint. */
+  hold: HandHold | null;
   days: Day[];
 }
 
 function num(value: Json | undefined): number | null {
   return typeof value === "number" ? value : null;
+}
+
+function strList(value: Json | undefined): string[] {
+  const out: string[] = [];
+  for (const item of Array.isArray(value) ? value as readonly Json[] : []) {
+    if (typeof item === "string" && item !== "") out.push(item);
+  }
+  return out;
+}
+
+function holdOf(value: Json | undefined): HandHold | null {
+  if (value === null || value === undefined || typeof value !== "object" || Array.isArray(value)) return null;
+  const h = value as { readonly [key: string]: Json };
+  const at = num(h.at);
+  const until = num(h.until);
+  if (at === null || until === null) return null;
+  const asks = strList(h.asks);
+  const rows = strList(h.rows);
+  return asks.length > 0 || rows.length > 0 ? { at, until, asks, rows } : null;
 }
 
 function rowOf(held: Json): Row {
@@ -285,7 +313,7 @@ function rowOf(held: Json): Row {
   }
   return {
     own: num(map.own) ?? 0, since: num(map.since), said: num(map.said), open: map.open === true, times: num(map.times) ?? 0, looked: num(map.looked),
-    told: num(map.told), days,
+    told: num(map.told), hold: holdOf(map.hold), days,
   };
 }
 
@@ -325,9 +353,13 @@ export function judge(facts: Facts, host: Host): Verdict {
   const now = snap.now;
   const row = rowOf(snap.state as Json);
   const day = today(row, now);
+  if (row.hold !== null && now >= row.hold.until) row.hold = null;
   if (act !== "own") {
     if (row.open && row.said !== null && now - row.said <= ANSWERED_S) day.answered += 1;
-    if (act === "start") day.starts += 1;
+    if (act === "start") {
+      day.starts += 1;
+      row.hold = null;
+    }
     row.own = 0;
     row.since = now;
     row.open = false;
@@ -352,16 +384,30 @@ export function judge(facts: Facts, host: Host): Verdict {
       row.told = unheard;
       if (room.width > 1) lines.push(filled(host, "lead.orchestrator_line", { width: room.width }));
     }
-    const work = room === null ? [] : (room.asks ?? []).map((a) => "[ACT] " + a.id + " from " + a.from).concat(room.ready).slice(0, 3);
+    const asks = room === null ? [] : (room.asks ?? []).slice(0, 3);
+    const asksShown = asks.map((a) => "[ACT] " + a.id + " from " + a.from);
+    const readyShown = room === null ? [] : room.ready.slice(0, Math.max(0, 3 - asksShown.length));
+    const work = asksShown.concat(readyShown);
     if (room !== null && past && room.width > 1 && room.free > 0 && work.length > 0) {
       const minutes = Math.max(1, Math.round((now - (row.since ?? now)) / 60));
-      lines.push(filled(host, "lead.hand_steer", {
-        n: row.own, minutes, free: room.free, width: room.width, running: room.running, rows: work.join(", "),
-      }));
+      const held = room.helpers ?? [];
+      const named = held.slice(0, 3).map((h) => `${h.row}${h.age ? ` (${h.age})` : ""}`);
+      const helpers = named.length === 0 ? ""
+        : ` Your headless helpers: ${named.join(", ")}${held.length > named.length ? ` +${held.length - named.length}` : ""}.`;
+      const steer = filled(host, "lead.hand_steer", {
+        n: row.own, minutes, free: room.free, width: room.width, running: room.running, rows: work.join(", "), helpers,
+      });
+      lines.push(steer);
       row.said = now;
       row.open = true;
       row.times += 1;
       day.said += 1;
+      const urgent = room.urgent ?? [];
+      const holdAsks = asks.map((a) => a.id);
+      const holdRows = readyShown.filter((id) => urgent.includes(id));
+      row.hold = steer !== "" && (holdAsks.length > 0 || holdRows.length > 0)
+        ? { at: now, until: now + ANSWERED_S, asks: holdAsks, rows: holdRows }
+        : null;
     }
   }
   const effect: Effect = {

@@ -1,3 +1,8 @@
+//! A text the compiler never reached (`gap: check-stopped-elsewhere`) waits for no clock only: it is asked once more
+//! when a run shows its blocker mended — a file of its crate comes out clean, or the file the checker named in
+//! `blocking_file:` comes out without an error of its own — past `edit_check.rest_s`, the newest
+//! [`WAKE_MAX`] per such run, never twice by one mending file.
+//!
 //! Flow: the PostToolUse arm of the chain ([`observe`]) records (session, path, mtime) into the worker's pending
 //! set — the observation needs the caller's environment for the check to run under, which only the chain holds —
 //! and the worker waits out the quiet window, re-statting so an edit during the wait restarts it. A check that
@@ -28,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
@@ -45,6 +50,7 @@ pub const MAXRUN_KEY: &str = "edit_check.max_running";
 pub const TIMEOUT_KEY: &str = "edit_check.timeout_s";
 pub const AGAIN_S_KEY: &str = "edit_check.ask_again_s";
 pub const AGAIN_MAX_KEY: &str = "edit_check.ask_again_max";
+pub const WAIT_MAX_KEY: &str = "edit_check.wait_max";
 pub const FINAL_GAPS_KEY: &str = "edit_check.final_gaps";
 pub const ONCE_MORE_GAPS_KEY: &str = "edit_check.once_more_gaps";
 pub const CLIPPY_KEY: &str = "edit_check.clippy";
@@ -53,6 +59,9 @@ pub const CLIPPY_ARGS_KEY: &str = "edit_check.clippy_args";
 pub const CLIPPY_TIMEOUT_KEY: &str = "edit_check.clippy_timeout_s";
 pub const HINT_KINDS_KEY: &str = "edit_check.hint_kinds";
 pub const SKIP_ROOTS_KEY: &str = "edit_check.skip_roots";
+pub const SWEEP_MAX_KEY: &str = "edit_check.sweep_max";
+pub const SWEEP_AGE_KEY: &str = "edit_check.sweep_age_s";
+pub const REST_KEY: &str = "edit_check.rest_s";
 pub const CHECK_SLICE_KEY: &str = "fleetd.check_slice";
 pub const CHECK_SLICE_RUNTIME_GRACE_KEY: &str = "fleetd.check_slice_runtime_grace_s";
 pub const CHECK_SLICE_RUNTIME_MIN_KEY: &str = "fleetd.check_slice_runtime_min_s";
@@ -104,19 +113,28 @@ const FINDINGS_MAX: u64 = 512 << 10;
 /// Cap on stdout + stderr captured from one checker invocation.
 const EDITCHECK_OUTPUT_CAP: usize = 512 << 10;
 /// Bounded cache of `(command, path) -> (mtime, len)` already verified with a verdict so unchanged files never re-run.
-const CHECKED_CACHE_CAP: usize = 1024;
+const CHECKED_CACHE_CAP: usize = 4096;
 /// Maximum file size hashed for the content-SHA-256 cache; larger or unreadable files fail open without content caching.
 const CONTENT_HASH_MAX_BYTES: u64 = 8 << 20;
 /// Bounded heap-byte cap across cached verdicts in `content_checked` and `clippy_content_checked`.
 const CONTENT_CACHE_MAX_BYTES: usize = 4 << 20;
-/// Bounded map of `(command, workspace_root) -> cooldown_until` after an `unchecked` outcome (exit != 0 with no findings or timeout).
+/// Bounded map of `(command, workspace_root) -> cooldown_until` after the checker could not run there.
 const COOLDOWN_CAP: usize = 256;
 /// The most characters of a run's reason kept in a `not_checked` row.
 const REASON_MAX: usize = 200;
+/// The checker's gap for a compile that stopped at another file's error.
+const STOPPED_GAP: &str = "check-stopped-elsewhere";
+/// The most stopped texts remembered, the most one mending run asks again, and the most mending files per text.
+const STOPPED_CAP: usize = 256;
+const WAKE_MAX: usize = 4;
+const WOKEN_MAX: usize = 3;
 /// Bounded map of per-seat concurrency gates (evicts idle entries past this cap).
 const GATES_CAP: usize = 256;
-/// Cooldown after a workspace's checker returns `unchecked`, preventing repeat heavy spawns while a workspace checker is warming or broken.
-const UNCHECKED_COOLDOWN: Duration = Duration::from_secs(60);
+/// How long new edits of a workspace wait after its checker could not run there at all.
+const STUCK_COOLDOWN: Duration = Duration::from_secs(60);
+/// The gaps that say so, beside a command that did not start or was not found, or was killed without a word. Any
+/// other unjudged answer is about its one file, or a checker that takes its turns by itself: it holds nobody.
+const STUCK_GAPS: [&str; 4] = ["check-server-failed", "check-disk-full", "check-build-setup-failed", "check-root-unavailable"];
 /// The most findings one note carries.
 const NOTE_MAX: usize = 20;
 /// The most crates one checkout's Clippy slot keeps waiting behind its running run; past it an edit is skipped, counted.
@@ -132,8 +150,40 @@ const CLIPPY_ANSWER_DIAGS_MAX: usize = 200;
 const CLIPPY_TREE_LINE: &str = "edit-check tree ";
 /// The most parent hops from an edited file to its crate's Cargo.toml and its checkout's `.git`.
 const CLIPPY_ROOT_MAX_DEPTH: usize = 16;
+/// The per-workspace-root sweep baselines under `.state/editcheck-sweep/`: the HEAD a sweep last answered and when.
+const SWEEP_DIR: &str = "editcheck-sweep";
+/// A prompt-event sweep skips a root another event swept this recently; a Stop always sweeps (its own flush is
+/// what runs what the sweep schedules).
+const SWEEP_MIN_INTERVAL_S: f64 = 20.0;
+/// The most workspace roots one boundary event sweeps.
+const SWEEP_MAX_ROOTS: usize = 4;
+/// The most commits one head move is read through per sweep, newest first.
+const SWEEP_MAX_COMMITS: usize = 12;
+/// Bound on one sweep git call and on its output.
+const SWEEP_GIT_BOUND: Duration = Duration::from_secs(10);
+const SWEEP_GIT_CAP: usize = 4 << 20;
+/// The repository-selection variables a sweep's git drops, so `git -C root` reads the worktree it names and
+/// never the caller's repository (fleetd-gates land/git.rs SELECTION_ENV's list).
+const SWEEP_GIT_ENV: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
+/// The edit tools' newest calls, (session dir, path, when): a verdict whose tree was taken before a later one may be of a half-done change.
+static EDITED: Mutex<VecDeque<(PathBuf, PathBuf, Instant)>> = Mutex::new(VecDeque::new());
+/// Error texts already held back once, (session dir, path, checker, message).
+static HELD: Mutex<VecDeque<(PathBuf, PathBuf, &str, String)>> = Mutex::new(VecDeque::new());
+type ForgotKey = (PathBuf, PathBuf, String, PathBuf, SystemTime);
+static FORGOT: Mutex<VecDeque<ForgotKey>> = Mutex::new(VecDeque::new());
+const EDITS_CAP: usize = 512;
+const HELD_REASON: &str = "another file was edited after this check began";
 static CONTENT_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static CONTENT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static CLIPPY_CONTENT_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
@@ -147,6 +197,8 @@ type Hint = (String, u64, String, String);
 
 #[derive(Clone)]
 struct CachedVerdict {
+    /// When the run that said it began.
+    since: SystemTime,
     findings: Vec<Finding>,
     hints: Vec<Hint>,
 }
@@ -206,6 +258,13 @@ impl<V> ContentCache<V> {
                 self.bytes = self.bytes.saturating_sub(removed.bytes);
             }
         }
+    }
+
+    /// Drop `key`'s entry and its byte charge; the value back, None when the key was not cached.
+    fn remove(&mut self, key: &ContentKey) -> Option<V> {
+        let removed = self.entries.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(removed.bytes);
+        Some(removed.value)
     }
 }
 
@@ -305,8 +364,10 @@ struct Knobs {
     max_running: usize,
     timeout: Duration,
     ask_again: Duration,
-    /// How often one edit of a file is put off or asked again; 0 asks once.
+    /// How often one edit of a file is asked again after an unjudged run; 0 asks once.
     ask_again_max: u32,
+    /// How often one edit waits for a free slot or a cooling workspace; a wait is no ask.
+    wait_max: u32,
     /// Checker `gap:` names that are final: never re-ask on a clock.
     final_gaps: BTreeSet<String>,
     /// Checker `gap:` names asked at most once more (ask 0 and ask 1).
@@ -319,6 +380,13 @@ struct Knobs {
     hint_kinds: BTreeSet<String>,
     /// Path roots (or bare path components) whose files are throwaway: never checked, never recorded.
     skip_roots: Vec<String>,
+    /// The most files one boundary sweep schedules per workspace root; 0 is a site's own off for the sweep.
+    sweep_max: usize,
+    /// How long before a checkout's last sweep (before now at a first sight) an uncommitted file may have changed
+    /// and still be swept.
+    sweep_age_s: f64,
+    /// How long a text whose asking ended without a verdict is left alone.
+    rest: Duration,
 }
 
 #[derive(Clone)]
@@ -409,6 +477,7 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
         timeout: fleetd_infra::time::safe_duration_secs(secs(TIMEOUT_KEY, 120.0).min(3600.0)),
         ask_again: fleetd_infra::time::safe_duration_secs(secs(AGAIN_S_KEY, 30.0).min(3600.0)),
         ask_again_max: settings.get(AGAIN_MAX_KEY).and_then(Value::as_u64).unwrap_or(12).min(100) as u32,
+        wait_max: settings.get(WAIT_MAX_KEY).and_then(Value::as_u64).unwrap_or(60).min(100) as u32,
         final_gaps: gap_words(FINAL_GAPS_KEY, DEFAULT_FINAL_GAPS),
         once_more_gaps: gap_words(ONCE_MORE_GAPS_KEY, DEFAULT_ONCE_MORE_GAPS),
         check_slice: settings
@@ -435,6 +504,13 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
                 .collect(),
             None => DEFAULT_SKIP_ROOTS.iter().map(|s| (*s).to_string()).collect(),
         },
+        sweep_max: settings
+            .get(SWEEP_MAX_KEY)
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .min(1000) as usize,
+        sweep_age_s: secs(SWEEP_AGE_KEY, 86_400.0),
+        rest: fleetd_infra::time::safe_duration_secs(secs(REST_KEY, 3600.0).min(604_800.0)),
     })
 }
 
@@ -474,10 +550,12 @@ struct Key {
 
 #[derive(Clone, Copy, Default)]
 struct Attempts {
-    /// How often this state of the file was put off or asked already; a new edit starts at 0.
+    /// How often this state of the file was asked again after an unjudged run; a new edit starts at 0.
     asks: u32,
     /// How often the command has already run for this state of the file (0 on the first run, then 1, 2, …).
     runs: u32,
+    /// How often this state of the file waited for a free slot or a cooling workspace — never an ask.
+    waits: u32,
 }
 
 struct Pending {
@@ -487,19 +565,125 @@ struct Pending {
     /// A Stop-flushed entry runs at once and does not wait out another quiet window on an mtime mismatch.
     forced: bool,
     attempts: Attempts,
+    /// Since when this entry has waited for a free check slot; a slot that frees is handed to it (None: not waiting).
+    queued: Option<Instant>,
     snap: Snap,
 }
 
 impl Pending {
-    /// Come back to the same bytes at `not_before`, or give up (false) once the asks are spent. A newer edit
-    /// already waiting keeps its place.
-    fn later(state: &mut WorkerState, key: Key, mtime: SystemTime, len: u64, not_before: Instant, attempts: Attempts, snap: Snap) -> bool {
-        if attempts.asks >= snap.knobs.ask_again_max {
-            return false;
+    /// Requeue `key` for `not_before` with `next` attempts, or give up (false) when the budget is spent
+    /// (`next` is None). A newer edit already waiting keeps its place.
+    fn defer(state: &mut WorkerState, key: Key, mtime: SystemTime, len: u64, not_before: Instant, next: Option<Attempts>, snap: Snap) -> bool {
+        let Some(next) = next else { return false };
+        let asked = Pending { mtime, len, not_before, forced: false, attempts: next, queued: None, snap };
+        let waiting = state.pending.entry(key).or_insert(asked);
+        // The same text was scheduled again while its run was out: it keeps what it has spent.
+        if waiting.mtime == mtime && waiting.len == len && waiting.attempts.asks + waiting.attempts.waits == 0 {
+            waiting.attempts = next;
+            waiting.not_before = not_before;
+            waiting.forced = false;
         }
-        let next = Attempts { asks: attempts.asks + 1, runs: attempts.runs };
-        state.pending.entry(key).or_insert(Pending { mtime, len, not_before, forced: false, attempts: next, snap });
         true
+    }
+
+    /// Come back to the same bytes at `not_before` as an ASK again (a run's "not yet"), or give up (false) once
+    /// `edit_check.ask_again_max` asks are spent.
+    fn later(state: &mut WorkerState, key: Key, mtime: SystemTime, len: u64, not_before: Instant, attempts: Attempts, snap: Snap) -> bool {
+        Self::defer(
+            state,
+            key,
+            mtime,
+            len,
+            not_before,
+            (attempts.asks < snap.knobs.ask_again_max)
+                .then(|| Attempts { asks: attempts.asks + 1, runs: attempts.runs, waits: attempts.waits }),
+            snap,
+        )
+    }
+
+    fn wait(state: &mut WorkerState, key: Key, mtime: SystemTime, len: u64, not_before: Instant, attempts: Attempts, snap: Snap) -> bool {
+        Self::defer(
+            state,
+            key,
+            mtime,
+            len,
+            not_before,
+            (attempts.waits < snap.knobs.wait_max)
+                .then(|| Attempts { asks: attempts.asks, runs: attempts.runs, waits: attempts.waits + 1 }),
+            snap,
+        )
+    }
+}
+
+/// A text the compiler stopped short of, kept until a run judges it.
+struct Stopped {
+    key: Key,
+    mtime: SystemTime,
+    len: u64,
+    at: Instant,
+    root: PathBuf,
+    /// The file the checker said stopped it, resolved against the checkout.
+    blocker: Option<PathBuf>,
+    /// Mending files that already had it asked again.
+    woken: BTreeSet<PathBuf>,
+    snap: Snap,
+}
+
+/// What one run of `path` says to the stopped texts.
+struct Answered {
+    command: String,
+    path: PathBuf,
+    root: PathBuf,
+    judged: bool,
+    /// Clean, so the crate compiles again; otherwise only texts blocked by this very file are due.
+    clean: bool,
+    /// The run had no error of this file's own.
+    mends: bool,
+    stopped: Option<Box<Stopped>>,
+}
+
+/// Keep or drop this file's stopped text, then ask again for the texts this run shows mended, newest first.
+fn answered(state: &mut WorkerState, a: Answered) {
+    let own = (a.command.clone(), a.path.clone());
+    if let Some(mut stopped) = a.stopped {
+        if let Some(before) = state.stopped.remove(&own).filter(|b| b.mtime == stopped.mtime && b.len == stopped.len) {
+            stopped.woken = before.woken;
+        }
+        if state.stopped.len() >= STOPPED_CAP {
+            if let Some(oldest) = state.stopped.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone()) {
+                state.stopped.remove(&oldest);
+            }
+        }
+        state.stopped.insert(own.clone(), *stopped);
+    } else if a.judged {
+        state.stopped.remove(&own);
+    }
+    if !a.mends {
+        return;
+    }
+    // A text that changed since is its own edit's to check.
+    state.stopped.retain(|(_, path), s| file_matches_meta(path, s.mtime, s.len));
+    let mut due: Vec<((String, PathBuf), Instant)> = state
+        .stopped
+        .iter()
+        .filter(|((command, path), s)| {
+            *command == a.command
+                && *path != a.path
+                && ((a.clean && s.root == a.root) || s.blocker.as_ref() == Some(&a.path))
+                && s.woken.len() < WOKEN_MAX
+                && !s.woken.contains(&a.path)
+        })
+        .map(|(k, s)| (k.clone(), s.at))
+        .collect();
+    due.sort_by_key(|x| std::cmp::Reverse(x.1));
+    for (file, _) in due.into_iter().take(WAKE_MAX) {
+        let Some(s) = state.stopped.get_mut(&file) else { continue };
+        s.woken.insert(a.path.clone());
+        state.resting.remove(&file);
+        // An ask already spent: past the rest and the cooldown, and a second stop ends it here.
+        let attempts = Attempts { asks: 1, runs: 1, waits: 0 };
+        let asked = Pending { mtime: s.mtime, len: s.len, not_before: Instant::now(), forced: false, attempts, queued: None, snap: s.snap.clone() };
+        state.pending.insert(s.key.clone(), asked);
     }
 }
 
@@ -535,14 +719,24 @@ enum Msg {
     Schedule { key: Key, mtime: SystemTime, len: u64, snap: Box<Snap> },
     Flush { global_dir: PathBuf, session: String },
     CacheVerdict { command: String, path: PathBuf, sha256: String, verdict: CachedVerdict },
+    ForgetVerdict { command: String, path: PathBuf, sha256: String },
     /// `again` carries what a run that said "not yet" (exit 2, no finding) needs to be asked once more.
-    Done { command: String, path: PathBuf, mtime: SystemTime, len: u64, root: PathBuf, unchecked: bool, again: Option<Box<(Key, Attempts, Snap)>> },
+    /// `rest` is set when the checker's own word ended the asking: these bytes are left alone that long.
+    /// `judged` says the run answered for this file's bytes: only a judged run may mark them checked, or an
+    /// unjudged run's entry would swallow the re-ask (and any later ask of the same bytes).
+    Done { command: String, path: PathBuf, mtime: SystemTime, len: u64, root: PathBuf, stuck: bool, judged: bool, rest: Option<Duration>, again: Option<Box<(Key, Attempts, Snap)>> },
+    /// Sent behind `Done`: see [`answered`].
+    Answered(Box<Answered>),
+    /// A check thread ended. The worker frees its slot and hands it on in the same step, so no newer edit slips in.
+    Freed { seat: String, gate: Arc<Gate> },
     /// A checkout's Clippy run ended: its slot frees, and `files` (each at the state it was asked for) are cached as
     /// judged unless the run was not checked. `snap` rides along so `clippy_ran` is bumped only after the cache writes
     /// have landed on the worker actor (preventing callers observing `clippy_ran == 1` from mutating the file before
     /// `file_matches_meta` and `clippy_content_checked` finish).
     ClippyDone {
         root: PathBuf,
+        /// Files whose errors were held back: the crate's next run judges them.
+        held: Option<Box<ClippyJob>>,
         clippy_key: String,
         files: Vec<(PathBuf, SystemTime, u64)>,
         clean_hashes: Vec<(PathBuf, String)>,
@@ -676,6 +870,10 @@ struct WorkerState {
     pending: BTreeMap<Key, Pending>,
     gates: HashMap<String, Arc<Gate>>,
     checked: HashMap<(String, PathBuf), (SystemTime, u64)>,
+    /// Texts whose asking ended without a verdict, left alone until the instant beside them.
+    resting: HashMap<(String, PathBuf), (SystemTime, u64, Instant)>,
+    /// Texts the compiler stopped short of, by command and path.
+    stopped: HashMap<(String, PathBuf), Stopped>,
     content_checked: ContentCache<CachedVerdict>,
     unchecked_until: HashMap<(String, PathBuf), Instant>,
     /// Per checkout root: whether its one Clippy runs, and the crates waiting behind it.
@@ -727,11 +925,31 @@ struct ClippyJob {
     snap: Snap,
 }
 
+fn forget_cached(state: &mut WorkerState, command: &str, path: &Path, sha256: &str) {
+    let key = (command.to_string(), path.to_path_buf(), sha256.to_string());
+    if state.content_checked.remove(&key).is_none() {
+        return;
+    }
+    CONTENT_CACHE_ENTRIES.store(state.content_checked.len(), Ordering::Relaxed);
+    CONTENT_CACHE_BYTES.store(state.content_checked.bytes(), Ordering::Relaxed);
+    state.checked.remove(&(command.to_string(), path.to_path_buf()));
+}
+
+pub fn forget_verdict(command: &str, path: &Path, sha256: &str) {
+    let _ = worker().tx.send(Msg::ForgetVerdict {
+        command: command.to_string(),
+        path: path.to_path_buf(),
+        sha256: sha256.to_string(),
+    });
+}
+
 fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
     let mut state = WorkerState {
         pending: BTreeMap::new(),
         gates: HashMap::new(),
         checked: HashMap::new(),
+        resting: HashMap::new(),
+        stopped: HashMap::new(),
         content_checked: ContentCache::new(CHECKED_CACHE_CAP, CONTENT_CACHE_MAX_BYTES),
         unchecked_until: HashMap::new(),
         clippy: HashMap::new(),
@@ -742,13 +960,7 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
     };
     loop {
         let now = Instant::now();
-        let due: Vec<Key> = state
-            .pending
-            .iter()
-            .filter(|(_, p)| p.not_before <= now)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in due {
+        for key in in_turn(&state, |p| p.not_before <= now) {
             fleetd_infra::dutyio::fold("editcheck", || fire(&mut state, &key));
         }
         let wait = state
@@ -761,9 +973,15 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
             .clamp(Duration::from_millis(20), Duration::from_secs(30));
         match rx.recv_timeout(wait) {
             Ok(Msg::Schedule { key, mtime, len, snap }) => {
+                // A sweep names the same text at every boundary: one already waiting to be asked again keeps its
+                // count, or the budget would start over each time and never end.
+                let asking = |p: &Pending| p.mtime == mtime && p.len == len && p.attempts.asks + p.attempts.waits > 0;
+                if state.pending.get(&key).is_some_and(asking) {
+                    continue;
+                }
                 state.pending.insert(
                     key,
-                    Pending { mtime, len, not_before: Instant::now() + snap.knobs.quiet, forced: false, attempts: Attempts::default(), snap: *snap },
+                    Pending { mtime, len, not_before: Instant::now() + snap.knobs.quiet, forced: false, attempts: Attempts::default(), queued: None, snap: *snap },
                 );
             }
             Ok(Msg::Flush { global_dir, session }) => {
@@ -779,13 +997,27 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
                 CONTENT_CACHE_ENTRIES.store(state.content_checked.len(), Ordering::Relaxed);
                 CONTENT_CACHE_BYTES.store(state.content_checked.bytes(), Ordering::Relaxed);
             }
-            Ok(Msg::Done { command, path, mtime, len, root, unchecked, again }) => {
+            Ok(Msg::ForgetVerdict { command, path, sha256 }) => forget_cached(&mut state, &command, &path, &sha256),
+            Ok(Msg::Done { command, path, mtime, len, root, stuck, judged, mut rest, again }) => {
                 if let Some(again) = again.filter(|_| file_matches_meta(&path, mtime, len)) {
                     let (key, attempts, snap) = *again;
                     let not_before = Instant::now() + snap.knobs.ask_again;
-                    Pending::later(&mut state, key, mtime, len, not_before, attempts, snap);
+                    if !Pending::later(&mut state, key, mtime, len, not_before, attempts, snap.clone()) {
+                        rest = Some(snap.knobs.rest);
+                        if attempts.asks > 0 {
+                            // The ask budget is spent after real asks: one row says the asking stopped, with the runs it took.
+                            let why = format!("still not judged after {} runs", attempts.runs);
+                            record_checked(&snap.global_dir, &snap.seat, &path, snap.content_sha256.as_deref(), "not_checked", None, Some(&why));
+                        }
+                    }
                 }
-                if unchecked {
+                if let Some(pause) = rest {
+                    if state.resting.len() >= CHECKED_CACHE_CAP {
+                        state.resting.clear();
+                    }
+                    state.resting.insert((command.clone(), path.clone()), (mtime, len, Instant::now() + pause));
+                }
+                if stuck {
                     let now = Instant::now();
                     if state.unchecked_until.len() >= COOLDOWN_CAP {
                         state.unchecked_until.retain(|_, until| *until > now);
@@ -793,16 +1025,46 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
                             state.unchecked_until.clear();
                         }
                     }
-                    state.unchecked_until.insert((command, root), now + UNCHECKED_COOLDOWN);
+                    state.unchecked_until.insert((command, root), now + STUCK_COOLDOWN);
                 } else {
                     state.unchecked_until.remove(&(command.clone(), root));
-                    if state.checked.len() >= CHECKED_CACHE_CAP {
-                        state.checked.clear();
+                    // The checker ran here, so no cooldown — but a run that settled nothing for this file judged nothing either: its
+                    // bytes stay un-checked so the re-ask (and a later ask of the same bytes) still runs.
+                    if judged {
+                        if state.checked.len() >= CHECKED_CACHE_CAP {
+                            state.checked.clear();
+                        }
+                        state.checked.insert((command, path), (mtime, len));
                     }
-                    state.checked.insert((command, path), (mtime, len));
                 }
             }
-            Ok(Msg::ClippyDone { root, clippy_key, files, clean_hashes, end, snap }) => {
+            Ok(Msg::Answered(a)) => answered(&mut state, *a),
+            Ok(Msg::Freed { seat, gate }) => {
+                gate.release();
+                for key in in_turn(&state, |p| p.queued.is_some() && p.snap.seat == seat) {
+                    if gate.running.load(Ordering::SeqCst) >= gate.cap {
+                        break;
+                    }
+                    fleetd_infra::dutyio::fold("editcheck", || fire(&mut state, &key));
+                }
+            }
+            Ok(Msg::ClippyDone { root, held, clippy_key, mut files, clean_hashes, end, snap }) => {
+                if let Some(held) = held {
+                    files.retain(|(path, ..)| !held.files.contains_key(path));
+                    if let Some(slot) = state.clippy.get_mut(&root) {
+                        // Behind the later edit's own run of this crate where one waits, so one run answers both.
+                        match slot.queued.entry(root.join(&held.manifest)) {
+                            std::collections::btree_map::Entry::Occupied(mut waiting) => {
+                                for (path, asked) in held.files {
+                                    waiting.get_mut().files.entry(path).or_insert(asked);
+                                }
+                            }
+                            std::collections::btree_map::Entry::Vacant(free) => {
+                                free.insert(*held);
+                            }
+                        }
+                    }
+                }
                 if !matches!(end, ClippyEnd::Unchecked) {
                     if state.clippy_checked.len() >= CHECKED_CACHE_CAP {
                         state.clippy_checked.clear();
@@ -836,33 +1098,49 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
     }
 }
 
+/// The entries `wanted`, in the order they get a slot: those asked before (they collect work the checker has done
+/// since), then the longest waiting. Never key order, which starved the same files behind every new edit.
+fn in_turn(state: &WorkerState, wanted: impl Fn(&Pending) -> bool) -> Vec<Key> {
+    let mut turn: Vec<(bool, Instant, &Key)> = state
+        .pending
+        .iter()
+        .filter(|(_, p)| wanted(p))
+        .map(|(k, p)| (p.attempts.asks == 0, p.queued.unwrap_or(p.not_before), k))
+        .collect();
+    turn.sort();
+    turn.into_iter().map(|(_, _, k)| k.clone()).collect()
+}
+
 /// One due entry: still quiet? unchanged since last verdict? workspace cooled down? gate open? Then the check itself
 /// runs on its own thread so one slow command never holds the worker (or the seat's other files) hostage.
 fn fire(state: &mut WorkerState, key: &Key) {
-    let Some(p) = state.pending.remove(key) else { return };
+    let Some(mut p) = state.pending.remove(key) else { return };
     let path = PathBuf::from(&key.path);
     let (mtime, len) = match std::fs::metadata(&path).and_then(|m| Ok((m.modified()?, m.len()))) {
         Ok((mtime, len)) if !p.forced && (mtime != p.mtime || len != p.len) => {
             // Touched since it was scheduled (an edit the hook never saw, or a rewrite): the quiet window restarts.
-            state.pending.insert(key.clone(), Pending { mtime, len, not_before: Instant::now() + p.snap.knobs.quiet, forced: false, attempts: Attempts::default(), snap: p.snap });
+            p.snap.content_sha256 = None;
+            state.pending.insert(key.clone(), Pending { mtime, len, not_before: Instant::now() + p.snap.knobs.quiet, forced: false, attempts: Attempts::default(), queued: None, snap: p.snap });
             return;
         }
         Ok(pair) => pair,
         // Deleted before its check: nothing to check, nothing to count.
         Err(_) => return,
     };
+    let same_meta = mtime == p.mtime && len == p.len;
     // A file to be asked again that changed since is its new edit's to check, seen by the hook or not.
-    if p.attempts.asks > 0 && (mtime != p.mtime || len != p.len) {
+    if p.attempts.asks > 0 && !same_meta {
         return;
     }
-    // Reuse the SHA-256 already computed on asks == 0 when retrying the same unchanged (mtime, len) file.
-    let mut cached_sha: Option<Option<String>> = (p.attempts.asks > 0)
+    // Reuse the SHA-256 already computed on the first attempt when retrying the same unchanged (mtime, len) file
+    // after either an unjudged ask or a busy-gate/cooldown wait.
+    let mut cached_sha: Option<Option<String>> = (same_meta && (p.attempts.asks > 0 || p.attempts.waits > 0))
         .then(|| p.snap.content_sha256.clone())
         .filter(Option::is_some);
     let mut get_sha = || -> Option<String> {
         cached_sha.get_or_insert_with(|| file_sha256_for_meta(&path, mtime, len)).clone()
     };
-    if p.snap.knobs.clippy.is_some() && p.attempts.asks == 0 {
+    if p.snap.knobs.clippy.is_some() && (!same_meta || (p.attempts.asks == 0 && p.attempts.waits == 0)) {
         clippy_request(state, &p.snap, &path, mtime, len, &mut get_sha);
     }
     if p.snap.knobs.command.is_empty() {
@@ -880,6 +1158,10 @@ fn fire(state: &mut WorkerState, key: &Key) {
     if state.checked.get(&check_key) == Some(&(mtime, len)) {
         return;
     }
+    let resting = |&(m, l, until): &(SystemTime, u64, Instant)| m == mtime && l == len && Instant::now() < until;
+    if p.attempts.asks == 0 && state.resting.get(&check_key).is_some_and(resting) {
+        return;
+    }
     let sha256 = get_sha();
     let root = workspace_root(&path);
     if let Some(ref hash) = sha256 {
@@ -889,8 +1171,11 @@ fn fire(state: &mut WorkerState, key: &Key) {
                 state.checked.clear();
             }
             state.checked.insert(check_key, (mtime, len));
+            // A text put back to one found clean mends as a clean run does.
+            let clean = !cached.findings.iter().any(|(file, _, _)| names_file(file, &path, &root));
+            answered(state, Answered { command: command.clone(), path: path.clone(), root: root.clone(), judged: true, clean, mends: clean, stopped: None });
             if !cached.findings.is_empty() {
-                append_findings(&p.snap.sd, &cached.findings, &path, Some(hash.as_str()));
+                append_findings(&p.snap.sd, &cached.findings, &path, Some(hash.as_str()), Some(command.as_str()), cached.since);
                 record_checked(&p.snap.global_dir, &p.snap.seat, &path, Some(hash.as_str()), "errors", None, None);
                 bump(&p.snap, "cache_hit");
                 bump(&p.snap, "reported");
@@ -914,13 +1199,19 @@ fn fire(state: &mut WorkerState, key: &Key) {
             return;
         }
     }
+    // Preserve the computed SHA-256 across busy-gate and cooldown wait retries (and for `record_checked` if waits exhaust).
+    p.snap.content_sha256 = sha256.clone();
     let cooldown_key = (command.clone(), root.clone());
     // The cooldown holds back new edits; a file already asked has its own clock and count.
     let cooling = state.unchecked_until.get(&cooldown_key).copied().filter(|until| p.attempts.asks == 0 && Instant::now() < *until);
     if let Some(until) = cooling {
         let snap = p.snap.clone();
-        if !Pending::later(state, key.clone(), mtime, len, until, p.attempts, p.snap) {
+        if !Pending::wait(state, key.clone(), mtime, len, until, p.attempts, p.snap) {
             bump(&snap, "skipped");
+            if p.attempts.waits > 0 {
+                let why = format!("waited {} times out a cooling workspace", p.attempts.waits);
+                record_checked(&snap.global_dir, &snap.seat, &path, snap.content_sha256.as_deref(), "not_checked", None, Some(&why));
+            }
         }
         return;
     }
@@ -936,8 +1227,17 @@ fn fire(state: &mut WorkerState, key: &Key) {
     if !gate.try_take() {
         let snap = p.snap.clone();
         let not_before = Instant::now() + snap.knobs.ask_again;
-        if !Pending::later(state, key.clone(), mtime, len, not_before, p.attempts, p.snap) {
+        let since = p.queued.unwrap_or_else(Instant::now);
+        if Pending::wait(state, key.clone(), mtime, len, not_before, p.attempts, p.snap) {
+            if let Some(waiting) = state.pending.get_mut(key) {
+                waiting.queued = Some(since);
+            }
+        } else {
             bump(&snap, "skipped");
+            if p.attempts.waits > 0 {
+                let why = format!("waited {} times for a free check slot", p.attempts.waits);
+                record_checked(&snap.global_dir, &snap.seat, &path, snap.content_sha256.as_deref(), "not_checked", None, Some(&why));
+            }
         }
         return;
     }
@@ -947,11 +1247,13 @@ fn fire(state: &mut WorkerState, key: &Key) {
     run_snap.content_sha256 = sha256;
     let run_gate = Arc::clone(&gate);
     let run_tx = state.tx.clone();
+    let seat = snap.seat.clone();
     let path2 = path.clone();
     let (key, attempts) = (key.clone(), p.attempts);
     match std::thread::Builder::new().name("editcheck-run".into()).spawn(move || {
-        fleetd_infra::dutyio::fold("editcheck-run", || run_check(&run_snap, key, attempts, &path2, mtime, len, root, &run_tx));
-        run_gate.release();
+        run_in_slot(seat, run_gate, run_tx.clone(), || {
+            run_check(&run_snap, key, attempts, &path2, mtime, len, root, &run_tx);
+        });
     }) {
         Ok(_) => {}
         Err(_) => {
@@ -959,6 +1261,29 @@ fn fire(state: &mut WorkerState, key: &Key) {
             bump(&snap, "skipped");
         }
     }
+}
+
+struct FreedOnDrop {
+    seat: String,
+    gate: Option<Arc<Gate>>,
+    tx: Sender<Msg>,
+}
+
+impl Drop for FreedOnDrop {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            if let Err(std::sync::mpsc::SendError(Msg::Freed { gate, .. })) =
+                self.tx.send(Msg::Freed { seat: std::mem::take(&mut self.seat), gate })
+            {
+                gate.release();
+            }
+        }
+    }
+}
+
+fn run_in_slot(seat: String, gate: Arc<Gate>, tx: Sender<Msg>, f: impl FnOnce()) {
+    let _freed = FreedOnDrop { seat, gate: Some(gate), tx };
+    fleetd_infra::dutyio::fold("editcheck-run", f);
 }
 
 /// The check itself: `sh -c` the command with `{ask}` and `{file}` expanded, the seat's environment, `timeout_s` bound,
@@ -991,15 +1316,18 @@ fn run_check(snap: &Snap, key: Key, attempts: Attempts, path: &Path, mtime: Syst
         cap: EDITCHECK_OUTPUT_CAP,
         policy: snap.knobs.check_slice_policy,
     };
-    let next_attempts = Attempts { asks: attempts.asks, runs: attempts.runs + 1 };
-    let send_done = |unchecked: bool, again: bool| {
+    let next_attempts = Attempts { asks: attempts.asks, runs: attempts.runs + 1, waits: attempts.waits };
+    let (began, since) = (Instant::now(), SystemTime::now());
+    let send_done = |stuck: bool, judged: bool, rest: bool, again: bool| {
         let _ = tx.send(Msg::Done {
             command: snap.knobs.command.clone(),
             path: path.to_path_buf(),
             mtime,
             len,
             root: root.clone(),
-            unchecked,
+            stuck,
+            judged,
+            rest: rest.then_some(snap.knobs.rest),
             again: again.then(|| Box::new((key.clone(), next_attempts, snap.clone()))),
         });
     };
@@ -1009,7 +1337,7 @@ fn run_check(snap: &Snap, key: Key, attempts: Attempts, path: &Path, mtime: Syst
             note_check(snap, "command", false, || format!("the command did not run: {e:?}"));
             let why = format!("the command did not run: {e:?}");
             record_checked(&snap.global_dir, &snap.seat, path, snap.content_sha256.as_deref(), "not_checked", None, Some(&why));
-            send_done(true, false);
+            send_done(true, false, false, false);
             bump(snap, "unchecked");
             return;
         }
@@ -1033,6 +1361,29 @@ fn run_check(snap: &Snap, key: Key, attempts: Attempts, path: &Path, mtime: Syst
     if !settled && !findings.is_empty() && ran.code() == Some(101) {
         bump(snap, "elsewhere");
     }
+    let stop_asking = output_has_gap(&text, &snap.knobs.final_gaps)
+        || (attempts.runs >= 1 && output_has_gap(&text, &snap.knobs.once_more_gaps));
+    let not_yet = ran.code() == Some(2) || text.lines().any(|l| l.trim().starts_with("gap:"));
+    let again = !settled && not_yet && !stop_asking;
+    let elsewhere = !answered && output_has_gap(&text, &BTreeSet::from([STOPPED_GAP.to_string()]));
+    let tell_stopped = |judged: bool| {
+        let still_same = file_matches_meta(path, mtime, len);
+        let clean = still_same && ran.code() == Some(0) && !answered;
+        let stopped = (elsewhere && still_same).then(|| {
+            let named = text.lines().find_map(|l| l.trim().strip_prefix("blocking_file:")).map(str::trim);
+            let blocker = named.filter(|f| !f.is_empty()).and_then(|f| checkout(path).map(|top| top.join(f)));
+            Box::new(Stopped { key: key.clone(), mtime, len, at: Instant::now(), root: root.clone(), blocker, woken: BTreeSet::new(), snap: snap.clone() })
+        });
+        let _ = tx.send(Msg::Answered(Box::new(Answered {
+            command: snap.knobs.command.clone(),
+            path: path.to_path_buf(),
+            root: root.clone(),
+            judged,
+            clean,
+            mends: clean || (elsewhere && still_same),
+            stopped,
+        })));
+    };
     if findings.is_empty() {
         // Exit 2 is the checker's own "not checked"; a timeout or an unparseable failure reads the same to the seat.
         let unchecked = ran.code() != Some(0);
@@ -1062,17 +1413,21 @@ fn run_check(snap: &Snap, key: Key, attempts: Attempts, path: &Path, mtime: Syst
                     command: snap.knobs.command.clone(),
                     path: path.to_path_buf(),
                     sha256: sha256.clone(),
-                    verdict: CachedVerdict { findings: Vec::new(), hints: hints.iter().take(NOTE_MAX).cloned().collect() },
+                    verdict: CachedVerdict { since, findings: Vec::new(), hints: hints.iter().take(NOTE_MAX).cloned().collect() },
                 });
             }
         } else {
             let why = not_checked_reason(&text, ran.code());
             record_checked(&snap.global_dir, &snap.seat, path, snap.content_sha256.as_deref(), "not_checked", None, Some(&why));
         }
-        // Exit 2 is "not yet" unless the checker named a final gap (or a once-more gap after its retry).
-        let stop_asking = output_has_gap(&text, &snap.knobs.final_gaps)
-            || (attempts.runs >= 1 && output_has_gap(&text, &snap.knobs.once_more_gaps));
-        send_done(unchecked, ran.code() == Some(2) && !stop_asking);
+        // Killed silent is a cannot-run too: the wrapper's own death reads as no code, a timeout as 124, and a child
+        // the kernel killed — a segfault, an out-of-memory kill — as the shell's 128+signal report, none with a word.
+        let stuck = unchecked
+            && (matches!(ran.code(), Some(126 | 127))
+                || (text.trim().is_empty() && ran.code().is_none_or(|c| c == 124 || (129..=192).contains(&c)))
+                || output_has_gap(&text, &STUCK_GAPS.map(str::to_string).into()));
+        send_done(stuck, !unchecked, unchecked && stop_asking, again);
+        tell_stopped(!unchecked);
         bump(snap, "ran");
         if unchecked {
             bump(snap, "unchecked");
@@ -1080,6 +1435,26 @@ fn run_check(snap: &Snap, key: Key, attempts: Attempts, path: &Path, mtime: Syst
         return;
     }
     let still_same = file_matches_meta(path, mtime, len);
+    // Errors of a change the agent has since gone on with: nothing told or cached, the same ask runs once more as
+    // soon as the file is quiet.
+    if still_same && attempts.asks < snap.knobs.ask_again_max && hold(&snap.sd, path, "command", began, findings.iter().map(|f| f.2.as_str())) {
+        record_checked(&snap.global_dir, &snap.seat, path, snap.content_sha256.as_deref(), "held", None, Some(HELD_REASON));
+        let mut soon = snap.clone();
+        soon.knobs.ask_again = snap.knobs.quiet;
+        let _ = tx.send(Msg::Done {
+            command: snap.knobs.command.clone(),
+            path: path.to_path_buf(),
+            mtime,
+            len,
+            root,
+            stuck: false,
+            judged: false,
+            rest: None,
+            again: Some(Box::new((key, attempts, soon))),
+        });
+        bump(snap, "ran");
+        return;
+    }
     let ledger_outcome = if answered {
         "errors"
     } else if ran.code() == Some(0) {
@@ -1090,20 +1465,26 @@ fn run_check(snap: &Snap, key: Key, attempts: Attempts, path: &Path, mtime: Syst
     let why = (ledger_outcome == "not_checked").then(|| not_checked_reason(&text, ran.code()));
     record_checked(&snap.global_dir, &snap.seat, path, snap.content_sha256.as_deref(), ledger_outcome, None, why.as_deref());
     if still_same {
-        append_findings(&snap.sd, &findings, path, snap.content_sha256.as_deref());
-        if let Some(sha256) = snap.content_sha256.as_ref() {
-            let _ = tx.send(Msg::CacheVerdict {
-                command: snap.knobs.command.clone(),
-                path: path.to_path_buf(),
-                sha256: sha256.clone(),
-                verdict: CachedVerdict {
-                    findings: findings.iter().take(NOTE_MAX * 4).cloned().collect(),
-                    hints: Vec::new(),
-                },
-            });
+        append_findings(&snap.sd, &findings, path, snap.content_sha256.as_deref(), Some(snap.knobs.command.as_str()), since);
+        if settled {
+            if let Some(sha256) = snap.content_sha256.as_ref() {
+                let _ = tx.send(Msg::CacheVerdict {
+                    command: snap.knobs.command.clone(),
+                    path: path.to_path_buf(),
+                    sha256: sha256.clone(),
+                    verdict: CachedVerdict {
+                        since,
+                        findings: findings.iter().take(NOTE_MAX * 4).cloned().collect(),
+                        hints: Vec::new(),
+                    },
+                });
+            }
         }
     }
-    send_done(false, false);
+    // Findings mean the checker answered, so nothing waits. `again` still re-asks exit 2, and an unsettled run is no
+    // verdict for these bytes, so it is not judged and marks nothing checked.
+    send_done(false, settled, !settled && stop_asking, again);
+    tell_stopped(settled);
     bump(snap, "ran");
     if still_same {
         bump(snap, "reported");
@@ -1269,8 +1650,12 @@ fn clippy_start_next(state: &mut WorkerState, root: &Path) {
             fleetd_infra::dutyio::fold("editcheck-clippy", || {
             let files: Vec<(PathBuf, SystemTime, u64)> = job.files.iter().map(|(p, (m, l, _, _))| (p.clone(), *m, *l)).collect();
             let mut clean_hashes = Vec::new();
-            let end = run_clippy(&job, &clippy_key, manifest, &judged, &mut clean_hashes);
-            let _ = tx.send(Msg::ClippyDone { root: root2, clippy_key, files, clean_hashes, end, snap: Box::new(job.snap) });
+            let mut held = Vec::new();
+            let end = run_clippy(&job, &clippy_key, manifest, &judged, &mut clean_hashes, &mut held);
+            let snap = Box::new(job.snap.clone());
+            job.files.retain(|path, _| held.contains(path));
+            let held = (!held.is_empty()).then(|| Box::new(job));
+            let _ = tx.send(Msg::ClippyDone { root: root2, held, clippy_key, files, clean_hashes, end, snap });
             });
         });
         if spawned.is_err() {
@@ -1306,6 +1691,7 @@ fn run_clippy(
     manifest: PathBuf,
     judged: &[Arc<ClippyAnswer>],
     clean_hashes: &mut Vec<(PathBuf, String)>,
+    held: &mut Vec<PathBuf>,
 ) -> ClippyEnd {
     let Some(knobs) = job.snap.knobs.clippy.as_ref() else { return ClippyEnd::Unchecked };
     let args = knobs.args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
@@ -1337,6 +1723,7 @@ fn run_clippy(
         cap: EDITCHECK_OUTPUT_CAP,
         policy: job.snap.knobs.check_slice_policy,
     };
+    let (began, since) = (Instant::now(), SystemTime::now());
     let ran = match fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts) {
         Ok(ran) => ran,
         Err(e) => {
@@ -1390,7 +1777,7 @@ fn run_clippy(
                     by_file
                         .entry((sd.as_path(), path.as_path(), sha256.as_deref()))
                         .or_default()
-                        .push((path.to_string_lossy().into_owned(), *line, msg.clone()));
+                        .push((file.clone(), *line, msg.clone()));
                 }
             }
         }
@@ -1402,9 +1789,16 @@ fn run_clippy(
             }
         }
     }
-    for ((sd, edited, sha256), found) in &by_file {
-        append_findings(sd, found, edited, *sha256);
-    }
+    by_file.retain(|(sd, edited, sha256), found| {
+        if !hold(sd, edited, "clippy", began, found.iter().map(|f| f.2.as_str())) {
+            // Clippy caches no findings verdict (only clean hashes), so its rows name no command to forget.
+            append_findings(sd, found, edited, *sha256, None, since);
+            return true;
+        }
+        record_checked(&job.snap.global_dir, &job.snap.seat, edited, *sha256, "held", None, Some(HELD_REASON));
+        held.push(edited.to_path_buf());
+        false
+    });
     if !by_file.is_empty() {
         bump(&job.snap, "clippy_reported");
         let _ = fleetd_seats::toolmix::note_check(&job.snap.global_dir, &job.snap.mix, &job.snap.seat, now_epoch());
@@ -1509,7 +1903,9 @@ fn parse_clippy(text: &str) -> Vec<(String, u64, String)> {
 fn parse_output(text: &str) -> (Vec<Finding>, Vec<Hint>) {
     let mut errors = Vec::new();
     let mut hints = Vec::new();
-    for line in text.lines() {
+    // The checker's own fields say why nothing was judged; a `--cores 2:8:` in them is no file and line.
+    let is_output = |line: &&str| !["reason:", "gap:"].iter().any(|field| line.trim_start().starts_with(field));
+    for line in text.lines().filter(is_output) {
         let Some((file, line_no, msg)) = parse_anchor_line(line) else {
             if let Some((file, line_no, msg)) = parse_paren_line(line) {
                 errors.push((file, line_no, msg));
@@ -1901,7 +2297,7 @@ fn output_has_gap(text: &str, gaps: &BTreeSet<String>) -> bool {
 /// the first line that is no advisory hint, with the exit code; a run cut off by a signal or the clock says so.
 fn not_checked_reason(text: &str, code: Option<i32>) -> String {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let named: Vec<&str> = lines.clone().filter(|l| l.starts_with("gap:") || l.starts_with("reason:")).collect();
+    let named: Vec<&str> = lines.clone().filter(|l| ["gap:", "reason:", "not checked:", "NOT JUDGED:"].iter().any(|p| l.starts_with(p))).collect();
     let said = if named.is_empty() {
         lines.find(|l| !l.contains(": hint: ")).unwrap_or("no output").to_string()
     } else {
@@ -1992,7 +2388,7 @@ fn record_checked_at(
     }
 }
 
-fn append_findings(sd: &Path, findings: &[(String, u64, String)], edited: &Path, sha256: Option<&str>) {
+fn append_findings(sd: &Path, findings: &[(String, u64, String)], edited: &Path, sha256: Option<&str>, command: Option<&str>, since: SystemTime) {
     // A subagent's dir is made here: the parent's exists already (settlement writes its other files), so this is a
     // no-op on that path.
     let _ = std::fs::create_dir_all(sd);
@@ -2015,14 +2411,19 @@ fn append_findings(sd: &Path, findings: &[(String, u64, String)], edited: &Path,
         }
     }
     let at = now_epoch();
+    let since = since.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
     let id = SEQ.fetch_add(1, Ordering::Relaxed);
     let edited_str = edited.to_string_lossy();
     let mut body = String::new();
     for (file, line, msg) in findings.iter().take(NOTE_MAX * 4) {
-        let mut row = serde_json::json!({"id": id, "at": at, "file": file, "line": line, "msg": msg});
+        let mut row = serde_json::json!({"id": id, "at": at, "since": since, "file": file, "line": line, "msg": msg});
         if let Some(hash) = sha256.filter(|h| !h.is_empty() && !edited_str.is_empty()) {
             row["edited"] = Value::from(edited_str.as_ref());
             row["sha256"] = Value::from(hash);
+            // The checker that cached this text's verdict: a row delivery drops as stale forgets exactly it.
+            if let Some(cmd) = command.filter(|c| !c.is_empty()) {
+                row["command"] = Value::from(cmd);
+            }
         }
         body.push_str(&row.to_string());
         body.push('\n');
@@ -2124,6 +2525,124 @@ fn owner_key(sid: &str, agent: &str) -> String {
     }
 }
 
+/// The session a scheduled check answers to, resolved once per event: the state key findings land under
+/// ([`owner_key`], a subagent's its own), the seat counters bump for, and the snapshot every scheduled file of
+/// the event shares — the caller's environment included, which the check runs under.
+fn session_snap(
+    global_dir: &Path,
+    front_root: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    payload: &Map<String, Value>,
+    knobs: &Knobs,
+) -> Option<(String, Snap)> {
+    let sid = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let seat = crate::facts::seat::chat_name(environ, global_dir, front_root).unwrap_or_else(|| sid.to_string());
+    let mix = fleetd_seats::toolmix::Knobs::new(
+        settings.get(fleetd_seats::toolmix::DIR_KEY).and_then(Value::as_str),
+        settings.get(fleetd_seats::toolmix::WINDOW_KEY).and_then(Value::as_f64),
+        settings.get(fleetd_seats::toolmix::BUCKET_KEY).and_then(Value::as_f64),
+    );
+    // A subagent's payload names its agent_id: its findings live in that agent's own dir, keyed apart from the
+    // parent's pending set, so neither ever delivers the other's.
+    let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("");
+    let session = owner_key(sid, agent);
+    let sd = session_dir(global_dir, &session);
+    Some((
+        session,
+        Snap {
+            global_dir: global_dir.to_path_buf(),
+            sd,
+            seat,
+            environ: Arc::new(environ.clone()),
+            knobs: knobs.clone(),
+            mix,
+            content_sha256: None,
+        },
+    ))
+}
+
+/// Words of an error no other file can cause or cure: it does not parse, or a name of its own is not used.
+const STANDS_ALONE: &[&str] = &[
+    "syntax", "expected one of", "expected `", "unclosed", "unterminated", "was never closed", "unexpected ", "' expected",
+    "unused", "never used", "not used",
+];
+
+fn needs_another_file(msg: &str) -> bool {
+    let msg = msg.to_ascii_lowercase();
+    !STANDS_ALONE.iter().any(|word| msg.contains(word))
+}
+
+/// The nearest ancestor holding `.git`.
+fn checkout(path: &Path) -> Option<&Path> {
+    path.ancestors().skip(1).take(CLIPPY_ROOT_MAX_DEPTH).find(|dir| dir.join(".git").exists())
+}
+
+fn note_edit(sd: &Path, path: &Path) {
+    let mut edited = EDITED.lock().unwrap_or_else(|e| e.into_inner());
+    edited.retain(|(s, p, _)| s != sd || p != path);
+    if edited.len() >= EDITS_CAP {
+        edited.pop_front();
+    }
+    edited.push_back((sd.to_path_buf(), path.to_path_buf(), Instant::now()));
+}
+
+/// Whether `checker`'s errors for `path`, from a run that began at `began`, wait for one more run: its agent edited
+/// another file of the checkout since, every error could be another file's doing, and one of the texts was not
+/// held before. A text is held once, so an agent that edits without pause still hears its errors.
+fn hold<'a>(sd: &Path, path: &Path, checker: &'static str, began: Instant, msgs: impl Iterator<Item = &'a str> + Clone) -> bool {
+    if !msgs.clone().all(needs_another_file) {
+        return false;
+    }
+    let Some(root) = checkout(path) else { return false };
+    let later = EDITED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(s, p, at)| s == sd && p != path && *at > began && p.starts_with(root));
+    if !later {
+        return false;
+    }
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fresh = false;
+    for msg in msgs {
+        if held.iter().any(|(s, p, c, m)| s == sd && p == path && *c == checker && m == msg) {
+            continue;
+        }
+        if held.len() >= EDITS_CAP {
+            held.pop_front();
+        }
+        held.push_back((sd.to_path_buf(), path.to_path_buf(), checker, msg.to_string()));
+        fresh = true;
+    }
+    fresh
+}
+
+/// Schedule one file for the session `session_snap` resolved: the skip roots and the extension filter apply
+/// here so an edit-tool observation and a sweep candidate meet the same bar, then the worker's pending set
+/// takes it exactly as [`observe`] always has. `tool_use_id` feeds hint-change tracking; a sweep has none.
+fn schedule_file(session: &str, snap: &Snap, path: &str, mtime: SystemTime, len: u64, tool_use_id: Option<&str>) {
+    if under_skip_roots(path, &snap.knobs.skip_roots) {
+        return;
+    }
+    if !snap.knobs.exts.is_empty() {
+        let ext = Path::new(path)
+            .extension()
+            .map(|e| e.to_string_lossy().trim_start_matches('.').to_lowercase())
+            .unwrap_or_default();
+        if !snap.knobs.exts.contains(&ext) {
+            return;
+        }
+    }
+    note_hint_changed(&snap.global_dir, &snap.sd, &snap.seat, path, mtime, len, tool_use_id);
+    let _ = worker().tx.send(Msg::Schedule {
+        key: Key { global_dir: snap.global_dir.clone(), session: session.to_string(), path: path.to_string() },
+        mtime,
+        len,
+        snap: Box::new(snap.clone()),
+    });
+}
+
 /// The PostToolUse observation: an edit tool's call records (session, path) into the worker's pending set. Called
 /// from the chain's PostToolUse arm on an Allow verdict — the settlement path has no caller environment, and the
 /// check must run under the seat's, so the snapshot is taken here where `environ` is in hand.
@@ -2144,56 +2663,232 @@ pub fn observe(global_dir: &Path, front_root: &Path, settings: &BTreeMap<String,
             .join(&raw)
     };
     let path = path.to_string_lossy().into_owned();
-    if under_skip_roots(&path, &knobs.skip_roots) {
-        return;
-    }
-    if !knobs.exts.is_empty() {
-        let ext = Path::new(&path)
-            .extension()
-            .map(|e| e.to_string_lossy().trim_start_matches('.').to_lowercase())
-            .unwrap_or_default();
-        if !knobs.exts.contains(&ext) {
-            return;
-        }
-    }
     let Ok(meta) = std::fs::metadata(&path) else { return };
     let Ok(mtime) = meta.modified() else { return };
     let len = meta.len();
-    let Some(sid) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
-    let seat = crate::facts::seat::chat_name(environ, global_dir, front_root).unwrap_or_else(|| sid.to_string());
-    let mix = fleetd_seats::toolmix::Knobs::new(
-        settings.get(fleetd_seats::toolmix::DIR_KEY).and_then(Value::as_str),
-        settings.get(fleetd_seats::toolmix::WINDOW_KEY).and_then(Value::as_f64),
-        settings.get(fleetd_seats::toolmix::BUCKET_KEY).and_then(Value::as_f64),
-    );
-    // A subagent's payload names its agent_id: its findings live in that agent's own dir, keyed apart from the
-    // parent's pending set, so neither ever delivers the other's.
-    let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("");
-    let sd = session_dir(global_dir, &owner_key(sid, agent));
-    note_hint_changed(
-        global_dir,
-        &sd,
-        &seat,
-        &path,
-        mtime,
-        len,
-        payload.get("tool_use_id").and_then(Value::as_str),
-    );
-    let snap = Snap {
-        global_dir: global_dir.to_path_buf(),
-        sd,
-        seat,
-        environ: Arc::new(environ.clone()),
-        knobs,
-        mix,
-        content_sha256: None,
+    let Some((session, snap)) = session_snap(global_dir, front_root, settings, environ, payload, &knobs) else { return };
+    note_edit(&snap.sd, Path::new(&path));
+    schedule_file(&session, &snap, &path, mtime, len, payload.get("tool_use_id").and_then(Value::as_str));
+}
+
+/// The workspace roots a boundary event sweeps: the payload's `cwd` and the caller's `PWD`, each anchored to its
+/// nearest workspace marker ([`workspace_root`]), deduplicated, bounded. `workspace_root` reads its input as a
+/// file path, so the directory itself is named through a probe component.
+fn sweep_roots(payload: &Map<String, Value>, environ: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for cwd in [
+        payload.get("cwd").and_then(Value::as_str),
+        environ.get("PWD").map(String::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    {
+        let root = workspace_root(&Path::new(cwd).join(".sweep-probe"));
+        if !roots.contains(&root) {
+            roots.push(root);
+            if roots.len() >= SWEEP_MAX_ROOTS {
+                break;
+            }
+        }
+    }
+    roots
+}
+
+/// One bounded `git -C root` read for the sweep (rev-parse, diff, ls-files, log, merge-base): the selection
+/// variables are dropped so the call reads the worktree it names, never the caller's repository.
+fn sweep_git(root: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(fleetd_infra::child::QUIET_GIT).arg("-C").arg(root).args(args);
+    for name in SWEEP_GIT_ENV {
+        cmd.env_remove(name);
+    }
+    let ran = fleetd_infra::child::capped(&mut cmd, None, SWEEP_GIT_BOUND, SWEEP_GIT_CAP).ok()?;
+    (ran.finished() && ran.ok()).then(|| ran.out_text())
+}
+
+/// The trunk merge-base a first-sight sweep diffs from, so a lane's already-committed work is met once:
+/// `origin/main`, then `origin/HEAD`; None where neither resolves (a local-only repo then diffs nothing until
+/// its HEAD first moves).
+fn sweep_merge_base(root: &Path, head: &str) -> Option<String> {
+    for reference in ["origin/main", "origin/HEAD"] {
+        if let Some(out) = sweep_git(root, &["merge-base", "HEAD", reference]) {
+            let base = out.trim();
+            if !base.is_empty() && base != head {
+                return Some(base.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Whether a commit subject is mechanical estate churn, never this seat's edits: lands, take-outs and reverts
+/// bring or undo whole lanes, so their files were judged on the lane (or need no judgment at all).
+fn sweep_mechanical(subject: &str) -> bool {
+    let s = subject.trim_start();
+    s.starts_with("land lane/") || s.starts_with("take out lane/") || s.starts_with("revert ")
+}
+
+/// The files the lane's own new commits touched since `from`: `git log --first-parent --no-merges` with each
+/// commit's subject ahead of its names (`\x1fCOMMIT\x1f` markers), mechanical subjects skipped, the newest
+/// `SWEEP_MAX_COMMITS` commits read. First-parent keeps a merge's brought-in trunk changes out.
+fn sweep_commit_files(root: &Path, from: &str, head: &str) -> Vec<PathBuf> {
+    let range = format!("{from}..{head}");
+    let Some(out) = sweep_git(
+        root,
+        &["log", "--first-parent", "--no-merges", "--pretty=format:%x1fCOMMIT%x1f%s", "--name-only", &range],
+    ) else {
+        return Vec::new();
     };
-    let _ = worker().tx.send(Msg::Schedule {
-        key: Key { global_dir: global_dir.to_path_buf(), session: owner_key(sid, agent), path },
-        mtime,
-        len,
-        snap: Box::new(snap),
-    });
+    let mut files = Vec::new();
+    for chunk in out.split("\u{1f}COMMIT\u{1f}").skip(1).take(SWEEP_MAX_COMMITS) {
+        let mut lines = chunk.lines();
+        let Some(subject) = lines.next() else { continue };
+        if sweep_mechanical(subject) {
+            continue;
+        }
+        files.extend(lines.filter(|l| !l.trim().is_empty()).map(|p| root.join(p.trim())));
+    }
+    files
+}
+
+/// One workspace root's sweep: every file whose bytes changed since the last answer — uncommitted work first
+/// (the common blind write: a shell redirection, a script, `cargo fmt`), then the lane's own new commits —
+/// scheduled through the same path an edit-tool write takes, newest first, at most `max`. The baseline file
+/// records the HEAD this sweep answered, so a moved HEAD diffs exactly the commits since; a first sight diffs
+/// from the trunk merge-base so a lane's existing committed work is met once. The baseline is written after the
+/// schedules are sent: a lost write re-sweeps (the content cache makes the repeat cheap), a lost schedule would
+/// be the blind spot again.
+fn sweep_root(global_dir: &Path, root: &Path, session: &str, snap: &Snap, max: usize, force: bool, swept: &mut BTreeSet<PathBuf>) {
+    let Ok(root) = std::fs::canonicalize(root) else { return };
+    // The sweep answers for the checkout, not the anchor: `workspace_root` can land on a crate's Cargo.toml
+    // inside a repo, while git reports `--name-only` paths toplevel-relative and scopes `ls-files` to its cwd.
+    // Everything below runs at the toplevel so paths join once and no untracked file outside the anchor hides;
+    // two anchors in one checkout (`cwd` and `PWD` in different crates) sweep it once.
+    // The two ref questions are read from the repository's files; git is started only where that reader declines.
+    let top = fleetd_infra::revlist_cache::show_toplevel_no_spawn(&root)
+        .or_else(|| sweep_git(&root, &["rev-parse", "--show-toplevel"]).map(|top| PathBuf::from(top.trim())));
+    let Some(Ok(git_root)) = top.map(std::fs::canonicalize) else { return };
+    if !swept.insert(git_root.clone()) {
+        return;
+    }
+    let dir = global_dir.join(".state").join(SWEEP_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let base_path = dir.join(format!("{}.json", fleetd_infra::crypto::sha256_hex(git_root.to_string_lossy().as_bytes())));
+    let prior: Option<(String, f64)> = fleetd_infra::fs::read_regular(&base_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| Some((v.get("head")?.as_str()?.to_string(), v.get("at")?.as_f64()?)));
+    if !force && prior.as_ref().is_some_and(|(_, at)| now_epoch() - at < SWEEP_MIN_INTERVAL_S) {
+        return;
+    }
+    let head = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(&git_root, "HEAD")
+        .or_else(|| sweep_git(&git_root, &["rev-parse", "--verify", "HEAD^{commit}"]));
+    let Some(head) = head else { return };
+    let head = head.trim().to_string();
+    if head.is_empty() {
+        return;
+    }
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Uncommitted work: tracked differences to HEAD, then untracked files (.gitignore already applied) — only what
+    // changed lately, or a file left lying in a checkout is asked at every boundary for good. The margin reaches
+    // back before the last sweep, so a check a restart lost is asked again. "Changed" is ctime — change time —
+    // not mtime: tar, cp -p, rsync -a and touch -r preserve mtime but never ctime, so a file placed with its old
+    // timestamp is still taken; the chmods and renames that also move ctime cost one schedule apiece, which
+    // fire()'s (mtime, len) check and content-sha cache answer without a rerun.
+    let since = prior.as_ref().map_or_else(now_epoch, |(_, at)| *at) - snap.knobs.sweep_age_s;
+    let lately = |path: &Path| {
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.ctime() as f64 + meta.ctime_nsec() as f64 / 1e9
+        };
+        #[cfg(not(unix))]
+        let changed = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(f64::NEG_INFINITY, |t| t.as_secs_f64());
+        changed >= since
+    };
+    for args in [
+        &["diff", "--name-only", "-z", "HEAD"][..],
+        &["ls-files", "--others", "--exclude-standard", "-z"][..],
+    ] {
+        if let Some(out) = sweep_git(&git_root, args) {
+            for p in out.split('\0').filter(|p| !p.is_empty()) {
+                let path = git_root.join(p);
+                if lately(&path) && seen.insert(path.clone()) {
+                    candidates.push(path);
+                }
+            }
+        }
+    }
+    // Committed work: the commits since the last answer, or since the trunk merge-base on a first sight.
+    let from = match prior.as_ref().map(|(h, _)| h.as_str()) {
+        Some(old) if old != head => Some(old.to_string()),
+        Some(_) => None,
+        None => sweep_merge_base(&git_root, &head),
+    };
+    if let Some(from) = from {
+        for path in sweep_commit_files(&git_root, &from, &head) {
+            if seen.insert(path.clone()) {
+                candidates.push(path);
+            }
+        }
+    }
+    // Stat once, keep real files the filters admit, newest first, at most `max` scheduled.
+    let mut eligible: Vec<(PathBuf, SystemTime, u64)> = candidates
+        .into_iter()
+        .filter_map(|path| {
+            let p = path.to_string_lossy().into_owned();
+            let meta = std::fs::metadata(&path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().ok()?;
+            Some((path, mtime, meta.len(), p))
+        })
+        .filter(|(_, _, _, p)| {
+            !under_skip_roots(p, &snap.knobs.skip_roots)
+                && (snap.knobs.exts.is_empty() || {
+                    let ext = Path::new(p)
+                        .extension()
+                        .map(|e| e.to_string_lossy().trim_start_matches('.').to_lowercase())
+                        .unwrap_or_default();
+                    snap.knobs.exts.contains(&ext)
+                })
+        })
+        .map(|(path, mtime, len, _)| (path, mtime, len))
+        .collect();
+    eligible.sort_by_key(|e| std::cmp::Reverse(e.1));
+    for (path, mtime, len) in eligible.into_iter().take(max) {
+        schedule_file(session, snap, &path.to_string_lossy(), mtime, len, None);
+    }
+    let doc = serde_json::json!({"head": head, "at": now_epoch()});
+    let _ = atomic_write_no_sync(&base_path, format!("{doc}\n").as_bytes(), 0o600);
+}
+
+pub fn sweep(
+    global_dir: &Path,
+    front_root: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    payload: &Map<String, Value>,
+    turn_end: bool,
+) {
+    let Some(knobs) = knobs(settings) else { return };
+    if knobs.sweep_max == 0 {
+        return;
+    }
+    let Some((session, snap)) = session_snap(global_dir, front_root, settings, environ, payload, &knobs) else { return };
+    let mut swept = BTreeSet::new();
+    for root in sweep_roots(payload, environ) {
+        sweep_root(global_dir, &root, &session, &snap, knobs.sweep_max, turn_end, &mut swept);
+    }
 }
 
 /// A Stop's settlement: run every still-pending check for the session now — the turn-end pass the spec asks for.
@@ -2221,6 +2916,56 @@ pub fn deliver(global_dir: &Path, payload: &Map<String, Value>, notes: &mut Vec<
     }
     let error_files = deliver_findings(&sd, &key, notes, after);
     deliver_hints(&sd, &key, payload.get("tool_use_id").and_then(Value::as_str), &error_files, notes, after);
+}
+
+/// The file a finding's line stands in: the checker names it absolutely (maybe under the checkout of the node that
+/// compiled it) or relative to some folder from the edited file up to its checkout.
+fn named_file(file: &str, edited: &Path) -> Option<PathBuf> {
+    let file = Path::new(file);
+    if file.is_absolute() && file.is_file() {
+        return Some(file.to_path_buf());
+    }
+    let mut parts = file.components();
+    if file.is_absolute() {
+        parts.next();
+    }
+    loop {
+        let rest = parts.as_path();
+        if rest.as_os_str().is_empty() {
+            return None;
+        }
+        let found = edited.ancestors().skip(1).take(CLIPPY_ROOT_MAX_DEPTH).map(|dir| dir.join(rest)).find(|p| p.is_file());
+        if found.is_some() || file.is_relative() {
+            return found;
+        }
+        parts.next();
+    }
+}
+
+fn forget_dropped(sd: &Path, row: &Value, edited: &str, named: &Path, named_mtime: SystemTime, after: &mut Vec<ValidatedEffect>) {
+    let (Some(command), Some(sha256)) = (
+        row.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        row.get("sha256").and_then(Value::as_str).filter(|s| !s.is_empty()),
+    ) else {
+        return;
+    };
+    let mark = (sd.to_path_buf(), PathBuf::from(edited), sha256.to_string(), named.to_path_buf(), named_mtime);
+    {
+        let mut forgot = FORGOT.lock().unwrap_or_else(|e| e.into_inner());
+        if forgot.iter().any(|m| *m == mark) {
+            return;
+        }
+        if forgot.len() >= EDITS_CAP {
+            forgot.pop_front();
+        }
+        forgot.push_back(mark);
+    }
+    if let Ok(effect) = ValidatedEffect::from_value(&serde_json::json!({
+        "op": "editcheck_forget",
+        "args": {"command": command, "path": edited, "sha256": sha256},
+    })) {
+        after.push(effect);
+    }
 }
 
 fn deliver_findings(sd: &Path, key: &str, notes: &mut Vec<String>, after: &mut Vec<ValidatedEffect>) -> BTreeSet<String> {
@@ -2272,6 +3017,25 @@ fn deliver_findings(sd: &Path, key: &str, notes: &mut Vec<String>, after: &mut V
                 if cur.as_deref() != Some(want_sha) {
                     continue;
                 }
+            }
+        }
+        // The file the line stands in may be another than the edited one: changed since the run began, the line is old.
+        let edited = v.get("edited").and_then(Value::as_str).unwrap_or(file);
+        if let Some(since) = v.get("since").and_then(Value::as_f64) {
+            // (The edited file itself is judged by its bytes above: reverted to them, its verdict stands again.)
+            let named = named_file(file, Path::new(edited))
+                .filter(|named| named != Path::new(edited))
+                .and_then(|named| {
+                    std::fs::metadata(&named)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .map(|mtime| (named, mtime))
+                });
+            if let Some((named_path, named_mtime)) = named.filter(|(_, mtime)| {
+                mtime.duration_since(SystemTime::UNIX_EPOCH).is_ok_and(|m| m.as_secs_f64() > since)
+            }) {
+                forget_dropped(sd, &v, edited, &named_path, named_mtime, after);
+                continue;
             }
         }
         error_files.insert(file.to_string());
@@ -2651,6 +3415,9 @@ mod tests {
             ]
         );
         assert!(hints.is_empty(), "a paren line is an error finding, never a hint: {hints:?}");
+        // A wait for a node was told to agents as "1 problem": the advice in it reads like `file:8:`.
+        let (errors, _) = parse_output("reason: no node has room; run `fab test --cores 2:8: --repo .`\n  gap: check-waits x:3: y");
+        assert!(errors.is_empty(), "{errors:?}");
         // A line both shapes match keeps the colon reading, as before.
         let (errors, _) = parse_output("a(1,2): b:7: msg");
         assert_eq!(errors, vec![("a(1,2): b".to_string(), 7, "msg".to_string())]);
@@ -2844,5 +3611,249 @@ not an anchor line
         assert!(notes2.is_empty() && after2.is_empty(), "legacy row spent once: {notes2:?} {after2:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_stale_finding_forgets_its_verdict_once_per_text_and_file_state() {
+        let dir = std::env::temp_dir().join(format!("g5-ec-forget-unit-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let edited = dir.join("edited.rs");
+        let other = dir.join("other.rs");
+        let edited_bytes = b"fn edited() { broken(); }\n";
+        std::fs::write(&edited, edited_bytes).unwrap();
+        std::fs::write(&other, b"fn other() {}\n").unwrap();
+        // The named file's mtimes are set by hand: the drop bound keys on them, so they must differ on purpose.
+        let touch = |path: &Path, secs: u64| {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        touch(&other, 100);
+        let sha = fleetd_infra::crypto::sha256_hex(edited_bytes);
+        let command = "check '{file}'";
+        let sid = "s-forget";
+        let sd = session_dir(&dir, sid);
+        std::fs::create_dir_all(&sd).unwrap();
+
+        let run_deliver = |sid: &str| -> (Vec<String>, Vec<ValidatedEffect>) {
+            let mut payload = Map::new();
+            payload.insert("session_id".into(), Value::from(sid));
+            let mut notes = Vec::new();
+            let mut after = Vec::new();
+            deliver(&dir, &payload, &mut notes, &mut after);
+            (notes, after)
+        };
+        let apply_spend = |after: &[ValidatedEffect]| {
+            for eff in after {
+                if eff.op == "editcheck_spend" {
+                    let s = eff.args.get("session").and_then(Value::as_str).unwrap_or("");
+                    let off = eff.args.get("offset").and_then(Value::as_str).unwrap_or("");
+                    spend(&dir, s, off);
+                }
+            }
+        };
+        let forget_count = |after: &[ValidatedEffect]| after.iter().filter(|e| e.op == "editcheck_forget").count();
+        // The error stands in other.rs, which changed after the run that cached edited's verdict began (since: 1.0).
+        let row = |id: u64| {
+            serde_json::json!({
+                "id": id, "at": 1.0, "since": 1.0, "file": "other.rs", "line": 3,
+                "msg": "error E0425: cannot find function broken",
+                "edited": edited.to_string_lossy(), "sha256": sha, "command": command,
+            })
+        };
+        let findings = sd.join(FINDINGS);
+        std::fs::write(&findings, format!("{}\n", row(1))).unwrap();
+
+        let (notes, after) = run_deliver(sid);
+        assert!(notes.is_empty(), "stale row must be dropped: {notes:?}");
+        assert_eq!(forget_count(&after), 1, "a dropped row forgets its cached verdict once: {after:?}");
+        let forget = after.iter().find(|e| e.op == "editcheck_forget").expect("one forget staged");
+        assert_eq!(forget.args.get("command").and_then(Value::as_str), Some(command));
+        assert_eq!(forget.args.get("path").and_then(Value::as_str), Some(edited.to_string_lossy().as_ref()));
+        assert_eq!(forget.args.get("sha256").and_then(Value::as_str), Some(sha.as_str()));
+        apply_spend(&after);
+
+        // The same text dropped again in the same file state asks nothing more: the bound holds.
+        std::fs::write(&findings, format!("{}\n{}\n", row(1), row(2))).unwrap();
+        let (notes, after) = run_deliver(sid);
+        assert!(notes.is_empty(), "second stale row drops too: {notes:?}");
+        assert_eq!(forget_count(&after), 0, "same text and file state forgets once only: {after:?}");
+        apply_spend(&after);
+
+        // The named file's state moved: a new drop forgets again, so the re-ask can happen.
+        std::fs::write(&other, b"fn other() { changed(); }\n").unwrap();
+        touch(&other, 200);
+        std::fs::write(&findings, format!("{}\n{}\n{}\n", row(1), row(2), row(3))).unwrap();
+        let (notes, after) = run_deliver(sid);
+        assert!(notes.is_empty(), "third stale row drops too: {notes:?}");
+        assert_eq!(forget_count(&after), 1, "a new file state earns one more forget: {after:?}");
+        apply_spend(&after);
+
+        // The staged forget reaches the worker: the cached verdict of that text and its judged marker are gone,
+        // so the next ask of the same bytes runs the checker once more; another text's verdict stays.
+        let (tx, _rx) = channel::<Msg>();
+        let mut state = WorkerState {
+            pending: BTreeMap::new(),
+            gates: HashMap::new(),
+            checked: HashMap::new(),
+            resting: HashMap::new(),
+            stopped: HashMap::new(),
+            content_checked: ContentCache::new(CHECKED_CACHE_CAP, CONTENT_CACHE_MAX_BYTES),
+            unchecked_until: HashMap::new(),
+            clippy: HashMap::new(),
+            clippy_checked: HashMap::new(),
+            clippy_content_checked: ContentCache::new(CHECKED_CACHE_CAP, CONTENT_CACHE_MAX_BYTES),
+            clippy_answers: VecDeque::new(),
+            tx,
+        };
+        let verdict = || CachedVerdict {
+            since: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            findings: vec![("other.rs".to_string(), 3, "error E0425: cannot find function broken".to_string())],
+            hints: Vec::new(),
+        };
+        let ckey = (command.to_string(), edited.clone(), sha.clone());
+        state.content_checked.insert(ckey.clone(), verdict(), 128);
+        state.checked.insert((command.to_string(), edited.clone()), (SystemTime::UNIX_EPOCH, 10));
+        let other_sha = "f".repeat(64);
+        state.content_checked.insert((command.to_string(), edited.clone(), other_sha.clone()), verdict(), 128);
+
+        forget_cached(&mut state, command, &edited, &sha);
+        assert!(state.content_checked.get(&ckey).is_none(), "the dropped row's verdict must be forgotten");
+        assert!(!state.checked.contains_key(&(command.to_string(), edited.clone())), "its judged marker goes with it");
+        assert!(
+            state.content_checked.get(&(command.to_string(), edited.clone(), other_sha)).is_some(),
+            "another text's verdict stays"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: false-green: a check thread panic that leaks its slot wedges the seat's gate and leaves later edits unchecked.
+    #[test]
+    fn freed_slot_returns_when_check_thread_panics() {
+        let (tx, rx) = channel::<Msg>();
+        let gate = Arc::new(Gate::new(1));
+        assert!(gate.try_take());
+        let g = Arc::clone(&gate);
+        let h = std::thread::spawn(move || {
+            run_in_slot("Panic-Seat".into(), g, tx, || panic!("simulated check panic"));
+        });
+        assert!(h.join().is_err(), "closure panic must unwind the check thread");
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Msg::Freed { seat, gate: freed }) => {
+                assert_eq!(seat, "Panic-Seat");
+                freed.release();
+            }
+            other => panic!("panicking check thread must still send Msg::Freed, got {}", other.is_ok()),
+        }
+        assert_eq!(gate.running.load(Ordering::SeqCst), 0);
+        assert!(gate.try_take(), "slot must be reusable after a check thread panic");
+
+        // Closed worker channel fallback: gate still releases directly on unwind.
+        let (tx2, rx2) = channel::<Msg>();
+        drop(rx2);
+        let g2 = Arc::clone(&gate);
+        let h2 = std::thread::spawn(move || {
+            run_in_slot("Panic-Seat".into(), g2, tx2, || panic!("simulated panic on shutdown"));
+        });
+        assert!(h2.join().is_err());
+        assert_eq!(gate.running.load(Ordering::SeqCst), 0, "closed channel fallback must still release gate");
+        assert!(gate.try_take());
+        gate.release();
+    }
+
+    /// danger: stuck: waited editcheck retries re-read and re-hash the edited file on every busy-gate or cooldown tick
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn editcheck_wait_retries_reuse_sha256_without_rereading_file() {
+        let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-editcheck-wait-rchar-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let file = dir.join("big.rs");
+        let body = format!("fn big() {{\n{}\n}}\n", "    let _x = 1;\n".repeat(16_000));
+        assert!(body.len() > 240_000, "fixture must be > 240 KiB, got {}", body.len());
+        std::fs::write(&file, &body).unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        let (mtime, len) = (meta.modified().unwrap(), meta.len());
+
+        let (tx, _rx) = channel::<Msg>();
+        let mut state = WorkerState {
+            pending: BTreeMap::new(),
+            gates: HashMap::new(),
+            checked: HashMap::new(),
+            resting: HashMap::new(),
+            stopped: HashMap::new(),
+            content_checked: ContentCache::new(CHECKED_CACHE_CAP, CONTENT_CACHE_MAX_BYTES),
+            unchecked_until: HashMap::new(),
+            clippy: HashMap::new(),
+            clippy_checked: HashMap::new(),
+            clippy_content_checked: ContentCache::new(CHECKED_CACHE_CAP, CONTENT_CACHE_MAX_BYTES),
+            clippy_answers: VecDeque::new(),
+            tx,
+        };
+        let gate = Arc::new(Gate::new(1));
+        assert!(gate.try_take(), "occupy sole gate slot so fire() defers via Pending::wait");
+        state.gates.insert("seat-a".into(), Arc::clone(&gate));
+
+        let key = Key {
+            global_dir: dir.clone(),
+            session: "sess-a".into(),
+            path: file.to_string_lossy().into_owned(),
+        };
+        let snap = Snap {
+            seat: "seat-a".into(),
+            global_dir: dir.clone(),
+            sd: dir.join("sd"),
+            environ: Arc::new(BTreeMap::new()),
+            knobs: Knobs {
+                command: "true {file}".into(),
+                exts: Vec::new(),
+                quiet: Duration::from_millis(1),
+                timeout: Duration::from_secs(5),
+                max_running: 1,
+                ask_again: Duration::from_millis(1),
+                ask_again_max: 8,
+                sweep_age_s: 86_400.0,
+                rest: Duration::from_secs(3600),
+                wait_max: 60,
+                final_gaps: BTreeSet::new(),
+                once_more_gaps: BTreeSet::new(),
+                check_slice: String::new(),
+                check_slice_policy: fleetd_infra::child::CheckSlicePolicy::from_options(None, None, None, None),
+                clippy: None,
+                hint_kinds: BTreeSet::new(),
+                skip_roots: Vec::new(),
+                sweep_max: 100,
+            },
+            mix: fleetd_seats::toolmix::Knobs::new(None, None, None),
+            content_sha256: None,
+        };
+        state.pending.insert(
+            key.clone(),
+            Pending {
+                mtime,
+                len,
+                not_before: Instant::now(),
+                forced: false,
+                attempts: Attempts::default(),
+                queued: None,
+                snap,
+            },
+        );
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..6 {
+            fire(&mut state, &key);
+        }
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        gate.release();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            delta < (body.len() as u64) + 64 * 1024,
+            "6 busy-gate wait retries over {}-byte file read {delta} B (expected 1 read < {} B)",
+            body.len(),
+            body.len() + 64 * 1024
+        );
     }
 }

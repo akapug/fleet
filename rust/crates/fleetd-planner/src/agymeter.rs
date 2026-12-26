@@ -18,6 +18,24 @@ pub const RECORD_V: u64 = 1;
 const OUT_MAX: usize = 4 << 20;
 /// The usage window the account pools pace (the bucket is the weekly one).
 pub(crate) const WEEK_MIN: f64 = 7.0 * 24.0 * 60.0;
+/// The 5-hour quota window in minutes.
+pub(crate) const FIVE_HOUR_MIN: f64 = 5.0 * 60.0;
+/// The third-party (Claude/GPT) weekly bucket ID on Antigravity accounts.
+pub const THIRD_PARTY_WEEKLY_BUCKET: &str = "3p-weekly";
+/// The third-party (Claude/GPT) 5-hour bucket ID on Antigravity accounts.
+pub const THIRD_PARTY_FIVE_HOUR_BUCKET: &str = "3p-5h";
+/// Secondary buckets kept beside the primary `gemini-weekly` record in `agy-usage.json`.
+pub const EXTRA_BUCKETS: [&str; 2] = [THIRD_PARTY_WEEKLY_BUCKET, THIRD_PARTY_FIVE_HOUR_BUCKET];
+
+/// Read a named bucket's record from `agy-usage.json`: the top-level document when `bucket` matches
+/// `doc["bucket"]` (e.g. `"gemini-weekly"`), else the sibling record under `doc["buckets"][bucket]`
+/// (e.g. `"3p-weekly"` or `"3p-5h"`), carrying the same `{v, at, bucket, accounts, history}` shape.
+pub fn bucket_doc<'a>(doc: &'a Value, bucket: &str) -> Option<&'a Value> {
+    if doc["bucket"].as_str() == Some(bucket) {
+        return Some(doc);
+    }
+    doc.get("buckets").and_then(|b| b.get(bucket)).filter(|v| v.is_object())
+}
 
 /// The pass's external read (crate::autoswitch::agy::ExecFn), shareable across the clock thread.
 pub type Exec = Arc<dyn Fn(&[String], &[(String, String)], &Path, f64) -> Result<String, String> + Send + Sync>;
@@ -179,6 +197,7 @@ pub fn parse_orca_ratelimits(rl: &Value, bucket: &str) -> Result<OrcaReading, St
     let five_bucket = buckets.iter().find(|b| {
         let same_group = group.as_deref().is_none_or(|g| b["group"].as_str() == Some(g));
         same_group
+            && b["id"].as_str() != Some(bucket)
             && (b["windowMinutes"].as_f64() == Some(300.0)
                 || b["id"].as_str().is_some_and(|id| id.ends_with("-5h")))
     });
@@ -273,23 +292,29 @@ pub fn parse_orca_list(doc: &Value, configured: &[String], bucket: &str) -> Resu
     Ok(OrcaListing { accounts, active_id, readings })
 }
 
-/// Run `orca account list --json` (falling back to `orca account list --agent antigravity --json` if needed) via `exec`.
-/// Never opens `~/.config/orca/antigravity-accounts/vault`.
-pub fn orca_list(exec: &agy::ExecFn, orca_exe: &str, timeout_s: f64, configured: &[String], bucket: &str) -> Result<OrcaListing, String> {
+/// Run `orca account list --json` (falling back to `orca account list --agent antigravity --json` if needed) via `exec`,
+/// returning both the raw JSON document and the parsed `OrcaListing` for `bucket` so sibling buckets reuse the same read.
+fn orca_list_with_doc(exec: &agy::ExecFn, orca_exe: &str, timeout_s: f64, configured: &[String], bucket: &str) -> Result<(Value, OrcaListing), String> {
     let exe = if orca_exe.trim().is_empty() { "orca" } else { orca_exe.trim() };
     let cwd = user_home();
     let full_argv = [exe.to_owned(), "account".into(), "list".into(), "--json".into()];
     let first = exec(&full_argv, &[], &cwd, timeout_s)
         .and_then(|out| serde_json::from_str::<Value>(&out).map_err(|_| "orca account list printed no JSON".to_owned()))
-        .and_then(|doc| parse_orca_list(&doc, configured, bucket));
+        .and_then(|doc| parse_orca_list(&doc, configured, bucket).map(|listing| (doc, listing)));
     if first.is_ok() {
         return first;
     }
     let scoped_argv = [exe.to_owned(), "account".into(), "list".into(), "--agent".into(), "antigravity".into(), "--json".into()];
     exec(&scoped_argv, &[], &cwd, timeout_s)
         .and_then(|out| serde_json::from_str::<Value>(&out).map_err(|_| "orca account list --agent antigravity printed no JSON".to_owned()))
-        .and_then(|doc| parse_orca_list(&doc, configured, bucket))
+        .and_then(|doc| parse_orca_list(&doc, configured, bucket).map(|listing| (doc, listing)))
         .or(first)
+}
+
+/// Run `orca account list --json` (falling back to `orca account list --agent antigravity --json` if needed) via `exec`.
+/// Never opens `~/.config/orca/antigravity-accounts/vault`.
+pub fn orca_list(exec: &agy::ExecFn, orca_exe: &str, timeout_s: f64, configured: &[String], bucket: &str) -> Result<OrcaListing, String> {
+    orca_list_with_doc(exec, orca_exe, timeout_s, configured, bucket).map(|(_, listing)| listing)
 }
 
 /// Select an Antigravity account in Orca by its Orca account ID (`orca account select --agent antigravity --account <id> --json`).
@@ -324,14 +349,20 @@ pub fn orca_select(exec: &agy::ExecFn, orca_exe: &str, account_id: &str, timeout
 fn home_reading(doc: &Value, bucket: &str, now: f64) -> Result<OrcaReading, String> {
     let r = agy::parse_usage(doc, bucket)?;
     let (group, five) = agy::bucket_group(doc, bucket);
-    Ok(OrcaReading { remaining: r.remaining.unwrap_or_default(), resets_at: r.resets_at, five_hour: five,
-                     five_resets_at: r.session_resets_at, group, updated_at: Some(now) })
+    let is_five = bucket.ends_with("-5h");
+    Ok(OrcaReading {
+        remaining: r.remaining.unwrap_or_default(),
+        resets_at: r.resets_at,
+        five_hour: if is_five { None } else { five },
+        five_resets_at: if is_five { None } else { r.session_resets_at },
+        group,
+        updated_at: Some(now),
+    })
 }
 
-fn row(s: &Settings, a: &Account, got: &Result<Value, String>, now: f64) -> Value {
-    let bucket = s.text("autoswitch.agy_weekly_bucket");
+fn row_for_bucket(bucket: &str, a: &Account, got: &Result<Value, String>, now: f64) -> Value {
     let mut out = json!({"name": a.name, "ambient": a.home().is_none(), "why": null});
-    reading_into(&mut out, &got.as_ref().map_err(Clone::clone).and_then(|doc| home_reading(doc, &bucket, now)));
+    reading_into(&mut out, &got.as_ref().map_err(Clone::clone).and_then(|doc| home_reading(doc, bucket, now)));
     if let Some(row) = out.as_object_mut() {
         row.remove("read_at");
     }
@@ -403,12 +434,133 @@ fn orca_row(a: &OrcaAccount, got: &Result<OrcaReading, String>, note: Option<&Ro
     out
 }
 
+fn contains_word_ascii(haystack: &str, needle: &str) -> bool {
+    let b = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || b.len() < n.len() {
+        return false;
+    }
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let i = start + pos;
+        let left_ok = i == 0 || !is_word(b[i - 1]);
+        let right_ok = i + n.len() == b.len() || !is_word(b[i + n.len()]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = i + 1;
+    }
+    false
+}
+
+/// Whether a failed `agy usage --json` answer is a rate-limit / quota-exhausted refusal rather than a missed read.
+fn is_quota_limit_refusal(text: &str) -> bool {
+    if crate::orcaread::is_rate_limit(text) {
+        return true;
+    }
+    let l = text.to_ascii_lowercase();
+    contains_word_ascii(&l, "429")
+        || l.contains("resource_exhausted")
+        || l.contains("resource exhausted")
+        || l.contains("limit reached")
+        || l.contains("quota exceeded")
+        || l.contains("quota exhausted")
+        || l.contains("rate limit")
+        || l.contains("rate_limit")
+        || l.contains("rate-limit")
+        || l.contains("too many requests")
+}
+
+/// An exhausted reading constructed directly from a 429 / limit-reached refusal, stamped at `now` so a prior full
+/// reading never hides a wall, preserving any known future `resets_at` (parsed from the error, kept home row, or Orca).
+fn exhausted_limit_reading(kept: Option<&Value>, a: &OrcaAccount, home: &str, old: &OrcaReading, err: &str, now: f64) -> OrcaReading {
+    let future = |t: Option<f64>| t.filter(|t| t.is_finite() && *t > now);
+    let source = format!("agy usage --json ({home})");
+    let kept_row = kept.and_then(|doc| {
+        doc["accounts"].as_array()?.iter().find(|r| {
+            r["account_id"].as_str() == Some(a.id.as_str()) && r["source"].as_str() == Some(source.as_str())
+        })
+    });
+    let resets_at = fleetd_seats::health::wall_of(err, now, None)
+        .or_else(|| future(kept_row.and_then(|r| r["resets_at"].as_f64())))
+        .or_else(|| future(old.resets_at));
+    let group = old.group.clone().or_else(|| kept_row.and_then(|r| r["group"].as_str().map(str::to_owned)));
+    OrcaReading {
+        remaining: 0.0,
+        resets_at,
+        five_hour: Some(0.0),
+        five_resets_at: None,
+        group,
+        updated_at: Some(now),
+    }
+}
+
 /// A home read is current for `autoswitch.agy_usage_max_age_s`, as Orca's own reading is: `kept` (the record this
 /// meter last wrote, and how long past `now` the answer must stay current) answers for the account while its row is
 /// that home's own read and stays inside the bound that long; otherwise the vendor CLI runs again. The meter, which
 /// writes the record, asks for its next pass (`autoswitch.agy_usage_poll_s`), so its row never ages past the bound
 /// between passes; the switch asks for none.
 pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>, listing: &mut OrcaListing, now: f64) -> BTreeMap<String, RowNote> {
+    let mut empty = BTreeMap::new();
+    reread_old_with_extras(exec, s, kept, listing, &mut empty, now).0
+}
+
+fn carry_extra_shared_home(
+    ebucket: &str,
+    elisting: &mut OrcaListing,
+    a: &OrcaAccount,
+    home_name: &str,
+    other_name: &str,
+    why: &str,
+    now: f64,
+) -> RowNote {
+    let Some(Ok(eold)) = elisting.readings.get(&a.id).cloned() else {
+        return RowNote { source: None, why: Some(format!("{why}; {}", other_login(home_name, other_name))) };
+    };
+    let age_h = eold.updated_at.map_or(0.0, |at| (now - at) / 3600.0);
+    let shared_source = format!(
+        "{SHARED_HOME_NOTE_PREFIX}{age_h:.1}h ago: its home {home_name} holds {other_name}{SHARED_HOME_NOTE_SUFFIX}"
+    );
+    if ebucket.ends_with("-5h") {
+        if eold.resets_at.is_some_and(|at| at <= now) {
+            let level = OrcaReading {
+                remaining: REFILLED_FIVE_HOUR,
+                resets_at: None,
+                five_hour: None,
+                five_resets_at: None,
+                updated_at: Some(now),
+                ..eold
+            };
+            elisting.readings.insert(a.id.clone(), Ok(level));
+            return RowNote { source: Some(shared_source), why: None };
+        }
+        if eold.resets_at.is_some_and(|at| at > now) || eold.remaining >= 1.0 {
+            let level = OrcaReading { updated_at: Some(now), ..eold };
+            elisting.readings.insert(a.id.clone(), Ok(level));
+            return RowNote { source: Some(shared_source), why: None };
+        }
+        return RowNote { source: None, why: Some(format!("{why}; {}", other_login(home_name, other_name))) };
+    }
+    if eold.resets_at.is_some_and(|at| at > now) || (eold.resets_at.is_none() && eold.remaining >= 1.0) {
+        let (level, note) = carry_shared_home(&eold, home_name, other_name, now);
+        elisting.readings.insert(a.id.clone(), Ok(level));
+        return note;
+    }
+    RowNote { source: None, why: Some(format!("{why}; {}", other_login(home_name, other_name))) }
+}
+
+type RowNotes = BTreeMap<String, RowNote>;
+type ExtraNotes = BTreeMap<String, RowNotes>;
+
+fn reread_old_with_extras(
+    exec: &agy::ExecFn,
+    s: &Settings,
+    kept: Option<(&Value, f64)>,
+    listing: &mut OrcaListing,
+    extras: &mut BTreeMap<String, OrcaListing>,
+    now: f64,
+) -> (RowNotes, ExtraNotes, Option<f64>) {
     let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
     let homes = agy::accounts(&s.words("autoswitch.agy_accounts"));
     let (binary, bucket) = (s.text("autoswitch.agy_binary"), s.text("autoswitch.agy_weekly_bucket"));
@@ -416,6 +568,9 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
     let reset_s = s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
     let frac = s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
     let mut notes = BTreeMap::new();
+    let mut extra_notes: BTreeMap<String, BTreeMap<String, RowNote>> =
+        extras.keys().map(|k| (k.clone(), BTreeMap::new())).collect();
+    let mut min_fallback_rem: Option<f64> = None;
     for a in &listing.accounts {
         let Some(Ok(old)) = listing.readings.get(&a.id).cloned() else { continue };
         let Some(why) = orca_old(a, &old, now, bound) else { continue };
@@ -424,25 +579,141 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
             let (level, note) = carry_shared_home(&old, &home.name, &other_name, now);
             listing.readings.insert(a.id.clone(), Ok(level));
             notes.insert(a.id.clone(), note);
+            for (ebucket, elisting) in extras.iter_mut() {
+                let enote = carry_extra_shared_home(ebucket, elisting, a, &home.name, &other_name, &why, now);
+                extra_notes.entry(ebucket.clone()).or_default().insert(a.id.clone(), enote);
+            }
             continue;
         }
-        if let Some(other) = kept_other_login(kept, a, &home.name, &bucket, listing, now, bound) {
-            notes.insert(a.id.clone(), RowNote { source: None, why: Some(format!("{why}; {other}")) });
+        if let Some((other_name, other_msg)) = kept_other_login(kept, a, &home.name, &bucket, listing, now, bound) {
+            notes.insert(a.id.clone(), RowNote { source: None, why: Some(format!("{why}; {other_msg}")) });
+            for (ebucket, elisting) in extras.iter_mut() {
+                let enote = carry_extra_shared_home(ebucket, elisting, a, &home.name, &other_name, &why, now);
+                extra_notes.entry(ebucket.clone()).or_default().insert(a.id.clone(), enote);
+            }
             continue;
         }
-        let got = match kept_home(kept, a, &home.name, &bucket, now, bound) {
-            Some(r) => Ok(r),
-            // One failed read does not drop a reading still inside the bound: it stands with its own read time. A refused
-            // sign-in is no missed read, it is said at once.
-            None => agy::usage_doc(exec, &homes, home, &binary, timeout).and_then(|doc| home_reading(&doc, &bucket, now)).or_else(|e| {
-                match fleetd_seats::health::agy_login_refusal_text(&e) {
-                    Some(_) => Err(e),
-                    None => kept_home(kept.map(|(doc, _)| (doc, 0.0)), a, &home.name, &bucket, now, bound).ok_or(e),
+        let kept_primary = kept_home(kept, a, &home.name, &bucket, now, bound);
+        let kept_has_buckets = extras
+            .keys()
+            .all(|ebucket| kept.and_then(|(doc, _)| bucket_doc(doc, ebucket)).is_some());
+        if let Some(r) = kept_primary.filter(|_| kept_has_buckets) {
+            let ident = weekly_identity(&r.to_reading());
+            let other = listing.accounts.iter().filter(|b| b.id != a.id).find(|b| {
+                let theirs = listing.readings.get(&b.id).and_then(|g| g.as_ref().ok()).filter(|rb| orca_old(b, rb, now, bound).is_none());
+                ident.as_ref().zip(theirs.and_then(|rb| weekly_identity(&rb.to_reading())))
+                    .is_some_and(|(x, y)| same_login(x, &y, reset_s, frac))
+            });
+            match other {
+                Some(b) => {
+                    let note = if old.resets_at.is_some_and(|at| at > now) {
+                        let (level, note) = carry_shared_home(&old, &home.name, &b.name, now);
+                        listing.readings.insert(a.id.clone(), Ok(level));
+                        note
+                    } else {
+                        RowNote { source: None, why: Some(format!("{why}; {}", other_login(&home.name, &b.name))) }
+                    };
+                    notes.insert(a.id.clone(), note);
+                    for (ebucket, elisting) in extras.iter_mut() {
+                        let enote = carry_extra_shared_home(ebucket, elisting, a, &home.name, &b.name, &why, now);
+                        extra_notes.entry(ebucket.clone()).or_default().insert(a.id.clone(), enote);
+                    }
                 }
-            }),
-        };
+                None => {
+                    listing.readings.insert(a.id.clone(), Ok(r));
+                    notes.insert(a.id.clone(), RowNote { source: Some(format!("agy usage --json ({})", home.name)), why: None });
+                    for (ebucket, elisting) in extras.iter_mut() {
+                        let kept_sub = kept.and_then(|(doc, kf)| bucket_doc(doc, ebucket).map(|sub| (sub, kf)));
+                        if let Some(er) = kept_home(kept_sub, a, &home.name, ebucket, now, bound) {
+                            elisting.readings.insert(a.id.clone(), Ok(er));
+                            extra_notes.entry(ebucket.clone()).or_default().insert(
+                                a.id.clone(),
+                                RowNote { source: Some(format!("agy usage --json ({})", home.name)), why: None },
+                            );
+                        } else if let Some(prev_why) = kept_sub
+                            .and_then(|(sub, _)| sub["accounts"].as_array())
+                            .and_then(|rows| rows.iter().find(|row| row["account_id"].as_str() == Some(a.id.as_str())))
+                            .and_then(|row| row["why"].as_str())
+                            .filter(|w| !w.is_empty())
+                        {
+                            extra_notes.entry(ebucket.clone()).or_default().insert(
+                                a.id.clone(),
+                                RowNote { source: None, why: Some(prev_why.to_owned()) },
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut limit_reading = false;
+        let doc_got = agy::usage_doc(exec, &homes, home, &binary, timeout);
+        let got = match &doc_got {
+            Ok(doc) => home_reading(doc, &bucket, now),
+            Err(e) => Err(e.clone()),
+        }
+        .or_else(|e| {
+            // One failed read does not drop a reading still inside the bound: it stands with its own read time.
+            // A refused sign-in is no missed read, it is said at once; a 429 / limit-reached refusal is an exhausted
+            // reading at `now`, never hidden behind a prior full reading.
+            if fleetd_seats::health::agy_login_refusal_text(&e).is_some() {
+                Err(e)
+            } else if is_quota_limit_refusal(&e) {
+                limit_reading = true;
+                Ok(exhausted_limit_reading(kept.map(|(doc, _)| doc), a, &home.name, &old, &e, now))
+            } else {
+                match kept_home(kept.map(|(doc, _)| (doc, 0.0)), a, &home.name, &bucket, now, bound) {
+                    Some(r) => {
+                        if let Some(rem) = r.updated_at.map(|at| (at + bound) - now).filter(|rem| rem.is_finite() && *rem >= 1.0) {
+                            min_fallback_rem = Some(min_fallback_rem.map_or(rem, |m| m.min(rem)));
+                        }
+                        Ok(r)
+                    }
+                    None => Err(e),
+                }
+            }
+        });
         let note = match got {
-            Err(e) => RowNote { source: None, why: Some(format!("{why}; its registered home {} did not read ({e})", home.name)) },
+            Err(e) => {
+                for (ebucket, elisting) in extras.iter_mut() {
+                    let fallback = match fleetd_seats::health::agy_login_refusal_text(&e) {
+                        Some(_) => None,
+                        None => {
+                            let kept_sub = kept.and_then(|(doc, _)| bucket_doc(doc, ebucket).map(|sub| (sub, 0.0)));
+                            kept_home(kept_sub, a, &home.name, ebucket, now, bound)
+                        }
+                    };
+                    let enote = match fallback {
+                        Some(er) => {
+                            elisting.readings.insert(a.id.clone(), Ok(er));
+                            RowNote { source: Some(format!("agy usage --json ({})", home.name)), why: None }
+                        }
+                        None => RowNote { source: None, why: Some(format!("{why}; its registered home {} did not read ({e})", home.name)) },
+                    };
+                    extra_notes.entry(ebucket.clone()).or_default().insert(a.id.clone(), enote);
+                }
+                RowNote { source: None, why: Some(format!("{why}; its registered home {} did not read ({e})", home.name)) }
+            }
+            Ok(r) if limit_reading => {
+                listing.readings.insert(a.id.clone(), Ok(r));
+                if let Err(err) = &doc_got {
+                    for (ebucket, elisting) in extras.iter_mut() {
+                        if let Some(Ok(eold)) = elisting.readings.get(&a.id).cloned() {
+                            let kept_sub = kept.and_then(|(doc, _)| bucket_doc(doc, ebucket));
+                            let mut ex = exhausted_limit_reading(kept_sub, a, &home.name, &eold, err, now);
+                            if ebucket.ends_with("-5h") {
+                                ex.five_hour = None;
+                            }
+                            elisting.readings.insert(a.id.clone(), Ok(ex));
+                            extra_notes.entry(ebucket.clone()).or_default().insert(
+                                a.id.clone(),
+                                RowNote { source: Some(format!("agy usage --json ({})", home.name)), why: None },
+                            );
+                        }
+                    }
+                }
+                RowNote { source: Some(format!("agy usage --json ({})", home.name)), why: None }
+            }
             Ok(r) => {
                 let ident = weekly_identity(&r.to_reading());
                 let other = listing.accounts.iter().filter(|b| b.id != a.id).find(|b| {
@@ -451,14 +722,39 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
                         .is_some_and(|(x, y)| same_login(x, &y, reset_s, frac))
                 });
                 match other {
-                    Some(b) if old.resets_at.is_some_and(|at| at > now) => {
-                        let (level, note) = carry_shared_home(&old, &home.name, &b.name, now);
-                        listing.readings.insert(a.id.clone(), Ok(level));
-                        note
+                    Some(b) => {
+                        for (ebucket, elisting) in extras.iter_mut() {
+                            let enote = carry_extra_shared_home(ebucket, elisting, a, &home.name, &b.name, &why, now);
+                            extra_notes.entry(ebucket.clone()).or_default().insert(a.id.clone(), enote);
+                        }
+                        if old.resets_at.is_some_and(|at| at > now) {
+                            let (level, note) = carry_shared_home(&old, &home.name, &b.name, now);
+                            listing.readings.insert(a.id.clone(), Ok(level));
+                            note
+                        } else {
+                            RowNote { source: None, why: Some(format!("{why}; {}", other_login(&home.name, &b.name))) }
+                        }
                     }
-                    Some(b) => RowNote { source: None, why: Some(format!("{why}; {}", other_login(&home.name, &b.name))) },
                     None => {
                         listing.readings.insert(a.id.clone(), Ok(r));
+                        for (ebucket, elisting) in extras.iter_mut() {
+                            let egot = match &doc_got {
+                                Ok(doc) => home_reading(doc, ebucket, now),
+                                Err(e) => Err(e.clone()),
+                            }
+                            .or_else(|e| {
+                                let kept_sub = kept.and_then(|(doc, _)| bucket_doc(doc, ebucket).map(|sub| (sub, 0.0)));
+                                kept_home(kept_sub, a, &home.name, ebucket, now, bound).ok_or(e)
+                            });
+                            let enote = match egot {
+                                Ok(er) => {
+                                    elisting.readings.insert(a.id.clone(), Ok(er));
+                                    RowNote { source: Some(format!("agy usage --json ({})", home.name)), why: None }
+                                }
+                                Err(e) => RowNote { source: None, why: Some(format!("{why}; its registered home {} did not read ({e})", home.name)) },
+                            };
+                            extra_notes.entry(ebucket.clone()).or_default().insert(a.id.clone(), enote);
+                        }
                         RowNote { source: Some(format!("agy usage --json ({})", home.name)), why: None }
                     }
                 }
@@ -466,7 +762,7 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
         };
         notes.insert(a.id.clone(), note);
     }
-    notes
+    (notes, extra_notes, min_fallback_rem)
 }
 
 /// Why the home registered for an account does not read it: another listed account's login is signed in there.
@@ -477,7 +773,7 @@ fn other_login(home: &str, other: &str) -> String {
 /// That answer, kept: an account past its weekly reset has no level to carry, so nothing held its row, and every
 /// pass of the switch asked the vendor CLI again and heard the same. It stands as long as a reading would, while
 /// the other account's own reading is current and this one is not the selected login.
-fn kept_other_login(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, bucket: &str, listing: &OrcaListing, now: f64, bound: f64) -> Option<String> {
+fn kept_other_login(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, bucket: &str, listing: &OrcaListing, now: f64, bound: f64) -> Option<(String, String)> {
     let (doc, keep_for) = kept?;
     let at = doc["at"].as_f64().filter(|at| (0.0..=bound - keep_for.max(0.0)).contains(&(now - at)));
     if a.active || at.is_none() || doc["bucket"].as_str().is_some_and(|b| b != bucket) {
@@ -487,7 +783,7 @@ fn kept_other_login(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, bu
     let why = row["why"].as_str()?;
     listing.accounts.iter().filter(|b| b.id != a.id).find_map(|b| {
         let fresh = listing.readings.get(&b.id).and_then(|g| g.as_ref().ok()).is_some_and(|r| orca_old(b, r, now, bound).is_none());
-        Some(other_login(home, &b.name)).filter(|said| fresh && why.ends_with(said.as_str()))
+        Some((b.name.clone(), other_login(home, &b.name))).filter(|(_, said)| fresh && why.ends_with(said.as_str()))
     })
 }
 
@@ -514,6 +810,11 @@ fn carry_shared_home(old: &OrcaReading, home: &str, other_name: &str, now: f64) 
         why: None,
     };
     (level, note)
+}
+
+/// Whether a record row's `source` says its level was carried for a home that holds another account's login.
+pub fn is_shared_home(source: &str) -> bool {
+    source.starts_with(SHARED_HOME_NOTE_PREFIX)
 }
 
 fn parse_shared_home_other<'a>(source: &'a str, home: &str) -> Option<&'a str> {
@@ -839,6 +1140,44 @@ pub fn room(root: &Path, s: &Settings, now: f64) -> Option<RoomReading> {
     room_from_doc(&doc, s, now)
 }
 
+fn carry_idle(view: &mut std::borrow::Cow<'_, Value>, i: usize, now: f64, bound: f64) -> bool {
+    let row = &view["accounts"][i];
+    let (Some(name), Some(read), Some(left)) = (row["name"].as_str(), read_at(row, view), row["remaining"].as_f64()) else { return false };
+    let reset = row["resets_at"].as_f64();
+    let refilled = reset.filter(|at| *at <= now);
+    if row["idle"] != true || (refilled.is_none() && row_old(row, view, now, bound).is_none()) {
+        return false;
+    }
+    let name = name.to_owned();
+    let hhmm = |at: f64| format!("{}Z", &crate::clock::utc_stamp(at)[11..16]);
+    let (left, since, said) = match refilled {
+        Some(at) => (1.0, now - PACE_DAY_S, format!("full by its refill of {}, not read yet", hhmm(at))),
+        None => (left, read, format!("read {}, nobody draws on it", hhmm(read))),
+    };
+    let five_over = refilled.is_some() || row["five_resets_at"].as_f64().is_some_and(|at| at <= now);
+    let doc = view.to_mut();
+    let mut points = match refilled {
+        Some(_) => Vec::new(),
+        None => doc["history"][&name].as_array().cloned().unwrap_or_default(),
+    };
+    points.extend(PACE_WINDOWS.iter().map(|(_, secs)| json!([since.max(now - secs), left])));
+    points.push(json!([now, left]));
+    doc["history"][&name] = Value::Array(points);
+    let row = &mut doc["accounts"][i];
+    row["remaining"] = json!(left);
+    row["read_at"] = json!(now);
+    row["why"] = Value::Null;
+    row["last_good_note"] = json!(said);
+    if refilled.is_some() {
+        row["resets_at"] = json!(now + WEEK_MIN * 60.0);
+    }
+    if five_over {
+        row["five_hour"] = json!(REFILLED_FIVE_HOUR);
+        row["five_resets_at"] = Value::Null;
+    }
+    true
+}
+
 /// A failed poll is not a new sample. Only planning may use the history tail, and only
 /// with its own window: a fraction alone cannot identify a login or predict a refill.
 /// Project before grouping so a missed read never counts the same login twice.
@@ -846,6 +1185,9 @@ fn planning_doc<'a>(doc: &'a Value, s: &Settings, now: f64) -> std::borrow::Cow<
     let mut view = std::borrow::Cow::Borrowed(doc);
     let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
     for (i, row) in doc["accounts"].as_array().into_iter().flatten().enumerate() {
+        if carry_idle(&mut view, i, now, bound) {
+            continue;
+        }
         let Some(why) = row["why"].as_str().filter(|w| !w.is_empty()) else { continue };
         let Some(window) = row.get("history_window") else { continue };
         let Some(name) = row["name"].as_str() else { continue };
@@ -917,17 +1259,29 @@ pub fn room_from_doc(doc: &Value, s: &Settings, now: f64) -> Option<RoomReading>
     Some(RoomReading { left_pct: 100.0 * left, lanes, logins: read, note: notes.first().cloned(), why })
 }
 
-pub fn record(s: &Settings, accts: &[Account], seen: &BTreeMap<String, Result<Value, String>>, now: f64) -> Value {
+fn record_for_bucket(bucket: &str, accts: &[Account], seen: &BTreeMap<String, Result<Value, String>>, now: f64) -> Value {
     let unread = Err("not read by this pass".to_owned());
-    let rows: Vec<Value> = accts.iter().map(|a| row(s, a, seen.get(&a.name).unwrap_or(&unread), now)).collect();
-    json!({"v": RECORD_V, "at": now, "bucket": s.text("autoswitch.agy_weekly_bucket"), "accounts": rows})
+    let rows: Vec<Value> = accts.iter().map(|a| row_for_bucket(bucket, a, seen.get(&a.name).unwrap_or(&unread), now)).collect();
+    json!({"v": RECORD_V, "at": now, "bucket": bucket, "accounts": rows})
 }
 
-/// The record one Orca pass writes: every managed Orca account in registry/Orca order, keyed by `account_id`, each row
-/// with its own read time and `notes`' (`reread_old`) source or why.
-pub fn orca_record(s: &Settings, listing: &OrcaListing, notes: &BTreeMap<String, RowNote>, now: f64) -> Value {
+pub fn record(s: &Settings, accts: &[Account], seen: &BTreeMap<String, Result<Value, String>>, now: f64) -> Value {
+    let primary = s.text("autoswitch.agy_weekly_bucket");
+    let mut doc = record_for_bucket(&primary, accts, seen, now);
+    let mut buckets = serde_json::Map::new();
+    for extra in EXTRA_BUCKETS {
+        if extra != primary {
+            buckets.insert(extra.to_owned(), record_for_bucket(extra, accts, seen, now));
+        }
+    }
+    if !buckets.is_empty() {
+        doc["buckets"] = Value::Object(buckets);
+    }
+    doc
+}
+
+fn orca_record_for_bucket(bucket: &str, bound: f64, listing: &OrcaListing, notes: &BTreeMap<String, RowNote>, now: f64) -> Value {
     let unread = Err("orca returned no per-account usage".to_owned());
-    let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
     let rows: Vec<Value> = listing
         .accounts
         .iter()
@@ -936,11 +1290,43 @@ pub fn orca_record(s: &Settings, listing: &OrcaListing, notes: &BTreeMap<String,
     json!({
         "v": RECORD_V,
         "at": now,
-        "bucket": s.text("autoswitch.agy_weekly_bucket"),
+        "bucket": bucket,
         "source": "orca",
         "active_account_id": listing.active_id,
         "accounts": rows,
     })
+}
+
+/// The record one Orca pass writes: every managed Orca account in registry/Orca order, keyed by `account_id`, each row
+/// with its own read time and `notes`' (`reread_old`) source or why.
+pub fn orca_record(s: &Settings, listing: &OrcaListing, notes: &BTreeMap<String, RowNote>, now: f64) -> Value {
+    let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    orca_record_for_bucket(&s.text("autoswitch.agy_weekly_bucket"), bound, listing, notes, now)
+}
+
+fn orca_record_with_extras(
+    s: &Settings,
+    listing: &OrcaListing,
+    notes: &BTreeMap<String, RowNote>,
+    extras: &BTreeMap<String, OrcaListing>,
+    extra_notes: &BTreeMap<String, BTreeMap<String, RowNote>>,
+    now: f64,
+) -> Value {
+    let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let primary = s.text("autoswitch.agy_weekly_bucket");
+    let mut doc = orca_record(s, listing, notes, now);
+    let empty_notes = BTreeMap::new();
+    let mut buckets = serde_json::Map::new();
+    for (ebucket, elisting) in extras {
+        if ebucket != &primary {
+            let enotes = extra_notes.get(ebucket).unwrap_or(&empty_notes);
+            buckets.insert(ebucket.clone(), orca_record_for_bucket(ebucket, bound, elisting, enotes, now));
+        }
+    }
+    if !buckets.is_empty() {
+        doc["buckets"] = Value::Object(buckets);
+    }
+    doc
 }
 
 pub fn load(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
@@ -1004,7 +1390,33 @@ fn drop_duplicate_account_pools(pools: &mut Vec<Pool>, keep_idx: usize, group: &
 }
 
 /// `pools` with ONE POOL PER DISTINCT AGY LOGIN: two configured accounts reading the same login collapse into ONE pool whose `members` list the whole group and whose `same_account_note` names the duplicate login, so the board never double-counts 93%+94%=187%.
-pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) -> Vec<Pool> {
+pub fn account_pools(pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) -> Vec<Pool> {
+    let pools = account_pools_for(pools, doc, s, now, "shared", None, true);
+    if doc["bucket"].as_str() != Some(THIRD_PARTY_WEEKLY_BUCKET) {
+        if let Some(tp_weekly) = bucket_doc(doc, THIRD_PARTY_WEEKLY_BUCKET) {
+            return account_pools_for(
+                pools,
+                tp_weekly,
+                s,
+                now,
+                "detail",
+                bucket_doc(doc, THIRD_PARTY_FIVE_HOUR_BUCKET),
+                false,
+            );
+        }
+    }
+    pools
+}
+
+fn account_pools_for(
+    mut pools: Vec<Pool>,
+    doc: &Value,
+    s: &Settings,
+    now: f64,
+    default_scope: &str,
+    five_doc: Option<&Value>,
+    drop_stated: bool,
+) -> Vec<Pool> {
     let doc = &*planning_doc(doc, s, now);
     let (Some(rows), Some(at)) = (doc["accounts"].as_array(), doc["at"].as_f64()) else { return pools };
     let groups = logins(s, doc);
@@ -1012,6 +1424,12 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
         return pools;
     }
     let readings: BTreeMap<&str, &Value> = rows.iter().filter_map(|r| Some((r["name"].as_str()?, r))).collect();
+    let five_rows: BTreeMap<&str, &Value> = five_doc
+        .and_then(|d| d["accounts"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r["name"].as_str()?, r)))
+        .collect();
     let group_of = |r: &Value| r["group"].as_str().filter(|g| !g.is_empty()).map(str::to_lowercase);
     // No account read names the model group its bucket is in, so no pool can be named for it: nothing is proven.
     let Some(fallback) = rows.iter().find_map(group_of) else { return pools };
@@ -1031,7 +1449,9 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
     let is_orca = doc["source"].as_str() == Some("orca");
     // A stated row under any word the agy meter covers (`gemini`, `gemini-agy`: crate::stated::meter_family) is wall
     // evidence once the meter reads, never a second pool beside it.
-    pools.retain(|p| !(p.room.get("stated") == Some(&Value::Bool(true)) && crate::stated::meter_family(&p.family, s) == "antigravity"));
+    if drop_stated {
+        pools.retain(|p| !(p.room.get("stated") == Some(&Value::Bool(true)) && crate::stated::meter_family(&p.family, s) == "antigravity"));
+    }
     let empty = json!({});
 
     for login_group in &groups {
@@ -1127,6 +1547,21 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
             .map(|f| json!({"left":100.0*f, "reset":best_got["resets_at"].as_f64(), "at":read, "pace":pace, "history":hist}));
         let digests: Vec<&str> = login_group.iter().filter_map(|n| readings.get(n.as_str()).and_then(|r| r["login_digest"].as_str()))
             .filter(|d| !d.is_empty()).collect();
+        let five_from_doc = five_doc.and_then(|fd| {
+            let fr = five_rows.get(best).copied()?;
+            row_old(fr, fd, now, max_age).is_none().then_some((
+                fr["remaining"].as_f64().filter(|f| (0.0..=1.0).contains(f)),
+                fr["resets_at"].as_f64().filter(|t| t.is_finite()),
+            ))
+        });
+        let five_hour = best_got["five_hour"]
+            .as_f64()
+            .filter(|f| (0.0..=1.0).contains(f))
+            .or_else(|| five_from_doc.and_then(|(f, _)| f));
+        let five_resets_at = best_got["five_resets_at"]
+            .as_f64()
+            .filter(|t| t.is_finite())
+            .or_else(|| five_from_doc.and_then(|(_, r)| r));
         if let Some(i) = at_pool.filter(|&i| pools[i].remaining_pct.is_some() && pools[i].why.is_none()) {
             if !digests.is_empty() {
                 pools[i].room.insert("login_digests".into(), json!(digests));
@@ -1139,6 +1574,12 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
                 if let Some(note) = best_got.get("last_good_note") {
                     pools[i].room.insert("last_good_note".into(), note.clone());
                 }
+            }
+            if let Some(f) = five_hour {
+                pools[i].room.insert("five_hour".into(), json!(f));
+            }
+            if let Some(r) = five_resets_at {
+                pools[i].room.insert("five_resets_at".into(), json!(r));
             }
             if let Some(id) = lead_got["account_id"].as_str().filter(|x| !x.is_empty()) {
                 pools[i].room.insert("account_id".into(), json!(id));
@@ -1167,7 +1608,7 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
             None => format!("agy usage --json ({lead})"),
         };
         let mut room = json!({
-            "name": name, "family": "antigravity", "provider": "antigravity", "scope": "shared", "pool_id": name,
+            "name": name, "family": "antigravity", "provider": "antigravity", "scope": default_scope, "pool_id": name,
             "quota_group": group, "account": lead, "members": login_group, "best_account": lead,
             "state": if left.is_some() { "READ" } else { "UNKNOWN" }, "why": why, "left_pct": left,
             "capacity_pct": 100.0, "takeability_known": false, "drawn_by": [], "stated": false,
@@ -1187,6 +1628,12 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
             if let Some(note) = best_got.get("last_good_note") {
                 pool.room.insert("last_good_note".into(), note.clone());
             }
+        }
+        if let Some(f) = five_hour {
+            pool.room.insert("five_hour".into(), json!(f));
+        }
+        if let Some(r) = five_resets_at {
+            pool.room.insert("five_resets_at".into(), json!(r));
         }
         if let Some(note) = &note {
             pool.room.insert("same_account_note".into(), json!(note));
@@ -1295,10 +1742,7 @@ pub(crate) fn joint_pace(root: &Path, s: &Settings, now: f64) -> Option<f64> {
     (spent > 0.0).then_some(spent)
 }
 
-/// `doc` with the history it carries forward from `prev` (the record this pass replaces): every account's samples younger
-/// than `autoswitch.agy_usage_history_s`, and each account's reading at its own read time when that is newer than its
-/// last sample (an old Orca reading repeated by this pass is no new sample).
-pub fn with_history(mut doc: Value, prev: Option<&Value>, s: &Settings, now: f64) -> Value {
+fn with_history_window(mut doc: Value, prev: Option<&Value>, s: &Settings, now: f64, window_min: f64) -> Value {
     let keep = s.number("autoswitch.agy_usage_history_s").unwrap_or(86_400.0);
     let mut out = serde_json::Map::new();
     let prev = prev.filter(|p| p["bucket"] == doc["bucket"]);
@@ -1327,14 +1771,23 @@ pub fn with_history(mut doc: Value, prev: Option<&Value>, s: &Settings, now: f64
             let newest = samples.last().and_then(|p| p.get(0)).and_then(Value::as_f64);
             if (now - keep..=now).contains(&at) && newest.is_none_or(|n| at > n) {
                 // Only here do we have both reset dates, including the last good one across missed polls.
-                // A full, untouched login continually reports a week from the read, not a dated refill.
+                // A full, untouched login continually reports a full window from the read, not a dated refill.
                 if let (Some(last), Some(point), Some(reset)) = (old, samples.last(), row["resets_at"].as_f64()) {
                     let window = last.get("history_window").unwrap_or(last);
                     let tolerance = s.number("evenpace.reset_tolerance_s").unwrap_or(300.0);
                     if let (Some(prior_reset), Some(t)) = (window["resets_at"].as_f64(), newest) {
-                        let rolling = point[1].as_f64() == Some(1.0) && prior_reset - t >= WEEK_MIN * 60.0 - tolerance;
+                        let rolling = point[1].as_f64() == Some(1.0) && prior_reset - t >= window_min * 60.0 - tolerance;
                         if !rolling && reset > at && prior_reset > t && reset > prior_reset + tolerance {
                             samples.clear();
+                        }
+                    }
+                } else if let (Some(last), Some(t)) = (old, newest) {
+                    if row["resets_at"].is_null() {
+                        let window = last.get("history_window").unwrap_or(last);
+                        if let Some(prior_reset) = window["resets_at"].as_f64() {
+                            if prior_reset > t && prior_reset <= at {
+                                samples.clear();
+                            }
                         }
                     }
                 }
@@ -1347,6 +1800,98 @@ pub fn with_history(mut doc: Value, prev: Option<&Value>, s: &Settings, now: f64
     doc
 }
 
+/// `doc` with the history it carries forward from `prev` (the record this pass replaces): every account's samples younger
+/// than `autoswitch.agy_usage_history_s`, and each account's reading at its own read time when that is newer than its
+/// last sample (an old Orca reading repeated by this pass is no new sample). Sibling records under `doc["buckets"]`
+/// (`3p-weekly`, `3p-5h`) carry their own history in the exact same shape.
+pub fn with_history(doc: Value, prev: Option<&Value>, s: &Settings, now: f64) -> Value {
+    let mut doc = with_history_window(doc, prev, s, now, WEEK_MIN);
+    if let Some(buckets) = doc.as_object_mut().and_then(|o| o.remove("buckets")) {
+        if let Value::Object(map) = buckets {
+            let mut updated = serde_json::Map::new();
+            for (id, sub) in map {
+                let prev_sub = prev.and_then(|p| p.get("buckets")).and_then(|b| b.get(&id));
+                let window_min = if id.ends_with("-5h") { FIVE_HOUR_MIN } else { WEEK_MIN };
+                updated.insert(id, with_history_window(sub, prev_sub, s, now, window_min));
+            }
+            doc["buckets"] = Value::Object(updated);
+        } else {
+            doc["buckets"] = buckets;
+        }
+    }
+    doc
+}
+
+/// The accounts some agent's live process may draw on: those held (by name), or all of them where one process's login
+/// cannot be told. Why it matters: agy reads its login once, at start, so a process started before Orca's selection moved
+/// draws the earlier account.
+enum Drawn {
+    Some(std::collections::BTreeSet<String>),
+    Any,
+}
+
+fn drawn_accounts(root: &Path, s: &Settings, seats: &dyn crate::autoswitch::Seams, doc: &Value) -> Drawn {
+    let Ok(records) = seats.records() else { return Drawn::Any };
+    let homes = agy::accounts(&s.words("autoswitch.agy_accounts"));
+    let state = crate::autoswitch::read_doc_with(root, s).ok().flatten().unwrap_or(Value::Null);
+    let selected: &[Value] = state["agy_selected"].as_array().map_or(&[], Vec::as_slice);
+    let mut held = std::collections::BTreeSet::new();
+    seats.begin_pass();
+    for (seat, rec) in &records {
+        let Some(cmd) = rec["agent_cmd"].as_str().filter(|c| agy::binary_of(c).is_some()) else { continue };
+        // Only a proved absence clears a record: an unread or ambiguous process counts as running.
+        if matches!(seats.agy_live(seat, rec), Ok(None)) {
+            continue;
+        }
+        if !agy::runs_ambient(cmd) {
+            let Some(home) = agy::account_of(&homes, cmd) else { return Drawn::Any };
+            held.insert(home.name.clone());
+            continue;
+        }
+        let Some(ids) = rec["started_at"].as_f64().and_then(|at| selected_at(selected, at)) else { return Drawn::Any };
+        held.extend(doc["accounts"].as_array().into_iter().flatten()
+            .filter(|r| r["account_id"].as_str().is_some_and(|id| ids.contains(&id)))
+            .filter_map(|r| r["name"].as_str().map(str::to_owned)));
+    }
+    seats.end_pass();
+    Drawn::Some(held)
+}
+
+/// The Orca login(s) a process of the default home begun at `at` may have started on, from the switch's `agy_selected`
+/// (`[id, first seen, last seen]`): the one seen selected then; both neighbours when it began between two passes. None
+/// before the oldest selection kept.
+fn selected_at(selected: &[Value], at: f64) -> Option<Vec<&str>> {
+    let i = selected.iter().rposition(|e| e[1].as_f64().is_some_and(|t| t <= at))?;
+    let after = selected[i][2].as_f64().is_some_and(|t| at > t);
+    Some([Some(&selected[i]), selected.get(i + 1).filter(|_| after)].into_iter().flatten().filter_map(|e| e[0].as_str()).collect())
+}
+
+/// Say on each row whether anybody draws on its account: `idle` for one neither selected nor held, `held` for one a
+/// process holds. A held reading stays held until the account is read again or its week resets.
+fn mark_idle(doc: &mut Value, prev: Option<&Value>, drawn: &Drawn, now: f64) {
+    let mark = |doc: &mut Value, prev: Option<&Value>| {
+        for row in doc["accounts"].as_array_mut().into_iter().flatten() {
+            let Some(name) = row["name"].as_str().map(str::to_owned) else { continue };
+            let holds = match drawn {
+                Drawn::Any => true,
+                Drawn::Some(held) => held.contains(&name),
+            };
+            let unread_since_held = prev.and_then(|p| p["accounts"].as_array()).into_iter().flatten()
+                .any(|r| r["name"] == name.as_str() && r["held"] == true && r["read_at"] == row["read_at"])
+                && row["resets_at"].as_f64().is_none_or(|at| at > now);
+            let held = holds || unread_since_held;
+            row["held"] = json!(held);
+            row["idle"] = json!(!held && row["ambient"] != true);
+        }
+    };
+    if let Some(buckets) = doc.get_mut("buckets").and_then(Value::as_object_mut) {
+        for (id, sub) in buckets {
+            mark(sub, prev.and_then(|p| p["buckets"].get(id)));
+        }
+    }
+    mark(doc, prev);
+}
+
 /// The agy usage pass on duty 5's clock (see the module doc).
 pub struct Pass {
     root: PathBuf,
@@ -1354,13 +1899,17 @@ pub struct Pass {
     /// Optional Orca CLI exec seam (bound by the live front via [`Pass::with_orca`]); when present under
     /// `autoswitch.agy_source = "auto"`, Orca accounts are discovered automatically with legacy fallback.
     orca: Option<Exec>,
+    /// The agents' records and live processes (the front binds them): what says an account nobody draws on.
+    seats: Option<crate::autoswitch::Bound>,
     /// Said once per start that agy is not installed.
     told_off: std::sync::atomic::AtomicBool,
-    /// Passes in a row in which a registered home's read failed.
+    /// Passes in a row in which a failed registered home read fell back to a kept reading inside its bound.
     missed: std::sync::atomic::AtomicU32,
+    /// Seconds until the next retry while a kept fallback reading is inside its bound (`f64::NAN` = full poll).
+    retry_s: std::sync::atomic::AtomicU64,
 }
 
-/// How soon the meter asks again after the first failed home read; a home that fails again waits the whole poll.
+/// Base retry delay after a failed home read covered by a kept reading; doubles while still inside the bound.
 const MISSED_RETRY_S: f64 = 60.0;
 
 /// Both meter and switch obey explicit legacy, even if the configured Orca list was retained for later.
@@ -1379,7 +1928,20 @@ pub(crate) fn orca_config(s: &Settings, can_discover: bool) -> Option<(Vec<Strin
 
 impl Pass {
     pub fn new(root: &Path, exec: Exec) -> Pass {
-        Pass { root: root.to_path_buf(), exec, orca: None, told_off: Default::default(), missed: Default::default() }
+        Pass {
+            root: root.to_path_buf(),
+            exec,
+            orca: None,
+            seats: None,
+            told_off: Default::default(),
+            missed: Default::default(),
+            retry_s: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()),
+        }
+    }
+
+    fn clear_retry(&self) {
+        self.missed.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.retry_s.store(f64::NAN.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Bind an Orca CLI exec seam for automatic Orca account discovery (`autoswitch.agy_source = "auto"`).
@@ -1388,8 +1950,19 @@ impl Pass {
         self
     }
 
+    /// Bind the agents' records and their live processes: without them no account is ever said to be drawn on by nobody.
+    pub fn with_seats(mut self, seats: crate::autoswitch::Bound) -> Pass {
+        self.seats = Some(seats);
+        self
+    }
+
     fn write_and_summarize(&self, s: &Settings, raw_doc: Value, now: f64) -> Result<Vec<String>, String> {
         let prev = load(&self.root, s).ok().flatten();
+        let mut raw_doc = raw_doc;
+        if let Some(seats) = &self.seats {
+            let drawn = drawn_accounts(&self.root, s, &**seats, &raw_doc);
+            mark_idle(&mut raw_doc, prev.as_ref(), &drawn, now);
+        }
         let doc = with_history(raw_doc, prev.as_ref(), s, now);
         let path = record_path(&self.root, s);
         crate::orcaread::write_record(&path, &doc).map_err(|e| format!("agy usage record not written ({e})"))?;
@@ -1401,13 +1974,15 @@ impl Pass {
 
     /// Seconds from the last pass to the next one, `poll` being `autoswitch.agy_usage_poll_s`.
     pub fn next_in(&self, poll: f64) -> f64 {
-        if self.missed.load(std::sync::atomic::Ordering::Relaxed) == 1 { poll.min(MISSED_RETRY_S) } else { poll }
+        let retry = f64::from_bits(self.retry_s.load(std::sync::atomic::Ordering::Relaxed));
+        if retry.is_finite() && retry > 0.0 { poll.min(retry) } else { poll }
     }
 
     /// One pass at `now`: what it wrote, or why it could not.
     pub fn tick(&self, now: f64) -> Result<Vec<String>, String> {
         let s = Settings::load(&self.root)?;
         if s.meter_off("autoswitch.agy_enabled").is_some() {
+            self.clear_retry();
             return Ok(Vec::new());
         }
         let timeout = s.number("autoswitch.agy_usage_timeout_s").unwrap_or(60.0);
@@ -1415,27 +1990,43 @@ impl Pass {
             let bucket = s.text("autoswitch.agy_weekly_bucket");
             let orca_exe = s.text("seats.orca_exe");
             let orca_exec = self.orca.as_ref().unwrap_or(&self.exec);
-            match orca_list(&**orca_exec, &orca_exe, timeout, &orca_cfg, &bucket) {
-                Ok(mut listing) if !listing.accounts.is_empty() => {
+            match orca_list_with_doc(&**orca_exec, &orca_exe, timeout, &orca_cfg, &bucket) {
+                Ok((raw_doc, mut listing)) if !listing.accounts.is_empty() => {
+                    let mut extras: BTreeMap<String, OrcaListing> = BTreeMap::new();
+                    for extra in EXTRA_BUCKETS {
+                        if extra != bucket {
+                            if let Ok(elisting) = parse_orca_list(&raw_doc, &orca_cfg, extra) {
+                                extras.insert(extra.to_owned(), elisting);
+                            }
+                        }
+                    }
                     let kept = load(&self.root, &s).ok().flatten();
                     let next = s.number("autoswitch.agy_usage_poll_s").unwrap_or(900.0);
-                    let failed = std::sync::atomic::AtomicBool::new(false);
-                    let exec = |argv: &[String], env: &[(String, String)], cwd: &Path, bound: f64| {
-                        let got = (self.exec)(argv, env, cwd, bound);
-                        failed.fetch_or(got.is_err(), std::sync::atomic::Ordering::Relaxed);
-                        got
-                    };
-                    let notes = reread_old(&exec, &s, kept.as_ref().map(|k| (k, next)), &mut listing, now);
-                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.missed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (notes, extra_notes, min_fallback_rem) =
+                        reread_old_with_extras(&*self.exec, &s, kept.as_ref().map(|k| (k, next)), &mut listing, &mut extras, now);
+                    if let Some(rem) = min_fallback_rem {
+                        let n = self.missed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        let backoff = MISSED_RETRY_S * 2.0_f64.powi((n.saturating_sub(1)).min(10) as i32);
+                        self.retry_s.store(backoff.min(rem).to_bits(), std::sync::atomic::Ordering::Relaxed);
                     } else {
-                        self.missed.store(0, std::sync::atomic::Ordering::Relaxed);
+                        self.clear_retry();
                     }
-                    return self.write_and_summarize(&s, orca_record(&s, &listing, &notes, now), now);
+                    return self.write_and_summarize(
+                        &s,
+                        orca_record_with_extras(&s, &listing, &notes, &extras, &extra_notes, now),
+                        now,
+                    );
                 }
-                Ok(_) if force_orca => return Ok(Vec::new()),
-                Err(why) if force_orca => return Err(why),
+                Ok(_) if force_orca => {
+                    self.clear_retry();
+                    return Ok(Vec::new());
+                }
+                Err(why) if force_orca => {
+                    self.clear_retry();
+                    return Err(why);
+                }
                 Ok(_) | Err(_) => {
+                    self.clear_retry();
                     // Graceful compatibility fallback to legacy autoswitch.agy_accounts when Orca has no accounts.
                 }
             }

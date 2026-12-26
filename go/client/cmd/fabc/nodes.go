@@ -36,6 +36,7 @@ const helpText = `fab: run a test or any command on a node, in a git checkout's 
   fab maint [HOST [set] HOURS [reason] | HOST clear | clear HOST] [--if-reason-prefix P]
   fab maint reboot [HOST --when-idle [--reason R] | HOST cancel]
   fab node remove NODE     drop the record of a node fab no longer has
+  fab node list [--json]   the read-only node table, the same as fab nodes (fab node --help)
   fab node drain|maintain|return|status NODE   take a node out of fab for hardware work and put it back (fab node --help)
                           each node's reboot state; a reboot when the node is idle and its window, booking and lock allow
   fab book [list [--hosts]] | HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME]
@@ -48,8 +49,6 @@ const helpText = `fab: run a test or any command on a node, in a git checkout's 
                           claim capacity from every new fab job (running ones finish) until withdrawn or it lapses
                           node.demand_ttl_s (600 s) after its last send (send it again to keep it; fab book for hours);
                           fabd wakes a sleeping auto-wake node for it
-  fab land --tip SHA|--ref REF                    test a tip and fast-forward main; refuses, never forces
-  fab land log [--limit N]                        past lands, from one ledger
   fab agreement publish --file FILE               the signed record a land reads
   fab gate|ci|derive --help                          native execution and history; no legacy receipt upgrades
   fab modules|testset|compose --help                 immutable source inspection, not qualification
@@ -83,6 +82,8 @@ const jobFlags = `job flags:
   --compiler-use none|rust --isolated-home --open-home
   --docker                            the node's docker socket for this job; needs the grant job.docker on the repo;
                                       a job gets it only this way, unless its project sets fab.docker_requires_ask false
+                                      a browser (Chromium) started in an ordinary job ends at once: its own sandbox needs
+                                      user namespaces, which a job does not get; run it from a docker image under --docker
   --isolated-network none             no network of its own (private network and pid namespaces), whatever the
                                       node's job.sandbox_network; the job reads FAB_JOB_NETWORK and FAB_JOB_PID
   --isolated-limits BYTES TASKS CPU_PERCENT   finite native job-unit limits
@@ -132,6 +133,7 @@ func verbHelp(verb string) string {
 	if what == "" {
 		return helpText
 	}
+	what += "The command's output prints whole when the job ends, not as it runs: fab job log JOB --offset 0 --follow streams it.\n"
 	return what + "\n" + jobTree + "\nThe same job, other spellings: fab test|build|run, fab NODE|ROLE test|build|run (NODE is\n" +
 		"a wish that may move, as --host is; --strict WHY holds it there); fab --help lists every verb.\n\n" + jobFlags
 }
@@ -150,11 +152,18 @@ func nodeBinding(argv *[]string) (*fabd.Binding, error) {
 	if err != nil {
 		return nil, err
 	}
+	project, _, rest, err := take(rest, "--project")
+	if err != nil {
+		return nil, err
+	}
 	ownConnection, rest := flag(rest, "--own-connection")
 	*argv = rest
 	binding, err := fabd.Bind(clientRoot)
 	if err != nil {
 		return nil, err
+	}
+	if project != "" {
+		binding.Project = project
 	}
 	if ownConnection && binding.Gateway != nil {
 		door := *binding.Gateway
@@ -510,7 +519,7 @@ func bookList(binding *fabd.Binding, argv []string, use string) int {
 }
 
 func cmdBook(argv []string) int {
-	const use = "usage: fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started] | fab book HOST --hours N --whole WHY [--start now|drained] [--started] ... | fab book HOST end|started [--id B | --holder NAME] | fab book HOST touch [--id B | --holder NAME] --why TEXT | fab book [list [--hosts]]"
+	const use = "usage: fab book HOST --hours N --cores N [--fixed] [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started] | fab book HOST --hours N --whole WHY [--start now|drained] [--started] ... | fab book HOST end|started [--id B | --holder NAME] | fab book HOST touch [--id B | --holder NAME] --why TEXT | fab book [list [--hosts]]"
 	binding, err := nodeBinding(&argv)
 	if err != nil {
 		return die(err.Error())
@@ -566,6 +575,7 @@ func cmdBook(argv []string) int {
 		}
 		book, _ := reply["book"].(map[string]any)
 		fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; fab no longer releases it as a hold without work\n", fabd.Str(book["holder"]), host, fabd.Str(book["id"]))
+		fixedCoresSaid(host, book)
 		return 0
 	}
 	if len(argv) > 1 && argv[1] == "touch" {
@@ -586,6 +596,13 @@ func cmdBook(argv []string) int {
 		return 0
 	}
 	return bookSet(binding, host, argv[1:], use)
+}
+
+// fixedCoresSaid names the CPUs a started --fixed booking holds: its holder's work runs outside fab, so it pins itself.
+func fixedCoresSaid(host string, book map[string]any) {
+	if cpus := fabd.Str(book["fixed_cpus"]); cpus != "" {
+		fmt.Printf("  FIXED: no fab job runs on CPUs %s of %s until the booking ends; pin your run to them: taskset -c %s CMD\n", cpus, host, cpus)
+	}
 }
 
 func bookSet(binding *fabd.Binding, host string, rest []string, use string) int {
@@ -619,6 +636,12 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 	}
 	if started {
 		fields["started"] = true
+	}
+	for i, word := range rest {
+		if word == "--fixed" {
+			fields["fixed"], rest = true, append(append([]string{}, rest[:i]...), rest[i+1:]...)
+			break
+		}
 	}
 	if len(rest) > 0 {
 		return die("fab book: one node at a time, no other words (" + use + ")")
@@ -662,6 +685,10 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 	cores, gb := fabd.NumInt(book["cores"]), fabd.NumInt(book["mem_gb"])
 	if cores > 0 {
 		fmt.Printf("  %d cores of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
+	}
+	fixedCoresSaid(host, book)
+	if fields["fixed"] == true && !started {
+		fmt.Printf("  FIXED from its start: fab lends them while they idle until you say fab book %s started --id %s, which names the CPUs\n", host, fabd.Str(book["id"]))
 	}
 	if gb > 0 {
 		fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)

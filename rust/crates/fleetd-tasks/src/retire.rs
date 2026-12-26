@@ -131,16 +131,30 @@ impl<'a> Cx<'a> {
     }
 
     fn read(&self, cwd: &Path, args: &[&str], stdin: Option<&[u8]>, missing: bool) -> Result<Option<String>, Keep> {
+        self.read_with_session(None, cwd, args, stdin, missing)
+    }
+
+    fn read_with_session(
+        &self,
+        session: Option<&crate::gitfiles::Session>,
+        cwd: &Path,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        missing: bool,
+    ) -> Result<Option<String>, Keep> {
         let bound = self.st.retire.output_bytes;
         if stdin.is_some_and(|s| s.len() as u64 > bound && !index_sized(args)) {
             return unknown(format!("{} input allowance exhausted (work.proposal_output_bytes)", args[0]));
         }
         let how = How { stdin, raw: true, read: true, unset: &crate::vcs::SELECTION_ENV, env: &OBSERVATION_ENV };
-        let ran = if !crate::git::has_git_bin_override() && stdin.is_none() && args.first() == Some(&"config") {
-            crate::gitfiles::answer(cwd, args, how, self.st.board.git_file_bytes)
-                .unwrap_or_else(|| self.git.call(cwd, args, how))
+        let ran = if !crate::git::has_git_bin_override() && stdin.is_none() {
+            let from_session = session.and_then(|s| s.answer(args, how).or_else(|| s.answer_config_get(args, how)));
+            from_session
+                .or_else(|| crate::gitfiles::answer(cwd, args, how, self.st.board.git_file_bytes))
+                .or_else(|| crate::gitfiles::answer_config_get(cwd, args, how, self.st.board.git_file_bytes))
+                .unwrap_or_else(|| self.git.call_exec(cwd, args, how))
         } else {
-            self.git.call(cwd, args, how)
+            self.git.call_exec(cwd, args, how)
         };
         if ran.code == 1 && missing {
             return Ok(None);
@@ -325,6 +339,8 @@ pub struct Snap {
     pub lease_lock: Option<(u64, u64, i64)>,
     /// Only an explicit, non-park work release sets this. Never serialized in the intent.
     pub(crate) superseded_by: Option<String>,
+    /// The job outputs fetched into it, each with fabd's own copy of the same bytes.
+    outputs: BTreeMap<String, String>,
     identity: Vec<Option<(u64, u64, u32)>>,
     digests: Vec<String>,
     intent_dir: PathBuf,
@@ -336,7 +352,8 @@ impl Snap {
     fn json(&self) -> Value {
         json!({"path": self.path, "name": self.name, "admin": self.admin, "common": self.common, "phantom": self.phantom,
             "head": self.head, "branch": self.branch, "roots": self.roots, "blob_roots": self.blob_roots, "tree_roots": self.tree_roots,
-            "rescue_namespace": self.namespace, "digests": self.digests, "intent_directory": self.intent_dir})
+            "rescue_namespace": self.namespace, "digests": self.digests, "intent_directory": self.intent_dir,
+            "outputs": crate::trash_release::outputs_by_job(&self.outputs)})
     }
 
     fn prefix(&self) -> String {
@@ -484,10 +501,11 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
     }
     let git_dir = format!("--git-dir={}", admin.display());
     let here: &Path = if want.phantom { &admin } else { path };
+    let session = (!want.phantom).then(|| crate::gitfiles::open_session(path, cx.st.board.git_file_bytes)).flatten();
     let read = |args: &[&str], stdin: Option<&[u8]>, missing: bool| -> Result<Option<String>, Keep> {
         let mut words: Vec<&str> = if want.phantom { vec![git_dir.as_str()] } else { Vec::new() };
         words.extend_from_slice(args);
-        cx.read(here, &words, stdin, missing)
+        cx.read_with_session(session.as_ref(), here, &words, stdin, missing)
     };
     let text = |args: &[&str]| -> Result<String, Keep> { Ok(read(args, None, false)?.unwrap_or_default()) };
     let mut rev_args = vec!["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"];
@@ -506,7 +524,13 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
     {
         return unknown("native selected checkout identity changed or redirects away from its room");
     }
-    let listed = cx.git.call(root, &["worktree", "list", "--porcelain", "-z"], How { raw: true, read: true, ..How::default() });
+    let listed = session
+        .as_ref()
+        .and_then(|s| s.single_worktree_porcelain(path))
+        .map(|out| crate::git::Ran { code: 0, out, err: String::new() })
+        .unwrap_or_else(|| {
+            cx.git.call(root, &["worktree", "list", "--porcelain", "-z"], How { raw: true, read: true, ..How::default() })
+        });
     let records = crate::board::worktrees(&listed).map_err(Keep::Unknown)?;
     let mine: Vec<_> = records.iter().filter(|w| Path::new(&w.path) == path).collect();
     let [current] = mine.as_slice() else {
@@ -533,9 +557,20 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
             Ok(_) => {
                 for entry in std::fs::read_dir(admin.join(dir)).map_err(io)? {
                     let entry = entry.map_err(io)?;
-                    if Some(entry.file_name().to_string_lossy().as_ref()) != allowed {
-                        return unknown("unsupported per-worktree refs or reflogs");
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if Some(name.as_ref()) == allowed {
+                        continue;
                     }
+                    // Git creates empty `refs/worktree/` and `refs/bisect/` dirs in a worktree's private admin
+                    // and leaves them behind once those refs are gone; an empty real dir holds no ref to lose.
+                    if dir == "refs" && matches!(name.as_ref(), "worktree" | "bisect") {
+                        let meta = std::fs::symlink_metadata(entry.path()).map_err(io)?;
+                        if meta.is_dir() && std::fs::read_dir(entry.path()).map_err(io)?.next().is_none() {
+                            continue;
+                        }
+                    }
+                    return Err(Keep::Refused("admin-material", "unsupported per-worktree refs or reflogs".into()));
                 }
             }
         }
@@ -641,6 +676,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
     if has_filter_cfg {
         return nested("configured content filters are unsupported for linked retirement");
     }
+    let mut outputs = BTreeMap::new();
     if want.phantom {
         if !text(&["diff-index", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "-z", &head, "--"])?.is_empty() {
             return unknown("phantom index differs from its preserved HEAD; staged roots retained");
@@ -649,7 +685,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         if !text(&["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all"])?.is_empty() {
             return Err(Keep::Refused("dirty", "dirty index, worktree or untracked material; never rescue-committed".into()));
         }
-        keepsakes(cx, path)?;
+        outputs = keepsakes(cx, path)?;
     }
     if !names.is_empty() && needs_filter_attr_check(path, &admin, &common, &names, want.phantom, has_core_attr, caps.output_bytes) {
         let stdin: Vec<u8> = names.iter().flat_map(|n| n.bytes().chain([0])).collect();
@@ -702,6 +738,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         fetched: fetched.into_iter().collect(),
         lease_lock: lock,
         superseded_by: None,
+        outputs,
         identity: ids,
         digests: vec![sha256_hex(&config_bytes), rules_digest, sha256_hex(&index), sha256_hex(&log), sha256_hex(&original), sha256_hex(&merged)],
         intent_dir: extents.last().cloned().unwrap_or_default(),
@@ -711,8 +748,9 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
 }
 
 /// The ignored files a removal would delete: only regenerable caches (`work.regenerable_ignored`,
-/// `work.regenerable_suffixes`); anything else is a keepsake no branch holds.
-fn keepsakes(cx: &Cx, path: &Path) -> Result<(), Keep> {
+/// `work.regenerable_suffixes`); anything else is a keepsake no branch holds. -> the job outputs among them, by
+/// [`crate::trash_release::outputs_in`].
+fn keepsakes(cx: &Cx, path: &Path) -> Result<BTreeMap<String, String>, Keep> {
     let caps = &cx.st.retire;
     let ignored = cx.text(path, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
     let rows = nul_records(&ignored, "ignored inventory")?;
@@ -731,7 +769,7 @@ fn keepsakes(cx: &Cx, path: &Path) -> Result<(), Keep> {
         }
     }
     // A fetched job output is ignored as a cache is, and this room's copy may be the only one.
-    crate::trash_release::outputs_in(cx.st, cx.state, path, path, &ignored).map(drop).map_err(|why| Keep::Refused("ignored-keepsake", why))
+    crate::trash_release::outputs_in(cx.st, cx.state, path, path, &ignored).map_err(|why| Keep::Refused("ignored-keepsake", why))
 }
 
 /// A room's private roots, the commits only its FETCH_HEAD names, and the raw HEAD reflog and ORIG_HEAD they were read from.
@@ -1045,7 +1083,7 @@ fn admin_entries(admin: &Path, lease_locked: bool, sparse_limit: Option<u64>) ->
         } else if !(ADMIN_FIXED.contains(&name.as_str()) || ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str())
             || is_admin_cache(&name)
             || (lease_locked && name == "locked")) {
-            return unknown(format!("unsupported per-worktree root/state or lock: {name}"));
+            return Err(Keep::Refused("admin-material", format!("unsupported per-worktree root/state or lock: {name}")));
         } else if ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str()) || is_admin_cache(&name) {
             let meta = std::fs::symlink_metadata(entry.path()).map_err(io)?;
             if !meta.is_file() || meta.nlink() != 1 {
@@ -1377,9 +1415,8 @@ fn still(cx: &Cx, snap: &Snap) -> Result<(), Keep> {
     if snap.phantom {
         return Ok(());
     }
-    let pids = occupants(&snap.path)?;
-    if !pids.is_empty() {
-        return Err(Keep::Refused("live-work", format!("occupied: in use by pid {}", pids.join(","))));
+    if let Some(why) = occupants(&snap.path)? {
+        return Err(Keep::Refused("live-work", why));
     }
     let head = small(&snap.admin.join("HEAD"), cx.st.retire.output_bytes)?.unwrap_or_default();
     let head = String::from_utf8_lossy(&head);
@@ -1425,6 +1462,7 @@ pub fn retire(
     let mut before: Option<Snap> = None;
     let mut attempted = false;
     let mut run = || -> Result<Vec<String>, Keep> {
+        not_a_home(cx.state, path)?;
         let seen = before.insert(observe()?).clone();
         let snap = before.insert(Snap { roots: owed(cx, root, &seen)?, ..seen.clone() }).clone();
         if (snap.roots.len() + snap.blob_roots.len() + snap.tree_roots.len()) as u64 > cx.st.retire.record_cap {
@@ -1443,6 +1481,7 @@ pub fn retire(
             return unknown("retained storage placement changed after observation");
         }
         last(&snap)?;
+        not_a_home(cx.state, path)?;
         // The last custody check can outlive the second snapshot. Git's unforced
         // worktree removal protects ordinary edits, but not ignored files.
         if !snap.phantom {
@@ -1481,15 +1520,67 @@ pub fn retire(
     }
 }
 
-/// The processes in `path`: those whose cwd sits in it, and those holding a file in it open (one /proc pass, the board's
-/// census); Err is a census that did not read.
-pub fn occupants(path: &Path) -> Result<Vec<String>, Keep> {
+/// The processes in `path`: those whose cwd sits in it, and those holding a file in it open (one /proc pass, the board's census).
+pub fn occupants(path: &Path) -> Result<Option<String>, Keep> {
     let key = path.to_string_lossy().into_owned();
     let census = crate::board::occupants(&[key.as_str()]);
     if !census.read {
         return unknown("occupancy UNKNOWN (process census unreadable)");
     }
-    Ok(census.pids(&key))
+    Ok(census.held(path, Path::new(crate::board::PROC)))
+}
+
+/// Every folder a seat record names as its own (`worktree`, `cwd`), with that seat: a seat at rest, asleep or
+/// waiting for its restart has no process to hold its folder, only its record. Err: a record that did not read, so
+/// no folder is proven to be nobody's.
+pub(crate) fn recorded_homes(global: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let unread = |path: &Path, why: String| format!("the seat record {} did not read ({why}), so whose folder this is stays UNKNOWN", path.display());
+    let mut out = Vec::new();
+    for dir in [global.join("fleetd-front").join("seats"), global.join("seats")] {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unread(&dir, e.to_string())),
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| unread(&dir, e.to_string()))?.path();
+            let Some(seat) = path.file_name().and_then(|n| n.to_str()).and_then(fleetd_infra::seat_name::record_of) else { continue };
+            // fail-open-allow: only a record gone since the listing is passed over; every other failed read keeps every room.
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(unread(&path, e.to_string())),
+            };
+            let record: serde_json::Map<String, Value> = serde_json::from_slice(&bytes).map_err(|e| unread(&path, e.to_string()))?;
+            if record.get("retired") == Some(&Value::Bool(true)) {
+                continue;
+            }
+            match fleetd_seats::record::archive_live(global, seat) {
+                Ok((Some(_), None)) => continue,
+                Ok((None, None)) => {}
+                Ok((_, Some(err))) | Err(err) => {
+                    return Err(unread(&fleetd_seats::record::archive_path(global, seat), err.to_string()));
+                }
+            }
+            for home in ["worktree", "cwd"].iter().filter_map(|k| record.get(*k).and_then(Value::as_str)) {
+                if Path::new(home).is_absolute() {
+                    out.push((seat.to_owned(), std::fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home))));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Why `room` stays for a seat record: one names it, or a folder inside it. None: no record does.
+pub(crate) fn home_of_a_seat(homes: &[(String, PathBuf)], room: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(room).unwrap_or_else(|_| room.to_path_buf());
+    homes.iter().find(|(_, home)| home.starts_with(&real)).map(|(seat, _)| format!("a seat's home (the record of seat {seat} names it)"))
+}
+
+pub(crate) fn not_a_home(state: &Path, path: &Path) -> Result<(), Keep> {
+    let homes = recorded_homes(state).map_err(Keep::Unknown)?;
+    home_of_a_seat(&homes, path).map_or(Ok(()), |why| Err(Keep::Refused("seat-home", why)))
 }
 
 /// Whether this resident runs from inside `path`: removing it would pull the binary out from under the front. A path

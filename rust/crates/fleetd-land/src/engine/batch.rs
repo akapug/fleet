@@ -2,7 +2,7 @@
 //! picks shared bisection midpoints within each hunt's <= 1 extra step window, and uses `hunts_at_once` as the brake
 //! on concurrent head-jobs rather than on open questions.
 
-use super::{held, Board, Cause, Engine, Look, Now, Pace, Seen};
+use super::{held, Board, Cause, Engine, Look, Now, Pace, Said, Seen};
 use crate::joined::Confirm;
 use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, Oid, Place, Proof, TestId};
 use crate::seams::{Ask, Enter, For, Lack, Red, Road, Run};
@@ -10,9 +10,9 @@ use crate::take_out::{BisectPick, BisectPoint, Made, StillRed, Trees};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::Scope;
 use std::time::{Duration, Instant};
 
@@ -144,6 +144,12 @@ struct HeadJob {
     not_on: BTreeSet<String>,
     asks: Vec<Ask>,
     claims: Vec<Claim>,
+    /// A look at main is in it: it takes no search place.
+    look: bool,
+    /// Slots that ask what the look at main asks in this job, with the place of that ask: one run answers both. The runner
+    /// would take two for two repeats, one after the other, and the look would wait for the round it goes beside.
+    twins: Vec<(Claim, usize)>,
+    off: Arc<AtomicBool>,
 }
 
 /// Reds that look like one cause, and the one hunt for them. The others are asked on every head that its search asks, in the
@@ -151,6 +157,8 @@ struct HeadJob {
 /// group with a hunt of its own.
 pub(super) struct Group {
     pub cause: Cause,
+    /// What its lead was red for, where each test says its own.
+    pub said: Option<Said>,
     pub lead: TestId,
     /// The log number when its hunt began. None: it has yet to begin.
     pub since: Option<u64>,
@@ -158,6 +166,19 @@ pub(super) struct Group {
     pub agreed: usize,
     /// Those that follow. True: they have answered on every head that the search asked.
     pub with: BTreeMap<TestId, bool>,
+}
+
+impl Group {
+    /// Whether this red, not hunted by itself, is one of these groups' or joins one. Reds first seen at one head that say
+    /// the same are one red, and so are those of one [Cause] whatever they say: one front that does not start is told by its
+    /// tests in dozens of ways. The hunt asks each of its group, and one that answers otherwise leaves it.
+    pub(super) fn follows(groups: &mut [Group], test: &TestId, cause: &Cause, said: Option<&Said>, may_join: bool) -> bool {
+        if let Some(g) = groups.iter().find(|g| g.lead == *test || g.with.contains_key(test)) {
+            return g.lead != *test;
+        }
+        let like = groups.iter_mut().find(|g| may_join && (said.is_some() && g.said.as_ref() == said || g.cause == *cause));
+        like.map(|g| g.with.insert(test.clone(), g.agreed == 0)).is_some()
+    }
 }
 
 #[derive(Default)]
@@ -168,8 +189,10 @@ struct State {
     next_id: u64,
     /// Active hunt participants currently executing local compute (not blocked on broker or external I/O).
     thinking: usize,
-    /// Head-jobs currently running on `engine.shop`, strictly bounded by `max_jobs` (`hunts_at_once`).
+    /// Head-jobs currently running on `engine.shop`.
     in_flight: usize,
+    /// Those of them with a look at main in them. They take no search place: `max_jobs` (`hunts_at_once`) bounds the others.
+    looking: usize,
     in_flight_commits: BTreeMap<Oid, usize>,
     concrete: BTreeMap<u64, ConcreteReq>,
     bisect: BTreeMap<u64, BisectReq>,
@@ -179,6 +202,10 @@ struct State {
     solo_tests: BTreeSet<TestId>,
     /// Reds that a hunt is at, and that have closed since.
     closed: BTreeSet<TestId>,
+    /// Reds whose look said, while a round of theirs was out, that the search is over ([HuntBroker::call_off]).
+    off: BTreeSet<TestId>,
+    /// The jobs that run: the tests whose hunts wait for each, and what calls it off.
+    running: Vec<(BTreeSet<TestId>, Arc<AtomicBool>)>,
     stopped: bool,
 }
 
@@ -205,13 +232,20 @@ impl State {
         }
         let Some((lead, _)) = leave.pop_first() else { return false };
         let (cause, agreed) = (group.cause.clone(), group.agreed);
-        self.groups.push(Group { cause, lead, since: None, agreed, with: leave });
+        // What its new lead says is not known here.
+        self.groups.push(Group { cause, said: None, lead, since: None, agreed, with: leave });
         true
     }
 
-    fn has_runnable(&self) -> bool {
+    /// Something waits that may start now: any of it while a search place is free, else a look at main. A look holds no search
+    /// back, and no search holds it back; as many looks again as there are search places run at the most.
+    fn can_start(&self, places: usize) -> bool {
         let pending = |r: &ConcreteReq| r.slots.iter().any(|s| matches!(s.state, SlotState::Pending));
-        !self.bisect_solo.is_empty() || !self.bisect.is_empty() || self.concrete.values().any(pending)
+        if self.in_flight - self.looking < places {
+            !self.bisect_solo.is_empty() || !self.bisect.is_empty() || self.concrete.values().any(pending)
+        } else {
+            self.looking < places && self.concrete.values().any(|r| r.priority == Priority::MainFirst && pending(r))
+        }
     }
 }
 
@@ -344,19 +378,43 @@ impl<'a> HuntBroker<'a> {
     pub(super) fn close(&self, closed: BTreeSet<TestId>) {
         let mut st = held(&self.state);
         st.closed = closed;
-        let State { concrete, bisect, bisect_solo, closed, thinking, .. } = &mut *st;
-        let waits = |s: &ConcreteSlot| matches!(s.state, SlotState::Pending) && check_test(&s.ask.check).is_some_and(|t| closed.contains(t));
+        Self::give_back(&mut st);
+    }
+
+    /// The look beside a round of this red's says that its search is over: what of it waits for a job is given back, a job
+    /// that no other hunt waits for is called off ([Run::run_until]), and until [Self::call_on] nothing more is begun.
+    fn call_off(&self, test: &TestId) {
+        let mut st = held(&self.state);
+        st.off.insert(test.clone());
+        Self::give_back(&mut st);
+        for (tests, off) in &st.running {
+            if tests.iter().all(|t| st.off.contains(t)) {
+                off.store(true, Ordering::SeqCst);
+            }
+        }
+        self.wake.notify_all();
+    }
+
+    fn call_on(&self, test: &TestId) {
+        held(&self.state).off.remove(test);
+    }
+
+    /// What waits for a job and is of a red that needs none any more goes back unanswered.
+    fn give_back(st: &mut State) {
+        let State { concrete, bisect, bisect_solo, closed, off, thinking, .. } = st;
+        let done = |t: &TestId| closed.contains(t) || off.contains(t);
+        let waits = |s: &ConcreteSlot| matches!(s.state, SlotState::Pending) && check_test(&s.ask.check).is_some_and(done);
         let ids: Vec<u64> = concrete.iter().filter(|(_, r)| r.priority != Priority::MainFirst && r.slots.iter().all(waits)).map(|(&id, _)| id).collect();
         for req in ids.iter().filter_map(|id| concrete.remove(id)) {
             *thinking += 1;
             let _ = req.wake.send(Vec::new());
         }
-        let ids: Vec<u64> = bisect.iter().filter(|(_, r)| closed.contains(&r.test)).map(|(&id, _)| id).collect();
+        let ids: Vec<u64> = bisect.iter().filter(|(_, r)| done(&r.test)).map(|(&id, _)| id).collect();
         for req in ids.iter().filter_map(|id| bisect.remove(id)) {
             *thinking += 1;
             let _ = req.wake.send(Vec::new());
         }
-        let (gone, stay): (VecDeque<_>, VecDeque<_>) = std::mem::take(bisect_solo).into_iter().partition(|r| closed.contains(&r.test));
+        let (gone, stay): (VecDeque<_>, VecDeque<_>) = std::mem::take(bisect_solo).into_iter().partition(|r| done(&r.test));
         *bisect_solo = stay;
         for retry in gone {
             *thinking += 1;
@@ -404,7 +462,7 @@ impl<'a> HuntBroker<'a> {
         let (tx, rx) = channel();
         {
             let mut st = held(&self.state);
-            let closed = |a: &Ask| check_test(&a.check).is_some_and(|t| st.closed.contains(t));
+            let closed = |a: &Ask| check_test(&a.check).is_some_and(|t| st.closed.contains(t) || st.off.contains(t));
             if st.stopped || priority != Priority::MainFirst && asks.iter().all(closed) {
                 return Vec::new();
             }
@@ -441,7 +499,7 @@ impl<'a> HuntBroker<'a> {
             if st.stopped {
                 return Err(Fault("the engine is ending".into()));
             }
-            if st.closed.contains(test) {
+            if st.closed.contains(test) || st.off.contains(test) {
                 return Err(Fault("its red has closed".into()));
             }
             st.next_id += 1;
@@ -489,7 +547,7 @@ impl<'a> HuntBroker<'a> {
                     if st.stopped {
                         return;
                     }
-                    let can_start = st.in_flight < self.max_jobs && st.has_runnable();
+                    let can_start = st.can_start(self.max_jobs);
                     if can_start && st.thinking == 0 {
                         waiting_since = None;
                         break;
@@ -507,8 +565,13 @@ impl<'a> HuntBroker<'a> {
                         st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                while st.in_flight < self.max_jobs {
-                    let Some(job) = pick_next_job(&mut st) else { break };
+                while st.can_start(self.max_jobs) {
+                    let looks_only = st.in_flight - st.looking >= self.max_jobs;
+                    let Some(job) = pick_next_job(&mut st, looks_only) else { break };
+                    let waiting = job.claims.iter().zip(&job.asks).filter(|(c, _)| !matches!(c, Claim::Follower));
+                    let tests: BTreeSet<TestId> = waiting.filter_map(|(_, a)| check_test(&a.check).cloned()).collect();
+                    job.off.store(tests.iter().all(|t| st.off.contains(t)), Ordering::SeqCst);
+                    st.running.push((tests, job.off.clone()));
                     jobs.push(job);
                 }
             }
@@ -536,7 +599,7 @@ impl<'a> HuntBroker<'a> {
         let (raw, now) = match catch_unwind(AssertUnwindSafe(|| {
             let job = guard.job.as_ref().expect("job present before finish");
             let seen = Seen { engine: self.engine, waits: &self.board.waits };
-            let raw = if job.not_on.is_empty() { seen.run(&job.asks) } else { seen.run_but(&job.asks, &job.not_on) };
+            let raw = seen.run_until(&job.asks, &job.not_on, &job.off);
             let now = self.engine.time.now_ms();
             (raw, now)
         })) {
@@ -556,8 +619,13 @@ impl<'a> HuntBroker<'a> {
         }
     }
 
-    fn finish_job(&self, job: HeadJob, raw: Vec<Proof>, now: u64) {
-        let matched = match_proofs(&job.asks, raw, now);
+    fn finish_job(&self, mut job: HeadJob, raw: Vec<Proof>, now: u64) {
+        let mut matched = match_proofs(&job.asks, raw, now);
+        for (claim, i) in std::mem::take(&mut job.twins) {
+            job.asks.push(job.asks[i].clone());
+            matched.push(matched[i].clone());
+            job.claims.push(claim);
+        }
         let multi_test = job.asks.iter().filter_map(|a| check_test(&a.check)).collect::<BTreeSet<_>>().len() > 1;
 
         let mut concrete_ready: Vec<ConcreteReady> = Vec::new();
@@ -565,6 +633,9 @@ impl<'a> HuntBroker<'a> {
         {
             let mut st = held(&self.state);
             st.in_flight = st.in_flight.saturating_sub(1);
+            st.looking -= usize::from(job.look);
+            st.running.retain(|(_, off)| !Arc::ptr_eq(off, &job.off));
+            let off = job.off.load(Ordering::SeqCst);
             if let Some(n) = st.in_flight_commits.get_mut(&job.place.commit) {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
@@ -579,8 +650,9 @@ impl<'a> HuntBroker<'a> {
             }
             let mut touched_concrete = BTreeSet::new();
             for ((claim, ask), proof) in job.claims.into_iter().zip(job.asks).zip(matched) {
-                if st.stopped {
-                    // Engine is stopping: wake in-flight callers with empty results so no synthetic `NoAnswer` lands in the log.
+                if st.stopped || off {
+                    // Engine is stopping, or the job was called off: wake in-flight callers with empty results so no synthetic
+                    // `NoAnswer` lands in the log.
                     match claim {
                         Claim::Concrete { req_id, .. } => {
                             if let Some(req) = st.concrete.remove(&req_id) {
@@ -716,7 +788,7 @@ fn no_answer(ask: &Ask, why: &str, now_ms: u64) -> Proof {
 /// claims every matching ask/bisect request for that head, and marks them in flight.
 /// Solo proof slots and quarantined `solo_tests` are always dispatched as exclusive single-test jobs so no neighbor
 /// can interfere with confirmation proofs or get poisoned by a hanging test.
-fn pick_next_job(st: &mut State) -> Option<HeadJob> {
+fn pick_next_job(st: &mut State, looks_only: bool) -> Option<HeadJob> {
     enum Candidate {
         Batched { commit: Oid, not_on: BTreeSet<String> },
         SoloConcrete { req_id: u64, commit: Oid, check: Check },
@@ -782,6 +854,9 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
 
     let mut best: Option<(Score, Candidate)> = None;
     let mut consider = |score: Score, cand: Candidate| {
+        if looks_only && score.0 != Priority::MainFirst {
+            return;
+        }
         if best.as_ref().is_none_or(|(prev, _)| score > *prev) {
             best = Some((score, cand));
         }
@@ -871,9 +946,11 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
     match winner {
         Candidate::Batched { commit, not_on } => {
             let place = places.remove(&commit)?;
-            let mut asks = Vec::new();
+            let mut asks: Vec<Ask> = Vec::new();
             let mut claims = Vec::new();
-            let State { concrete, bisect, solo_tests, in_flight, in_flight_commits, groups, answers, .. } = st;
+            let mut twins: Vec<(Claim, usize)> = Vec::new();
+            let mut looks = 0;
+            let State { concrete, bisect, solo_tests, in_flight, looking, in_flight_commits, groups, answers, .. } = st;
 
             // Claim `MainFirst` concrete slots first (preserving exact order for callers/tests), then normal concrete slots.
             for priority in [Priority::MainFirst, Priority::Normal] {
@@ -887,10 +964,20 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
                     for (slot_idx, slot) in req.slots.iter_mut().enumerate() {
                         if matches!(slot.state, SlotState::Pending) && !is_solo_slot(slot, solo_tests) && slot.ask.place.commit == commit {
                             slot.state = SlotState::InFlight;
-                            asks.push(slot.ask.clone());
-                            claims.push(Claim::Concrete { req_id, slot_idx });
+                            let claim = Claim::Concrete { req_id, slot_idx };
+                            let twin = (0..looks).find(|&i| priority == Priority::Normal && asks[i].check == slot.ask.check && asks[i].place == slot.ask.place && !twins.iter().any(|(_, at)| *at == i));
+                            match twin {
+                                Some(i) => twins.push((claim, i)),
+                                None => {
+                                    asks.push(slot.ask.clone());
+                                    claims.push(claim);
+                                }
+                            }
                         }
                     }
+                }
+                if priority == Priority::MainFirst {
+                    looks = asks.len();
                 }
             }
 
@@ -929,7 +1016,7 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
                 Claim::Concrete { req_id, .. } => concrete.get(req_id).is_some_and(|r| r.priority == Priority::Normal),
                 _ => true,
             };
-            let searched: BTreeMap<TestId, u64> = claims.iter().zip(&asks).filter(|(c, _)| of_search(c)).filter_map(|(_, a)| Some((check_test(&a.check)?.clone(), a.wall_ms))).collect();
+            let searched: BTreeMap<TestId, u64> = claims.iter().zip(&asks).chain(twins.iter().map(|(c, i)| (c, &asks[*i]))).filter(|(c, _)| of_search(c)).filter_map(|(_, a)| Some((check_test(&a.check)?.clone(), a.wall_ms))).collect();
             let mut already: BTreeSet<TestId> = asks.iter().filter_map(|a| check_test(&a.check).cloned()).collect();
             for group in groups.iter() {
                 let Some(&wall_ms) = searched.get(&group.lead) else { continue };
@@ -947,13 +1034,15 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
                 return None;
             }
             *in_flight += 1;
+            *looking += usize::from(looks > 0);
             *in_flight_commits.entry(commit).or_default() += 1;
-            Some(HeadJob { place, not_on, asks, claims })
+            Some(HeadJob { place, not_on, asks, claims, look: looks > 0, twins, off: Arc::default() })
         }
         Candidate::SoloConcrete { req_id, commit, check } => {
             let place = places.remove(&commit)?;
-            let State { concrete, solo_tests, in_flight, in_flight_commits, .. } = st;
+            let State { concrete, solo_tests, in_flight, looking, in_flight_commits, .. } = st;
             let req = concrete.get_mut(&req_id)?;
+            let look = req.priority == Priority::MainFirst;
             let not_on = req.not_on.clone();
             let mut asks = Vec::new();
             let mut claims = Vec::new();
@@ -972,8 +1061,9 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
                 return None;
             }
             *in_flight += 1;
+            *looking += usize::from(look);
             *in_flight_commits.entry(commit).or_default() += 1;
-            Some(HeadJob { place, not_on, asks, claims })
+            Some(HeadJob { place, not_on, asks, claims, look, twins: Vec::new(), off: Arc::default() })
         }
         Candidate::SoloBisectRetry { idx } => {
             let retry = st.bisect_solo.remove(idx)?;
@@ -996,7 +1086,7 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
             };
             st.in_flight += 1;
             *st.in_flight_commits.entry(commit).or_default() += 1;
-            Some(HeadJob { place: retry.place, not_on: BTreeSet::new(), asks: vec![ask], claims: vec![claim] })
+            Some(HeadJob { place: retry.place, not_on: BTreeSet::new(), asks: vec![ask], claims: vec![claim], look: false, twins: Vec::new(), off: Arc::default() })
         }
         Candidate::SoloBisect { req_id } => {
             let req = st.bisect.remove(&req_id)?;
@@ -1020,7 +1110,7 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
             };
             st.in_flight += 1;
             *st.in_flight_commits.entry(commit).or_default() += 1;
-            Some(HeadJob { place: cand.place, not_on: BTreeSet::new(), asks: vec![ask], claims: vec![claim] })
+            Some(HeadJob { place: cand.place, not_on: BTreeSet::new(), asks: vec![ask], claims: vec![claim], look: false, twins: Vec::new(), off: Arc::default() })
         }
     }
 }
@@ -1085,7 +1175,8 @@ impl Run for BatchedRun<'_> {
 
 impl BisectPick for BatchedRun<'_> {
     fn room(&self) -> usize {
-        self.broker.max_jobs.saturating_sub(held(&self.broker.state).in_flight)
+        let st = held(&self.broker.state);
+        self.broker.max_jobs.saturating_sub(st.in_flight - st.looking)
     }
 
     fn known(&self, test: &TestId, commit: &Oid) -> Option<Proof> {
@@ -1107,11 +1198,32 @@ impl BisectPick for BatchedRun<'_> {
                 }
                 Ok(match spared {
                     None => StillRed::Red,
+                    // Before a round nothing was found yet, so it is written down as a red that was not searched.
+                    Some(now) if paced => StillRed::Spared(now.why()),
                     Some(Now::Green(head, _)) => StillRed::Cured(Some(head)),
                     Some(Now::Gone { .. }) => StillRed::Cured(None),
                 })
             }
         }
+    }
+
+    fn beside(&self, red: &Red, round: &mut dyn FnMut()) -> Result<StillRed, Fault> {
+        // Its own place among those that think, taken before the round is sent, so that both reach the broker.
+        let looks = self.broker.register(1);
+        std::thread::scope(|s| {
+            let look = s.spawn(move || {
+                let said = looks.first().map(|part| BatchedRun::new(self.engine, self.board, self.broker, part).still_red(red, true));
+                let said = said.unwrap_or_else(|| Err(Fault("no place for the look".into())));
+                if !matches!(said, Ok(StillRed::Red)) {
+                    self.broker.call_off(&red.test);
+                }
+                said
+            });
+            round();
+            let said = self.participant.away(|| look.join());
+            self.broker.call_on(&red.test);
+            said.unwrap_or_else(|_| Err(Fault("the look ended in a panic".into())))
+        })
     }
 
     fn wait_confirm_head(&self) -> Result<Option<Confirm>, Fault> {
@@ -1192,7 +1304,7 @@ mod tests {
                 unreachable!()
             }
         }
-        let whole = Landed { change: ChangeId("bad".into()), author: "ann".into(), place: place(5), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false };
+        let whole = Landed { change: ChangeId("bad".into()), author: "ann".into(), place: place(5), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false, none_owed: None };
         let mut part = whole.clone();
         part.place.parent = oid(8);
         let trees = SharedTrees::new(&ByParent);
@@ -1218,7 +1330,7 @@ mod tests {
         st.bisect.insert(1, BisectReq { test: test("t1"), wall_ms: 1000, candidates: mk(20, 40, 30), wake: tx1 });
         st.bisect.insert(2, BisectReq { test: test("t2"), wall_ms: 1000, candidates: mk(35, 55, 45), wake: tx2 });
 
-        let job = pick_next_job(&mut st).expect("should pick shared job");
+        let job = pick_next_job(&mut st, false).expect("should pick shared job");
         assert_eq!(job.asks.len(), 2, "both overlapping hunts must share one head job");
         let chosen = usize::from_str_radix(job.place.commit.as_str(), 16).unwrap() - 1;
         assert!((35..=40).contains(&chosen), "chosen head {chosen} must lie inside overlap 35..=40");
@@ -1289,7 +1401,7 @@ mod tests {
         );
 
         let mut jobs = Vec::new();
-        while let Some(job) = pick_next_job(&mut st) {
+        while let Some(job) = pick_next_job(&mut st, false) {
             let names: BTreeSet<Check> = job.asks.iter().map(|a| a.check.clone()).collect();
             jobs.push((names, job.asks.len()));
         }
@@ -1312,6 +1424,7 @@ mod tests {
         let (tx2, _rx2) = channel();
         st.groups.push(Group {
             cause: (vec!["pkg".into(), "suite".into()], Some(oid(0)), vec![oid(10)]),
+            said: None,
             lead: test("lead_t"),
             since: Some(1),
             agreed: 0,
@@ -1335,8 +1448,35 @@ mod tests {
                 wake: tx2,
             },
         );
-        let job = pick_next_job(&mut st).expect("should pick batched job");
+        let job = pick_next_job(&mut st, false).expect("should pick batched job");
         let follower_asks = job.asks.iter().filter(|a| a.check == Check::Test(test("follow_t"))).count();
         assert_eq!(follower_asks, 1, "follower must not be asked twice in one head-job: {:?}", job.asks);
+    }
+
+    /// danger: stuck: one cause turns hundreds of tests red, and each of them waits for a hunt of its own
+    #[test]
+    fn reds_of_one_head_that_say_the_same_are_one_hunt_and_another_red_is_its_own() {
+        let log = |said: &str, name: &str| format!("thread '{name}' panicked at tests/front.rs:9:5:\n{said}\n\ntest result: FAILED.\n");
+        let red = |name: &str, said: &str| {
+            let id = test(name);
+            (id.clone(), Said::of(&oid(7), &log(said, name), &id))
+        };
+        // Other programs and other suspects, so that the older rule would give each a hunt of its own.
+        let cause = |n: usize| (vec!["pkg".to_owned(), format!("suite{n}")], Some(oid(n)), vec![oid(7)]);
+        let reds = [red("a", "the front did not start after 12 ms"), red("b", "the front did not start after 907 ms"), red("c", "the page is blank")];
+        let mut groups = Vec::new();
+        for (n, (id, said)) in reds.iter().enumerate() {
+            let cause = cause(n);
+            if !Group::follows(&mut groups, id, &cause, said.as_ref(), true) {
+                groups.push(Group { cause, said: said.clone(), lead: id.clone(), since: None, agreed: 0, with: BTreeMap::new() });
+            }
+        }
+        assert_eq!(groups.len(), 2, "two hunts, not three");
+        assert_eq!(groups[0].with.keys().collect::<Vec<_>>(), [&reds[1].0]);
+        // One cause is one hunt whatever its reds say; without words and with another cause it is its own.
+        assert!(Group::follows(&mut groups, &test("d"), &cause(0), Some(&Said { head: oid(7), words: BTreeSet::from(["odd".to_owned()]) }), true));
+        assert!(!Group::follows(&mut groups, &test("e"), &cause(5), None, true));
+        // A job's whole output is no test's own words.
+        assert_eq!(Said::of(&oid(7), "the front did not start\n", &test("d")), None);
     }
 }

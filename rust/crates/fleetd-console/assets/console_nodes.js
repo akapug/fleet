@@ -21,7 +21,7 @@
 {
   const all = s => document.querySelectorAll(s);
   let box, from;
-  const clear = () => { all(".now-line,.drag").forEach(e => e.remove()); box?.remove(); box = 0; };
+  const clear = () => { all(".now-line,.drag").forEach(e => e.remove()); box?.remove(); box = null; };
   const at = (p, x) => { const r = p.getBoundingClientRect(); return Math.min(1, Math.max(0, (x - r.left) / r.width)); };
   const bar = (p, cls, l, w) => { const e = document.createElement("i"); e.className = cls; e.style.left = l * 100 + "%"; if (w) e.style.width = w * 100 + "%"; p.append(e); };
   const asked = () => new URLSearchParams(location.search);

@@ -179,10 +179,15 @@ impl RunHistory {
     }
 
     fn kind_key(s: &WallSample) -> String { pool_key(&s.project, &s.repo, s.kind.as_deref().unwrap_or("")) }
-    /// The pools a run is read in beside its kind's: its family's, and its family's for the crates it tests (reds_first::tests_of).
+    /// The pools a run is read in beside its kind's: its family's, and its family's for the crates it builds or tests, whatever
+    /// their targets and with those (reds_first::tests_of).
     fn family_keys(s: &WallSample) -> impl Iterator<Item = String> + '_ {
-        let family = s.family.as_deref().map(|f| f.split_once(crate::reds_first::TESTS_MARK).map_or(f, |(program, _)| program));
-        family.into_iter().chain(s.family.as_deref().filter(move |f| Some(*f) != family)).map(|f| pool_key(&s.project, &s.repo, f))
+        use crate::reds_first::{TARGETS_MARK, TESTS_MARK};
+        let before = |mark: &str| s.family.as_deref().and_then(|f| f.split_once(TESTS_MARK)?.1.split_once(mark)).map(|(_, rest)| rest.len() + mark.len());
+        let whole = s.family.as_deref();
+        let crates = whole.zip(before(TARGETS_MARK)).map(|(f, rest)| &f[..f.len() - rest]);
+        let family = whole.and_then(|f| f.split_once(TESTS_MARK)).map(|(program, _)| program);
+        whole.into_iter().chain(crates).chain(family).map(|f| pool_key(&s.project, &s.repo, f))
     }
 
     fn insert(&mut self, run: Arc<Run>) {

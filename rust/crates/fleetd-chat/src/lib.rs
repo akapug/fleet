@@ -12,6 +12,7 @@ pub mod ackop;
 mod ackop_cache;
 pub mod activity;
 pub mod address;
+mod rowask;
 pub mod backlog_rooms;
 pub mod askedbefore;
 pub mod attendance;
@@ -73,6 +74,7 @@ mod reachsaid;
 pub mod read;
 pub mod readop;
 pub mod redact;
+pub mod repeatask;
 mod restroute;
 mod ringkeep;
 pub mod rename_seam;
@@ -97,6 +99,7 @@ pub mod types;
 pub mod wait;
 pub mod wake;
 pub mod wordre;
+pub mod whose;
 
 /// The crate's process-wide memos no duty holds (each module's statics), for the front's heap census. The rooms held
 /// parsed and the row-id index parses are the chat duty's (`ChatDuty::census`), which reads their budgets.

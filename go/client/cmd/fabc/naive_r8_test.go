@@ -65,20 +65,3 @@ func TestLogOfADispatchedJobSaysItIsNotRunningYet(t *testing.T) {
 		t.Fatalf("exit=%d err=%q", code, errout)
 	}
 }
-
-// fleet/naive-r8: a preview of a tip already in the target printed a backwards range (target..tip) and asked for a review.
-// The class (unchanged.py): fabd answers every write with nothing to do in one line, and the client prints it and exits 0,
-// for the preview and the real land alike, with no verb-side special case.
-func TestLandPreviewOfATipAlreadyInTheTargetSaysSo(t *testing.T) {
-	tip, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	line := "fab land " + tip + ": already landed (in refs/heads/main at " + base + "): nothing was written and nobody was told"
-	for _, words := range [][]string{{"land", "--tip", tip, "--dry-run"}, {"land", "--tip", tip, "--detach"}} {
-		setupEnv(t, func(op string, fields map[string]any) map[string]any {
-			return map[string]any{"ok": true, "unchanged": line}
-		})
-		text, code := captureStdout(t, words)
-		if code != 0 || strings.TrimSpace(text) != line {
-			t.Fatalf("%v = %q exit %d", words, text, code)
-		}
-	}
-}

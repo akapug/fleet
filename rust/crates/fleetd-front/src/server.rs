@@ -21,7 +21,7 @@ use fleetd_console::{
     ConsoleSettings, DecisionStore, FrontHealth, HttpServerHandle, ListenerKind, LiveSources, LocalOp,
     OwnerDoor, OwnerDoorSettings,
 };
-use fleetd_infra::accept::{AcceptLimits, Acceptor, AdmissionSlot, Peer};
+use fleetd_infra::accept::{AcceptLimits, Acceptor, AdmissionSlot, KeptThreads, Peer};
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::duty::{Call, Duty, Refusal, SETTLE, WORDS_OP};
 use fleetd_infra::fs::open_no_follow;
@@ -87,23 +87,25 @@ fn refuse<T>(reason: &'static str) -> Result<T, Refused> {
 #[derive(Default)]
 struct CallNote {
     joined: bool,
+    /// None until dispatch classifies a cli.run; earlier refusals still need recorder classification.
+    cli_write: Option<bool>,
     verb: Option<String>,
     /// The ops.stats io row this call's reads land on when it is not the route's own (`cli.run:<verb>`).
     io_op: Option<String>,
+    no_key: bool,
 }
 
-/// The recorded verb of a `cli.run` call: its first word, only when a CLI ledger row holds the words (a registered verb,
-/// a bounded set). Words no row holds are a caller's free text, which the recorder's metadata-only default never keeps.
-fn routed_verb(ledger: &crate::words::Verbs, request: &Map<String, Value>) -> Option<String> {
-    let words = fleetd_infra::duty::words(request)?;
-    ledger.owner(&words)?;
-    words.into_iter().next().filter(|v| !v.is_empty())
-}
-
-fn io_meter_op(ledger: &crate::words::Verbs, request: &Map<String, Value>) -> Option<String> {
-    let words = fleetd_infra::duty::words(request)?;
-    let (verb, _) = ledger.owner(&words)?;
-    Some(format!("{WORDS_OP}:{verb}"))
+impl CallNote {
+    fn route_words<'a>(&mut self, registry: &'a Registry, request: &Map<String, Value>) -> Result<&'a Served, Unrouted> {
+        let (served, verb) = registry.route_words_with_verb(request)?;
+        // Only ledger text: the recorder and attempts keep its first word, I/O the full canonical verb.
+        // Unknown words stay off the record and their reads stay on the generic cli.run row.
+        if let Some(verb) = verb {
+            self.verb = verb.split_whitespace().next().map(str::to_owned);
+            self.io_op = Some(format!("{WORDS_OP}:{verb}"));
+        }
+        Ok(served)
+    }
 }
 
 fn is_export_check(request: &Map<String, Value>) -> bool {
@@ -119,8 +121,17 @@ fn is_export_check(request: &Map<String, Value>) -> bool {
     }))
 }
 
+/// How many threads of ended connections, and as many of ended bodies, wait a few seconds for the next one. Each call is
+/// a connection and a body, some twelve a second, and a thread started for each counts as a process start of the hub.
+const KEPT_THREADS: usize = 16;
+
+/// A duty's body; it says whether its thread may take another.
+type Body = Box<dyn FnOnce() -> bool + Send>;
+
 /// A running front: what every connection reads.
 pub struct Front {
+    /// The threads of ended bodies, waiting for the next one.
+    bodies: Arc<KeptThreads<Body>>,
     pub settings: Settings,
     pub state_root: PathBuf,
     pub socket: PathBuf,
@@ -192,7 +203,12 @@ impl fleetd_seats::host::Settings for FleetSettings {
     fn get(&self, key: &str) -> Result<Value, String> {
         let product = self.product.as_ref().ok_or("the fleet settings product is not bound")?;
         if let Some((value, _)) = product.lookup(key, None) {
-            return Ok(fleetd_store::settings::val::to_serde(&value));
+            let v = fleetd_store::settings::val::to_serde(&value);
+            if !(matches!(key, "seats.headless_state_root" | "seats.state_root")
+                && v.as_str().is_some_and(|s| s.trim().is_empty()))
+            {
+                return Ok(v);
+            }
         }
         if key == "seats.state_root" {
             return Ok(Value::String(self.state_root.display().to_string()));
@@ -329,7 +345,8 @@ pub(crate) fn console_signing_entry(duty: Option<Arc<dyn Duty>>) -> fleetd_conso
 const AGENT_META_MAX_BYTES: u64 = 1 << 20;
 
 fn read_agent_meta(path: &str) -> (String, String, String) {
-    let meta_path = path.strip_suffix(".jsonl").map(|p| format!("{p}.meta.json")).unwrap_or_else(|| format!("{path}.meta.json"));
+    let plain = path.strip_suffix(".zst").unwrap_or(path);
+    let meta_path = plain.strip_suffix(".jsonl").map(|p| format!("{p}.meta.json")).unwrap_or_else(|| format!("{plain}.meta.json"));
     let Ok(bytes) = fleetd_infra::filecache::read_bounded(Path::new(&meta_path), AGENT_META_MAX_BYTES) else {
         return (String::new(), "agent".into(), String::new());
     };
@@ -561,9 +578,15 @@ fn bones_health_reader(
             .and_then(Value::as_array)
             .ok_or_else(|| "seat-health returned no lines".to_owned())?;
         let mut map = Map::new();
+        // A list whose heading says so holds no broken seat (a pane in another project's folder waits there for its day).
+        let mut quiet = false;
         for line in lines.iter().filter_map(Value::as_str) {
             let trimmed = line.trim();
-            if !line.starts_with("  ") || trimmed.is_empty() {
+            if !line.starts_with("  ") {
+                quiet = trimmed.ends_with("(not red)");
+                continue;
+            }
+            if trimmed.is_empty() || quiet {
                 continue;
             }
             let Some((seat, reading)) = trimmed.split_once(char::is_whitespace) else { continue };
@@ -723,6 +746,7 @@ fn start_web_listeners(
     identities: &Arc<Identities>,
     live: LiveSources,
     web_slots: Option<&WebStackSlots>,
+    replaced: Option<(u32, i64)>,
 ) -> Result<Option<WebServers>, String> {
     // Duty 5's seat-health reader, duty 8's task record, and duty 1's notary reader from the composition's own duties.
     let duty = |n: u8| duties.iter().find(|d| d.number() == n).cloned();
@@ -809,6 +833,15 @@ fn start_web_listeners(
     if !console_settings.enabled {
         for name in ["ownerweb.json", "ownerweb.token"] {
             let _ = std::fs::remove_file(state_root.join("run").join(name));
+        }
+        if let Some(seats) = duties
+            .iter()
+            .find(|d| d.number() == 2)
+            .and_then(|d| d.as_any())
+            .and_then(|any| any.downcast_ref::<fleetd_seats::SeatsDuty>())
+        {
+            let seat_health = bones.map(|b| bones_health_reader(b, Arc::clone(identities)));
+            seats.bind_dots(crate::seat_dots_with_health(global, state_root, chat_dir, seat_health));
         }
         say!("fleetd: console off (console.enabled=false): no web port is opened, so no pages and no `fleet door` sign-in");
         return Ok(None);
@@ -977,6 +1010,12 @@ fn start_web_listeners(
         {
             let check = Arc::clone(&console);
             seats.bind_seat_check(std::sync::Arc::new(move |seat: &str| check.seat_check(seat)));
+            // The watcher over the signs (fleetd_seats::seatdots) reads the same whole Agents-page read
+            // (including `beacon`, `health`, and `code_mode`), waiting for the start warm read rather than fighting it.
+            let dots = Arc::downgrade(&console);
+            seats.bind_dots(std::sync::Arc::new(move || {
+                dots.upgrade().ok_or_else(|| "the console is stopping".to_owned())?.seat_dots()
+            }));
             // `fleet seat land-rate` reads the share the seat card draws (fleetd_console::land_share), the same way.
             let share = Arc::clone(&console);
             seats.bind_land_share(std::sync::Arc::new(move |seat: &str| share.seat_land_share(seat)));
@@ -997,6 +1036,13 @@ fn start_web_listeners(
             chat_page.bind_briefing(std::sync::Arc::new(move || {
                 console_b.upgrade().map_or_else(fleetd_console::VoiceBriefing::default, |c| c.voice_briefing())
             }));
+            let mut lookups = console.voice_lookups();
+            if let Some((pid, start)) = replaced {
+                lookups.replaced_alive = Some(std::sync::Arc::new(move || {
+                    fleetd_infra::proc::process_starttime(pid) == Some(start)
+                }));
+            }
+            chat_page.bind_voice_lookups(lookups);
         }
         let handle = match start_console_http(listener, Arc::clone(&console), ListenerKind::Loopback) {
             Ok(handle) => handle,
@@ -1340,6 +1386,7 @@ pub(crate) fn start_with_opening(
         thread_name: "fleetd-conn".into(),
     };
     let acceptor = Acceptor::from_listener(socket.clone(), listener, made, limits);
+    acceptor.keep_threads(KEPT_THREADS);
     let attempts = Arc::new(Attempts::new(settings.attempt_memo, settings.attempt_memo_timeout));
     let pager = Arc::new(Pager::new(
         settings.page_bytes,
@@ -1404,7 +1451,6 @@ pub(crate) fn start_with_opening(
     if store_first.is_none() {
         domain.write(&domain_path).map_err(abort)?;
     }
-    identities.set_domain_id(domain.domain_id.clone());
     let instance_id = hex_encode(&random_bytes::<CHALLENGE_BYTES>().map_err(|e| abort(format!("urandom: {e}")))?);
     let phase = Publisher::new(state_root, instance_id.clone(), domain.epoch)
         .map_err(|e| abort(format!("serve phase: {e}")))?
@@ -1449,6 +1495,7 @@ pub(crate) fn start_with_opening(
         acceptor,
         phase,
         attempts,
+        bodies: Arc::default(),
         pager,
         meter,
         recorder,
@@ -1469,7 +1516,17 @@ pub(crate) fn start_with_opening(
         took_socket(state_root).map_err(failed)?;
         front.domain.write(&domain_path).map_err(failed)?;
     }
-    match start_web_listeners(state_root, global, &chat_dir, &front.meter, &front.registry.duties, &front.identities, live, web_slots.as_ref()) {
+    match start_web_listeners(
+        state_root,
+        global,
+        &chat_dir,
+        &front.meter,
+        &front.registry.duties,
+        &front.identities,
+        live,
+        web_slots.as_ref(),
+        replaced.as_ref().map(crate::handover::Replaced::pid_and_start),
+    ) {
         Ok(Some(web)) => {
             if let Some(chat) = &web.chat {
                 crate::heap::register_console_chat(&front.heap, chat);
@@ -2229,10 +2286,10 @@ impl Front {
         if let (Some(recorder), Some(fields), Some(body)) = (recording, fields, body) {
             // After the answer left: one lock and a push (recorder::Recorder::offer), never a fault into the call.
             let route = op.as_deref().and_then(|op| self.routes.get(op));
-            let write = route.is_some_and(|r| {
+            let write = note.cli_write.unwrap_or_else(|| route.is_some_and(|r| {
                 let served = if r.op == WORDS_OP { self.registry.route_words(&fields).ok() } else { self.registry.ops.get(&r.op) };
                 r.mutating || (r.writes_by_request && served.is_some_and(|s| s.writes(&fields)))
-            });
+            }));
             recorder.offer(Offer {
                 op: op.clone(),
                 caller: caller.as_deref().map(|c| (c.principal_id.clone(), c.seat_id.clone())),
@@ -2242,6 +2299,7 @@ impl Front {
                 waits: route.is_some_and(|r| r.waits),
                 deferred: settle_staged,
                 joined: note.joined,
+                no_key: note.no_key,
                 verb: note.verb,
                 fields,
                 io: Some(io),
@@ -2439,18 +2497,26 @@ impl Front {
         {
             return refuse("unsupported_field");
         }
+        if op == "settings.cli_read"
+            && caller.is_none()
+            && !request.contains_key("env")
+            && credentials.as_ref().is_some_and(|c| caller::same_uid_alive(c.pid(), c.uid()))
+        {
+            request.insert("env".into(), Value::Object(Map::new()));
+        }
         if route.authenticated && caller.is_none() {
-            return refuse(if self.identities.confirmed() { "authentication_required" } else { "identity_snapshot_unconfirmed" });
+            // Either way its journal line says the call carried no key, so nobody reads the row as a seat's.
+            note.no_key = op.starts_with("settings.");
+            if op != "settings.cli_read" {
+                return refuse(if self.identities.confirmed() { "authentication_required" } else { "identity_snapshot_unconfirmed" });
+            }
         }
         let help_words = (op == WORDS_OP)
             .then(|| fleetd_infra::duty::words(&request))
             .flatten()
             .filter(|words| fleetd_infra::argv::asks_help(words));
         let served: &Served = if op == WORDS_OP {
-            let routed = self.registry.route_words(&request)?;
-            note.verb = routed_verb(&self.registry.ledger, &request);
-            note.io_op = io_meter_op(&self.registry.ledger, &request);
-            routed
+            note.route_words(&self.registry, &request)?
         } else {
             match self.registry.ops.get(&op) {
                 Some(served) => served,
@@ -2477,6 +2543,7 @@ impl Front {
         };
         let deadline = Instant::now() + timeout;
         let writes = route.mutating || (route.writes_by_request && served.writes(&request));
+        note.cli_write = (op == WORDS_OP).then_some(writes);
         let key: Option<Key> = match (attempt, caller) {
             (Some(attempt), Some(caller)) if writes => {
                 let digest = sha256_hex(&fleetd_infra::json::encode(&request).unwrap_or_default());
@@ -2600,28 +2667,35 @@ impl Front {
             op.to_owned(),
             meter_op.to_owned(),
         );
-        std::thread::Builder::new()
+        let fresh = std::thread::Builder::new()
             .name("fleetd-body".into())
-            .stack_size(self.settings.conn_stack_bytes)
-            .spawn(move || {
-                let call = Call {
-                    op: &op,
-                    request: &request,
-                    caller: caller.as_ref(),
-                    roster: &*front.identities,
-                    deadline,
-                };
-                // Only this thread knows when the duty ended, even after a caller deadline or a panic.
-                let before = recorder::body_io_start();
-                let ended = catch_unwind(AssertUnwindSafe(|| duty.call(&call))).ok();
-                let io = recorder::CallIo::delta(before, recorder::call_io_snapshot());
-                front.meter.record_body(meter_op, io, fleetd_infra::time::thread_cpu());
-                if let Some(key) = &key {
-                    front.attempts.finished(key, &ended);
-                }
-                done.finish(ended);
-                drop(slot);
-            })
+            .stack_size(self.settings.conn_stack_bytes);
+        let body: Body = Box::new(move || {
+            let call = Call {
+                op: &op,
+                request: &request,
+                caller: caller.as_ref(),
+                roster: &*front.identities,
+                deadline,
+            };
+            // Only this thread knows when the duty ended, even after a caller deadline or a panic.
+            let cpu = fleetd_infra::time::thread_cpu();
+            let before = recorder::body_io_start();
+            let ended = catch_unwind(AssertUnwindSafe(|| duty.call(&call))).ok();
+            let io = recorder::CallIo::delta(before, recorder::call_io_snapshot());
+            let spent = fleetd_infra::time::thread_cpu().zip(cpu).map(|(now, began)| now.saturating_sub(began));
+            front.meter.record_body(meter_op, io, spent);
+            if let Some(key) = &key {
+                front.attempts.finished(key, &ended);
+            }
+            let whole = ended.is_some();
+            done.finish(ended);
+            drop(slot);
+            // A body that panicked may have left its thread's own state half set: that thread takes no other.
+            whole
+        });
+        self.bodies
+            .run(body, KEPT_THREADS, fresh, |body| body())
             .map_err(|e| {
                 Refusal::with(
                     "work_saturated",
@@ -3097,6 +3171,7 @@ mod tests {
         proj["name"] = "shop".into();
         proj["live_age_ms"] = 90_000_000.into();
         let mut toy: Value = serde_json::from_str(include_str!("../../fleetd-land/scoreboard.json")).unwrap();
+        toy["engine"]["engine"]["look_ms"] = 100.into();
         toy["engine"]["engine"]["again_ms"] = 200.into();
         toy["engine"]["engine"]["out"]["apart_ms"] = 0.into();
         let stand_doc = json!({
@@ -3333,15 +3408,16 @@ mod tests {
 
     #[test]
     fn the_recorded_verb_is_a_ledger_verb_never_free_text() {
-        let ledger = crate::words::Verbs::ledger();
-        let verb = (1..=20).flat_map(|d| ledger.of(d)).next().expect("the ledger holds a verb").to_owned();
-        let words: Vec<String> = verb.split(' ').map(str::to_owned).chain(["--json".to_owned()]).collect();
-        let mut routed = Map::new();
-        routed.insert("words".into(), json!(words));
-        assert_eq!(routed_verb(&ledger, &routed), Some(words[0].clone()));
-        let mut free = Map::new();
-        free.insert("words".into(), json!(["not-a-ledger-verb-7f3a", "x"]));
-        assert_eq!(routed_verb(&ledger, &free), None, "words no ledger row holds are a caller's text, never recorded");
+        let land = Arc::new(fleetd_gates::land::LandDuty::new(&std::env::temp_dir()));
+        let registry = register(&Table::ledger(), vec![land]).unwrap();
+        let metadata = |words| {
+            let mut note = CallNote::default();
+            note.route_words(&registry, &Map::from_iter([("words".into(), words)]))
+                .unwrap_or_else(|e| panic!("{}", e.refusal.reason));
+            (note.verb, note.io_op)
+        };
+        assert_eq!(metadata(json!(["landmeter", "--json"])), (Some("land".into()), Some("cli.run:land meter".into())));
+        assert_eq!(metadata(json!(["not-a-ledger-verb-7f3a", "x"])), (None, None));
     }
 
     #[test]
@@ -3742,6 +3818,18 @@ mod tests {
         let updated = read_agent_meta(&tpath);
         assert_eq!(updated, ("verify fix".to_owned(), "reviewer".to_owned(), "gate".to_owned()));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_agent_meta_reads_meta_for_packed_zst_transcript_14274() {
+        let dir = private_test_root("agent-meta-zst");
+        let packed = dir.join("agent-1.jsonl.zst");
+        let meta = dir.join("agent-1.meta.json");
+        let doc = json!({"description": "packed build", "agentType": "builder", "workflow": "lane"});
+        std::fs::write(&meta, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let got = read_agent_meta(&packed.to_string_lossy());
+        assert_eq!(got, ("packed build".to_owned(), "builder".to_owned(), "lane".to_owned()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

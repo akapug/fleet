@@ -427,6 +427,32 @@ function configMovesHooks(args: readonly Word[], dynamic: boolean): boolean {
     flags.some((f) => f.startsWith("--unset") || f.startsWith("--replace-all") || f.startsWith("--add"));
 }
 
+/** `shared_checkout._config_misordered`: a `git config` whose key comes before a dash word, so git stops reading
+ * options at the key and takes the dash word as the value. A dash word BEFORE the key is an option (fine); a dash
+ * word AFTER the key is the misordered form that writes a line into the shared `.git/config`. */
+function configMisordered(args: readonly Word[]): boolean {
+  let seenKey = false;
+  let i = 0;
+  while (i < args.length) {
+    const w = args[i];
+    if (w.dynamic || w.glob) return false; // can't tell, don't refuse
+    const lowered = w.text.toLowerCase();
+    if (CONFIG_VALUED.includes(lowered) && !seenKey) {
+      i += 2; // skip the option and its value (only before the key)
+      continue;
+    }
+    if (lowered.startsWith("-")) {
+      if (seenKey) return true; // flag after key = misordered
+    } else {
+      if (!seenKey) {
+        seenKey = true; // this is the key
+      }
+    }
+    i += 1;
+  }
+  return false;
+}
+
 /** `shared_checkout._pathspec_target`: (anchor, path) for a pathspec this check can judge, path null when the spec is
  * broad, empty, or magic this check will not guess. */
 function pathspecTarget(text: string): { readonly anchor: "top" | "cwd"; readonly path: string | null } {
@@ -611,6 +637,25 @@ export function judge(facts: Facts, host: Host): Verdict {
       }
       const homeWhy = laneIntoHome(host, call.at, call.verb, call.rest);
       if (homeWhy !== null) return { kind: "refuse", reason: homeWhy };
+      continue;
+    }
+    if (call.verb === "config" && configMisordered(call.rest)) {
+      if (call.at === null) {
+        unsure = true;
+        continue;
+      }
+      const common = commonTop(host, call.at);
+      const top = common ? sharedTop(common) : null;
+      if (top !== null) {
+        return {
+          kind: "refuse",
+          reason:
+            "`git config` has its key before its option, so git stops reading options at the key and reads the option " +
+            "as the value, writing a line into " + top + ", the shared checkout every land pushes through (12-25: a " +
+            "misordered `git config` wrote `sparseCheckout = -f` and every git command in every lane died with it). " +
+            "The right order is `git config -f FILE KEY [VALUE]`.",
+        };
+      }
       continue;
     }
     if (call.verb === "config" && configMovesHooks(call.rest, call.rest.some((w) => w.dynamic || w.glob))) {

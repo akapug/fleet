@@ -378,6 +378,28 @@ fn escalate_live(live: &BTreeMap<i32, Option<u64>>, sig: i32) -> bool {
     live.iter().fold(false, |signaled, (&pid, &born)| signals(pid, born, sig) || signaled)
 }
 
+/// The end of one hung CLI process (crate::hangrestart), the way a stop ends one: SIGTERM to it (pid AND start), its grace,
+/// then SIGKILL to its running commands and to it. `still` is asked right before the first signal: its Err ends nothing.
+pub(crate) fn end_one(proc_root: &Path, pid: i32, born: u64, still: &dyn Fn() -> Result<(), String>) -> Result<Vec<&'static str>, String> {
+    still()?;
+    let gone = |within_s: f64| {
+        let until = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(within_s);
+        while !ended(proc_root, pid, Some(born)) {
+            if std::time::Instant::now() >= until { return false; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    };
+    if !signals(pid, Some(born), fleetd_infra::proc::SIGTERM) {
+        return Err(format!("pid {pid} could not be signalled as the process it was; nothing was ended"));
+    }
+    if gone(SIGTERM_GRACE_S) { return Ok(vec!["SIGTERM"]); }
+    let shells = crate::working::tool_trees(proc_root, i64::from(pid)).into_iter().map(|(pid, born)| (pid, Some(born))).collect();
+    escalate_live(&shells, fleetd_infra::proc::SIGKILL);
+    signals(pid, Some(born), fleetd_infra::proc::SIGKILL);
+    if gone(SIGKILL_REAP_S) { Ok(vec!["SIGTERM", "SIGKILL"]) } else { Err(format!("pid {pid} still runs after SIGKILL")) }
+}
+
 /// Whether `sig` went to this one process; signal 0 asks whether one may, and sends none.
 fn signals(pid: i32, born: Option<u64>, sig: i32) -> bool {
     use fleetd_infra::proc::VerifiedSignalOutcome::{SignaledGroup, SignaledPid};
@@ -1001,6 +1023,12 @@ mod stop_escalation_tests {
         }
     }
 
+    /// The limit one of these tests gives the kernel's `wait_gone` for the event it waits on (the group is gone). It is
+    /// a limit on waiting, never a budget the test spends: the group dies when it dies, and 2 s of wall clock is not
+    /// the thing being waited for. The short stages stay short on purpose — they are what forces the escalation the
+    /// test is about.
+    const GONE_LIMIT: Duration = Duration::from_secs(60);
+
     /// Runs `stop_first` with a deterministic virtual clock plus one kernel `wait_gone` check per escalation stage
     /// (zero `std::thread::sleep`), so real signal delivery is observed deterministically without wall-clock races.
     fn run_stop_with_clock(
@@ -1079,8 +1107,8 @@ mod stop_escalation_tests {
             &census,
             &Stop::End,
             Some(leader_pid as u32),
-            Duration::from_secs(2),
-            Duration::from_secs(2),
+            GONE_LIMIT,
+            GONE_LIMIT,
         )
         .expect("stop_first must terminate a SIGHUP-immune process group via SIGTERM");
 
@@ -1109,7 +1137,7 @@ mod stop_escalation_tests {
             &Stop::End,
             Some(leader_pid as u32),
             Duration::from_millis(100),
-            Duration::from_secs(2),
+            GONE_LIMIT,
         )
         .expect("the seat ends");
         assert!(typed.iter().any(|s| s.contains("of its running commands")), "{typed:?}");
@@ -1135,7 +1163,7 @@ mod stop_escalation_tests {
             &Stop::End,
             Some(leader_pid as u32),
             Duration::from_millis(100),
-            Duration::from_secs(2),
+            GONE_LIMIT,
         )
         .expect("stop_first must fall back to SIGKILL when SIGTERM is ignored");
 
@@ -1170,8 +1198,8 @@ mod stop_escalation_tests {
             &census,
             &Stop::End,
             Some(target_pid as u32),
-            Duration::from_secs(2),
-            Duration::from_secs(2),
+            GONE_LIMIT,
+            GONE_LIMIT,
         )
         .expect("non-group-leader target must be signaled by pid");
 
@@ -1252,8 +1280,8 @@ mod stop_escalation_tests {
             &census,
             &Stop::Close,
             Some(leader_pid as u32),
-            Duration::from_secs(2),
-            Duration::from_secs(2),
+            GONE_LIMIT,
+            GONE_LIMIT,
         )
         .expect("Stop::Close after Stopped::Closed must escalate to SIGTERM");
         assert!(typed.iter().any(|s| s.contains("SIGTERM")), "{typed:?}");

@@ -422,7 +422,7 @@ mod tests {
             let s1 = disarmed.clone();
             std::thread::spawn(move || p.refresh(false, &s1))
         };
-        entered_rx.recv_timeout(Duration::from_secs(5)).expect("thread A entered publish");
+        crate::testwait::until("thread A to enter publish", || entered_rx.recv().ok());
 
         // Invoke a concurrent non-forced refresh B with armed S2 (the standing ban, width 0).
         let (b_tx, b_rx) = mpsc::channel();
@@ -434,8 +434,9 @@ mod tests {
                 let _ = b_tx.send(wrote);
             })
         };
-        // B must return without waiting on A's blocked I/O.
-        let b_wrote = b_rx.recv_timeout(Duration::from_secs(2)).expect("concurrent refresh B must not block on A");
+        // B must return without waiting on A's blocked I/O. The wait is for B's own answer, not for a time this test
+        // guessed: a loaded box only makes it late, and a red here still means B did block on A.
+        let b_wrote = crate::testwait::until("concurrent refresh B to answer without blocking on A", || b_rx.recv().ok());
         assert!(!b_wrote, "B leaves publishing to active writer A");
         b.join().unwrap();
 

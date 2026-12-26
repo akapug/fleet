@@ -8,6 +8,8 @@
 #[path = "../../../testsupport/wait.rs"]
 pub(crate) mod wait;
 
+pub mod changes;
+pub mod config_read;
 pub mod doctor;
 pub mod doctor_estate;
 pub mod doctor_store;
@@ -446,7 +448,7 @@ impl HousekeepingDuty {
                 // An unread program is not proof that it runs.
                 let runs = read.as_ref().is_ok_and(|(_, f)| f.program.as_word() == Some(fleetd_seats::state::RUNNING));
                 let arm = fleetd_seats::wake::waiters::seat_arm_said(&self.global, Some(&record), seat);
-                let mut checks = doctor::program_checks(seat, &read, &arm);
+                let mut checks = doctor::program_checks(seat, &read, &arm, Some(&record));
                 checks.extend([
                     doctor::worktree_check(seat, record.get("worktree").and_then(Value::as_str)),
                     doctor::seat_skills_link_check(
@@ -467,6 +469,16 @@ impl HousekeepingDuty {
                 let door_check = doctor::wall_door_check(seat, &self.global, now_s);
                 if door_check.verdict != doctor::NA {
                     checks.push(door_check);
+                }
+                let agy_check = doctor::agy_seat_config_check(
+                    &record,
+                    settings,
+                    fleet_home,
+                    fab_global.as_deref(),
+                    None,
+                );
+                if agy_check.verdict != doctor::NA {
+                    checks.push(agy_check);
                 }
                 checks
             }
@@ -628,6 +640,15 @@ impl HousekeepingDuty {
                 checks.push(doctor_estate::check_constitution(ctx.release_root.as_deref(), &self.global, now_f));
                 let estate = self.seat_estate();
                 checks.push(doctor::orca_projects_check(&estate.seats.host_projects(false)));
+                let agy_homes = doctor::agy_account_homes_check(
+                    &fleet_home,
+                    &settings,
+                    fleet_home.parent().map(|p| p.join(".fab").join("_global")).as_deref(),
+                    None,
+                );
+                if agy_homes.verdict != doctor::NA {
+                    checks.push(agy_homes);
+                }
                 let stale_lock_s = settings.int(shared_ff::STALE_LOCK_KEY).max(0) as f64;
                 let shared_checkout = self.shared_checkout.as_ref().filter(|_| stale_lock_s > 0.0).and_then(|named| named());
                 // A young lock is a git write under way, no fault.

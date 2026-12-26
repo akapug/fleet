@@ -732,6 +732,8 @@ pub struct HooksDuty {
     slice_turn: Option<SliceTurn>,
     /// The aftlog's different-family judge (crate::aftlog), bound by the front's composition; none: no reading is made.
     aftlog_judge: Option<crate::aftlog::AftlogJudge>,
+    /// Optional structured v2 step-in judge (crate::secondtime) for `seat:`/`router:` alignment routes through the seat proxy.
+    alignment_judge: Option<crate::secondtime::AlignmentJudge>,
     /// Sessions whose aftlog reading is on the slow lane now: one reading per session at a time.
     aftlog_flight: Arc<Mutex<BTreeSet<String>>>,
     /// Devin sessions with a call no agent was found for since the main agent's last placed one: when that spell began, and
@@ -827,6 +829,13 @@ impl HooksDuty {
         self
     }
 
+    /// Hand each due Stop's structured v2 alignment reading (`repeat.alignment_model`) on `seat:`/`router:` routes to
+    /// `judge`, preserving separate `system`/`user`, `temperature: 0`, `max_tokens: 80`, thinking-off knobs, and usage.
+    pub fn with_alignment_judge(mut self, judge: crate::secondtime::AlignmentJudge) -> Self {
+        self.alignment_judge = Some(judge);
+        self
+    }
+
     /// The aftlog after a Stop that ended a main thread's turn (crate::aftlog): count it, and on every
     /// `inject.aftlog_every_turns`-th put one reading on the slow after-work lane, off every answer's path. The line it
     /// leaves is delivered by the session's next prompt (chains.rs, the whisper lane).
@@ -862,12 +871,17 @@ impl HooksDuty {
         let asks = crate::aftlog::open_asks(&global_dir, &settings, now, seat.as_deref(), Some(&session));
         let flight = Arc::clone(&self.aftlog_flight);
         let job_session = session.clone();
+        // What a reading asks before it names a slip: the seat's own checkout for main, and the chat store for melds.
+        let cwd = text("cwd").map(std::path::PathBuf::from).filter(|p| p.is_dir());
+        let chat_dir = config.chat.as_ref().map(|seam| seam.0.chat_dir().to_path_buf());
         let submitted = self.after_pool.try_submit(AfterLane::Slow, move || {
             let at = crate::settle::prompt::now_iso();
             let ask = crate::aftlog::Ask {
                 global_dir: &global_dir,
                 session: &job_session,
                 seat: seat.as_deref(),
+                cwd: cwd.as_deref(),
+                chat_dir: chat_dir.as_deref(),
                 transcript: Path::new(&transcript),
                 asks: &asks,
                 knobs: &knobs,
@@ -907,11 +921,12 @@ impl HooksDuty {
         }
         let rules: Vec<String> = self.host.config().descriptors.iter().map(|d| d.id.clone()).collect();
         let local = crate::localread::LocalRead::read(&settings, self.host.config().front_state_root());
+        let alignment_judge = self.alignment_judge.clone();
         let flight = Arc::clone(&self.aftlog_flight);
         let submitted = self.after_pool.try_submit(AfterLane::Slow, move || {
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::secondtime::Reader {
                 global_dir: &global_dir, record: &record, now, settings: &settings, rules: &rules, judge: &*judge, local: &local, rows: &*tasks,
-            }.pass()));
+            }.pass_with_alignment(alignment_judge.as_deref())));
             match ran {
                 Ok(Ok(_)) => {}
                 Ok(Err(why)) => crate::settle::saiddone::swallow(&global_dir, "secondtime.pass", "unread", &why),
@@ -1496,6 +1511,7 @@ impl HooksDuty {
             friction_tick_report: Mutex::new(Vec::new()),
             slice_turn: None,
             aftlog_judge: None,
+            alignment_judge: None,
             aftlog_flight: Arc::new(Mutex::new(BTreeSet::new())),
             devin_spells: Mutex::new(BTreeMap::new()),
             friction_wake: None,
@@ -1574,6 +1590,20 @@ impl HooksDuty {
         (peer_env, seat)
     }
 
+    /// What an agy helper is told after its own CHECKPOINT ([`crate::powercompact::agy_helper_carry`]); None for the seat.
+    fn agy_helper_carry(&self, spoken: &str, payload: &Object, call: &DutyCall<'_>, cached_checkpoint: &mut Option<Option<crate::adapters::AgyTranscriptCheckpoint>>) -> Option<String> {
+        // One that is named a helper's already is another program's shape, and no transcript is read for it.
+        if spoken != "agy:PreInvocation" || ["agent_id", "agentId", "isSidechain"].iter().any(|k| payload.get(*k).is_some_and(crate::facts::truthy)) {
+            return None;
+        }
+        let (_, seat) = self.agy_peer_env_and_seat(payload, call, None);
+        let checkpoint = *cached_checkpoint.get_or_insert_with(|| crate::adapters::agy_transcript_checkpoint(payload));
+        let live = self.host.live_settings();
+        crate::powercompact::agy_helper_carry(&self.host.config().global_dir, payload, checkpoint, |key| {
+            crate::chains::carry_chars(&live, &self.host.config().global_dir, seat.as_deref(), key)
+        })
+    }
+
     fn agy_wake_checkpoint_carry(
         &self,
         kind: crate::adapters::AdapterKind,
@@ -1635,6 +1665,7 @@ impl HooksDuty {
         kind: crate::adapters::AdapterKind,
         spoken: &str,
         payload: &Object,
+        call: &DutyCall<'_>,
         max_alongside: Option<usize>,
         cached_checkpoint: &mut Option<Option<crate::adapters::AgyTranscriptCheckpoint>>,
     ) -> String {
@@ -1679,7 +1710,20 @@ impl HooksDuty {
         let cwd = payload.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| {
             payload.get("workspacePaths").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).filter(|s| !s.is_empty())
         });
-        let Ok(Some(wake)) = self.host.render_agy_wake_pinned(cwd) else {
+        let req_env: BTreeMap<String, String> = call
+            .request
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+            .unwrap_or_else(|| cfg.environ.clone());
+        let seat = call.seat().map(str::to_owned).or_else(|| {
+            crate::facts::seat::chat_name(&req_env, &cfg.global_dir, cfg.front_state_root())
+        });
+        let post_compact = checkpoint_pending
+            || matches!(checkpoint, Some(crate::adapters::AgyTranscriptCheckpoint::Unread));
+        let Ok(Some((wake, static_quieted))) =
+            self.host.render_agy_wake_pinned(cwd, seat.as_deref(), &req_env, post_compact)
+        else {
             if marked {
                 if let Some(ref o) = opened {
                     self.adapters.agy_unmark_woken(o);
@@ -1687,6 +1731,18 @@ impl HooksDuty {
             }
             return String::new();
         };
+        if wake.0.is_empty() && !static_quieted.is_empty() {
+            let rec = crate::settle::prompt::AgyWakeRecord {
+                global_dir: &cfg.global_dir,
+                settings: &cfg.settings,
+                home,
+                session: conv,
+                wake: &wake,
+                began,
+            };
+            crate::settle::prompt::record_agy_wake_static_quieted(&rec, &static_quieted);
+            return String::new();
+        }
         if wake.0.is_empty()
             || wake.0.len() + 1 > cap
             || max_alongside.is_some_and(|room| wake.0.len() > room)
@@ -1813,20 +1869,24 @@ impl HooksDuty {
         // Vendor adapter normalization & dynamic `agy:PreInvocation` routing.
         let adapter = adapter_for(spoken, raw_payload);
         let mut routed = false;
+        let mut helper_told = None;
         let (canonical_event, mut norm_payload) = if let Some(kind) = adapter {
             if kind.is_answered_here(spoken) {
+                let mut cached_checkpoint = None;
+                if kind == crate::adapters::AdapterKind::Agy {
+                    helper_told = self.agy_helper_carry(spoken, raw_payload, call, &mut cached_checkpoint);
+                }
                 if let Some((ev, mapped)) = self.adapters.route(kind, spoken, raw_payload) {
                     routed = true;
                     (ev, mapped)
                 } else {
-                    let mut cached_checkpoint = None;
-                    let carry = self.agy_wake_checkpoint_carry(
+                    let carry = helper_told.take().map(|told| (told, 0)).or_else(|| self.agy_wake_checkpoint_carry(
                         kind,
                         spoken,
                         raw_payload,
                         call,
                         &mut cached_checkpoint,
-                    );
+                    ));
                     let max_alongside = carry.as_ref().and_then(|(c, inline_max)| {
                         (*inline_max > 0).then(|| inline_max.saturating_sub(c.len().saturating_add(2)))
                     });
@@ -1834,6 +1894,7 @@ impl HooksDuty {
                         kind,
                         spoken,
                         raw_payload,
+                        call,
                         max_alongside,
                         &mut cached_checkpoint,
                     );
@@ -2161,6 +2222,8 @@ impl HooksDuty {
         }
         // Every lane has spoken: the answer is held to what its harness hands the model (crate::answer_limit).
         let harness = adapter.map_or(crate::answer_limit::CLAUDE, |kind| kind.name());
+        let mut staged = std::mem::take(&mut evaluated.staged_notes);
+        staged.extend(helper_told);
         if let Some(limit) = crate::answer_limit::limit(&self.host.live_settings(), harness) {
             // The carry a session's notes wait in lives under the chain's front state root, which `at_state_root`
             // names; the config's own fallback root stays unset until then.
@@ -2171,7 +2234,7 @@ impl HooksDuty {
                 .get()
                 .or(self.state_root.as_ref())
                 .map(std::path::PathBuf::as_path);
-            let (past, held) = crate::answer_limit::fit(bound, canonical_event, &norm_payload, &mut evaluated.judgment, limit);
+            let (past, held) = crate::answer_limit::fit(bound, canonical_event, &norm_payload, &mut evaluated.judgment, staged, limit);
             evaluated.after.extend(held);
             if past > 0 {
                 evaluated.after.extend(crate::answer_limit::counted(canonical_event, &norm_payload));
@@ -2180,6 +2243,8 @@ impl HooksDuty {
                 }
                 self.stats.lock().unwrap_or_else(|e| e.into_inner()).events.entry(canonical_event.as_str().to_string()).or_default().over_limit += 1;
             }
+        } else {
+            evaluated.judgment.notes.extend(staged);
         }
         let rendered = render_judgment(canonical_event, &evaluated.judgment, &render_cfg);
         let settings = &self.host.config().settings;
@@ -3127,8 +3192,36 @@ impl Duty for HooksDuty {
                 .bound(self.config.after_seen_cap)
                 .read(&self.after_seen, |r, seen| r.entries(seen.len()).bytes(seen.heap_bytes())),
         );
+        out.push(
+            Reading::new("hooks.after_done", "duty.rs:HooksDuty::after_done", "hooks.after_seen_cap")
+                .bound(self.config.after_seen_cap)
+                .read(&self.after_done, |r, done| r.entries(done.len()).bytes(done.heap_bytes())),
+        );
         out.push(Reading::new("hooks.staged", "duty.rs:HooksDuty::staged", "settled or evicted per answer").read(&self.staged, |r, staged| {
-            r.entries(staged.len()).bytes((staged.capacity() * std::mem::size_of::<(String, Settlement)>()) as u64)
+            r.entries(staged.len()).bytes((staged.capacity() * std::mem::size_of::<StagedEntry>()) as u64)
+        }));
+        out.extend(crate::tailmeter::FrontTail::census(&self.tail));
+        out.push(Reading::new("hooks.afterfx.inflight", "duty.rs:HooksDuty::afterfx_inflight", "concurrent in-flight after-work keys").read(&self.afterfx_inflight, |r, m| {
+            let slots = m.len().saturating_mul(2 * std::mem::size_of::<usize>() + std::mem::size_of::<AfterfxApply>());
+            r.entries(m.len()).bytes(shallow_tree(m).saturating_add(slots) as u64)
+        }));
+        out.push(Reading::new("hooks.afterfx.staged", "duty.rs:HooksDuty::afterfx_staged", "unsettled staged after-work keys").read(&self.afterfx_staged, |r, m| {
+            r.of(m.len(), m)
+        }));
+        out.push(Reading::new("hooks.afterfx.open_attempts", "duty.rs:HooksDuty::afterfx_open_attempts", "open failing after-work keys").read(&self.afterfx_open_attempts, |r, opt| {
+            match opt {
+                Some(m) => r.of(m.len(), m),
+                None => r.entries(0).bytes(0),
+            }
+        }));
+        out.push(Reading::new("hooks.aftlog_flight", "duty.rs:HooksDuty::aftlog_flight", "in-flight aftlog sessions").read(&self.aftlog_flight, |r, s| {
+            r.of(s.len(), s)
+        }));
+        out.push(Reading::new("hooks.devin_spells", "duty.rs:HooksDuty::devin_spells", "active devin sessions").read(&self.devin_spells, |r, m| {
+            r.of(m.len(), m)
+        }));
+        out.push(Reading::new("hooks.friction_tick_report", "duty.rs:HooksDuty::friction_tick_report", "last friction tick lines").read(&self.friction_tick_report, |r, v| {
+            r.of(v.len(), v)
         }));
         out.push(Reading::new("hooks.stats", "duty.rs:HooksDuty::stats", "counter names").read(&self.stats, |r, s| {
             let keys = s.adapter_here.len() + s.adapter_adapted.len() + s.adapter_context_dropped.len() + s.adapter_unknown_tool.len() + s.not_moved.len() + s.not_moved_rules.len() + s.events.len() + s.rungs.len();
@@ -4842,6 +4935,78 @@ export function judge(_facts: any, host: any) {
         let said = lines(&record(None));
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("this session, its helpers included"), "{said:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: stuck: missing census coverage hides ~1.5 MiB steady heap owners during memory alarms.
+    #[test]
+    fn hooks_duty_census_reports_after_done_tail_and_retained_maps() {
+        let root = std::env::temp_dir().join(format!(
+            "g5-hooks-census-coverage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let duty = crate::rulewall::open(&root).expect("open HooksDuty");
+
+        for i in 0..500 {
+            duty.note_after_done(&format!("done-key-{i:04}"));
+        }
+        {
+            let mut tail = duty.tail.lock().unwrap();
+            tail.note(100.0, 10.0, 25.0, false);
+            for i in 0..2000 {
+                tail.note(1000.0 + i as f64 * 0.05, 500.0, 12.0, false);
+            }
+        }
+        duty.afterfx_inflight.lock().unwrap().insert("k-in".into(), Arc::new(AfterfxApply::default()));
+        duty.afterfx_staged.lock().unwrap().insert("k-st".into(), 1);
+        *duty.afterfx_open_attempts.lock().unwrap() = Some(HashMap::from([("k-op".into(), 2)]));
+        duty.aftlog_flight.lock().unwrap().insert("sess-aft".into());
+        duty.devin_spells.lock().unwrap().insert("sess-dev".into(), (Instant::now(), false));
+        duty.friction_tick_report.lock().unwrap().push("rotated 1 line".into());
+
+        let find = |owner: &str| crate::census_row::of(owner, || duty.census());
+
+        let done = find("hooks.after_done");
+        assert_eq!(done.entries, 500);
+        assert_eq!(done.bound, Some(duty.config.after_seen_cap));
+        assert!(done.bytes.unwrap_or(0) > 0);
+
+        let recent = find("hooks.tail.recent");
+        assert_eq!(recent.entries, 2000);
+        assert_eq!(recent.bound, Some(65536));
+        assert!(
+            recent.bytes.unwrap_or(0) >= (2000 * std::mem::size_of::<(f64, u32, bool)>()) as u64,
+            "recent bytes too small: {recent:?}"
+        );
+
+        let minutes = find("hooks.tail.minutes");
+        assert!(minutes.entries >= 2, "{minutes:?}");
+        assert!(minutes.bytes.unwrap_or(0) > 0, "{minutes:?}");
+
+        for (owner, want_entries) in [
+            ("hooks.afterfx.inflight", 1usize),
+            ("hooks.afterfx.staged", 1),
+            ("hooks.afterfx.open_attempts", 1),
+            ("hooks.aftlog_flight", 1),
+            ("hooks.devin_spells", 1),
+            ("hooks.friction_tick_report", 1),
+        ] {
+            let r = find(owner);
+            assert_eq!(r.entries, want_entries, "{owner}: {r:?}");
+            assert!(r.bytes.unwrap_or(0) > 0, "{owner}: {r:?}");
+            assert!(!r.source_field.is_empty() && !r.bound_kind.is_empty(), "{owner}: {r:?}");
+        }
+
+        for owner in ["hooks.history.callers", "hooks.pending_hints", "hooks.grep_hints"] {
+            let r = find(owner);
+            assert!(!r.source_field.is_empty() && !r.bound_kind.is_empty(), "{owner}: {r:?}");
+        }
+
+        let said = crate::census_row::of("hooks.watchrenew.said", crate::heap_census);
+        assert_eq!(said.bound, Some(4096));
 
         let _ = std::fs::remove_dir_all(&root);
     }

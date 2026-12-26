@@ -21,7 +21,6 @@ pub const CANARY_BYTES_KEY: &str = "fleetd.front_record_canary_bytes";
 pub const FULL_DAY_KEY: &str = "fleetd.front_record_full_day";
 pub const CANARY_CALLS_KEY: &str = "fleetd.front_record_canary_min_calls";
 pub const ALLOW_KEY: &str = "fleetd.front_record_allow";
-pub const PACK_KEY: &str = "fleetd.front_record_pack";
 pub const CANARY_RECEIPT: &str = "artifacts/fleet/runtime-record/canary.json";
 pub const CANARY_S: f64 = 24.0 * 3600.0;
 const CANARY_CALLS: u64 = 10000;
@@ -41,7 +40,6 @@ const PRODUCER_MARK: &str = "canary-producer.json";
 const PRODUCER: &str = "current fleetd-front";
 /// What a record says of the files its call wrote (the declared divergence above).
 const TOUCHED_WHY: &str = "fleet duties do not report per-call file writes: the files this call wrote are unmeasured";
-const PACK_OFF: &str = "fleetd.front_record_pack is off: the pack copies the store and the chat rooms whole, and waits on an allowlist of its own";
 const PACK_NONE: &str = "fleetd-front does not ship a state packer in fleet 0.1";
 
 const REDACT_OPS: [(&str, &str); 11] = [
@@ -305,13 +303,12 @@ struct Knobs {
     cap: u64,
     allow: HashSet<String>,
     min_calls: u64,
-    pack: bool,
 }
 
 impl Knobs {
     /// The recorder's settings, failing CLOSED: an override file that exists and does not read as a JSON object, or a recorder key whose override the catalog's law refuses, is a cap of 0, so nothing is recorded until they read again.
     fn read(file: &Path) -> Knobs {
-        let off = Knobs { cap: 0, allow: HashSet::new(), min_calls: CANARY_CALLS, pack: false };
+        let off = Knobs { cap: 0, allow: HashSet::new(), min_calls: CANARY_CALLS };
         let stored = match read_regular(file) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(map)) => until_view(&map, now()),
@@ -326,8 +323,7 @@ impl Knobs {
             let full_day = setting(&stored, FULL_DAY_KEY)?.as_bool()?;
             let allow = setting(&stored, ALLOW_KEY)?.as_array()?.iter().map(|s| s.as_str().map(str::to_owned)).collect::<Option<_>>()?;
             let min_calls = setting(&stored, CANARY_CALLS_KEY)?.as_u64()?.max(1);
-            let pack = setting(&stored, PACK_KEY)?.as_bool()?;
-            Some(Knobs { cap: if full_day { day } else { day.min(canary) }, allow, min_calls, pack })
+            Some(Knobs { cap: if full_day { day } else { day.min(canary) }, allow, min_calls })
         };
         read().unwrap_or(off)
     }
@@ -441,6 +437,7 @@ pub struct Offer {
     pub deferred: bool,
     /// The try joined an attempt already running or finished in the front's attempts memo (never started a second run).
     pub joined: bool,
+    pub no_key: bool,
     /// The routed CLI verb (`words[0]`) for a `cli.run` call whose verb matched a registered duty.
     pub verb: Option<String>,
     pub io: Option<CallIo>,
@@ -739,6 +736,9 @@ impl Writer {
             doc.push(("principal", PyJson::str(principal)));
             doc.push(("seat", PyJson::opt(seat.as_deref())));
         }
+        if offer.no_key {
+            doc.push(("no_key", PyJson::Bool(true)));
+        }
         let members = offer.fields.iter().filter(|(name, _)| name.as_str() != "op");
         doc.push(("fields", PyJson::Object(members.clone().map(|(n, v)| (n.clone(), PyJson::int(canonical_len(v) as i64))).collect())));
         let values: Vec<(String, PyJson)> = members
@@ -904,8 +904,7 @@ impl Writer {
                 ("first_seq", PyJson::int(self.seq as i64 + 1)),
             ]),
         )]);
-        let why = if self.knobs.pack { PACK_NONE } else { PACK_OFF };
-        let index = PyJson::obj([("hour", PyJson::str(hour)), ("pack", PyJson::Null), ("why", PyJson::str(why))]);
+        let index = PyJson::obj([("hour", PyJson::str(hour)), ("pack", PyJson::Null), ("why", PyJson::str(PACK_NONE))]);
         (dumps(&header) + "\n", dumps_spaced(&index))
     }
 
@@ -1090,7 +1089,7 @@ mod tests {
         let mut fields = Map::new();
         fields.insert("op".into(), Value::from("ping"));
         fields.insert("n".into(), Value::from(n));
-        Offer { op: Some("ping".into()), fields, caller: None, body: br#"{"ok":true}"#.to_vec(), request_bytes: 0, write: false, waits: false, deferred: false, joined: false, verb: None, io: None }
+        Offer { op: Some("ping".into()), fields, caller: None, body: br#"{"ok":true}"#.to_vec(), request_bytes: 0, write: false, waits: false, deferred: false, joined: false, no_key: false, verb: None, io: None }
     }
 
     fn full_day() -> Value {
@@ -1162,6 +1161,26 @@ mod tests {
         fs::write(rig.dir.join("_global").join(CANARY_RECEIPT), held.to_string()).unwrap();
         w.canary(now + 1.0);
         assert_eq!(rig.receipt()["calls"].as_u64(), Some(40), "{}", rig.receipt());
+    }
+
+    // danger: secret: with nothing allowed the recorder keeps no word anyone wrote; it keeps the listed members alone
+    #[test]
+    fn only_the_listed_members_keep_their_words() {
+        let kept = |allow: Value| {
+            let mut settings = full_day();
+            settings[ALLOW_KEY] = allow;
+            let rig = rig("allow", settings);
+            let w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
+            let mut call = ping(0);
+            call.fields.insert("text".into(), Value::from("a private word"));
+            call.body = br#"{"ok":true,"said":"a private answer"}"#.to_vec();
+            let line = dumps(&PyJson::Object(w.record(call).into_iter().map(|(k, v)| (k.to_owned(), v)).collect()));
+            (line.contains("a private word"), line.contains("a private answer"))
+        };
+        assert_eq!(kept(serde_json::json!([])), (false, false));
+        assert_eq!(kept(serde_json::json!(["other:*"])), (false, false));
+        assert_eq!(kept(serde_json::json!(["ping:text"])), (true, false));
+        assert_eq!(kept(serde_json::json!(["ping:answer"])), (false, true));
     }
 
     #[test]
@@ -1605,6 +1624,7 @@ mod hardening_tests {
             waits: false,
             deferred: false,
             joined: false,
+            no_key: false,
             verb: None,
             io: None,
         });
@@ -1645,6 +1665,7 @@ mod hardening_tests {
             waits: false,
             deferred: false,
             joined: false,
+            no_key: false,
             verb: Some("gate".into()),
             io: None,
         });
@@ -1661,6 +1682,7 @@ mod hardening_tests {
             waits: false,
             deferred: false,
             joined: true,
+            no_key: false,
             verb: Some("gate".into()),
             io: None,
         });

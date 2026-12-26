@@ -10,7 +10,7 @@ use fleetd_infra::child;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const DEFAULT_MAX_DATED_PER_1K: f64 = 3.0;
@@ -59,9 +59,13 @@ struct ScrubPassReport {
     /// How many seats of this installation's roster the copy named and now names by a neutral name; 0 with no roster to read.
     #[serde(default)]
     seats: usize,
-    /// Words that only have the form of a seat's name: how many, and where the first are.
+    /// FILE:LINE of every place that still holds a word of the form account-whose-model, which no seat of this
+    /// installation's roster renamed. Empty on a clean copy.
     #[serde(default)]
-    seat_note: Option<String>,
+    seat_forms: Vec<String>,
+    /// What clears them, in the script's words. None from a script that does not say.
+    #[serde(default)]
+    seat_forms_remedy: Option<String>,
     #[serde(default)]
     renames: BTreeMap<String, String>,
     #[serde(default)]
@@ -74,6 +78,32 @@ struct ScrubPassReport {
     dated_per_1k: f64,
     #[serde(default)]
     error: Option<String>,
+}
+
+fn seat_records(opts: &ExportOptions) -> Option<PathBuf> {
+    opts.names_file.parent().map(|g| g.join(SEAT_RECORDS)).filter(|d| d.is_dir())
+}
+
+/// A digest of every record the scrubber takes a name from (names_of in scripts/scrub-public): the seats, the accounts
+/// and the keys beside them. A kept answer of a check holds only while these stand as they were. Ok(None) with no roster;
+/// an error when one does not read, and then no answer is kept.
+pub(crate) fn roster_digest(opts: &ExportOptions) -> std::io::Result<Option<String>> {
+    let Some(seats) = seat_records(opts) else { return Ok(None) };
+    let Some(here) = seats.parent().and_then(Path::parent) else { return Ok(None) };
+    let keys = here.join("keys");
+    let mut held = Vec::new();
+    for dir in [Some(seats.as_path()), keys.is_dir().then_some(keys.as_path())].into_iter().flatten() {
+        let mut names = fs::read_dir(dir)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        held.push(names);
+    }
+    let accounts = here.join("accounts.json");
+    if accounts.exists() {
+        // The names alone: the rest of the file moves with every account's use.
+        let doc: serde_json::Value = serde_json::from_slice(&fleetd_infra::fs::read_regular(&accounts)?)?;
+        held.push(doc["accounts"].as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default());
+    }
+    Ok(Some(fleetd_infra::crypto::sha256_hex(serde_json::to_string(&(keys.is_dir(), held))?.as_bytes())))
 }
 
 /// Validate that the configured scrubber script and vocabulary exist in the source commit as
@@ -246,7 +276,7 @@ pub(crate) fn apply_public_copy_scrub(
     }
     // The roster lies beside the names file, in the installation's own folder: every seat in it gets a neutral name. With
     // none there nothing is renamed, the receipt says 0, and scripts/public-release still refuses a copy that names one.
-    let seats_s = opts.names_file.parent().map(|g| g.join(SEAT_RECORDS)).filter(|d| d.is_dir()).map(|d| d.to_string_lossy().into_owned());
+    let seats_s = seat_records(opts).map(|d| d.to_string_lossy().into_owned());
     if let Some(ref dir) = seats_s {
         args.push("--seats");
         args.push(dir.as_str());
@@ -282,6 +312,21 @@ pub(crate) fn apply_public_copy_scrub(
         ));
         return Ok(());
     }
+    let report = serde_json::from_slice::<ScrubPassReport>(&ran.out);
+    if let Some(report) = report.as_ref().ok().filter(|r| !r.seat_forms.is_empty()) {
+        let shown = report.seat_forms.iter().map(|f| scrub::mask_sensitive(f, names, needles)).collect::<Vec<_>>().join("; ");
+        let remedy = report.seat_forms_remedy.as_ref().map(|said| format!("{said}: ")).unwrap_or_default();
+        refusals.push(ScrubFinding::new(
+            ScrubClass::PublicCopyInvalid,
+            spec.script.clone(),
+            format!(
+                "{} place(s) hold a word of the form account-whose-model, which no seat of this installation renamed: {remedy}{}",
+                report.seat_forms.len(),
+                shown.chars().take(SAID_MAX).collect::<String>()
+            ),
+        ));
+        return Ok(());
+    }
     if !ran.ok() {
         let err = ran.err_text();
         let out_txt = ran.out_text();
@@ -300,7 +345,7 @@ pub(crate) fn apply_public_copy_scrub(
         return Ok(());
     }
 
-    let report: ScrubPassReport = match serde_json::from_slice(&ran.out) {
+    let report = match report {
         Ok(r) => r,
         Err(e) => {
             refusals.push(ScrubFinding::new(
@@ -367,7 +412,6 @@ pub(crate) fn apply_public_copy_scrub(
     }
 
     *kept = new_kept;
-    warnings.extend(report.seat_note.map(|n| scrub::mask_sensitive(&n, names, needles)));
     warnings.push(format!(
         "public_copy_scrub: edited {}, renamed {}, seats {}, removed {}, dated {}/{} ({:.2}/1k <= {:.2}/1k)",
         report.edited,

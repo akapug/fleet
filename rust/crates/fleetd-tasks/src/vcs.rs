@@ -400,6 +400,13 @@ impl<'a> Repo<'a> {
             None => self.base_branch(),
         };
         let tracking = if remote == "." { format!("refs/heads/{branch}") } else { format!("refs/remotes/{remote}/{branch}") };
+        if !crate::git::has_git_bin_override() {
+            if let Some(sha) = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&self.root, &tracking) {
+                if sha.len() == 40 && full_sha(&sha) {
+                    return Ok((Some(sha), Some(tracking), None));
+                }
+            }
+        }
         let root = self.root.clone();
         let got = self.read(&root, &["rev-parse", "--verify", "-q", &tracking], How { unset: &SELECTION_ENV, ..How::default() });
         if !got.ok() || !(got.out.len() == 40 && full_sha(&got.out)) {

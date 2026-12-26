@@ -1,7 +1,7 @@
 
 use serde_json::{Map, Value};
 
-pub const TASK_USAGE: &str = "usage: fab task show ID [--json] [--ledger native|union] [--project NAME] | list [--all] [--all-projects] [--owner SEAT | --mine] [--project NAME] [--json] [--evidence] | history ID [--json] | priorities [--all] [--all-projects] [--owner SEAT | --mine] [--project NAME] [--json] | handoff ID SEAT [--because TEXT] | claim ID [--because TEXT] [--force --reason TEXT [--apply]] | add TITLE... --act TEXT (--due WHEN | --recheck DUR) [--owner SEAT|UNOWNED] [--priority P0-P3] [--title TEXT] [--criterion TEXT]... [--ref REF]... [--affects SEAT]... [--go-live-down TEXT] [--project NAME] [--intent probe|scale] [--do TEXT --where TEXT --takes TEXT --if-not TEXT] | comment ID TEXT... | close ID [--open-children-stay] [--repo PATH] [--cause WORD] [--learned TEXT] [--ended DATE] REASON... | observed ID --evidence TEXT [--close [--cause WORD]] [--open-children-stay] [--repo PATH] | update ID (--priority P0-P3 | --project NAME --because TEXT | --due WHEN --because TEXT | --recheck DUR --because TEXT | --add-label LABEL... | --remove-label LABEL... | --ref PATH [--ref PATH]... --because TEXT | --intent probe|scale --because TEXT | --do TEXT --where TEXT --takes TEXT --if-not TEXT)\n       `observed` RECORDS what was seen and leaves the row OPEN; `close`, or `observed --close`, ENDS it.\n       --affects SEAT STOPS that seat: its process rests until the row's go-live step is recorded. It needs --go-live-down TEXT (what that step does that needs the seat down) and an author who is the owner, the seat itself or its lead, and never names a lead. A row that only concerns a seat mentions it in chat instead.\n       A close or observation that cites a commit is accepted when every sha it names is a commit on the trunk, and, when the row names a path, the commit touches it; a citation that does not verify is refused with the reason.\n       A row met by a chat row, with no commit, closes with `close ID 'met-by chat:ROW CRITERION...'`: the row is posted and later than the task, each criterion is quoted word for word, and the project's lead confirms it. A row no longer needed is not closed as done: `fleet step ID --abandon WHY` ends it, by the row's owner seat, its project's lead or the configured integrator; the owner alone ends his own ask.\n       Clock updates require the row owner, project lead or configured integrator; each extension is at most task.due_move_max_h hours.\n       `update --ref PATH --because TEXT` corrects the repo-relative path the row named: the row's owner, its project's lead or the configured integrator may do it, the row's own refs take the new path, and the record's history keeps the old one beside the new with the reason. A close after it proves its commit against the corrected path. `update --intent probe|scale --because TEXT` corrects what the row states it is, by the same three: probe = local, never ships (the land door refuses its tips); a row that still says work is read as probe; scale = meant to ship.\n       report --producer --cause REF --event-id ID --priority P0-P3 --project NAME [--note TEXT] [--ref REF] [--kind KIND] [--owner SEAT] [--act TEXT (--due WHEN | --recheck DUR)] [--intent probe|scale] -- TITLE...\n       place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY\n       A report creating new work requires --act and a due/recheck clock; counting an open cause keeps its act, owner and clock.\nReads need 3's goal and task record, the same one `fab goal` and `fleet step` write; ID is task/N, goal/N, a project's id (fleet/446), or N or #N, which names only your own project's record and refuses otherwise. A task enters the record with `fab task add TITLE --act TEXT --due WHEN` (which mints the next task/N) or `fleet step task/N --act TEXT --due WHEN` on an id you hold; handoff names its new owner seat. `handoff ID [ID...] SEAT` hands every named row to that seat under one ledger read, and sends one notice per previous holder, naming every row it gave up. `fab task claim ID` is the one door a seat takes a row through: it writes `claimed:<seat>` and refuses a row another seat already holds, naming the holder.";
+pub const TASK_USAGE: &str = "usage: fab task show ID [--json] [--ledger native|union] [--project NAME] | list [--all] [--all-projects] [--owner SEAT | --mine] [--project NAME] [--json] [--evidence] | history ID [--json] | priorities [--all] [--all-projects] [--owner SEAT | --mine] [--project NAME] [--json] | handoff ID SEAT [--because TEXT] [--project NAME] | claim ID [--because TEXT] [--force --reason TEXT [--apply]] | add TITLE... --act TEXT (--due WHEN | --recheck DUR) [--owner SEAT|UNOWNED] [--priority P0-P3] [--title TEXT] [--criterion TEXT]... [--ref REF]... [--affects SEAT]... [--go-live-down TEXT] [--project NAME] [--intent probe|scale] [--waits-for TEXT] [--after task/N|live:SHA]... [--do TEXT --where TEXT --takes TEXT --if-not TEXT] | comment ID [--stdin] [--project NAME] TEXT... | close ID [--open-children-stay] [--repo PATH] [--because TEXT] [--cause WORD] [--learned TEXT] [--ended DATE] REASON... | reopen ID [--because TEXT] | observed ID --evidence TEXT [--close [--cause WORD]] [--open-children-stay] [--repo PATH] [--learned TEXT] [--ended DATE] | update ID (--priority P0-P3 | --project NAME --because TEXT | --due WHEN --because TEXT [--waits-for TEXT] | --recheck DUR --because TEXT | --add-label LABEL... | --remove-label LABEL... | --ref PATH [--ref PATH]... --because TEXT | --criterion TEXT [--criterion TEXT]... [--ref PATH]... --because TEXT | --intent probe|scale --because TEXT | --after task/N|live:SHA|none [--after ...] | --do TEXT --where TEXT --takes TEXT --if-not TEXT)\n       `observed` RECORDS what was seen and leaves the row OPEN; `close`, or `observed --close`, ENDS it.\n       --affects SEAT STOPS that seat: its process rests until the row's go-live step is recorded. It needs --go-live-down TEXT (what that step does that needs the seat down) and an author who is the owner, the seat itself or its lead, and never names a lead. A row that only concerns a seat mentions it in chat instead.\n       A close or observation that cites a commit is accepted when every sha it names is a commit on the trunk, and, when the row names a path, the commit touches it; a citation that does not verify is refused with the reason.\n       A row met by a chat row, with no commit, closes with `close ID 'met-by chat:ROW CRITERION...'`: the row is posted and later than the task, each criterion is quoted word for word, and the project's lead confirms it. A row no longer needed is not closed as done: `fleet step ID --abandon WHY` ends it, by the row's owner seat, its project's lead or the configured integrator; the owner alone ends his own ask.\n       Clock updates require the row owner, project lead or configured integrator; each extension is at most task.due_move_max_h hours.\n       A --due further out than its priority's tasks.due_max_h stands only with --waits-for TEXT naming what it waits for (a reset, a release, a person, a count of days, another row); without one it is brought to the priority's limit and one line says so. The reason rides on the row and `fab task show` shows it.\n       `update --ref PATH --because TEXT` corrects the repo-relative path the row named: the row's owner, its project's lead or the configured integrator may do it, the row's own refs take the new path, and the record's history keeps the old one beside the new with the reason. A close after it proves its commit against the corrected path. `update --intent probe|scale --because TEXT` corrects what the row states it is, by the same three: probe = local, never ships (the land door refuses its tips); a row that still says work is read as probe; scale = meant to ship. `update --criterion TEXT [--ref PATH] --because TEXT`, by the same three, adds what done is to a row filed without it; a criterion already there is never replaced.\n       report --producer --cause REF --event-id ID --priority P0-P3 --project NAME [--note TEXT] [--ref REF] [--kind KIND] [--owner SEAT] [--act TEXT (--due WHEN | --recheck DUR)] [--intent probe|scale] -- TITLE...\n       place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY\n       A report creating new work requires --act and a due/recheck clock; counting an open cause keeps its act, owner and clock.\nReads need 3's goal and task record, the same one `fab goal` and `fleet step` write; ID is task/N, goal/N, a project's id (fleet/446), or N or #N, which names only your own project's record and refuses otherwise. A task enters the record with `fab task add TITLE --act TEXT --due WHEN` (which mints the next task/N) or `fleet step task/N --act TEXT --due WHEN` on an id you hold; handoff names its new owner seat. `handoff ID [ID...] SEAT` hands every named row to that seat under one ledger read, and sends one notice per previous holder, naming every row it gave up. `fab task claim ID` is the one door a seat takes a row through: it writes `claimed:<seat>` and refuses a row another seat already holds, naming the holder.";
 
 const SWITCHES: [&str; 11] = [
     "--all",
@@ -16,7 +16,7 @@ const SWITCHES: [&str; 11] = [
     "-h",
     "--help",
 ];
-const VALUED: [&str; 33] = [
+const VALUED: [&str; 35] = [
     "--act",
     "--add-label",
     "--affects",
@@ -50,6 +50,8 @@ const VALUED: [&str; 33] = [
     "--where",
     "--takes",
     "--if-not",
+    "--waits-for",
+    "--after",
 ];
 
 pub use fleetd_infra::argv::asks_help;
@@ -71,19 +73,19 @@ pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
     ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json", "--evidence"], valued: &["--owner", "--project"], rest: &[] }),
     ("history", FlagSpec { switches: &["--json"], valued: &[], rest: &[] }),
     ("priorities", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json"], valued: &["--owner", "--project"], rest: &[] }),
-    ("handoff", FlagSpec { switches: &[], valued: &["--because"], rest: &[] }),
+    ("handoff", FlagSpec { switches: &[], valued: &["--because", "--project"], rest: &[] }),
+    ("reopen", FlagSpec { switches: &[], valued: &["--because"], rest: &[] }),
     ("claim", FlagSpec { switches: &["--force", "--apply"], valued: &["--because", "--reason"], rest: &[] }),
     ("add", FlagSpec {
         switches: &[],
-        valued: &["--act", "--due", "--recheck", "--owner", "--priority", "--title", "--criterion", "--ref", "--affects", "--go-live-down", "--project", "--intent"],
+        valued: &["--act", "--due", "--recheck", "--owner", "--priority", "--title", "--criterion", "--ref", "--affects", "--go-live-down", "--project", "--intent", "--waits-for", "--after", "--do", "--where", "--takes", "--if-not"],
         rest: &[],
     }),
-    ("comment", FlagSpec { switches: &[], valued: &[], rest: &[] }),
-    ("close", FlagSpec { switches: &["--open-children-stay"], valued: &["--repo", "--cause", "--learned", "--ended"], rest: &[] }),
-    ("observed", FlagSpec { switches: &["--close", "--open-children-stay"], valued: &["--evidence", "--repo", "--cause"], rest: &[] }),
-    ("update", FlagSpec { switches: &[], valued: &["--priority", "--project", "--due", "--recheck", "--add-label", "--remove-label", "--because", "--ref", "--intent", "--do", "--where", "--takes", "--if-not"], rest: &[] }),
-    // --end WHY takes a hold off and keeps its reason in the row's history (task/6062); it stands alone, with no reason text and no --until.
-    ("standdown", FlagSpec { switches: &[], valued: &["--until", "--end"], rest: &[] }),
+    ("comment", FlagSpec { switches: &["--stdin"], valued: &["--project"], rest: &[] }),
+    ("close", FlagSpec { switches: &["--open-children-stay"], valued: &["--repo", "--because", "--cause", "--learned", "--ended"], rest: &[] }),
+    ("observed", FlagSpec { switches: &["--close", "--open-children-stay"], valued: &["--evidence", "--repo", "--cause", "--learned", "--ended"], rest: &[] }),
+    ("update", FlagSpec { switches: &[], valued: &["--priority", "--project", "--due", "--recheck", "--add-label", "--remove-label", "--because", "--ref", "--criterion", "--intent", "--waits-for", "--after", "--do", "--where", "--takes", "--if-not"], rest: &[] }),
+    ("standdown", FlagSpec { switches: &[], valued: &["--until", "--end", "--ends"], rest: &[] }),
     ("report", FlagSpec {
         switches: &["--producer"],
         valued: &["--cause", "--event-id", "--priority", "--project", "--note", "--kind", "--owner", "--act", "--due", "--recheck", "--ref", "--intent"],
@@ -187,7 +189,7 @@ pub enum Arity {
     Many,
 }
 
-pub const TASK_FLAGS: [Flag; 22] = [
+pub const TASK_FLAGS: [Flag; 28] = [
     Flag("--json", "json", Arity::Switch),
     Flag("--all", "all", Arity::Switch),
     Flag("--owner", "owner", Arity::Value),
@@ -210,6 +212,12 @@ pub const TASK_FLAGS: [Flag; 22] = [
     Flag("--go-live-down", "go_live_down", Arity::Value),
     Flag("--evidence", "evidence", Arity::Switch),
     Flag("--intent", "intent", Arity::Value),
+    Flag("--waits-for", "waits_for", Arity::Value),
+    Flag("--after", "after", Arity::Many),
+    Flag("--do", "do", Arity::Value),
+    Flag("--where", "where", Arity::Value),
+    Flag("--takes", "takes", Arity::Value),
+    Flag("--if-not", "if_not", Arity::Value),
 ];
 
 pub fn take(args: &[String], flags: &[Flag]) -> Result<(Map<String, Value>, Vec<String>), String> {
@@ -419,6 +427,11 @@ mod tests {
             unknown_flag(&w(&["comment", "task/1", "--", "--anything"])),
             None
         );
+        assert_eq!(
+            unknown_flag(&w(&["comment", "task/1", "--stdin"])),
+            None,
+            "comment --stdin must pass the guard"
+        );
     }
 
     #[test]
@@ -474,6 +487,11 @@ mod tests {
             }
             "claim" | "comment" | "close" | "observed" | "standdown" | "update" => {
                 for Opt(flag, _, takes, _) in crate::verbs::fenced_opts(sub).0 {
+                    if *takes { valued.push(*flag) } else { switches.push(*flag) }
+                }
+            }
+            "reopen" => {
+                for Opt(flag, _, takes, _) in crate::reopen::OPTS {
                     if *takes { valued.push(*flag) } else { switches.push(*flag) }
                 }
             }

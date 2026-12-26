@@ -37,11 +37,10 @@ interface Reading {
   readonly at: number;
 }
 
-/** mood_ask.LINE, around its one `%s`. */
-const LINE_HEAD = "MOOD: last check-in: "; // recorded-literal: mood_ask.LINE
+const LINE_HEAD = "MOOD: last check-in: ";
 const LINE_TAIL =
-  ". One line, then carry on: `fleet seat mood set <word> --rating 1-5 [--why \"...\"] [--blocker \"... pain:<slug>\"]` " + // recorded-literal: mood_ask.LINE
-  "(5 happy). Recurring pain slugs: `fleet seat mood rank`."; // recorded-literal: mood_ask.LINE
+  ". How is work, really? Run `fleet seat mood set <word> --rating 1-5` (1 very unhappy, 5 nothing missing); " +
+  "under 5 add `--blocker \"what would make it a 5 pain:<slug>\"`. Then carry on.";
 
 /** `mood._ago(seconds)`: whole days, hours or minutes, else seconds; `int()` truncates toward zero. */
 function ago(seconds: number): string {

@@ -49,16 +49,33 @@ fn literal_task_from_lane(lane: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    static LANETASK_GIT_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What `lane` records about its task in the repository at `repo`. A binding git does not answer is read as none.
 pub fn lane_task(repo: &Path, lane: &str) -> LaneTask {
-    let mut cmd = Command::new("git");
-    cmd.args(QUIET_GIT)
-        .arg("-C")
-        .arg(repo)
-        .args(["config", "--get", &format!("branch.{lane}.fabTask")]);
-    let stored = match capped(&mut cmd, None, Duration::from_secs(10), 4096) {
-        Ok(out) if out.ok() => out.out_text().trim().to_owned(),
-        _ => String::new(),
+    let key = format!("branch.{lane}.fabTask");
+    let stored = if let Some(ran) = fleetd_tasks::gitfiles::answer_config_get(
+        repo,
+        &["config", "--get", &key],
+        fleetd_tasks::git::How::default(),
+        64 << 20,
+    ) {
+        if ran.ok() { ran.out.trim().to_owned() } else { String::new() }
+    } else {
+        #[cfg(test)]
+        LANETASK_GIT_EXECS.with(|c| c.set(c.get() + 1));
+        let mut cmd = Command::new("git");
+        cmd.args(QUIET_GIT)
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "--get", &key]);
+        match capped(&mut cmd, None, Duration::from_secs(10), 4096) {
+            Ok(out) if out.ok() => out.out_text().trim().to_owned(),
+            _ => String::new(),
+        }
     };
     LaneTask {
         recorded: (!stored.is_empty()).then_some(stored),
@@ -106,6 +123,23 @@ mod tests {
         bind(&d, "lane/72023-x", "task/71002");
         let lt = lane_task(&d, "lane/72023-x");
         assert_eq!(lt.rows(), vec!["task/71002".to_owned(), "task/72023".to_owned()], "both are measured");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// danger: stuck: live fleetd-front spawns 8-12 git config/min in lanetask.rs:62; lane_task must read
+    /// branch.<lane>.fabTask in-process with 0 git spawns and stay fresh after updates.
+    #[test]
+    fn lane_task_reads_config_in_process_without_spawning_git() {
+        let d = repo("nospawn");
+        bind(&d, "lane/alpha", "task/71010");
+        let before = LANETASK_GIT_EXECS.with(std::cell::Cell::get);
+        assert_eq!(lane_task(&d, "lane/alpha").recorded.as_deref(), Some("task/71010"));
+        assert_eq!(lane_task(&d, "lane/missing").recorded, None);
+        assert_eq!(LANETASK_GIT_EXECS.with(std::cell::Cell::get) - before, 0, "lane_task must spawn 0 git processes");
+        bind(&d, "lane/alpha", "task/71011");
+        let before2 = LANETASK_GIT_EXECS.with(std::cell::Cell::get);
+        assert_eq!(lane_task(&d, "lane/alpha").recorded.as_deref(), Some("task/71011"));
+        assert_eq!(LANETASK_GIT_EXECS.with(std::cell::Cell::get) - before2, 0, "fresh post-write read must spawn 0 git processes");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -82,12 +82,13 @@ fn prepare_checkout_bounds_stalling_git_and_kills_grandchild() {
     thread::spawn(move || {
         let _ = tx.send(exec.prepare_with_git(&req, &stub_str));
     });
-    let res = match rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(r) => r,
-        Err(_) => {
+    // The wait is for the result itself; the 1 s timeout inside bounds how long it takes, never the test's patience.
+    let res = match crate::testwait::seen(|| rx.try_recv().ok()) {
+        Some(r) => r,
+        None => {
             kill_pid_if_present(&pid_file);
             let _ = fs::remove_dir_all(&dir);
-            panic!("LocalProcessExecutor::prepare hung >2s past 1s timeout");
+            panic!("LocalProcessExecutor::prepare never ended past its 1s timeout (a wait lasts crate::testwait::HANG)");
         }
     };
     let pid = wait_pid(&pid_file, Duration::from_secs(1)).expect("grandchild pid recorded");

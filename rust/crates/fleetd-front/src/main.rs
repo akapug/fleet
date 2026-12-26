@@ -4,6 +4,7 @@ use fleetd_front::invocation::{self, Invocation};
 fn main() {
     // Before any thread: an arena glibc made before the bound stays (fleetd_infra::alloc).
     fleetd_infra::alloc::bound();
+    fleetd_infra::alloc::keep_to_self();
     let args = fleetd_infra::argv::process_args();
     // The command line is read whole against one table before anything opens: help, the version and every word the table
     // does not hold answer here, never by starting a front (fleetd_front::invocation).
@@ -42,8 +43,23 @@ fn main() {
         Invocation::Verb("fire") => fleetd_actuators::fire_stop_verb::cli(&args[1..]),
         Invocation::Verb("project-setup") => fleetd_front::project_setup::cli(&args[1..]),
         Invocation::Verb("interview") => fleetd_actuators::interview::cli(&args[1..]),
+        Invocation::Verb("guest") => fleetd_seats::guest::cli(&args[1..]),
         Invocation::Verb("watch") => fleetd_seats::duty::watch::cli(&args[1..]),
         Invocation::Verb("desktop-wake") => fleetd_bones::desktop_wake::child_main(&args[1..]),
+        Invocation::Verb("row-moves-dry") => {
+            let dry = fleetd_front::tick::global_dir(&args[1..]).ok_or_else(|| "no state root".to_owned())
+                .and_then(|root| fleetd_planner::planlead::dry_moves(&root, fleetd_infra::time::now_epoch()));
+            match dry {
+                Ok(lines) => {
+                    println!("{}", lines.join("\n"));
+                    0
+                }
+                Err(why) => {
+                    eprintln!("fleetd row-moves-dry: {why}");
+                    1
+                }
+            }
+        }
         Invocation::Verb("export") => {
             fleetd_release::export::approve::cli(&args[1..], fleetd_front::tick::global_dir(&[]).as_deref())
         }

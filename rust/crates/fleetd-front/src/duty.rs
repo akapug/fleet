@@ -453,6 +453,11 @@ fn canonical_cli_words(words: &[String]) -> std::borrow::Cow<'_, [String]> {
 impl Registry {
     /// The one words router: the duty the longest CLI ledger verb the words begin with names answers them, if it is plugged and claims a verb they begin with, else `not_implemented` naming that duty; nothing ran.
     pub fn route_words(&self, request: &Map<String, Value>) -> Result<&Served, Unrouted> {
+        self.route_words_with_verb(request).map(|(served, _)| served)
+    }
+
+    /// Keep the longest ledger match, which can be more specific than the duty's claimed prefix.
+    pub(crate) fn route_words_with_verb(&self, request: &Map<String, Value>) -> Result<(&Served, Option<String>), Unrouted> {
         let invalid = |detail: &str| Unrouted {
             refusal: Refusal::with("invalid_request", detail),
             duty: None,
@@ -473,7 +478,7 @@ impl Registry {
         }
         let routed = canonical_cli_words(&words);
         let Some((verb, owner)) = self.ledger.owner(&routed) else {
-            return Ok(&self.front);
+            return Ok((&self.front, None));
         };
         let served = self
             .verbs
@@ -483,10 +488,11 @@ impl Registry {
             })
             .max_by_key(|(claimed, _)| claimed.len())
             .map(|(_, served)| served);
-        served.ok_or_else(|| Unrouted {
+        let served = served.ok_or_else(|| Unrouted {
             refusal: unbuilt(&verb, owner),
             duty: Some(owner),
-        })
+        })?;
+        Ok((served, Some(verb)))
     }
 
     /// Tell every duty the front serves (`Duty::serving`).

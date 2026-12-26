@@ -322,7 +322,6 @@ fn a_launch_seeds_the_seat_rules_file_once_and_keeps_the_seats_lines() {
     assert_eq!(md(&skip), format!("{header}\n{feedback}\n"), "a skipped family is seeded without the import");
 }
 
-/// A START SAYS WHEN IT WILL STOP AT THE TRUST PAGE.
 #[test]
 fn a_start_says_when_it_will_stop_at_the_folder_trust_page() {
     const SEAT: &str = "demo-expert";
@@ -340,11 +339,16 @@ fn a_start_says_when_it_will_stop_at_the_folder_trust_page() {
                 if dry { words.push("--dry-run"); }
                 let (rc, text) = e.words(&words);
                 let case = format!("{verb} trusted={trusted} dry={dry}: {text}");
-                assert_eq!((rc, e.host.starts.lock().unwrap().len()), (0, usize::from(!dry)), "the start still happens: {case}");
-                let words = format!("WARNING the target home does not trust the repository {}, so no trust is seeded: the seat's next start will \
+                if !trusted && !dry {
+                    assert_eq!((rc, e.host.starts.lock().unwrap().len()), (1, 0), "plain start refuses before opening a pane: {case}");
+                    assert!(text.contains("folder-trust page") && text.contains("trust"), "{case}");
+                } else {
+                    assert_eq!((rc, e.host.starts.lock().unwrap().len()), (0, usize::from(!dry)), "trusted or dry-run succeeds: {case}");
+                    let words = format!("WARNING the target home does not trust the repository {}, so no trust is seeded: the seat's next start will \
 stop at Claude Code's folder-trust page until someone answers it", e.wt.display());
-                assert_eq!(text.contains(&words), !trusted, "{case}");
-                assert_eq!(text.contains("trust"), !trusted, "{case}");
+                    assert_eq!(text.contains(&words), !trusted, "{case}");
+                    assert_eq!(text.contains("trust"), !trusted, "{case}");
+                }
                 let doc: Value = serde_json::from_str(&fs::read_to_string(e.profile.join(".claude.json")).unwrap()).unwrap();
                 assert_eq!(doc["projects"][e.wt.to_str().unwrap()]["hasTrustDialogAccepted"] == json!(true), trusted, "no trust is written: {case}");
             }
@@ -359,6 +363,29 @@ stop at Claude Code's folder-trust page until someone answers it", e.wt.display(
 fn untrusted_words(wt: &Path) -> String {
     format!("WARNING the target home does not trust the repository {}, so no trust is seeded: the seat's next start will \
 stop at Claude Code's folder-trust page until someone answers it", wt.display())
+}
+
+// danger: stuck: a plain start that knows its next page is Claude Code's trust page must refuse before opening a pane
+#[test]
+fn a_plain_start_that_knows_its_next_page_is_the_trust_page_refuses_before_opening_a_pane() {
+    const SEAT: &str = "demo-expert";
+    for verb in ["start", "resume"] {
+        let e = Estate::new("arc");
+        let trusted_parent = e.wt.parent().unwrap().to_path_buf();
+        fs::create_dir_all(e.wt.join(".git")).unwrap();
+        fs::write(
+            e.profile.join(".claude.json"),
+            json!({"projects": {trusted_parent.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}).to_string(),
+        ).unwrap();
+        let register = e.duty.register();
+        let mut rec = register.get_map(SEAT).unwrap().unwrap();
+        rec.insert("session".into(), json!("11111111-2222-3333-4444-555555555555"));
+        record::put_map(&register, SEAT, &mut rec).unwrap();
+        let (rc, text) = e.words(&["seat", verb, SEAT, "--no-first-turn"]);
+        assert_eq!(rc, 1, "plain {verb} on untrusted repo must refuse: {text}");
+        assert_eq!(e.host.starts.lock().unwrap().len(), 0, "no pane may be opened before trust refusal ({verb}): {text}");
+        assert!(text.contains(trusted_parent.to_str().unwrap()), "refusal must name a trusted folder ({verb}): {text}");
+    }
 }
 
 /// `fleet seat launch` execs the seat in the caller's shell, so its answer is an exec spec: the warning rides the answer's

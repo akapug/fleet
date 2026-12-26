@@ -1405,14 +1405,21 @@ pub fn format_withdrawn_tombstone(id: &str, w: Option<&Withdrawal>) -> String {
 }
 
 /// Substitutes `[WITHDRAWN]` tombstones onto any owner words whose `id` is actively withdrawn (or whose body is
-/// already expunged), removing the original text so the seat cannot repeat it; and masks the secrets of the rest.
+/// already expunged), removing the original text so the seat cannot repeat it; leaves out prompts that are only a
+/// login code or key on purpose; and masks embedded secrets in the rest.
 pub fn substitute_withdrawn_owner_words(words: &[OwnerWord], withdrawn: &BTreeMap<String, Withdrawal>) -> Vec<OwnerWord> {
     // A key or a sign-in code the owner pasted is used once: no carry says it again for two weeks.
     // A quote of the seat's reply could say again what has since been withdrawn: with any withdrawal standing, none is made.
     let quote = |q: &str| if withdrawn.is_empty() { fleetd_infra::mask::mask_prompt(q) } else { String::new() };
     let words: Vec<OwnerWord> = words
         .iter()
-        .map(|w| OwnerWord { text: fleetd_infra::mask::mask_prompt(&w.text), reply: w.reply.clone().quoting(quote), ..w.clone() })
+        .filter_map(|w| {
+            let masked = fleetd_infra::mask::mask_prompt(&w.text);
+            if masked.trim() == fleetd_infra::mask::MASKED && !withdrawn.contains_key(&w.id) && !is_withdrawn_body(&w.text) {
+                return None;
+            }
+            Some(OwnerWord { text: masked, reply: w.reply.clone().quoting(quote), ..w.clone() })
+        })
         .collect();
     let words = words.as_slice();
     if withdrawn.is_empty() && !words.iter().any(|w| is_withdrawn_body(&w.text)) {

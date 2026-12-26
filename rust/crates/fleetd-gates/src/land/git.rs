@@ -11,6 +11,8 @@ type EnvList = Arc<[(String, String)]>;
 
 thread_local! {
     static EXTRA_ENV: RefCell<Vec<EnvList>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static THREAD_LAND_GIT_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn current_env() -> Option<EnvList> {
@@ -123,6 +125,40 @@ pub fn run_input(dir: &Path, args: &[&str], bound: Duration, env: &[(&str, &str)
 
 /// `run_input` with stdout as git wrote it, byte for byte (a blob a merge joins): (exit code, stdout, stderr).
 pub fn run_bytes(dir: &Path, args: &[&str], bound: Duration, env: &[(&str, &str)], input: Option<&[u8]>) -> (i32, Vec<u8>, String) {
+    if input.is_none() && env.is_empty() && current_env().is_none() {
+        let how = fleetd_tasks::git::How {
+            raw: true,
+            read: true,
+            unset: &SELECTION_ENV,
+            ..Default::default()
+        };
+        if let Some(ran) = fleetd_tasks::gitfiles::answer(dir, args, how, 64 << 20)
+            .or_else(|| fleetd_tasks::gitfiles::answer_config_get(dir, args, how, 64 << 20))
+        {
+            return (ran.code, ran.out.into_bytes(), ran.err);
+        }
+        if let ["merge-base", "--is-ancestor", anc, tip] = args {
+            if is_oid(anc) && is_oid(tip) {
+                return match fleetd_infra::revlist_cache::is_ancestor(dir, anc, tip, || {
+                    #[cfg(test)]
+                    THREAD_LAND_GIT_EXECS.with(|c| c.set(c.get() + 1));
+                    let cmd = command(dir, args);
+                    let res = bounded(cmd, "git", bound, None);
+                    match res.0 {
+                        0 => Ok(true),
+                        1 => Ok(false),
+                        _ => Err(res),
+                    }
+                }) {
+                    Ok(true) => (0, Vec::new(), String::new()),
+                    Ok(false) => (1, Vec::new(), String::new()),
+                    Err(res) => res,
+                };
+            }
+        }
+    }
+    #[cfg(test)]
+    THREAD_LAND_GIT_EXECS.with(|c| c.set(c.get() + 1));
     let mut cmd = command(dir, args);
     cmd.envs(env.iter().copied());
     bounded(cmd, "git", bound, input)
@@ -551,5 +587,64 @@ mod panic_audit_tests {
     #[test]
     fn short_non_ascii_crossing_byte_12_does_not_panic() {
         assert_eq!(short("aaaaaaaaaaaé"), "aaaaaaaaaaaé");
+    }
+
+    /// danger: stuck: live fleetd-front spawns 28-55 git/min in fleetd-gates/src/land/git.rs:152; read-only
+    /// rev-parse, symbolic-ref, remote, check-ref-format, config, and repeat merge-base must not spawn git.
+    #[test]
+    fn land_git_run_answers_metadata_and_repeat_ancestry_without_spawning_git() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-landgit-nospawn-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let top = std::fs::canonicalize(&top).unwrap();
+        let repo = top.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        sh(&["add", "a.txt"]);
+        sh(&["commit", "-q", "-m", "c1"]);
+        let sha1 = sh(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("a.txt"), "2\n").unwrap();
+        sh(&["commit", "-q", "-am", "c2"]);
+        let sha2 = sh(&["rev-parse", "HEAD"]);
+        sh(&["remote", "add", "origin", "https://example.invalid/r.git"]);
+        sh(&["config", "--local", "fab.trunkRef", "refs/heads/main"]);
+
+        let bound = Duration::from_secs(10);
+        let before = THREAD_LAND_GIT_EXECS.with(std::cell::Cell::get);
+        assert_eq!(run(&repo, &["rev-parse", "--verify", "-q", "refs/heads/main"], bound, &[]).out.trim(), sha2);
+        assert_eq!(run(&repo, &["rev-parse", "--verify", "refs/heads/main"], bound, &[]).out.trim(), sha2);
+        assert_eq!(run(&repo, &["rev-parse", "--absolute-git-dir"], bound, &[]).out.trim(), repo.join(".git").to_str().unwrap());
+        assert_eq!(
+            run(&repo, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], bound, &[]).out.trim(),
+            format!("{}\n{}", repo.display(), repo.join(".git").display())
+        );
+        assert_eq!(run(&repo, &["rev-parse", "--is-shallow-repository"], bound, &[]).out.trim(), "false");
+        assert_eq!(run(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"], bound, &[]).out.trim(), "main");
+        assert!(run(&repo, &["check-ref-format", "refs/remotes/origin/main"], bound, &[]).ok());
+        assert_eq!(run(&repo, &["remote"], bound, &[]).out.trim(), "origin");
+        assert_eq!(run(&repo, &["config", "--local", "--get-all", "fab.trunkRef"], bound, &[]).out.trim(), "refs/heads/main");
+        assert_eq!(THREAD_LAND_GIT_EXECS.with(std::cell::Cell::get) - before, 0, "metadata queries must spawn 0 git processes");
+
+        assert!(run(&repo, &["merge-base", "--is-ancestor", &sha1, &sha2], bound, &[]).ok());
+        let after_first_anc = THREAD_LAND_GIT_EXECS.with(std::cell::Cell::get);
+        assert!(run(&repo, &["merge-base", "--is-ancestor", &sha1, &sha2], bound, &[]).ok());
+        assert_eq!(THREAD_LAND_GIT_EXECS.with(std::cell::Cell::get), after_first_anc, "repeat merge-base --is-ancestor on OIDs must hit cache");
+
+        let _ = std::fs::remove_dir_all(&top);
     }
 }

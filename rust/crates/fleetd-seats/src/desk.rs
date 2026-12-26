@@ -150,10 +150,17 @@ const KILLED: &str = "did not finish in";
 #[derive(Default)]
 struct How<'a> { index: Option<&'a Path>, stdin: Option<&'a [u8]>, door: bool, env: Vec<(&'a str, String)>, limit: Option<Duration> }
 
+#[cfg(test)]
+thread_local! {
+    static DESK_GIT_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Git { until: Instant }
 
 impl Git {
     fn run(&self, dir: &Path, args: &[&OsStr], how: How<'_>) -> Result<(Vec<u8>, String), String> {
+        #[cfg(test)]
+        DESK_GIT_EXECS.with(|c| c.set(c.get() + 1));
         let word = args.iter().find(|a| !a.as_bytes().starts_with(b"-") && !a.as_bytes().contains(&b'=')).map_or_else(String::new, |a| a.to_string_lossy().into_owned());
         let left = how.limit.unwrap_or_else(|| self.until.saturating_duration_since(Instant::now()));
         if left.is_zero() { return Err(format!("the time {BUDGET_KEY} allows ran out before git {word}")); }
@@ -194,7 +201,7 @@ pub(crate) fn waits_line(top: &Path, age: &str, short: &str, why: &str, more: &s
     format!("Your home {} is {age} behind {short} and was not moved under you: {why}.{more} At your next quiet moment run: fleet seat refresh (it saves everything on a branch, then puts your home on fresh main).", top.display())
 }
 
-/// One home left in state waits, read for its seat's telling: what it holds, and how far it stands behind.
+/// One home past the limit, read by the seat waker: what it holds, and how far it stands behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Waiting {
     /// Every changed, deleted or untracked path that is not ignored: what a refresh would save.
@@ -211,14 +218,18 @@ pub(crate) fn waiting(settings: &Map<String, Value>, record: &Map<String, Value>
     let limit = limit(settings, record);
     if limit == 0 { return Ok(None); }
     let git = Git { until };
-    let Ok(top) = git.word(path, &["rev-parse", "--show-toplevel"]) else { return Ok(None) };
-    let top = PathBuf::from(top);
+    let top = match fleetd_infra::revlist_cache::show_toplevel_no_spawn(path) {
+        Some(t) => t,
+        None => match git.word(path, &["rev-parse", "--show-toplevel"]) {
+            Ok(t) => PathBuf::from(t),
+            Err(_) => return Ok(None),
+        },
+    };
     let Ok(Some(known)) = trunk::start_from(&top, None) else { return Ok(None) };
     // Local refs, as [`seattree::behind`] reads them: a trunk that cannot be fetched is no measure, and this read never fetches.
     let behind = seattree::behind(&top).unwrap_or(-1);
     if behind >= 0 && behind <= limit { return Ok(None); }
     let found = changes(&git, &top)?;
-    if found.paths.is_empty() { return Ok(None); }
     Ok(Some(Waiting { files: found.paths.len(), behind, short: known.short().to_owned(), top }))
 }
 
@@ -684,10 +695,16 @@ pub(crate) fn refresh(a: &Ask<'_>) -> Said {
     let limit = limit(a.settings, a.record);
     if limit == 0 { return Said::current(&format!("{}'s home is left alone: {} is 0 for its project", a.seat, seattree::LIMIT_KEY)); }
     let git = Git { until: a.until };
-    let (Ok(path), Ok(top)) = (fs::canonicalize(a.path), git.word(a.path, &["rev-parse", "--show-toplevel"])) else {
+    let Ok(path) = fs::canonicalize(a.path) else {
         return Said::current(&format!("{} is no git checkout", a.path.display()));
     };
-    let top = PathBuf::from(top);
+    let top = match fleetd_infra::revlist_cache::show_toplevel_no_spawn(a.path) {
+        Some(t) => t,
+        None => match git.word(a.path, &["rev-parse", "--show-toplevel"]) {
+            Ok(t) => PathBuf::from(t),
+            Err(_) => return Said::current(&format!("{} is no git checkout", a.path.display())),
+        },
+    };
     let Ok(Some(known)) = trunk::start_from(&top, None) else { return Said::current(&format!("{} names no trunk (origin/main)", top.display())) };
     let (short, remote) = (known.short().to_owned(), known.remote().to_owned());
     let mut seen = Seen { behind: -1, branch: None, since: String::new(), fetched: true, files: 0, untracked: 0 };
@@ -745,7 +762,11 @@ enum Done { Nothing(String), Would(String), Waits(String), Held(String), Open, M
 
 fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Saved>) -> Result<Done, String> {
     let top = h.top.as_path();
-    let git_dir = PathBuf::from(git.word(top, &["rev-parse", "--absolute-git-dir"])?);
+    let dirs_no_spawn = fleetd_infra::revlist_cache::gitdirs_no_spawn(top);
+    let git_dir = match &dirs_no_spawn {
+        Some((gd, _)) => gd.clone(),
+        None => PathBuf::from(git.word(top, &["rev-parse", "--absolute-git-dir"])?),
+    };
     let count = |seen: &mut Seen| seattree::behind(top).map(|n| seen.behind = n).ok_or("how far behind it is did not read");
     // Two starts at once: the second waits here, then finds the home current.
     let lock = git_dir.join("fleet-desk.lock");
@@ -766,9 +787,27 @@ fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Sav
         format!("its trunk could not be fetched ({})", tail(&why))
     })?.ok_or("it names no trunk")?.sha;
     count(seen)?;
-    let head = git.word(top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    seen.branch = git.word(top, &["symbolic-ref", "-q", "--short", "HEAD"]).ok();
-    seen.since = git.word(top, &["merge-base", "HEAD", &target]).unwrap_or_default();
+    let head = match fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(top, "HEAD^{commit}") {
+        Some(sha) => sha,
+        None => git.word(top, &["rev-parse", "--verify", "HEAD^{commit}"])?,
+    };
+    seen.branch = match fleetd_infra::revlist_cache::symbolic_ref_head_no_spawn(top) {
+        Some(b) => b,
+        None => git.word(top, &["symbolic-ref", "-q", "--short", "HEAD"]).ok(),
+    };
+    seen.since = if head == target {
+        head.clone()
+    } else {
+        fleetd_infra::revlist_cache::merge_base_oid(top, &head, &target, || {
+            match git.word(top, &["merge-base", &head, &target]) {
+                Ok(w) if !w.is_empty() => Ok(Some(w)),
+                _ => Err(()),
+            }
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    };
     let near = format!("Your home {} is {} behind {}", top.display(), plural(usize::try_from(seen.behind).unwrap_or(0), "commit"), h.short);
     if match a.when { When::Start => seen.behind <= h.limit, When::Release => seen.behind == 0, When::Asked => false } { return Ok(Done::Nothing(near)); }
     let home = a.record.get("worktree").and_then(Value::as_str).and_then(|w| fs::canonicalize(w).ok());
@@ -779,10 +818,23 @@ fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Sav
     (seen.files, seen.untracked) = (found.paths.len(), found.untracked.len());
     if a.when == When::Asked && seen.behind == 0 && found.paths.is_empty() && seen.branch.is_none() && head == target { return Ok(Done::Nothing(near)); }
     // Git's count is wrong for a home whose commit is dated after the trunk's; the commit both share is not.
-    let outside: usize = if seen.since == head { 0 } else { git.word(top, &["rev-list", "--count", &format!("{target}..HEAD")])?.parse().map_err(|_| "its own commits did not count")? };
+    let outside: usize = if seen.since == head {
+        0
+    } else {
+        let count_u64 = fleetd_infra::revlist_cache::count_one_way(top, &target, &head, || {
+            git.word(top, &["rev-list", "--count", &format!("{target}..HEAD")])?
+                .parse::<u64>()
+                .map_err(|_| "its own commits did not count".to_owned())
+        })?;
+        usize::try_from(count_u64).map_err(|_| "its own commits did not count")?
+    };
     // The folder a project shares: the repository's own, with the trunk's branch in it or with worktrees beside it. A clone
     // that stands anywhere else and has none is the seat's own desk, and moves as a worktree does.
-    let main_checkout = git.word(top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])? == git_dir.to_string_lossy()
+    let common_dir = match &dirs_no_spawn {
+        Some((_, common)) => common.to_string_lossy().into_owned(),
+        None => git.word(top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?,
+    };
+    let main_checkout = common_dir == git_dir.to_string_lossy()
         && (seen.branch.as_deref() == Some(h.branch.as_str()) || match fs::read_dir(git_dir.join("worktrees")) { Ok(mut all) => all.next().is_some(), Err(e) => e.kind() != std::io::ErrorKind::NotFound });
     if main_checkout {
         if seen.behind == 0 { return Ok(Done::Nothing(near)); }
@@ -853,7 +905,10 @@ fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Sav
         }
         // The save and the push took time: only the home that was saved is moved.
         busy()?;
-        if held(git, top, &was.git_dir)?.is_some() || changes(git, top)? != found || git.word(top, &["rev-parse", "HEAD"])? != head { return Err("it changed while it was being saved".to_owned()); }
+        let cur_head = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(top, "HEAD")
+            .map(Ok)
+            .unwrap_or_else(|| git.word(top, &["rev-parse", "HEAD"]))?;
+        if held(git, top, &was.git_dir)?.is_some() || changes(git, top)? != found || cur_head != head { return Err("it changed while it was being saved".to_owned()); }
         proven(git, top, &kept.sha, &found.paths)?;
         // The files are the snapshot's already; HEAD and the index now say so too, which makes the home clean.
         was.stand(git, &snap.index, Some(&was.index), &["update-ref", "--no-deref", "HEAD", &from, &head])?;
@@ -924,6 +979,46 @@ mod back_tests {
         fs::write(&lock, "").unwrap();
         assert_eq!(was.back(&from, &to, &format!("git checkout {KILLED} 600s")), Ok(()));
         assert_eq!((fs::read_to_string(top.join("foo")).unwrap(), run(&top, &["status", "--porcelain", "-b"])), ("file\n".to_owned(), "## main".to_owned()));
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    /// danger: stuck: live fleetd-front spawns 11 git/min in fleetd-seats/src/desk.rs:174; checking an
+    /// already-current desk (waiting + dry refresh) must resolve refs/dirs/merge-base with 0 desk git spawns.
+    #[test]
+    fn desk_waiting_and_dry_refresh_when_current_spawn_zero_git() {
+        let top = std::env::temp_dir().join(format!("g5-desk-nospawn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&top).unwrap();
+        let top = fs::canonicalize(&top).unwrap();
+        run(&top, &["init", "-q", "-b", "main"]);
+        fs::write(top.join("a.txt"), "1\n").unwrap();
+        run(&top, &["add", "a.txt"]);
+        run(&top, &["commit", "-qm", "c1"]);
+        run(&top, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let settings = Map::new();
+        let mut record = Map::new();
+        record.insert("worktree".into(), json!(top.to_string_lossy()));
+        let until = Instant::now() + Duration::from_secs(30);
+
+        let before = DESK_GIT_EXECS.with(std::cell::Cell::get);
+        assert_eq!(waiting(&settings, &record, &top, until).unwrap(), None);
+        let said = refresh(&Ask {
+            settings: &settings,
+            global_dir: &top,
+            seat: "test-seat",
+            record: &record,
+            path: &top,
+            proc_root: Path::new("/proc"),
+            shared: &|_| Ok(None),
+            harness: &Harness::default,
+            turn_over: &|| true,
+            when: When::Start,
+            dry: true,
+            until,
+        });
+        assert_eq!(said.state, State::Current);
+        assert_eq!(DESK_GIT_EXECS.with(std::cell::Cell::get) - before, 0, "current desk waiting + dry refresh must spawn 0 desk git processes");
         let _ = fs::remove_dir_all(&top);
     }
 }

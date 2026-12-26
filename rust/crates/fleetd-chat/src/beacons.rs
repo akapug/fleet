@@ -129,6 +129,17 @@ pub struct RegistryRow {
     pub mtime: f64,
 }
 
+/// The knobs [`partition_seat_rows`] reads: when "now" is, where the procfs lives, and the three settings that decide
+/// how old a row may be and how many ended rows a seat keeps.
+#[derive(Clone, Copy)]
+struct PartitionKnobs<'a> {
+    now: f64,
+    proc: &'a Path,
+    floor: f64,
+    history: f64,
+    depth: usize,
+}
+
 pub fn select(
     where_: &Path,
     seat: Option<&str>,
@@ -178,27 +189,37 @@ pub fn select(
 
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
+    let knobs = PartitionKnobs { now, proc, floor, history, depth };
     for (_, mut rows) in by_seat {
-        rows.sort_by(|a, b| {
-            b.mtime
-                .partial_cmp(&a.mtime)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        let mut ended = 0usize;
-        for row in rows {
-            let age = now - row.mtime;
-            if pid_running(row.pid, proc) || age <= floor {
-                kept.push(row);
-            } else if age <= history && ended < depth {
-                ended += 1;
-                kept.push(row);
-            } else {
-                dropped.push(row);
-            }
-        }
+        partition_seat_rows(&mut rows, knobs, &mut kept, &mut dropped);
     }
     Ok((kept, dropped))
+}
+
+fn partition_seat_rows(
+    rows: &mut [RegistryRow],
+    knobs: PartitionKnobs<'_>,
+    kept: &mut Vec<RegistryRow>,
+    dropped: &mut Vec<RegistryRow>,
+) {
+    rows.sort_by(|a, b| {
+        b.mtime
+            .partial_cmp(&a.mtime)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let mut ended = 0usize;
+    for row in rows.iter().cloned() {
+        let age = knobs.now - row.mtime;
+        if pid_running(row.pid, knobs.proc) || age <= knobs.floor {
+            kept.push(row);
+        } else if age <= knobs.history && ended < knobs.depth {
+            ended += 1;
+            kept.push(row);
+        } else {
+            dropped.push(row);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -962,6 +983,171 @@ pub fn registered_waits(
     out
 }
 
+fn row_armed_after(where_: &Path, proc: &Path, row: &RegistryRow, judged: f64) -> bool {
+    row_body(where_, row).is_some_and(|body| {
+        body.get("ended").is_none_or(serde_json::Value::is_null)
+            && !phase_not_waiting(&body)
+            && alive(&body, proc)
+            && body.get("armed").and_then(serde_json::Value::as_f64).is_some_and(|at| at > judged)
+    })
+}
+
+/// The pid of a watch of `seat` running now that was armed after `judged`, so no verdict of that time saw it. The
+/// beacon pass writes one every `beacons.pass_every_s`: a verdict taken between two watches otherwise stands over
+/// the new one that long. A watch the pass saw keeps the pass's word, which may know it wakes nobody. An unlistable
+/// registry claims no watch.
+pub fn armed_since(store: &crate::store::ChatStore, seat: &str, judged: f64, now: f64) -> Option<u64> {
+    let (where_, proc) = (registry_dir(&store.global_dir), Path::new("/proc"));
+    let (rows, blind) = entries(&where_, seat, now, proc, &store.settings());
+    if blind { None } else { rows.iter().find(|row| row_armed_after(&where_, proc, row, judged)).map(|row| row.pid) }
+}
+
+/// The beacon registry index [`ListenSnapshot`] builds once: each seat's name, stem and pid rows.
+type SeatRows = BTreeMap<String, Vec<(String, String, u64)>>;
+
+/// Lazy single-scan snapshot of `<global>/.state/beacons` for batch [`listens`] queries (e.g., `/seats` roster
+/// enrichment): lists the registry directory at most once on the first unsettled seat instead of calling
+/// `fs::read_dir` once per seat (`O(seats * files)` -> `O(files)`), and stats only the queried seats' files.
+pub struct ListenSnapshot {
+    where_: PathBuf,
+    proc: PathBuf,
+    now: f64,
+    floor: f64,
+    history: f64,
+    depth: usize,
+    index: Option<std::result::Result<SeatRows, ()>>,
+}
+
+impl ListenSnapshot {
+    /// Prepare a lazy snapshot over `store`'s beacon registry at `now`. No directory I/O happens until an unsettled
+    /// seat is queried.
+    pub fn new(store: &crate::store::ChatStore, now: f64) -> Self {
+        let settings = store.settings();
+        Self {
+            where_: registry_dir(&store.global_dir),
+            proc: PathBuf::from("/proc"),
+            now,
+            floor: horizon_s(&settings),
+            history: settings.number("beacons.history_s"),
+            depth: settings.usize("beacons.history_per_seat"),
+            index: None,
+        }
+    }
+
+    fn load_index(&mut self) -> Option<&SeatRows> {
+        if self.index.is_none() {
+            #[cfg(test)]
+            TEST_BEACON_DIR_SCANS.with(|c| c.set(c.get() + 1));
+            let built = match fs::read_dir(&self.where_) {
+                Ok(rd) => {
+                    let mut by_seat: SeatRows = BTreeMap::new();
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let Some((stem, pid)) = row_name(&name) else {
+                            continue;
+                        };
+                        by_seat.entry(stem.to_lowercase()).or_default().push((name, stem, pid));
+                    }
+                    Ok(by_seat)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+                Err(_) => Err(()),
+            };
+            self.index = Some(built);
+        }
+        self.index.as_ref().and_then(|res| res.as_ref().ok())
+    }
+
+    /// Equivalent to [`armed_since`] for `seat`, backed by this snapshot's single directory listing.
+    pub fn armed_since(&mut self, seat: &str, judged: f64) -> Option<u64> {
+        let key = registry_key(seat);
+        let where_ = self.where_.clone();
+        let proc = self.proc.clone();
+        let (now, floor, history, depth) = (self.now, self.floor, self.history, self.depth);
+        let candidates = self.load_index()?.get(&key)?;
+        let mut rows = Vec::with_capacity(candidates.len());
+        for (name, stem, pid) in candidates {
+            let mtime = match fs::symlink_metadata(where_.join(name)) {
+                Ok(meta) => match meta.modified() {
+                    Ok(t) => t
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(now),
+                    Err(_) => now,
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => now,
+            };
+            rows.push(RegistryRow {
+                name: name.clone(),
+                stem: stem.clone(),
+                pid: *pid,
+                mtime,
+            });
+        }
+        let mut kept = Vec::new();
+        let mut dropped = Vec::new();
+        let knobs = PartitionKnobs { now, proc: &proc, floor, history, depth };
+        partition_seat_rows(&mut rows, knobs, &mut kept, &mut dropped);
+        kept.iter().find(|row| row_armed_after(&where_, &proc, row, judged)).map(|row| row.pid)
+    }
+
+    /// Equivalent to [`listens`] for `seat` and its stored `attendance`, backed by this snapshot.
+    pub fn listens(&mut self, seat: &str, attendance: Option<&serde_json::Value>) -> Option<Listen> {
+        listens_with(attendance, |t| self.armed_since(seat, t))
+    }
+}
+
+fn listens_with(
+    attendance: Option<&serde_json::Value>,
+    check_armed: impl FnOnce(f64) -> Option<u64>,
+) -> Option<Listen> {
+    let att = attendance.filter(|a| a.is_object())?;
+    let word = att.get("state").and_then(serde_json::Value::as_str).unwrap_or("unknown").to_owned();
+    let at = fleetd_infra::json::py_float(att.get("at"));
+    let since = fleetd_infra::json::py_float(att.get("since"));
+    let why = att.get("why").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    // The stored words that need no registry read: a claimed wake path, or a fact a watch does not change.
+    let settled = matches!(word.as_str(), "covered" | "WAKING" | "DEAF-IN-EFFECT" | "VACANT");
+    let armed = if settled { None } else { at.and_then(check_armed) };
+    Some(match armed {
+        Some(pid) => Listen { word: COVERED.to_owned(), armed: Some(pid), at, since, why },
+        None => Listen { word, armed: None, at, since, why },
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listen {
+    /// The verdict word that stands: the stored `state`, or [`COVERED`] when a newer watch carries it.
+    pub word: String,
+    /// `Some(pid)` when a watch armed after the stored verdict is alive now and carries the answer.
+    pub armed: Option<u64>,
+    /// When the pass judged the stored verdict (`attendance.at`).
+    pub at: Option<f64>,
+    /// When the stored verdict's word began (`attendance.since`).
+    pub since: Option<f64>,
+    /// The stored verdict's own `why`, for a reader that prints it.
+    pub why: Option<String>,
+}
+
+impl Listen {
+    /// Whether the agent listens: the word that stands claims a live wake path — covered, WAKING, or BUSY (mid-turn it
+    /// hears a row at its next hook) — or a watch armed after the pass carries it.
+    pub fn listens(&self) -> bool {
+        self.armed.is_some() || matches!(self.word.as_str(), "covered" | "WAKING" | "BUSY")
+    }
+}
+
+/// The living answer to "does this agent listen", off the beacon pass's stored `attendance` (`state` judged at `at`, begun at `since`) — see [`Listen`].
+pub fn listens(store: &crate::store::ChatStore, seat: &str, attendance: Option<&serde_json::Value>, now: f64) -> Option<Listen> {
+    listens_with(attendance, |t| armed_since(store, seat, t, now))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BEACON_DIR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub use fleetd_seats::record::valid_name;
 
 
@@ -1274,6 +1460,68 @@ mod tests {
         let _ = fs::remove_dir_all(&fake);
     }
 
+    /// danger: reached-people: without the armed-since count a live watch reads as no listener, so the down-note and resting readers page and skip a seat that is in fact reachable.
+    #[test]
+    fn listens_counts_a_watch_armed_since_the_pass() {
+        let global = tmpdir("listens");
+        let store = crate::store::ChatStore::new(global.join("chat"), &global);
+        let beacons = registry_dir(&global);
+        fs::create_dir_all(&beacons).unwrap();
+        let pid = std::process::id() as u64;
+        assert!(starttime(pid, Path::new("/proc")).is_some(), "the test process has a stat");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let judged = now - 60.0;
+        let attendance = |state: &str| {
+            serde_json::json!({"state": state, "at": judged, "since": judged - 100.0, "why": "no live beacon"})
+        };
+        let arm = |at: f64| {
+            fs::write(
+                beacons.join(format!("alice.{pid}.json")),
+                serde_json::json!({"seat": "alice", "pid": pid, "phase": "waiting", "armed": at, "waiter": {"follow": true}}).to_string(),
+            )
+            .unwrap();
+        };
+
+        // A watch armed after the judgment, alive now (our own pid): every word that claims no live beacon yields.
+        arm(now - 30.0);
+        for state in ["DEAF", "BUSY", "RESTING", "no-beacon", "UNPROVEN"] {
+            let l = listens(&store, "alice", Some(&attendance(state)), now).unwrap();
+            assert_eq!(l.word, COVERED, "{state}: a watch armed since the pass is the living answer");
+            assert_eq!(l.armed, Some(pid), "{state}");
+            assert!(l.listens(), "{state}");
+        }
+        // Pinned words keep the pass's word even over the living watch: an undrained alarm row, and a live path
+        // with nobody home, are facts a watch does not change.
+        for state in ["DEAF-IN-EFFECT", "VACANT"] {
+            let l = listens(&store, "alice", Some(&attendance(state)), now).unwrap();
+            assert_eq!(l.word, state, "{state} is pinned");
+            assert_eq!(l.armed, None, "{state}");
+            assert!(!l.listens(), "{state}");
+        }
+        // A word that claims the path needs no registry read.
+        let l = listens(&store, "alice", Some(&attendance("covered")), now).unwrap();
+        assert_eq!(l.word, "covered");
+        assert_eq!(l.armed, None);
+        assert!(l.listens());
+
+        // A watch the pass saw keeps the pass's word: armed before the judgment, the stored DEAF stands.
+        arm(judged - 30.0);
+        let l = listens(&store, "alice", Some(&attendance("DEAF")), now).unwrap();
+        assert_eq!(l.word, "DEAF");
+        assert_eq!(l.armed, None);
+        assert!(!l.listens());
+        assert_eq!(l.since, Some(judged - 100.0));
+        assert_eq!(l.why.as_deref(), Some("no live beacon"));
+
+        // No attendance object: no stored verdict to read.
+        assert!(listens(&store, "alice", None, now).is_none());
+        assert!(listens(&store, "alice", Some(&serde_json::json!("DEAF")), now).is_none());
+        let _ = fs::remove_dir_all(&global);
+    }
+
     /// danger: stuck: uncached row_body re-reads every beacon registry file on every beacon pass
     #[test]
     fn row_body_caches_settled_beacon_rows() {
@@ -1301,6 +1549,80 @@ mod tests {
         }
         let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
         assert!(delta < 4096, "10 warm row_body sweeps over 16 settled 8 KiB rows must hit filecache (< 4 KiB), read {delta} B");
+        let _ = fs::remove_dir_all(&global);
+    }
+
+    /// danger: stuck: enrich_roster calling listens per seat scanned the entire .state/beacons directory once per unsettled seat (~27,720 dir entries per /seats build).
+    #[test]
+    fn listen_snapshot_matches_listens_and_scans_registry_once() {
+        let global = tmpdir("listen-snapshot");
+        let chat = global.join("chat");
+        fs::create_dir_all(&chat).unwrap();
+        let store = crate::store::ChatStore::new(&chat, &global);
+        let dir = registry_dir(&global);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pid = u64::from(std::process::id());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let judged = now - 60.0;
+
+        // Populate 200 unrelated rows plus live/stale rows for test seats.
+        for i in 0..200 {
+            fs::write(
+                dir.join(format!("other-{i:03}.{}.json", 900_000 + i)),
+                serde_json::json!({"seat": format!("other-{i:03}"), "pid": 900_000 + i, "phase": "waiting", "armed": judged - 10.0, "ended": judged - 5.0}).to_string(),
+            )
+            .unwrap();
+        }
+        fs::write(
+            dir.join(format!("alice.{pid}.json")),
+            serde_json::json!({"seat": "alice", "pid": pid, "phase": "waiting", "armed": now - 15.0, "waiter": {"follow": true}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("bob.{pid}.json")),
+            serde_json::json!({"seat": "bob", "pid": pid, "phase": "waiting", "armed": judged - 30.0, "waiter": {"follow": true}}).to_string(),
+        )
+        .unwrap();
+
+        let att = |state: &str| {
+            serde_json::json!({"state": state, "at": judged, "since": judged - 100.0, "why": "no live beacon"})
+        };
+
+        // Settled words alone must trigger zero directory scans.
+        TEST_BEACON_DIR_SCANS.with(|c| c.set(0));
+        let mut settled_snap = ListenSnapshot::new(&store, now);
+        for state in ["covered", "WAKING", "DEAF-IN-EFFECT", "VACANT"] {
+            let a = att(state);
+            assert_eq!(settled_snap.listens("alice", Some(&a)), listens(&store, "alice", Some(&a), now), "{state}");
+        }
+        assert_eq!(TEST_BEACON_DIR_SCANS.with(|c| c.get()), 0, "settled words must not scan .state/beacons");
+
+        // 40 unsettled seats must scan .state/beacons exactly once and match listens() verbatim.
+        TEST_BEACON_DIR_SCANS.with(|c| c.set(0));
+        let mut snap = ListenSnapshot::new(&store, now);
+        let cases: Vec<(String, Option<serde_json::Value>)> = vec![
+            ("alice".into(), Some(att("DEAF"))),
+            ("alice".into(), Some(att("BUSY"))),
+            ("alice".into(), Some(att("RESTING"))),
+            ("alice".into(), Some(att("DEAF-IN-EFFECT"))),
+            ("bob".into(), Some(att("DEAF"))),
+            ("nobody".into(), Some(att("DEAF"))),
+            ("nobody".into(), None),
+        ]
+        .into_iter()
+        .chain((0..35).map(|i| (format!("unsettled-{i:02}"), Some(att("BUSY")))))
+        .collect();
+        for (seat, a) in &cases {
+            let got = snap.listens(seat, a.as_ref());
+            let expected = listens(&store, seat, a.as_ref(), now);
+            assert_eq!(got, expected, "snapshot parity mismatch for seat={seat}");
+        }
+        let scans = TEST_BEACON_DIR_SCANS.with(|c| c.get());
+        assert_eq!(scans, 1, "ListenSnapshot must scan .state/beacons once across 40 unsettled seats (scanned {scans} times)");
         let _ = fs::remove_dir_all(&global);
     }
 }

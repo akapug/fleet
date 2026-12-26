@@ -97,7 +97,7 @@ pub fn guard_tail<S: AsRef<str>>(prog: &str, args: &[S], flags: &[&str], valued:
 
 /// argv.LONG: `--name`.
 fn long_flag(name: &str) -> bool {
-    name.strip_prefix("--").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    name.strip_prefix("--").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
 }
 
 /// argv.unknown_flag then unknown_flag_refusal: the refusal of the first long flag before a bare `--` that `prog` does not

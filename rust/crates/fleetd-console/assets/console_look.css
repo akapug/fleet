@@ -1,9 +1,10 @@
 
 :root{--c-build:#338ced;--c-regress:#e0405c;--c-legacy:#d9822b;--c-land:#00a888;--c-hub:#d28e05;--c-review:#e24d8b;--c-coord:#0aac23;--c-other:#9887ef;--c-quiet:#3a3a37}
 @media (prefers-color-scheme:light){:root{--c-build:#257de0;--c-regress:#d6304a;--c-legacy:#f58442;--c-land:#00b894;--c-hub:#f2a600;--c-review:#ee7fac;--c-coord:#008a17;--c-other:#6a4ce2;--c-quiet:#d9d8d2}}
-/* The Activity chart: w1-w5 are fleet's own kinds of work (one hue), p1-p10 the other projects. */
-:root{--w1:#1f62b5;--w2:#3987e5;--w3:#6da7ec;--w4:#a3c8f3;--w5:#d2e4fa;--p1:#d99a1e;--p2:#e06a9a;--p3:#3aae54;--p4:#9887ef;--p5:#f0804f;--p6:#2bbbb0;--p7:#e0605a;--p8:#b0ad3a;--p9:#b98a68;--p10:#8f9bab;--p11:#d6d3a0;--p12:#7fc7ff;--p-small:#6f6b64}
-@media (prefers-color-scheme:light){:root{--w1:#0b3f80;--w2:#2a78d6;--w3:#5b9be6;--w4:#93bff0;--w5:#c4dcf7;--p1:#c98500;--p2:#c23b78;--p3:#1a7f37;--p4:#6a4ce2;--p5:#e4602a;--p6:#0c8f86;--p7:#b3261e;--p8:#7a7a12;--p9:#8a5a3c;--p10:#5f6b7a;--p11:#c9a227;--p12:#d64fd0;--p-small:#a8a49a}}
+/* The Activity chart: w1-w5 are fleet's own kinds of work (one hue), p1-p12 the other projects (the
+   dataviz validator's measure, all pairs: 13 apart by eye in both, where the set before it had 7). */
+:root{--w1:#1f62b5;--w2:#3987e5;--w3:#6da7ec;--w4:#a3c8f3;--w5:#d2e4fa;--p1:#e82c5f;--p2:#f68443;--p3:#9e6034;--p4:#d9c72e;--p5:#37d16c;--p6:#137b5e;--p7:#6dd6e8;--p8:#7e48e2;--p9:#c1a1e4;--p10:#c162f4;--p11:#9f518e;--p12:#fe6cb0}
+@media (prefers-color-scheme:light){:root{--w1:#0b3f80;--w2:#2a78d6;--w3:#5b9be6;--w4:#93bff0;--w5:#c4dcf7;--p1:#aa003d;--p2:#d87d4c;--p3:#7c4111;--p4:#897f30;--p5:#2ea957;--p6:#057558;--p7:#2f9fb1;--p8:#601dbc;--p9:#715390;--p10:#c565f8;--p11:#bc28a4;--p12:#f74ca1}}
 /* One screen's frame. The shell's line about the connection steps back, so the page starts higher. */
 .sheet h2:first-child,.sheet h2:first-of-type{margin-top:0}
 .sheet h2 small{margin-left:6px}
@@ -15,53 +16,21 @@
 .sheet>p.sub{font-size:var(--t-xs);margin:8px 0 0}
 .lines{margin:4px 0;padding-left:18px}
 .sheet .lines li{max-width:none;margin:2px 0;font-size:var(--t-sm);overflow-wrap:anywhere}
-/* The chart: a stretched drawing with HTML words over it. */
-.stack-chart{position:relative;padding:8px 0 40px 30px}
-.stack-chart svg{display:block;width:100%;height:clamp(220px,38vh,380px)}
-.stack-chart b{position:absolute;font-size:12px;line-height:1;font-weight:400;color:var(--mut);white-space:nowrap}
-.stack-chart path{fill:none}
-.stack-chart .over{stroke:var(--fg);stroke-width:1.25px;stroke-opacity:.75;vector-effect:non-scaling-stroke}
-.names{position:absolute;left:30px;right:0;top:8px;bottom:40px;pointer-events:none}
-.stack-chart .names b{transform:translate(-50%,-50%);color:var(--fg);background:color-mix(in srgb,var(--bg) 82%,transparent);padding:1px 4px;border-radius:3px}
-.stack-chart .names b.over-name{right:0;transform:translateY(-115%)}
-.switch{margin:8px 0 4px}.switch>.pill{padding:5px 14px;font-size:var(--t-sm)}
-.stack-chart .grid{stroke:var(--line);vector-effect:non-scaling-stroke}
-.hit rect{width:var(--w);height:100%;fill:transparent;cursor:crosshair}
-.hit rect:hover{fill:var(--fg);fill-opacity:.1}
-.scale{position:absolute;left:0;top:8px;bottom:40px;width:22px}
-.scale b{right:0;transform:translateY(-50%)}
-.hours,.dates{position:absolute;left:30px;right:0;height:14px;bottom:20px}
-.hours{border-top:1px solid var(--line2);height:20px}
+/* The words along a time axis, of the tracks here and of the Activity chart (console_activity.css). */
+:is(.stack-chart,.hours) b{position:absolute;font-size:12px;line-height:1;font-weight:400;color:var(--mut);white-space:nowrap}
+.hours{position:absolute;left:30px;right:0;bottom:20px;border-top:1px solid var(--line2);height:20px}
 .hours b{top:6px;transform:translateX(-50%)}
 .hours b::before{content:"";position:absolute;left:50%;top:-6px;height:4px;border-left:1px solid var(--line2)}
-.dates{bottom:0}
-.dates b{color:var(--fg)}
+/* A row of choices; the one that is on is a word, every other a link. */
+.ctl{display:flex;flex-wrap:wrap;align-items:center;gap:4px 24px;margin:0 0 8px;font-size:var(--t-sm);color:var(--mut)}
+.ctl span,.ctl form{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}
+.ctl b{color:var(--fg);border-bottom:2px solid var(--accent)}
 .legend{display:flex;flex-wrap:wrap;gap:4px 20px;margin:12px 0 10px;font-size:var(--t-sm);color:var(--mut);white-space:nowrap}
 .legend i,th i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
 .legend b{color:var(--fg);font-weight:600}
-/* The tracks: short charts that share one axis, each with its words beside it; a phone puts them above. */
-.track{display:grid;grid-template-columns:15rem minmax(0,1fr);gap:0 14px;margin:0 0 8px}
-.track .says{display:flex;flex-direction:column;font-size:var(--t-xs);color:var(--mut);line-height:1.45}
-.track h4{margin:0;font-size:var(--t-sm);color:var(--fg)}
-.says i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}
-.says b{color:var(--fg)}
-.plot{position:relative;height:84px;border-bottom:1px solid var(--line2)}
-.plot.spark{height:34px}
-.plot svg{display:block;position:relative;width:100%;height:100%;overflow:visible}
-.plot .fill{shape-rendering:crispEdges}
-.plot .line{fill:none;stroke-width:1.4;vector-effect:non-scaling-stroke}
-.plot .dash{stroke-dasharray:3 3}
-.plot .top{position:absolute;left:0;top:0;font-size:12px;line-height:1;font-weight:400;color:var(--mut)}
-.held{background:var(--line2);opacity:.35}
-.held.idle{background:repeating-linear-gradient(135deg,var(--bad) 0 1px,transparent 1px 5px);opacity:.8}
-.plot .held{position:absolute;top:0;bottom:0}
-.axis .hours{position:relative;left:0;right:0;bottom:0;border:0}
-.hours b{position:absolute;font-size:12px;line-height:1;font-weight:400;color:var(--mut);white-space:nowrap}
-.now-line{position:absolute;top:0;bottom:0;width:1px;background:var(--mut);pointer-events:none}
-.drag{position:absolute;top:0;bottom:0;background:var(--soft);pointer-events:none}
+/* What a chart says under the pointer. */
 .readout{position:fixed;z-index:9;pointer-events:none;padding:5px 9px;font-size:12px;line-height:1.4;white-space:pre;color:var(--fg);background:var(--elev);border:1px solid var(--line2);border-radius:5px}
-@media (max-width:760px){.track{grid-template-columns:minmax(0,1fr)}.track .says{flex-direction:row;flex-wrap:wrap;gap:0 12px}.plot{height:66px}}
-@media (max-width:760px){.hours .six,.dates .wide,.names .wide{display:none}.legend{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;font-size:var(--t-xs)}}
+@media (max-width:760px){.hours .six,.wide{display:none}.legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px;font-size:var(--t-xs);white-space:normal}}
 /* A mood, wherever one is drawn: its face; pale with its age when it is not now's; the reason it gave under one press. */
 .mf.old{color:var(--mut)}.mf.old:not(details),.mf.old>summary{filter:grayscale(1);opacity:.6}.mf small{display:block;font-size:var(--t-xs);line-height:1}
 .mf>summary{list-style:none;cursor:pointer;font-weight:400;text-align:center}.mf>summary::-webkit-details-marker{display:none}

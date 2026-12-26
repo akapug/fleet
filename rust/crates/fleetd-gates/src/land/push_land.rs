@@ -20,9 +20,10 @@ struct PushLandSettings {
 
 impl PushLandSettings {
     fn read(fab_home: &Path) -> Self {
+        use fleetd_infra::settings_spec::{fab as spec, SpecReader};
         let doc = override_doc(fab_home);
         let at = now();
-        let int = |key: &str, min: i64, max: i64| over(&doc, key, at).and_then(Value::as_i64).filter(|n| (min..=max).contains(n));
+        let reader = SpecReader::from_map(&doc, at);
         let held_refs = over(&doc, "land.held_refs", at)
             .and_then(Value::as_array)
             .filter(|refs| refs.iter().all(Value::is_string))
@@ -30,11 +31,10 @@ impl PushLandSettings {
             .unwrap_or_default();
         PushLandSettings {
             held_refs,
-            walk_max: int("land.git_walk_max", 1, 100_000_000).map_or(200_000, |n| n as usize),
-            range_merges_max: int("land.range_merges_max", 1, 1_000_000)
-                .map_or(crate::land::pushhook::RANGE_MERGES_MAX, |n| n as usize),
-            clock_skew: int("land.git_clock_skew_s", 0, 31_536_000).unwrap_or(86_400),
-            git_timeout: Duration::from_secs(int("land.git_read_timeout_s", 1, 3600).unwrap_or(120) as u64),
+            walk_max: reader.usize(&spec::LAND_GIT_WALK_MAX),
+            range_merges_max: reader.usize(&spec::LAND_RANGE_MERGES_MAX),
+            clock_skew: reader.int(&spec::LAND_GIT_CLOCK_SKEW_S),
+            git_timeout: Duration::from_secs(reader.int(&spec::LAND_GIT_READ_TIMEOUT_S) as u64),
         }
     }
 }

@@ -29,6 +29,11 @@ pub(crate) fn pick(what: &str, on: &str, chips: &str, open: bool) -> String {
     format!("<details class=\"pick\"{}><summary>{}: <b>{}</b></summary><div class=\"chips\">{chips}</div></details>", if open { " open" } else { "" }, esc(what), esc(on))
 }
 
+/// One of a row of choices (`.ctl`): the one that is on is a word, every other a link to its own address, escaped already.
+pub(crate) fn choice(on: bool, href: &str, word: &str) -> String {
+    if on { format!("<b aria-current=\"true\">{}</b>", esc(word)) } else { format!("<a href=\"{href}\">{}</a>", esc(word)) }
+}
+
 /// One screen's frame.
 pub(crate) fn sheet(id: &str, body: &str) -> String {
     format!("<section class=\"sheet\" id=\"{}\">{body}</section>", esc(id))
@@ -39,13 +44,43 @@ pub(crate) fn swatch(color: &str) -> String {
     format!("<i style=\"background:{color}\"></i>")
 }
 
-/// One series of a stacked chart: a value per bucket, drawn in `color` (a token of console_look.css). `about` says what
-/// counts in it, for the hover on its name.
+/// One series of a stacked chart: a value per bucket, drawn in `color` (a token of console_look.css). `href`
+/// (escaped, or empty) is where a press on its name leads.
 pub(crate) struct Series {
     pub label: String,
     pub color: &'static str,
-    pub about: String,
     pub values: Vec<f64>,
+    pub href: String,
+}
+
+/// A stacked chart: one bar per bucket (its start, epoch seconds), `step_s` long, the first series at the bottom.
+pub(crate) struct Bars<'a> {
+    pub buckets: &'a [i64],
+    pub step_s: i64,
+    pub series: &'a [Series],
+    /// One thin line across the bars with its name; a bucket where it is None breaks it.
+    pub over: Option<(&'a str, &'a [Option<f64>])>,
+    /// The line is left undrawn and out of the scale; the hover still says it.
+    pub over_hidden: bool,
+    /// The chart in words, for a reader who does not see it.
+    pub what: &'a str,
+    /// The bars nobody sampled, where the caller knows them.
+    pub unread: &'a [bool],
+    /// Where a press on a bar leads (escaped), and the bar that is on.
+    pub href: Option<&'a dyn Fn(i64) -> String>,
+    pub on: Option<usize>,
+    /// Drawn over the plot, in fractions of its width.
+    pub notes: &'a [Note],
+}
+
+/// What stands over a stretch of the plot: a time before the record, bars counted again, a moment something changed. Its
+/// words, where it has any, stand in its middle.
+pub(crate) struct Note { pub from: f64, pub to: f64, pub kind: &'static str, pub says: String }
+
+impl<'a> Bars<'a> {
+    pub(crate) fn of(buckets: &'a [i64], series: &'a [Series], what: &'a str) -> Bars<'a> {
+        Bars { buckets, step_s: 1800, series, over: None, over_hidden: false, what, unread: &[], href: None, on: None, notes: &[] }
+    }
 }
 
 /// The plot's own vertical units (`0..PLOT_H`), with one horizontal unit per bucket (`0..n`). The SVG stretches to the
@@ -56,16 +91,16 @@ const PLOT_H: f64 = 100.0;
 const TITLE_LINES_MAX: usize = 4;
 const TITLE_TOP_SHOWN: usize = 3;
 
-/// Stacked bars over time: one bar per bucket (its start, epoch seconds), the first series at the bottom. Hovering a bar
-/// says what it holds. A band thick and long enough carries its own name. `over` is one thin line across the bars with
-/// its name; a bucket where it is None breaks it. No script.
-pub(crate) fn stacked_bars(buckets: &[i64], series: &[Series], over: Option<(&str, &[Option<f64>])>, what: &str) -> String {
+/// Stacked bars over time. Hovering a bar says what it holds, and a press on it asks for its own address. A band thick
+/// and long enough carries its own name. No script.
+pub(crate) fn stacked_bars(b: &Bars) -> String {
+    let (buckets, series, over) = (b.buckets, b.series, b.over);
     let n = buckets.len().max(1);
     let value = |s: &Series, i: usize| s.values.get(i).copied().filter(|v| *v > 0.0).unwrap_or(0.0);
     let line = |i: usize| over.and_then(|(_, l)| l.get(i).copied().flatten());
     // The scale is the tallest stacked bar (one bucket's total) or the line, not one series' sum.
     let tallest = (0..n)
-        .map(|i| series.iter().map(|s| value(s, i)).sum::<f64>().max(line(i).unwrap_or(0.0)))
+        .map(|i| series.iter().map(|s| value(s, i)).sum::<f64>().max(line(i).filter(|_| !b.over_hidden).unwrap_or(0.0)))
         .fold(1.0_f64, f64::max)
         .ceil() as u64;
     let step: u64 = if tallest > 30 { (tallest / 4).next_multiple_of(10).max(10) } else if tallest > 12 { 5 } else { 2 };
@@ -116,18 +151,23 @@ pub(crate) fn stacked_bars(buckets: &[i64], series: &[Series], over: Option<(&st
             acc = next;
         }
         let mut said = String::new();
+        if over.is_some() && bucket_vals.len() > 1 {
+            let _ = write!(said, "\nin all {}", nice(acc));
+        }
         if bucket_vals.len() <= TITLE_LINES_MAX {
             for (v, _, label) in &bucket_vals {
-                let _ = write!(said, "\n{} {label}", nice(*v));
+                let _ = write!(said, "\n{label} {}", nice(*v));
             }
         } else {
             bucket_vals.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for (v, _, label) in bucket_vals.iter().take(TITLE_TOP_SHOWN) {
-                let _ = write!(said, "\n{} {label}", nice(*v));
+                let _ = write!(said, "\n{label} {}", nice(*v));
             }
+            // Beside the whole, the rest is said by it.
             let rest = &bucket_vals[TITLE_TOP_SHOWN..];
-            let rest_sum: f64 = rest.iter().map(|(v, _, _)| *v).sum();
-            let _ = write!(said, "\n{} other ({})", nice(rest_sum), rest.len());
+            if over.is_none() {
+                let _ = write!(said, "\n{} others {}", rest.len(), nice(rest.iter().map(|(v, _, _)| *v).sum()));
+            }
         }
         match (line(i), over) {
             (Some(v), Some((name, _))) => {
@@ -145,10 +185,10 @@ pub(crate) fn stacked_bars(buckets: &[i64], series: &[Series], over: Option<(&st
                 if !next_same {
                     let _ = write!(over_path, "H{}", xi + 1);
                 }
-                let _ = write!(said, "\n{} {name}", nice(v));
+                let _ = write!(said, "\n{name} {}", nice(v));
             }
             (None, Some(_)) => {
-                said.push_str("\nno sample");
+                said.push_str(if b.unread.get(i).copied().unwrap_or(true) { "\nno sample" } else { "\nallowed not known" });
                 over_pen = None;
             }
             _ => {}
@@ -156,7 +196,12 @@ pub(crate) fn stacked_bars(buckets: &[i64], series: &[Series], over: Option<(&st
         let wall = Wall::at(&zone, *at);
         let abbr = zone.abbr_at(*at);
         let zone_word = if abbr.is_empty() { String::new() } else { format!(" {}", esc(&abbr)) };
-        let _ = write!(hits, "<rect x=\"{xi}\"><title>{} {}{}{}</title></rect>", wall.date_word(), wall.compact_clock(), zone_word, esc(&said));
+        let on = if b.on == Some(i) { " class=\"on\"" } else { "" };
+        let title = format!("<title>{} {}{}{}</title>", wall.date_word(), wall.compact_clock(), zone_word, esc(&said));
+        let _ = match b.href {
+            Some(href) => write!(hits, "<a href=\"{}\">{title}<rect{on} x=\"{xi}\"/></a>", href(*at)),
+            None => write!(hits, "<rect{on} x=\"{xi}\">{title}</rect>"),
+        };
     }
     let mut bars = String::new();
     for (s, d) in series.iter().zip(&paths) {
@@ -164,9 +209,14 @@ pub(crate) fn stacked_bars(buckets: &[i64], series: &[Series], over: Option<(&st
             let _ = write!(bars, "<path style=\"stroke:{}\" d=\"{d}\"/>", s.color);
         }
     }
-    let mut names = band_names(n, series, ymax);
+    let mut names: String = b.notes.iter().map(|m| {
+        let mut out = format!("<i class=\"{}\" style=\"left:{:.2}%;width:{:.2}%\"></i>", m.kind, m.from * 100.0, (m.to - m.from) * 100.0);
+        if !m.says.is_empty() { let _ = write!(out, "<b style=\"left:{:.1}%;top:50%\">{}</b>", (m.from + m.to) * 50.0, esc(&m.says)); }
+        out
+    }).collect();
+    names.push_str(&band_names(n, series, ymax));
     let mut line_svg = String::new();
-    if let Some((name, values)) = over {
+    if let Some((name, values)) = over.filter(|_| !b.over_hidden) {
         if !over_path.is_empty() {
             let _ = write!(line_svg, "<path class=\"over\" d=\"{over_path}\"/>");
         }
@@ -175,9 +225,9 @@ pub(crate) fn stacked_bars(buckets: &[i64], series: &[Series], over: Option<(&st
         }
     }
     format!(
-        "<div class=\"stack-chart\"><div class=\"scale\">{scale}</div><svg viewBox=\"0 0 {n} {PLOT_H}\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{}\"><path class=\"grid\" d=\"{grid}\"/><g transform=\"translate(.5)\" stroke-width=\"0.86\">{bars}</g>{line_svg}<g class=\"hit\" style=\"--w:1px\">{hits}</g></svg><div class=\"names\">{names}</div>{}</div>",
-        esc(what),
-        time_axis(buckets, &zone)
+        "<div class=\"stack-chart\"><div class=\"scale\">{scale}</div><svg viewBox=\"0 0 {n} {PLOT_H}\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{}\"><path class=\"grid\" d=\"{grid}\"/><g transform=\"translate(.5)\" stroke-width=\"0.86\">{bars}</g>{line_svg}<g class=\"hit\">{hits}</g></svg><div class=\"names\">{names}</div>{}</div>",
+        esc(b.what),
+        time_axis(buckets, b.step_s, &zone)
     )
 }
 
@@ -207,14 +257,13 @@ fn band_names(n: usize, series: &[Series], ymax: f64) -> String {
         };
         let (phone, wide) = (best(300.0, PHONE_PX), best(1000.0, WIDE_PX));
         if let Some((a, b, floor, ceil)) = phone.or(wide) {
+            let name = if s.href.is_empty() { esc(&s.label) } else { format!("<a href=\"{}\">{}</a>", s.href, esc(&s.label)) };
             let _ = write!(
                 out,
-                "<b{} title=\"{}\" style=\"left:{:.1}%;top:{:.1}%\">{}</b>",
+                "<b{} style=\"left:{:.1}%;top:{:.1}%\">{name}</b>",
                 if phone.is_some() { "" } else { " class=\"wide\"" },
-                esc(&s.about),
                 (a + b) as f64 / 2.0 / n as f64 * 100.0,
                 (1.0 - (floor + ceil) / 2.0 / ymax) * 100.0,
-                esc(&s.label)
             );
         }
         base = top;
@@ -222,48 +271,56 @@ fn band_names(n: usize, series: &[Series], ymax: f64) -> String {
     out
 }
 
-/// The time axis: an hour word every six hours on the hour (a phone keeps only midnight and noon), and under them one
-/// line of dates, each at its own midnight. A label with no room before the chart's right edge, or a first date with
-/// no room before the next midnight, is left out rather than drawn over its neighbour; dates that only fit on desktop
-/// carry `class="wide"` so a 390 px phone hides them too.
-fn time_axis(buckets: &[i64], zone: &Zone) -> String {
+/// The time axis: hour words on the hour, as far apart as the chart's length needs (a phone keeps every other one), and
+/// under them one line of dates, each under its own midnight. Over three days the days alone. A first date (the day the
+/// chart begins in, at its left edge) with no room before the next midnight is left out rather than drawn over it;
+/// dates that only fit on a wide screen carry `class="wide"` so a 390 px phone hides them too.
+fn time_axis(buckets: &[i64], step_s: i64, zone: &Zone) -> String {
     const HOUR_ROOM: f64 = 4.0;
-    const DATE_ROOM: f64 = 12.0;
-    const PHONE_DATE_ROOM: f64 = 25.0;
+    // Half a date's width, and a whole one with its gap: on a wide screen, then on a phone.
+    const DATE: (f64, f64) = (4.5, 13.0);
+    const PHONE_DATE: (f64, f64) = (12.0, 25.0);
     let n = buckets.len().max(1) as f64;
+    let hours_shown = n * step_s as f64 / 3600.0;
+    let step = if hours_shown <= 8.0 { 1 } else if hours_shown <= 30.0 { 3 } else { 6 };
+    let days_only = hours_shown > 80.0;
     let (mut hours, mut dates) = (String::new(), Vec::<(f64, String, bool)>::new());
+    let mut days = 0;
     for (i, at) in buckets.iter().enumerate() {
         let (left, wall) = (i as f64 / n * 100.0, Wall::at(zone, *at));
         let midnight = wall.minute == 0 && wall.hour == 0;
+        if days_only {
+            if midnight && (HOUR_ROOM..=100.0 - HOUR_ROOM).contains(&left) {
+                days += 1;
+                let _ = write!(hours, "<b{} style=\"left:{left:.1}%\">{}</b>", if days % 2 == 0 { " class=\"six\"" } else { "" }, wall.day());
+            }
+            continue;
+        }
         if i == 0 || midnight {
-            if dates.last().is_some_and(|(before, _, _)| left - before < DATE_ROOM) {
+            let near = |before: f64, room: (f64, f64)| left - before < room.1 + if before == 0.0 { room.0 } else { 0.0 };
+            if dates.last().is_some_and(|(before, _, _)| near(*before, DATE)) {
                 dates.pop();
             }
-            if left <= 100.0 - DATE_ROOM {
-                let mut wide = left > 100.0 - PHONE_DATE_ROOM;
-                if !wide {
-                    if let Some((before, _, prev_wide)) = dates.iter_mut().rev().find(|(_, _, w)| !*w) {
-                        if left - *before < PHONE_DATE_ROOM {
-                            if *before == 0.0 {
-                                *prev_wide = true;
-                            } else {
-                                wide = true;
-                            }
-                        }
+            // The scale's column on the left takes what a date under an early midnight needs.
+            if left <= 100.0 - DATE.0 {
+                let mut wide = i > 0 && left > 100.0 - PHONE_DATE.0;
+                if let Some((before, _, prev_wide)) = dates.iter_mut().rev().find(|(_, _, w)| !*w).filter(|_| !wide) {
+                    if near(*before, PHONE_DATE) {
+                        if *before == 0.0 { *prev_wide = true; } else { wide = true; }
                     }
                 }
                 dates.push((left, wall.day(), wide));
             }
         }
-        if wall.minute == 0 && wall.hour % 6 == 0 && (HOUR_ROOM..=100.0 - HOUR_ROOM).contains(&left) {
-            let class = if wall.hour % 12 == 0 { "" } else { " class=\"six\"" };
+        if wall.minute == 0 && wall.hour % step == 0 && (HOUR_ROOM..=100.0 - HOUR_ROOM).contains(&left) {
+            let class = if wall.hour % (2 * step) == 0 { "" } else { " class=\"six\"" };
             let _ = write!(hours, "<b{class} style=\"left:{left:.1}%\">{}</b>", wall.hour_word());
         }
     }
     let dates: String = dates
         .iter()
         .map(|(left, day, wide)| {
-            let class = if *wide { " class=\"wide\"" } else { "" };
+            let class = match (*left == 0.0, wide) { (true, true) => " class=\"wide first\"", (true, false) => " class=\"first\"", (false, true) => " class=\"wide\"", _ => "" };
             format!("<b{class} style=\"left:{left:.1}%\">{day}</b>")
         })
         .collect();
@@ -406,6 +463,13 @@ pub(crate) fn moment(epoch: f64) -> String {
     format!("{}, {}", wall.date_word(), wall.clock())
 }
 
+/// A stretch of time on the reader's wall clock, "Dec 21, 6:30 PM to 7:00 PM", its second day named where it is another.
+pub(crate) fn stretch(from: i64, to: i64) -> String {
+    let (a, b) = (Wall::at(&Zone::local(), from), Wall::at(&Zone::local(), to));
+    let day = if a.date == b.date || (b.hour, b.minute) == (0, 0) { String::new() } else { format!("{}, ", b.date_word()) };
+    format!("{}, {} to {day}{}", a.date_word(), a.clock(), b.clock())
+}
+
 /// A bucket's start on the reader's wall clock.
 struct Wall {
     date: (i64, i64, i64),
@@ -473,7 +537,8 @@ mod tests {
         body.split("<b").skip(1).map(|b| {
             let left = b.split("left:").nth(1).and_then(|s| s.split('%').next()).and_then(|s| s.parse().ok()).unwrap();
             let word = b.split('>').nth(1).and_then(|s| s.split('<').next()).unwrap().to_owned();
-            (left, word, !b.starts_with(" class=\"six\"") && !b.starts_with(" class=\"wide\""))
+            let class = b.split("style=").next().unwrap_or("");
+            (left, word, !class.contains("six") && !class.contains("wide"))
         }).collect()
     }
 
@@ -481,10 +546,11 @@ mod tests {
     /// A 12 px label takes at most 7.2 px a character; the plot is 850 px wide in a 960 px window and 310 px in 390.
     #[test]
     fn the_time_labels_do_not_overlap_at_960_or_at_390_pixels() {
-        let clear = |labels: &[(f64, String, bool)], plot: f64, centred: bool, what: &str| {
+        let clear = |labels: &[(f64, String, bool)], plot: f64, what: &str| {
+            // A label stands under its own moment; the day the chart begins in stands at its left edge.
             let span = |(left, word, _): &(f64, String, bool)| {
                 let (x, wide) = (left / 100.0 * plot, word.chars().count() as f64 * 7.2);
-                if centred { (x - wide / 2.0, x + wide / 2.0) } else { (x, x + wide) }
+                if *left > 0.0 { (x - wide / 2.0, x + wide / 2.0) } else { (x, x + wide) }
             };
             for two in labels.windows(2) {
                 assert!(span(&two[0]).1 + 4.0 <= span(&two[1]).0, "{what} at {plot} px: {two:?} overlap");
@@ -495,18 +561,18 @@ mod tests {
         for half_hours in 0..48 {
             let end = 1_797_919_200 + half_hours * 1800;
             let buckets: Vec<i64> = (0..97).map(|i| end - (96 - i) * 1800).collect();
-            let html = time_axis(&buckets, &zone);
+            let html = time_axis(&buckets, 1800, &zone);
             let (hours, dates) = (axis(&html, "hours"), axis(&html, "dates"));
             assert!((6..=9).contains(&hours.len()), "few hour labels: {hours:?}");
             assert!((2..=3).contains(&dates.len()), "one line of dates: {dates:?}");
-            clear(&hours, 850.0, true, "hours");
-            clear(&dates, 850.0, false, "dates");
+            clear(&hours, 850.0, "hours");
+            clear(&dates, 850.0, "dates");
             let phone: Vec<_> = hours.into_iter().filter(|(_, _, phone)| *phone).collect();
             assert!((3..=5).contains(&phone.len()), "a phone keeps midnight and noon: {phone:?}");
-            clear(&phone, 310.0, true, "hours");
+            clear(&phone, 310.0, "hours");
             let phone_dates: Vec<_> = dates.into_iter().filter(|(_, _, phone)| *phone).collect();
-            assert!((2..=3).contains(&phone_dates.len()), "a phone keeps two or three dates: {phone_dates:?}");
-            clear(&phone_dates, 310.0, false, "dates");
+            assert!((1..=3).contains(&phone_dates.len()), "a phone keeps one to three dates: {phone_dates:?}");
+            clear(&phone_dates, 310.0, "dates");
         }
     }
 
@@ -561,8 +627,8 @@ mod tests {
     #[test]
     fn a_bar_hover_names_the_zone_its_times_are_in() {
         let buckets = [1_797_919_200, 1_797_921_000];
-        let series = [Series { label: "a".into(), color: "var(--c-build)", about: String::new(), values: vec![1.0, 2.0] }];
-        let html = stacked_bars(&buckets, &series, None, "zone");
+        let series = [Series { label: "a".into(), color: "var(--c-build)", values: vec![1.0, 2.0], href: String::new() }];
+        let html = stacked_bars(&Bars::of(&buckets, &series, "zone"));
         let zone = Zone::local();
         let abbr = zone.abbr_at(buckets[0]);
         if abbr.is_empty() {
@@ -577,16 +643,16 @@ mod tests {
     fn stacked_bars_handles_large_values_and_thin_segments_without_overflow() {
         let buckets = [1_797_919_200, 1_797_921_000];
         let huge = [
-            Series { label: "a".into(), color: "var(--c-build)", about: String::new(), values: vec![i64::MAX as f64, i64::MAX as f64 / 2.0] },
-            Series { label: "b".into(), color: "var(--c-land)", about: String::new(), values: vec![i64::MAX as f64, i64::MAX as f64 / 2.0 + 2.0] },
+            Series { label: "a".into(), color: "var(--c-build)", values: vec![i64::MAX as f64, i64::MAX as f64 / 2.0], href: String::new() },
+            Series { label: "b".into(), color: "var(--c-land)", values: vec![i64::MAX as f64, i64::MAX as f64 / 2.0 + 2.0], href: String::new() },
         ];
-        let html = stacked_bars(&buckets, &huge, None, "huge values");
+        let html = stacked_bars(&Bars::of(&buckets, &huge, "huge values"));
         assert!(html.contains("<svg") && !html.contains("NaN") && !html.contains("inf"), "{html}");
 
         let thin = [
-            Series { label: "a".into(), color: "var(--c-build)", about: String::new(), values: vec![1.0, 240.0] },
+            Series { label: "a".into(), color: "var(--c-build)", values: vec![1.0, 240.0], href: String::new() },
         ];
-        let thin_html = stacked_bars(&buckets, &thin, None, "thin bar");
+        let thin_html = stacked_bars(&Bars::of(&buckets, &thin, "thin bar"));
         assert!(
             !thin_html.contains(" 100V100") && !thin_html.contains(" 100v0"),
             "non-zero bar segment must not collapse to zero height: {thin_html}"

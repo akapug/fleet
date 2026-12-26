@@ -124,7 +124,7 @@ fn front_holds(env: &Env) -> String {
     let now = crate::record::now_epoch();
     let spec = FrontSpec {
         seat: "me".into(), upstream_port: 0, port: 0, route: PathBuf::new(), fleet_home: env.root.clone(),
-        state_root: env.root.join("_global/fleetd-front"), chat_dir: env.root.join("chat"), settings: Default::default(),
+        state_root: env.root.join("_global/fleetd-front"), chat_dir: env.root.join("chat"), settings: Default::default(), release_root: None,
     };
     match (NativeFreezer { proc_root: env.root.join("proc") }).freeze(&spec, now + 600.0, crate::freezer::WALL_HOLD_REASON, now) {
         Ok(Some(_)) => "froze".to_owned(),

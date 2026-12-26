@@ -283,8 +283,26 @@ pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, s: &Setti
                 let measured = r["effective_cap"].as_i64().filter(|_| ev["fallback"] != true && ev["source"].is_string());
                 // A seat whose family's meter is offboarded reads as offboarded, never as a live family (offboard.rs).
                 let off = r["family"].as_str().and_then(|f| crate::offboard::hit(&offs, &[f]));
-                let mut row = json!({"family": if off.is_some() { json!("offboarded") } else { r["family"].clone() }, "model": model, "project": r["project"], "role": r["role"], "live": r["live"], "lanes_cap": r["cap"], "lanes_used": r["running"],
+                // The places its helpers take of its limit, as the spawn door judges them, beside the one count they come from.
+                let (alive, waiting) = (r["running"].as_i64(), r["parked"].as_i64());
+                let taken = alive.map(|n| crate::ceilings::places_taken(r["effective_cap"].as_i64(), n, waiting, crate::ceilings::parked_x(s, Some(name), r["family"].as_str())));
+                let mut row = json!({"family": if off.is_some() { json!("offboarded") } else { r["family"].clone() }, "model": model, "project": r["project"], "role": r["role"], "live": r["live"], "lanes_cap": r["cap"], "lanes_used": taken,
+                    "helpers": {"working": alive.map(|n| n - waiting.unwrap_or(0)), "waiting": waiting, "alive": alive, "at": r["memo_age_s"].as_f64().map(|age| now - age)},
                     "lanes_ceiling": measured, "ceiling_source": if measured.is_some() { ev["source"].clone() } else { Value::Null }});
+                if let Some(would) = r["planner_would_give"].as_u64().or_else(|| ev["parked_would"].as_u64()) {
+                    row["planner_would_give"] = json!(would);
+                }
+                if ev["parked_on_admitting"] == true {
+                    row["ceiling_parked"] = json!(true);
+                }
+                if measured.is_none() {
+                    if let Some(why) = r["effective_why"].as_str().filter(|s| !s.is_empty()) {
+                        row["ceiling_why"] = json!(why);
+                    }
+                }
+                if board["door_b"]["pool_unread"].as_array().is_some_and(|a| a.iter().any(|x| x == name)) {
+                    row["pool_unread"] = json!(true);
+                }
                 row["account"] = match on.get(name) {
                     Some(Ok((account, how))) => account_fact(weeks.as_ref(), account, how, now),
                     Some(Err(why)) => json!({"unknown": why}),
@@ -317,32 +335,145 @@ fn account_fact(pace: Option<&Value>, account: &str, how: &str, now: f64) -> Val
     json!({"label": label, "how": how, "verified_at": now, "week_left_pct": row.filter(|row| fresh && row["state"] != "unread").map_or(Value::Null, |row| row["left_pct"].clone())})
 }
 
+/// Per-seat wordless account plan, unread ceiling reason, and parked-on-admitting flag from fresh `seat-facts.json`.
+#[derive(Default)]
+pub(crate) struct PublishedMeasuredDetails {
+    pub(crate) without_word: BTreeMap<String, u64>,
+    pub(crate) why: BTreeMap<String, String>,
+    pub(crate) parked_on_admitting: std::collections::BTreeSet<String>,
+}
+
+/// Read wordless plan (`planner_would_give`), unread ceiling reason (`ceiling_why`), and parked-on-admitting marker
+/// from fresh `seat-facts.json` (used by Door B's `MEASURED` decider in `fleetd-front` launch attempts).
+pub(crate) fn published_measured_details(root: &Path, now: f64) -> PublishedMeasuredDetails {
+    with_fresh_seat_facts(root, now, |seats| {
+        let mut out = PublishedMeasuredDetails::default();
+        for (name, f) in seats {
+            if let Some(w) = f["planner_would_give"].as_u64() {
+                out.without_word.insert(name.clone(), w);
+            }
+            if let Some(why) = f["ceiling_why"].as_str().filter(|s| !s.is_empty()) {
+                out.why.insert(name.clone(), why.to_owned());
+            }
+            if f["ceiling_parked"] == true {
+                out.parked_on_admitting.insert(name.clone());
+            }
+        }
+        out
+    })
+}
+
 /// Each seat's published measured ceiling (`lanes_ceiling`, `ceiling_source`) while the file is within its own
 /// `max_age_s` of `now`; empty when it is missing, unreadable or stale, so an old reading never bounds a spawn.
 pub(crate) fn published_ceilings(root: &Path, now: f64) -> BTreeMap<String, (u64, String)> {
-    fresh_seat_facts(root, now).iter().filter_map(|(name, f)| {
+    with_fresh_seat_facts(root, now, |seats| {
+        seats.iter().filter_map(|(name, f)| {
+            let lanes = f["lanes_ceiling"].as_u64()?;
+            Some((name.clone(), (lanes, f["ceiling_source"].as_str().unwrap_or("the board's measured ceiling").to_owned())))
+        }).collect()
+    })
+}
+
+/// Each seat's last published `lanes_ceiling` from `seat-facts.json` regardless of `max_age_s` (Door B Item 4:
+/// without a fresh plan, fall back to the last published plan then default, never widen to the family word).
+pub(crate) fn last_published_ceilings(root: &Path) -> BTreeMap<String, (u64, String)> {
+    // fail-open-allow: absent or unreadable seat-facts.json falls back to default cap (1), never widens to family word
+    let Some(doc) = read_seat_facts_doc(root) else { return BTreeMap::new() };
+    doc["seats"].as_object().into_iter().flatten().filter_map(|(name, f)| {
         let lanes = f["lanes_ceiling"].as_u64()?;
-        Some((name.clone(), (lanes, f["ceiling_source"].as_str().unwrap_or("the board's measured ceiling").to_owned())))
+        Some((name.clone(), (lanes, f["ceiling_source"].as_str().unwrap_or("last published ceiling").to_owned())))
     }).collect()
 }
 
 /// Each seat's share as the last board gave it, and the one a `capacity.lane_step_max` cut is measured from with its
 /// instant: {seat: (given, from, at)}, from the same fresh file. A seat no board gave a share has none.
 pub(crate) fn published_shares(root: &Path, now: f64) -> BTreeMap<String, (i64, Option<(i64, f64)>)> {
-    fresh_seat_facts(root, now).iter().filter_map(|(name, f)| {
-        let given = f["lanes_ceiling"].as_i64()?;
-        Some((name.clone(), (given, f["step_from"].as_i64().zip(f["step_at"].as_f64()))))
-    }).collect()
+    with_fresh_seat_facts(root, now, |seats| {
+        seats.iter().filter_map(|(name, f)| {
+            let given = f["lanes_ceiling"].as_i64()?;
+            Some((name.clone(), (given, f["step_from"].as_i64().zip(f["step_at"].as_f64()))))
+        }).collect()
+    })
 }
 
-/// The seats of seat-facts.json while it is within its own `max_age_s` of `now`; empty when it is missing, unreadable or
-/// stale.
-fn fresh_seat_facts(root: &Path, now: f64) -> Map<String, Value> {
+const SEAT_FACTS_CACHE_CAP: usize = 8;
+
+type SeatFactsCacheEntry = (PathBuf, fleetd_infra::filecache::FileStamp, Arc<Value>, u64);
+
+static SEAT_FACTS_CACHE: std::sync::OnceLock<Mutex<Vec<SeatFactsCacheEntry>>> = std::sync::OnceLock::new();
+
+fn seat_facts_cache() -> &'static Mutex<Vec<SeatFactsCacheEntry>> {
+    SEAT_FACTS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "planner.usagefold.seat_facts_cache",
+                "usagefold.rs:SEAT_FACTS_CACHE",
+                "SEAT_FACTS_CACHE_CAP",
+            )
+            .bound(SEAT_FACTS_CACHE_CAP);
+            let Some(held) = SEAT_FACTS_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c.iter().map(|(_, _, _, sz)| *sz).sum();
+                r.entries(c.len()).bytes(bytes)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+/// Stat-keyed settled read of `.state/rulehost/seat-facts.json` (0 bytes on warm calls, invalidates immediately on change).
+fn read_seat_facts_doc(root: &Path) -> Option<Arc<Value>> {
     let path = root.join(".state/rulehost/seat-facts.json");
-    let Ok(bytes) = fleetd_infra::filecache::read_bounded(&path, 8 << 20) else { return Map::new() };
-    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return Map::new() };
+    let before = fleetd_infra::filecache::settled_file(&path);
+    let cache = seat_facts_cache();
+    if let Some((stamp, true)) = before {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _, _)| p == &path && *s == stamp) {
+            let doc = Arc::clone(&held[pos].2);
+            fleetd_infra::filecache::touch(&mut held, pos);
+            return Some(doc);
+        }
+    }
+    let Ok(bytes) = fleetd_infra::filecache::read_bounded(&path, 8 << 20) else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _, _)| p != &path);
+        return None;
+    };
+    let raw_len = bytes.len() as u64;
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _, _)| p != &path);
+        return None;
+    };
+    let arc = Arc::new(doc);
+    if let Some((stamp, true)) = before {
+        if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            fleetd_infra::filecache::hold_newest(&mut held, SEAT_FACTS_CACHE_CAP, (path, stamp, Arc::clone(&arc), raw_len), |a, b| a.0 == b.0);
+        } else {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _, _)| p != &path);
+        }
+    } else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _, _)| p != &path);
+    }
+    Some(arc)
+}
+
+/// The seats of seat-facts.json while it is fresh, as an owned map.
+pub(crate) fn fresh_seat_facts(root: &Path, now: f64) -> Map<String, Value> {
+    with_fresh_seat_facts(root, now, Map::clone)
+}
+
+/// Borrow the seats map of `seat-facts.json` while it is within its own `max_age_s` of `now`; empty when missing,
+/// unreadable, or stale.
+fn with_fresh_seat_facts<R: Default>(root: &Path, now: f64, f: impl FnOnce(&Map<String, Value>) -> R) -> R {
+    let Some(doc) = read_seat_facts_doc(root) else { return R::default() };
     let fresh = doc["at"].as_f64().zip(doc["max_age_s"].as_f64()).is_some_and(|(at, max)| (0.0..=max).contains(&(now - at)));
-    doc["seats"].as_object().filter(|_| fresh).cloned().unwrap_or_default()
+    match doc["seats"].as_object().filter(|_| fresh) {
+        Some(seats) => f(seats),
+        None => R::default(),
+    }
 }
 
 pub(crate) fn publish_seat_facts_error(root: &Path, reason: &str, now: f64) {
@@ -635,6 +766,52 @@ mod audit18_fail_open_state_tests {
         std::fs::remove_file(&link).unwrap();
         assert!(pass.wants(&trigger), "unlinking fleet-claude-home must wake seat-facts");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: stuck: per-seat published_ceilings re-reads seat-facts.json uncached every seat every idle-seat tick
+    #[test]
+    fn published_ceilings_hits_settled_seat_facts_cache_and_invalidates_on_change() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("usagefold-ceil-cache-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let now = 1_700_000_000.0;
+        let seats: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({
+                    "seat": format!("seat-{i:02}"), "cap": 16, "running": 2, "effective_cap": 4,
+                    "effective_cap_evidence": {"source": format!("mode claude SIP: padded reason {i:04} {}", "x".repeat(300)), "fallback": false}
+                })
+            })
+            .collect();
+        let board = json!({"projects": {"p": {"seats": seats}}});
+        publish_seat_facts(&dir, &board, now, &Settings::from_doc(Map::new()), &|_| None, None);
+        let sf = dir.join(".state/rulehost/seat-facts.json");
+        assert!(std::fs::metadata(&sf).unwrap().len() > 20_000);
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        assert_eq!(published_ceilings(&dir, now + 30.0).get("seat-00").map(|(l, _)| *l), Some(4));
+        #[cfg(target_os = "linux")]
+        {
+            let b0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+            for _ in 0..30 {
+                assert_eq!(published_ceilings(&dir, now + 30.0).get("seat-00").map(|(l, _)| *l), Some(4));
+            }
+            let warm = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b0);
+            assert!(warm < 4096, "30 warm published_ceilings calls must hit seat-facts cache (< 4 KiB, got {warm} B)");
+        }
+        // Rewrite with a new ceiling and newer mtime: cache must invalidate immediately.
+        let board2 = json!({"projects": {"p": {"seats": [
+            {"seat": "seat-00", "cap": 16, "running": 2, "effective_cap": 7,
+             "effective_cap_evidence": {"source": "mode claude OPEN", "fallback": false}}
+        ]}}});
+        publish_seat_facts(&dir, &board2, now + 60.0, &Settings::from_doc(Map::new()), &|_| None, None);
+        assert_eq!(published_ceilings(&dir, now + 65.0).get("seat-00").map(|(l, _)| *l), Some(7));
+        assert!(
+            fleetd_infra::heap::registered().iter().any(|r| r.owner == "planner.usagefold.seat_facts_cache"),
+            "seat-facts cache must register with heap census"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

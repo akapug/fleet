@@ -1,4 +1,15 @@
+//! 1. a path under a never-track prefix (the shipped table below, plus the machine-local list
+//!    `<fleet global>/never-track.txt` or `$FAB_NEVER_TRACK_LOCAL`);
+//! 2. a private needle (`<fleet global>/private-needles.txt` or `$FAB_PRIVATE_NEEDLES`) in the PATH;
+//! 3. bulk data: a blob over the 1 MiB ceiling, or bulk-shaped (archive/database magic, a WordPress export, a database dump,
+//!    a browser-session snapshot), unless the published trunk already holds that blob or `.gitattributes` declares
+//!    `fleet-bulk=ok` (or `=quotes` for source that quotes a dump or export);
+//! 4. twenty or more distinct non-reserved e-mail addresses ADDED across the commit;
+//! 5. a private needle in the CONTENT this commit adds, with the shared exemptions (the committing identity's own address;
+//!    this private repository's own names via `rail_private_name::own_names_at`, matching `checks/pushed.go`; a line that
+//!    carries a non-own needle no more often than a parent's copy).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -48,6 +59,59 @@ const PRE_EXISTING: &str = " — ALREADY IN HEAD, so this commit is not the leak
 
 fn pre_existing(parents: usize) -> String {
     if parents < 2 { PRE_EXISTING.to_owned() } else { PRE_EXISTING.replacen("ALREADY IN HEAD", "ALREADY IN A PARENT OF THIS MERGE", 1) }
+}
+
+/// The commit guard setting beside the other commitguard ones (`commit_guard.edit_checks_timeout_s`, shipped in
+/// `shipped_fab.json`): how many files of HEAD a needle already standing there may hold before its per-file note
+/// collapses to ONE line for the needle, said at most once a day for the repository. Shipped 20.
+const PRE_EXISTING_NOTE_FILES: &str = "commit_guard.pre_existing_note_files";
+const PRE_EXISTING_NOTE_FILES_SHIPPED: usize = 20;
+
+/// The setting as this fleet reads it: a host or project override, else the shipped 20. A settings authority that
+/// does not read falls back to the shipped number — the quieting is a note, never a door.
+fn pre_existing_note_files(repo: &Repo) -> usize {
+    let global = repo_fleet_global(repo);
+    let home = repo.var("FAB_HOME").map_or_else(|| global.parent().unwrap_or(&global).to_path_buf(), PathBuf::from);
+    let read = || fleetd_store::settings::products::Product::fab(&home, Some(&global), fleetd_store::settings::catalog::Catalog::shipped_fab())
+        .lookup(PRE_EXISTING_NOTE_FILES, None)
+        .and_then(|(v, _)| match v {
+            fleetd_infra::pyjson::PyJson::Int(digits) => digits.parse::<usize>().ok(),
+            _ => None,
+        });
+    read().unwrap_or(PRE_EXISTING_NOTE_FILES_SHIPPED).max(1)
+}
+
+/// How many files of HEAD carry `needle`: ONE `git grep -l` per needle, its word on stdin so no argv carries it.
+/// None where HEAD cannot be read (no commit yet, a timeout): the per-file line then stays, never the quieting.
+fn head_files_holding(repo: &Repo, needle: &str) -> Option<usize> {
+    let out = repo.git_in(&["grep", "-l", "-i", "-F", "-f", "-", "HEAD"], Some(needle.as_bytes()));
+    (out.rc == Some(0)).then(|| out.text().lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+/// This repository's stamp of the day the quieted line for `needle_index` last printed (its git common dir, so every
+/// work tree of one repository shares it, and each needle gets its own stamp). None where the repo has no git dir.
+fn quiet_stamped_today(repo: &Repo, needle_index: usize) -> Option<PathBuf> {
+    let store = repo.dirs().map(|(_, common)| common)?;
+    let name = store.to_string_lossy().chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect::<String>();
+    let at = today_ymd();
+    Some(repo_fleet_global(repo).join("never-track-quiet").join(format!("{name}.n{needle_index}.{at}")))
+}
+
+/// UTC calendar date as `YYYY-MM-DD` for an epoch second count.
+fn ymd_from_secs(secs: i64) -> String {
+    let (y, m, d) = fleetd_infra::time::civil_from_days(secs.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Today's date as YYYY-MM-DD, UTC.
+fn today_ymd() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    ymd_from_secs(secs)
+}
+
+fn repo_fleet_global(repo: &Repo) -> PathBuf {
+    repo.var("FLEET_HOME").filter(|v| !v.is_empty()).map_or_else(fleet_global, |home| Path::new(&home).join("_global"))
 }
 
 pub fn fleet_global() -> PathBuf {
@@ -136,12 +200,6 @@ fn offsets(text: &str, needle: &str) -> Vec<usize> {
     (0..=t.len() - n.len()).filter(|&i| t[i..i + n.len()] == n[..]).collect()
 }
 
-fn context_occurrence(text: &str, at: usize, needle: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let end = at + needle.chars().count();
-    (at == 0 || !chars[at - 1].is_alphanumeric()) && (end >= chars.len() || !chars[end].is_alphanumeric())
-}
-
 fn needle_spans(full: &[u8], added: Option<&[u8]>, needle: &str) -> Vec<(usize, usize, usize)> {
     let nb = lower(needle.as_bytes());
     let lines: Option<BTreeSet<&[u8]>> = added.map(|a| a.split(|b| *b == b'\n').collect());
@@ -158,10 +216,8 @@ fn needle_spans(full: &[u8], added: Option<&[u8]>, needle: &str) -> Vec<(usize, 
     spans
 }
 
-fn private_needle_count(blob: &[u8], needle: &str, own_context: bool) -> usize {
-    let text = String::from_utf8_lossy(blob);
-    let at = offsets(&text, needle);
-    if own_context { at.into_iter().filter(|a| !context_occurrence(&text, *a, needle)).count() } else { at.len() }
+fn private_needle_count(blob: &[u8], needle: &str) -> usize {
+    offsets(&String::from_utf8_lossy(blob), needle).len()
 }
 
 fn identity_emails(repo: &Repo) -> BTreeSet<String> {
@@ -179,123 +235,6 @@ fn identity_emails(repo: &Repo) -> BTreeSet<String> {
         }
     }
     emails
-}
-
-fn network_identity(url: &str) -> BTreeSet<String> {
-    let none = BTreeSet::new();
-    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || (c as u32) < 32) {
-        return none;
-    }
-    let url = if url.contains("://") {
-        url.to_owned()
-    } else {
-        // scp form: [user@]host:path
-        let (head, path) = match url.split_once(':') { Some(p) => p, None => return none };
-        let host = head.rsplit_once('@').map_or(head, |(_, h)| h);
-        if head.matches('@').count() > 1 || host.is_empty() || host.contains('/') || path.is_empty() || path.contains(['?', '#'])
-            || head.split_once('@').is_some_and(|(u, _)| u.is_empty() || u.contains(['/', ':'])) {
-            return none;
-        }
-        format!("ssh://{host}/{path}")
-    };
-    let Some((scheme, rest)) = url.split_once("://") else { return none };
-    if !matches!(scheme, "https" | "http" | "ssh" | "git") || rest.contains(['?', '#']) {
-        return none;
-    }
-    let (authority, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => return none };
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (hostport, None),
-    };
-    if let Some(p) = port {
-        if p.parse::<u32>().map_or(true, |n| n == 0 || n >= 65536) {
-            return none;
-        }
-    }
-    let host = host.to_ascii_lowercase();
-    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
-        return none;
-    }
-    let mut parts: Vec<String> = path.trim_matches('/').split('/').map(str::to_owned).collect();
-    if parts.iter().any(|p| p.is_empty() || p == "." || p == ".." || !p.chars().all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c))) {
-        return none;
-    }
-    let last = parts.pop().unwrap_or_default();
-    let last = last.strip_suffix(".git").unwrap_or(&last).to_owned();
-    if last.is_empty() || last == "." || last == ".." {
-        return none;
-    }
-    parts.push(last);
-    let mut out: BTreeSet<String> = parts.into_iter().collect();
-    out.insert(host);
-    out
-}
-
-fn remote_urls(base: &Repo, root: &Path) -> Vec<String> {
-    let repo = Repo { root: root.to_path_buf(), env: base.env.clone() };
-    let o = repo.git(&["config", "-z", "--show-scope", "--get-regexp", r"^remote\..*\.url$"]);
-    if !o.ok() {
-        return Vec::new();
-    }
-    let text = o.text();
-    let mut fields: Vec<&str> = text.split('\0').collect();
-    if fields.last() == Some(&"") {
-        fields.pop();
-    }
-    if !fields.len().is_multiple_of(2) {
-        return Vec::new();
-    }
-    let mut names = BTreeSet::new();
-    for pair in fields.chunks(2) {
-        let (scope, entry) = (pair[0], pair[1]);
-        if let Some((key, _)) = entry.split_once('\n') {
-            if matches!(scope, "local" | "worktree") && key.starts_with("remote.") && key.ends_with(".url") {
-                let name = &key["remote.".len()..key.len() - ".url".len()];
-                if !name.is_empty() {
-                    names.insert(name.to_owned());
-                }
-            }
-        }
-    }
-    names.into_iter().filter_map(|name| {
-        let o = repo.git(&["remote", "get-url", "--", &name]);
-        let t = o.text();
-        (o.ok() && t.ends_with('\n')).then(|| t[..t.len() - 1].to_owned())
-    }).collect()
-}
-
-fn network_repository_identity(base: &Repo) -> BTreeSet<String> {
-    let root = base.root.as_path();
-    let mut identity = BTreeSet::new();
-    for url in remote_urls(base, root) {
-        let direct = network_identity(&url);
-        if !direct.is_empty() {
-            identity.extend(direct);
-            continue;
-        }
-        let local = url.strip_prefix("file://").map(str::to_owned).unwrap_or(url.clone());
-        if url.contains(':') && !url.starts_with("file://") {
-            continue;
-        }
-        let path = root.join(&local);
-        if !path.is_dir() {
-            continue;
-        }
-        let real = std::fs::canonicalize(&path).ok();
-        let probe = Repo { root: path.clone(), env: base.env.clone() };
-        for flag in ["--show-toplevel", "--absolute-git-dir"] {
-            let o = probe.git(&["rev-parse", flag]);
-            let t = o.text();
-            if o.ok() && t.ends_with('\n') && std::fs::canonicalize(&t[..t.len() - 1]).ok() == real {
-                for remote in remote_urls(base, &path) {
-                    identity.extend(network_identity(&remote));
-                }
-                break;
-            }
-        }
-    }
-    identity
 }
 
 // The fixed patterns of the bulk shapes, each compiled once: they judge every staged blob, and compiling them for each one was
@@ -885,8 +824,6 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
     let shown = needles_path.display().to_string();
     let (mut violations, mut notes, mut paths, mut rewrites) = (Vec::new(), Vec::new(), Vec::<String>::new(), Vec::new());
     let idents = if needles.iter().any(|n| n.contains('@')) { identity_emails(repo) } else { BTreeSet::new() };
-    let network = if needles.iter().any(|n| needle_shape(n) == "word") { network_repository_identity(repo) } else { BTreeSet::new() };
-    let own_words: BTreeSet<&String> = needles.iter().filter(|n| needle_shape(n) == "word" && network.iter().any(|c| c.contains(n.as_str()))).collect();
     let offending = |p: &str, paths: &mut Vec<String>| {
         if !paths.iter().any(|x| x == p) {
             paths.push(p.to_owned());
@@ -899,6 +836,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
     }
     let mut addresses: BTreeMap<String, BTreeSet<Vec<u8>>> = BTreeMap::new();
     let parents = git::commit_parents(repo);
+    let mut own_names: Option<super::rail_private_name::OwnNames> = None;
     if parents.len() > 1 {
         notes.push(format!("note: merge in progress — added-ness is measured against all {} parents ({}), so content any parent already carries is not this commit's; a blob's size and bulk shape are measured against HEAD ({}), the branch the merge lands on, and against the published trunk",
             parents.len(), parents.iter().map(|p| &p[..p.len().min(12)]).collect::<Vec<_>>().join(", "), &parents[0][..parents[0].len().min(12)]));
@@ -906,6 +844,26 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
     let bulk_base: Vec<String> = parents.iter().take(1).cloned().collect();
     let credit = git::trunk_credit(repo, &parents);
     let pre = pre_existing(parents.len());
+    // The QUIETING, and only the note it quiets: a needle already standing in many files of HEAD of a private
+    // repository speaks once for the commit, at most once a day for the repository. Every refusal below is untouched.
+    let note_files = pre_existing_note_files(repo);
+    let counted: RefCell<BTreeMap<usize, Option<usize>>> = RefCell::new(BTreeMap::new());
+    let said: RefCell<BTreeSet<usize>> = RefCell::new(BTreeSet::new());
+    // The note for a needle HEAD already carries: the per-file line, or — in a private repository where that needle
+    // holds in more than `note_files` files of HEAD — the one line for the needle, said once a day. None where the
+    // day's line is already said, or where the repository cannot be stamped.
+    let quiet_note = |i: usize, needle: &str, private: bool, row: String| -> Option<String> {
+        if !private { return Some(row); }
+        let Some(files) = *counted.borrow_mut().entry(i).or_insert_with(|| head_files_holding(repo, needle)) else { return Some(row) };
+        if files <= note_files { return Some(row); }
+        if !said.borrow_mut().insert(i) { return None; }
+        let Some(at) = quiet_stamped_today(repo, i) else { return Some(row); };
+        if git::exists(&at) { return None; }
+        if std::fs::create_dir_all(at.parent()?).is_err() || std::fs::write(&at, format!("needle #{i}: {files} file(s) of HEAD\n")).is_err() {
+            return Some(row);
+        }
+        Some(format!("note: private needle #{i} of {shown} already stands in {files} file(s) of HEAD — ordinary text of this private repository. It is NOT blocked by this commit, and this repository prints it at most once a day; it needs its own scrub commit."))
+    };
     let (mut view, skipped) = View::new(repo, &parents, &credit)?;
     if skipped > 0 {
         let held: Vec<&str> = credit.iter().map(|(_, label)| label.as_str()).collect();
@@ -927,15 +885,24 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
             if !contains(&lower(rel.as_bytes()), &lower(needle.as_bytes())) {
                 continue;
             }
-            let at = offsets(rel, needle);
-            if own_words.contains(needle) && at.iter().all(|a| context_occurrence(rel, *a, needle)) {
-                notes.push(format!("{rel} — its PATH carries private needle #{i} of {shown} as its own network repository identity; context only, not a machine-wide exemption"));
-            } else {
-                if new_path {
-                    offending(rel, &mut paths);
+            let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, None, parents.first().map(String::as_str)));
+            match own.reason(&needle.to_lowercase()) {
+                Ok(why) => {
+                    notes.push(format!("{rel} — its PATH carries private needle #{i} of {shown} — own name ({why}), allowed in this private repository"));
                 }
-                let row = format!("{rel} — its PATH carries private needle #{i} of {shown}{}", if new_path { String::new() } else { pre.clone() });
-                if new_path { violations.push(row) } else { notes.push(row) }
+                Err(_) if !contains(&lower(&own.hide(rel.as_bytes(), needle)), &lower(needle.as_bytes())) => {
+                    notes.push(format!("{rel} — its PATH carries private needle #{i} of {shown} — own name (inside the repository's own name), allowed in this private repository"));
+                }
+                Err(why) => {
+                    if new_path {
+                        offending(rel, &mut paths);
+                        let row = format!("{rel} — its PATH carries private needle #{i} of {shown}");
+                        violations.push(row);
+                        notes.push(format!("{rel} — needle #{i}: not own name ({why})"));
+                    } else if let Some(row) = quiet_note(i, needle, own.private(), format!("{rel} — its PATH carries private needle #{i} of {shown}{pre}")) {
+                        notes.push(row);
+                    }
+                }
             }
         }
         let Some((full, added)) = view.payload(rel)? else {
@@ -967,33 +934,34 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                     let w: Vec<String> = spans.iter().map(|(n, a, b)| format!("{rel}:{n}:{a}-{b}")).collect();
                     if w.is_empty() { vec![rel.clone()] } else { w }
                 };
-                let mut wh = place(&spans);
+                let wh = place(&spans);
                 if idents.contains(needle) {
                     notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) at {} place(s): the e-mail this commit's own author or committer header carries, so the commit publishes it anyway and it is NOT blocked", wh.len()));
                     continue;
                 }
-                let own = own_words.contains(needle);
-                if own {
-                    let text = String::from_utf8_lossy(&full).into_owned();
-                    let lines: Vec<&str> = text.split('\n').collect();
-                    let (mut guarded, mut contextual) = (Vec::new(), Vec::new());
-                    for span in &spans {
-                        let (n, a, _) = *span;
-                        if context_occurrence(lines.get(n - 1).copied().unwrap_or(""), a - 1, needle) { contextual.push(*span) } else { guarded.push(*span) }
-                    }
-                    if !contextual.is_empty() {
-                        notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) at {} place(s) as its own network repository identity; context only, not a machine-wide exemption", contextual.len()));
-                    }
-                    if guarded.is_empty() {
+                let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, None, parents.first().map(String::as_str)));
+                let not_own_why = match own.reason(&needle.to_lowercase()) {
+                    Ok(why) => {
+                        notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) at {} place(s) — own name ({why}), allowed in this private repository", wh.len()));
                         continue;
                     }
-                    wh = guarded.iter().map(|(n, a, b)| format!("{rel}:{n}:{a}-{b}")).collect();
+                    Err(why) => why,
+                };
+                // The places inside the repository's own name, written whole, are that name: they are neither named nor counted.
+                let hidden_added = added.as_deref().map(|a| own.hide(a, needle));
+                let spans = needle_spans(&own.hide(&full, needle), hidden_added.as_deref(), needle);
+                if spans.is_empty() && !contains(&lower(&own.hide(added_bytes, needle)), &nb) {
+                    notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) — own name (inside the repository's own name), allowed in this private repository"));
+                    continue;
                 }
+                let wh = place(&spans);
                 if !new_path {
                     let prior = prior.get_or_insert_with(|| parents.iter().filter_map(|p| parent_blob(repo, p, rel)).collect());
-                    let mine = private_needle_count(&full, needle, own);
-                    if mine <= prior.iter().map(|b| private_needle_count(b, needle, own)).max().unwrap_or(0) {
-                        notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) on a line this commit edits, no more often than a parent's copy already does{pre}"));
+                    let mine = private_needle_count(&own.hide(&full, needle), needle);
+                    if mine <= prior.iter().map(|b| private_needle_count(&own.hide(b, needle), needle)).max().unwrap_or(0) {
+                        if let Some(row) = quiet_note(i, needle, own.private(), format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) on a line this commit edits, no more often than a parent's copy already does{pre}")) {
+                            notes.push(row);
+                        }
                         continue;
                     }
                 }
@@ -1001,8 +969,12 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                     violations.push(format!("{at} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped), ADDED BY THIS COMMIT"));
                     rewrites.push(format!("{CORRECTED}{at} (needle #{i}, {kind}-shaped): {}", rewrite(kind)));
                 }
+                notes.push(format!("{rel} — needle #{i}: not own name ({not_own_why})"));
             } else if contains(&full_low, &nb) {
-                notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown}{pre}"));
+                let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, None, parents.first().map(String::as_str)));
+                if let Some(row) = quiet_note(i, needle, own.private(), format!("{rel} — its staged CONTENT carries private needle #{i} of {shown}{pre}")) {
+                    notes.push(row);
+                }
             }
         }
     }
@@ -1075,8 +1047,11 @@ pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
     w(err, "already in history? untracking is NOT a scrub — the scrub ladder is in the devops skill (Repository hygiene).");
     w(err, "scanner: fleetd commit-guard never-track");
     w(err, "false positive? FAB_NEVER_TRACK_SKIP=1 skips this scan for one commit, honoured only under the bypass lease naming it (land.bnw_lease skips=).");
-    for note in &s.notes {
-        w(err, note);
+    if !s.notes.is_empty() {
+        w(err, &format!("noted, not refused: {} note(s):", s.notes.len()));
+        for note in &s.notes {
+            w(err, note);
+        }
     }
     1
 }
@@ -1096,11 +1071,358 @@ mod tests {
         let got = addresses_in(&[&b"mail "[..], &corp, b" and bob@example.com and x@y"].concat());
         assert!(got.contains(&corp) && got.contains(b"bob@example.com".as_slice()) && got.len() == 2);
         assert!(reserved_address(b"bob@example.com") && reserved_address(&[&b"a"[..], b"@", b"b.test"].concat()) && !reserved_address(&corp));
-        assert_eq!(network_identity(&format!("{}@{}:Org/Repo.git", "git", "github.com")), ["Org", "Repo", "github.com"].iter().map(|s| s.to_string()).collect());
-        assert_eq!(network_identity("https://example.com:8443/a/b"), ["a", "b", "example.com"].iter().map(|s| s.to_string()).collect());
-        assert!(network_identity("/local/path").is_empty());
         assert_eq!(size_finding("big.bin", (1 << 20) + 5), "big.bin — a 1,048,581-byte blob (ceiling 1,048,576 bytes, over by 5): not source");
         assert!(sql_source("t.js", b"const q = \"INSERT INTO t VALUES (1)\";\nrun(q);\n"));
         assert!(!sql_source("t.py", b"x = 1\n"));
+    }
+
+    fn nt_scratch(tag: &str) -> (PathBuf, Repo) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-nt-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut repo = Repo::at(&root);
+        for (k, v) in [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")] {
+            repo.env.push((k.into(), v.into()));
+        }
+        assert!(repo.git(&["init", "-q", "-b", "main"]).ok());
+        assert!(repo.git(&["config", "user.name", "Test User"]).ok());
+        assert!(repo.git(&["config", "user.email", "test@example.invalid"]).ok());
+        (root, repo)
+    }
+
+    fn nt_env(repo: &mut Repo, root: &Path) {
+        for (k, v) in [
+            ("FAB_PRIVATE_NEEDLES", root.join("needles.txt")),
+            ("FAB_NEVER_TRACK_LOCAL", root.join("never-track.txt")),
+            ("FLEET_HOME", root.join("home")),
+            ("FAB_HOME", root.join("home")),
+        ] {
+            repo.env.push((k.into(), v.to_string_lossy().into_owned()));
+        }
+    }
+
+    fn run_nt(repo: &Repo) -> (i32, String) {
+        let mut err = Vec::new();
+        let rc = main(&["--staged".into()], repo, &mut err);
+        (rc, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn never_track_reads_the_same_own_names_table() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/commitguard/scan-lines.json")).unwrap();
+        let table = &table["own_names"];
+        let mut wrong = Vec::new();
+        for state in table["states"].as_array().unwrap() {
+            let (root, mut repo) = nt_scratch("table");
+            let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+            std::fs::write(root.join(".git/info/exclude"), "/needles.txt\n/never-track.txt\n/home/\n").unwrap();
+            let mut files = table["files"].as_object().unwrap().clone();
+            files.extend(state["files"].as_object().cloned().unwrap_or_default());
+            for (path, text) in files.iter().filter_map(|(path, text)| Some((path, text.as_str()?))) {
+                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(path), text).unwrap();
+            }
+            if state["settings"] == true {
+                std::fs::create_dir_all(root.join("checks")).unwrap();
+                std::fs::write(root.join("checks/settings.json"), "{}\n").unwrap();
+            }
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "base"]);
+            if state["settings"] == true {
+                git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            }
+            git(&["remote", "add", "origin", table["origin"].as_str().unwrap()]);
+            if let Some(audience) = state["audience"].as_str() {
+                git(&["config", "fab.audience", audience]);
+            }
+            let needles: Vec<&str> = table["needles"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+            std::fs::write(root.join("needles.txt"), needles.join("\n")).unwrap();
+            std::fs::write(root.join("never-track.txt"), "").unwrap();
+            let global = root.join("home/_global");
+            std::fs::create_dir_all(&global).unwrap();
+            let store = repo.dirs().unwrap().1;
+            std::fs::write(global.join("registry.json"), serde_json::json!({"projects": {"zorblnear": {"path": "/nowhere"},
+                (table["registry"].as_str().unwrap()): {"path": store.parent().unwrap()}}}).to_string()).unwrap();
+            let public: Vec<&str> = state["public"].as_str().into_iter().collect();
+            std::fs::write(global.join("settings.json"), serde_json::json!({"judge.public_repos": public}).to_string()).unwrap();
+            let base = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+            nt_env(&mut repo, &root);
+            for case in table["lines"].as_array().unwrap() {
+                std::fs::write(root.join("a.ts"), format!("{}\n", case["line"].as_str().unwrap())).unwrap();
+                assert!(repo.git(&["add", "a.ts"]).ok());
+                // never-track has no checks/settings.json policy of its own: a private repository with
+                // checks/settings.json still frees its own names here (unlike rail_private_name/pushed.go),
+                // while WORLD, unknown audience, and public remotes remain refused.
+                let free = if state["settings"] == true {
+                    case["own"].is_string()
+                } else {
+                    case["own"].is_string() && state["frees"].as_array().unwrap().contains(&case["own"])
+                };
+                let (rc, said) = run_nt(&repo);
+                let label_ok = if free {
+                    said.contains("own name (") && !said.contains("not own name (")
+                } else {
+                    said.contains("not own name (")
+                };
+                if rc != i32::from(!free) || !label_ok || said.contains("zorbl") {
+                    wrong.push(format!("{}, {}: exit {rc} (want {}), said: {said}", state["what"], case["what"], i32::from(!free)));
+                }
+                assert!(repo.git(&["reset", "-q", "--hard", &base]).ok());
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn split_test_file_with_own_slug_passes_while_neighbour_still_refuses() {
+        let (root, mut repo) = nt_scratch("split");
+        let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        std::fs::write(root.join(".git/info/exclude"), "/needles.txt\n/never-track.txt\n/home/\n").unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name": "@zorblscope/app"}"#).unwrap();
+        std::fs::write(root.join("tests/all.test.ts"), "const slug = 'example/ZorblOrigin';\nconst client = 'ZorblOrigin.client';\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        // The remote is not called origin: the repository that reported this calls its own `github`.
+        git(&["remote", "add", "github", "https://github.com/example/ZorblOrigin.git"]);
+        std::fs::write(root.join("needles.txt"), "zorblorigin\nblorig\nzorblscope\nzorblnear\n").unwrap();
+        std::fs::write(root.join("never-track.txt"), "").unwrap();
+        std::fs::create_dir_all(root.join("home/_global")).unwrap();
+        nt_env(&mut repo, &root);
+
+        // Move lines from tests/all.test.ts into a NEW split test file carrying the full owner/name slug and compound identifier.
+        std::fs::write(root.join("tests/all.test.ts"), "// split out\n").unwrap();
+        std::fs::write(root.join("tests/split_part.test.ts"), "import '@zorblscope/shared';\nconst slug = 'example/ZorblOrigin';\nconst client = 'ZorblOrigin.client';\n").unwrap();
+        assert!(repo.git(&["add", "tests/all.test.ts", "tests/split_part.test.ts"]).ok());
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 0, "new split test file with own slug must pass: {said}");
+        assert!(said.contains("own name ("), "must explain own name hit: {said}");
+        assert!(!said.contains("zorbl"), "must never print private needle text: {said}");
+
+        // Same commit also introducing another listed name (`zorblnear`) MUST still be refused with "not own name".
+        std::fs::write(root.join("tests/split_part.test.ts"), "const slug = 'example/ZorblOrigin';\nconst other = 'zorblnear';\n").unwrap();
+        assert!(repo.git(&["add", "tests/split_part.test.ts"]).ok());
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 1, "neighbour needle in same commit must still refuse: {said}");
+        assert!(said.contains("own name (") && said.contains("not own name ("), "each hit must say own name / not own name and why: {said}");
+        assert!(!said.contains("zorbl"), "must never print private needle text: {said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn private_repo_with_own_checks_settings_keeps_own_names_while_public_and_world_stay_refused() {
+        let (root, mut repo) = nt_scratch("own-settings");
+        nt_env(&mut repo, &root);
+        let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        std::fs::write(root.join(".git/info/exclude"), "/needles.txt\n/never-track.txt\n/home/\n").unwrap();
+        std::fs::create_dir_all(root.join("checks")).unwrap();
+        std::fs::write(root.join("checks/settings.json"), "{\"leak\":{}}\n").unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name": "@zorblscope/app"}"#).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["remote", "add", "origin", "https://github.com/example/ZorblOrigin.git"]);
+        std::fs::write(root.join("needles.txt"), "zorblorigin\nexample/zorblorigin\nzorblscope\nzorblnear\n").unwrap();
+        std::fs::write(root.join("never-track.txt"), "").unwrap();
+        let global = root.join("home/_global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"judge.public_repos":[]}"#).unwrap();
+
+        // Private repo with checks/settings.json: own slug + package scope pass in never-track.
+        std::fs::write(root.join("a.ts"), "import '@zorblscope/shared';\nconst slug = 'example/ZorblOrigin';\n").unwrap();
+        git(&["add", "a.ts"]);
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 0, "private repo with checks/settings.json must allow own names in never-track: {said}");
+        assert!(said.contains("own name (") && !said.contains("not own name (") && !said.contains("zorbl"), "{said}");
+
+        // Neighbour needle in the same repo still refuses.
+        std::fs::write(root.join("a.ts"), "const other = 'zorblnear';\n").unwrap();
+        git(&["add", "a.ts"]);
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 1, "neighbour needle must still refuse: {said}");
+        assert!(said.contains("not own name (") && !said.contains("zorbl"), "{said}");
+
+        // WORLD audience refuses own names even with checks/settings.json.
+        std::fs::write(root.join("a.ts"), "const slug = 'example/ZorblOrigin';\n").unwrap();
+        git(&["add", "a.ts"]);
+        git(&["config", "fab.audience", "WORLD"]);
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 1, "WORLD audience must refuse own names: {said}");
+        assert!(said.contains("not own name (repository audience is not private)"), "{said}");
+
+        // Known public remote refuses own names even when audience is TEAM.
+        git(&["config", "fab.audience", "TEAM"]);
+        std::fs::write(global.join("settings.json"), r#"{"judge.public_repos":["example/zorblorigin"]}"#).unwrap();
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 1, "known public remote must refuse own names: {said}");
+        assert!(said.contains("not own name (repository has a public or unreadable remote)"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_clone_resolves_one_hop_own_names_and_refuses_public_world_and_two_hop() {
+        let (parent_root, parent) = nt_scratch("shared-parent");
+        let global = parent_root.join("home/_global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(parent_root.join(".git/info/exclude"), "/needles.txt\n/never-track.txt\n/home/\n").unwrap();
+        std::fs::write(parent_root.join("README.md"), "seed\n").unwrap();
+        assert!(parent.git(&["add", "-A"]).ok());
+        assert!(parent.git(&["commit", "-qm", "base"]).ok());
+        // Parent's sole remote is named `github` (not `origin`), and it is registered as `ZorblHub`.
+        assert!(parent.git(&["remote", "add", "github", "https://github.com/example/ZorblOrigin.git"]).ok());
+        std::fs::write(parent_root.join("needles.txt"), "zorblhub\nzorblorigin\nexample/zorblorigin\nzorblnear\n").unwrap();
+        std::fs::write(parent_root.join("never-track.txt"), "").unwrap();
+        let parent_store = parent.dirs().unwrap().1;
+        std::fs::write(
+            global.join("registry.json"),
+            serde_json::json!({"projects": {"ZorblHub": {"path": parent_store.parent().unwrap()}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"judge.public_repos":[]}"#).unwrap();
+
+        let clone_root = parent_root.parent().unwrap().join(format!(
+            "g5-nt-shared-clone-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&clone_root);
+        let status = std::process::Command::new("git")
+            .args(["clone", "-q", "--shared"])
+            .arg(&parent_root)
+            .arg(&clone_root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git clone --shared failed");
+
+        let mut clone = Repo::at(&clone_root);
+        for (k, v) in [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ] {
+            clone.env.push((k.into(), v.into()));
+        }
+        nt_env(&mut clone, &parent_root);
+        assert!(clone.git(&["config", "user.name", "Test User"]).ok());
+        assert!(clone.git(&["config", "user.email", "test@example.invalid"]).ok());
+
+        // One-hop resolves parent's owner/name slug + repo name + registry name in the --shared clone.
+        std::fs::write(clone_root.join("split.test.ts"), "const slug = 'example/ZorblOrigin';\nconst hub = 'ZorblHub';\n").unwrap();
+        assert!(clone.git(&["add", "split.test.ts"]).ok());
+        let (rc, said) = run_nt(&clone);
+        assert_eq!(rc, 0, "--shared clone must resolve one-hop own slug and registry name: {said}");
+        assert!(said.contains("own name (") && !said.contains("not own name (") && !said.contains("zorbl"), "{said}");
+
+        // Neighbour needle in the same commit still refuses.
+        std::fs::write(clone_root.join("split.test.ts"), "const slug = 'example/ZorblOrigin';\nconst other = 'zorblnear';\n").unwrap();
+        assert!(clone.git(&["add", "split.test.ts"]).ok());
+        let (rc, said) = run_nt(&clone);
+        assert_eq!(rc, 1, "neighbour needle in --shared clone must still refuse: {said}");
+        assert!(said.contains("own name (") && said.contains("not own name (") && !said.contains("zorbl"), "{said}");
+
+        // Two-hop clone (clone of clone) must NOT resolve parent's hosted slug (one hop only).
+        let hop2_root = parent_root.parent().unwrap().join(format!(
+            "g5-nt-shared-hop2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&hop2_root);
+        let status = std::process::Command::new("git")
+            .args(["clone", "-q", "--shared"])
+            .arg(&clone_root)
+            .arg(&hop2_root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "second git clone --shared failed");
+        let mut hop2 = Repo::at(&hop2_root);
+        for (k, v) in [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")] {
+            hop2.env.push((k.into(), v.into()));
+        }
+        nt_env(&mut hop2, &parent_root);
+        std::fs::write(hop2_root.join("a.ts"), "const slug = 'example/ZorblOrigin';\n").unwrap();
+        assert!(hop2.git(&["add", "a.ts"]).ok());
+        let (rc, said) = run_nt(&hop2);
+        assert_eq!(rc, 1, "two-hop local clone must not inherit grandparent slug: {said}");
+        assert!(said.contains("not own name (") && !said.contains("zorbl"), "{said}");
+
+        // Parent with WORLD audience refuses own names in --shared clone.
+        std::fs::write(clone_root.join("split.test.ts"), "const slug = 'example/ZorblOrigin';\n").unwrap();
+        assert!(clone.git(&["add", "split.test.ts"]).ok());
+        assert!(parent.git(&["config", "fab.audience", "WORLD"]).ok());
+        let (rc, said) = run_nt(&clone);
+        assert_eq!(rc, 1, "--shared clone of WORLD parent must refuse own names: {said}");
+        assert!(said.contains("not own name (repository audience is not private)"), "{said}");
+
+        // Parent with known public remote refuses own names in --shared clone.
+        assert!(parent.git(&["config", "fab.audience", "TEAM"]).ok());
+        std::fs::write(global.join("settings.json"), r#"{"judge.public_repos":["example/zorblorigin"]}"#).unwrap();
+        let (rc, said) = run_nt(&clone);
+        assert_eq!(rc, 1, "--shared clone of public parent must refuse own names: {said}");
+        assert!(said.contains("not own name (repository has a public or unreadable remote)"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&hop2_root);
+        let _ = std::fs::remove_dir_all(&clone_root);
+        let _ = std::fs::remove_dir_all(&parent_root);
+    }
+
+    #[test]
+    fn a_pre_existing_needle_over_the_setting_prints_one_line_once_a_day_and_a_new_one_still_refuses() {
+        assert_eq!(ymd_from_secs(0), "1970-01-01");
+        assert_eq!(ymd_from_secs(1_798_254_663), "2026-12-26");
+        let day = today_ymd();
+        assert_eq!(day.len(), 10, "stamp date must be YYYY-MM-DD with no hour:minute suffix: {day}");
+        assert!(!day.contains(':') && !day.contains(' '), "stamp date must not vary by minute: {day}");
+
+        let (root, mut repo) = nt_scratch("quiet");
+        nt_env(&mut repo, &root);
+        let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        std::fs::write(root.join(".git/info/exclude"), "/needles.txt\n/never-track.txt\n").unwrap();
+        for n in 1..=30 {
+            std::fs::write(root.join(format!("f{n}.txt")), format!("ordinary text mentioning zorblword and quuxword here {n}\n")).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        std::fs::write(root.join("needles.txt"), "zorblword\nquuxword\n").unwrap();
+        std::fs::write(root.join("never-track.txt"), "").unwrap();
+        std::fs::create_dir_all(root.join("home/_global")).unwrap();
+
+        // One of the thirty edited: each needle over the threshold gets ONE quieted line, and the commit is not blocked.
+        std::fs::write(root.join("f3.txt"), "ordinary text mentioning zorblword and quuxword here three\n").unwrap();
+        git(&["add", "f3.txt"]);
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 0, "a pre-existing needle must not block the commit: {said}");
+        assert_eq!(said.lines().filter(|l| l.contains("30 file(s) of HEAD")).count(), 2, "one line per needle over threshold, with its count: {said}");
+        assert!(said.contains("private needle #1") && said.contains("private needle #2"), "needle #1's stamp must not silence needle #2: {said}");
+        assert!(!said.contains("zorbl") && !said.contains("quux"), "must never print the needle text: {said}");
+        assert!(!said.contains("ALREADY IN HEAD"), "the per-file line must give way to the one line: {said}");
+
+        // Stamps live inside repo's FLEET_HOME/_global/never-track-quiet with YYYY-MM-DD names (never host ~/.fleet).
+        let quiet_dir = root.join("home/_global/never-track-quiet");
+        let stamps: Vec<String> = std::fs::read_dir(&quiet_dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(stamps.len(), 2, "expected one stamp per needle in {}: {stamps:?}", quiet_dir.display());
+        assert!(stamps.iter().all(|s| s.ends_with(&format!(".{day}"))), "stamps must end with .{day}: {stamps:?}");
+
+        // A second commit the same day: no quieted line and no per-file line (only the normal needle census).
+        std::fs::write(root.join("f4.txt"), "ordinary text mentioning zorblword and quuxword here four\n").unwrap();
+        git(&["add", "f4.txt"]);
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 0, "a pre-existing needle must not block the second commit either: {said}");
+        assert!(!said.contains("file(s) of HEAD") && !said.contains("ALREADY IN HEAD"), "the quieted line prints at most once a day for the repository: {said}");
+
+        // The same word NEW in a file is still refused, with the word never printed.
+        std::fs::write(root.join("f_new.txt"), "a new file carrying zorblword\n").unwrap();
+        git(&["add", "f_new.txt"]);
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 1, "a needle NEW in a file must still refuse: {said}");
+        assert!(said.contains("ADDED BY THIS COMMIT") && !said.contains("zorbl"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

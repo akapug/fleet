@@ -7,7 +7,6 @@ use super::pytop::PyTop;
 use super::{Fold, HealNow};
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::land_passes::{Checkout, GitRun, Measured};
-use crate::tails;
 use crate::{Bones, Mounter};
 use fleetd_infra::regex::{python, Regex};
 use serde_json::json;
@@ -457,15 +456,11 @@ impl Body for DeferredHeal {
         let s = (self.now)();
         // Presence binds the checkout's git at the commit whose code runs, over heal.guard_source_paths.
         self.presence.bind(checkout.git.clone(), &checkout.present_ref, s.guard_source_paths.clone());
-        if let Err(e) = tails::mount_land_cost(&self.mounter, &checkout.land_ledger, &self.fold, s.window_days) {
-            return Outcome::Failed(format!("land-cost: {e}"));
-        }
         // heal-presence: the code that runs at the published commit.
         let body = Box::new(PresenceJob::new(Arc::clone(&self.presence)));
         let inputs = vec![
             Input::Job("timer:kernel:tail:labels".into()),
             Input::Job("timer:kernel:tail:inject".into()),
-            Input::File(checkout.land_ledger.clone()),
             Input::File(self.state_root.join("settings.json")),
         ];
         let m = Mount { inputs, due_in: None, at_start: true, doc: "where each unearned item stands in the code that runs".into(), body };
@@ -495,7 +490,7 @@ pub fn mount_deferred(bones: &Bones, presence: Arc<Presence>, fold: &Fold, now: 
         Input::File(bones.state_root().join("settings.json")),
         Input::Job("timer:kernel:deferred:land".into()),
     ];
-    let doc = "resolve the measured checkout, then mount heal's presence and land-cost".into();
+    let doc = "resolve the measured checkout, then mount heal's presence".into();
     bones.mount("timer:kernel:deferred:heal", Mount { inputs, due_in: None, at_start: true, doc, body })
 }
 

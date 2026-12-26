@@ -335,11 +335,47 @@ pub fn find_span(low: &str, span: &str) -> Option<usize> {
     Span::of(span).within(low)
 }
 
+#[derive(Clone)]
+enum Postings {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl Postings {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(n) => std::slice::from_ref(n),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn push(&mut self, n: u32) {
+        match self {
+            Self::One(first) if *first == n => {}
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, n]);
+            }
+            Self::Many(v) if v.last() == Some(&n) => {}
+            Self::Many(v) => v.push(n),
+        }
+    }
+}
+
+impl crate::heap::HeapSize for Postings {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::One(_) => 0,
+            Self::Many(v) => v.capacity().saturating_mul(std::mem::size_of::<u32>()),
+        }
+    }
+}
+
 /// Which prompts hold a word, so that a quote is compared with the few prompts that hold its rarest word and never with
 /// the whole record. A word is what stands between two spaces of a folded, lowered prompt.
 #[derive(Clone, Default)]
 pub struct WordIndex {
-    prompts: HashMap<String, Vec<u32>>,
+    prompts: HashMap<Box<str>, Postings>,
 }
 
 impl WordIndex {
@@ -347,10 +383,9 @@ impl WordIndex {
     pub fn add(&mut self, n: u32, low: &str) {
         for word in low.split(' ').filter(|w| !w.is_empty()) {
             match self.prompts.get_mut(word) {
-                Some(held) if held.last() == Some(&n) => {}
                 Some(held) => held.push(n),
                 None => {
-                    self.prompts.insert(word.to_owned(), vec![n]);
+                    self.prompts.insert(word.into(), Postings::One(n));
                 }
             }
         }
@@ -358,7 +393,7 @@ impl WordIndex {
 
     /// The prompts holding `word`, oldest first.
     pub fn holding(&self, word: &str) -> &[u32] {
-        self.prompts.get(word).map_or(&[], Vec::as_slice)
+        self.prompts.get(word).map_or(&[], Postings::as_slice)
     }
 
     /// The prompts `span` can stand in, oldest first. A quote may start or end inside a word, so only a word with others of
@@ -373,7 +408,27 @@ impl WordIndex {
     }
 }
 
-crate::heap_size!(WordIndex; prompts);
+impl crate::heap::HeapSize for WordIndex {
+    fn heap_bytes(&self) -> usize {
+        // Exact sum over keys + postings (avoids HashMap sampling variance across Zipfian posting lists).
+        let cap = self.prompts.capacity();
+        let table = if cap == 0 {
+            0
+        } else {
+            let scaled = usize::try_from((cap as u128).saturating_mul(8) / 7).unwrap_or(usize::MAX);
+            scaled
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .saturating_mul(std::mem::size_of::<(Box<str>, Postings)>().saturating_add(1))
+        };
+        let entries: usize = self
+            .prompts
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.heap_bytes()))
+            .fold(0usize, usize::saturating_add);
+        table.saturating_add(entries)
+    }
+}
 
 /// The one append every writer of the record makes, under its folder's lock where it checks an id first.
 pub fn append_rows(path: &Path, rows: &[serde_json::Value]) -> Result<usize, String> {

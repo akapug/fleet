@@ -278,7 +278,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         while let Some(p) = under.filter(|p| !holds(commits[*p])) {
             under = commits[p].parents.first().and_then(|p| at.get(p)).copied().filter(|p| same(*p));
         }
-        let g = under.and_then(|p| group[p]).unwrap_or_else(|| {
+        let g = under.and_then(|p| group.get(p).copied().flatten()).unwrap_or_else(|| {
             groups.push(Vec::new());
             groups.len() - 1
         });
@@ -399,11 +399,35 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         }
         new
     };
+    // A take-out and the landing it undid owe no reading, as a revert's two commits do not: what a take-out names is the
+    // newest landing of its change before it, so a landing of the same change after it — a re-do — stays owed.
+    let mut last_of: HashMap<&ChangeId, &Oid> = HashMap::new();
+    let mut out_commits: HashSet<Oid> = HashSet::new();
+    for e in log {
+        let Event::Landed(l) = &e.event else { continue };
+        match &l.undoes {
+            Some(taken) => {
+                out_commits.insert(l.place.commit.clone());
+                if let Some(place) = last_of.get(taken) {
+                    out_commits.insert((*place).clone());
+                }
+            }
+            None => {
+                last_of.insert(&l.change, &l.place.commit);
+            }
+        }
+    }
     let mut out = Count { all: groups.len(), ..Count::default() };
     for e in log {
         let Event::Landed(l) = &e.event else { continue };
         under(&l.place.parent, &mut done);
         let brought: Vec<usize> = under(&l.place.commit, &mut done).into_iter().filter(|i| group[*i].is_some() && !gone[*i]).collect();
+        if out_commits.contains(&l.place.commit) {
+            for &i in &brought {
+                gone[i] = true;
+            }
+            continue;
+        }
         for &i in &brought {
             engine[i] = true;
             if l.unread && !l.touched.dangers.is_empty() {

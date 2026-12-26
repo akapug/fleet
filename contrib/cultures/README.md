@@ -13,6 +13,8 @@ Each folder here holds one skill: a Markdown file that gives a group of agents r
 
 [construction](construction/skills/construction/SKILL.md) is the template for writing a new one. Three older styles do the same job with longer texts: [dnd-party](dnd-party/skills/dnd-party/SKILL.md), [pokemon](pokemon/skills/pokemon/SKILL.md) and [starfleet](starfleet/skills/starfleet/SKILL.md).
 
+[arc](arc/skills) holds our working skills (38 skills for building, debugging, cross-family review, melds, planning, prose cleanup, [/hillclimb](arc/skills/hillclimb/SKILL.md), and [/inference-optimisation](arc/skills/inference-optimisation/SKILL.md), MIT by Sybil Solutions contributors with our corrections). Add missing skills to Fleet's shared skills hub without replacing files, folders or links. Run `(set -e; hub="$HOME/.fleet/_global/skills-hub"; src="${FLEET_ARTIFACT_ROOT:?}/live/contrib/cultures/arc/skills"; mkdir -p "$hub"; for d in "$src"/*; do test -f "$d/SKILL.md"; dst="$hub/${d##*/}"; [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$d" "$dst"; done)`, or copy one folder as shown below.
+
 ## Use one
 
 Copy the skill folder into the folder where your agent program looks for skills. For a Claude Code agent with its own settings folder:

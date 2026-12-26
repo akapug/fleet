@@ -145,10 +145,11 @@ pub fn require_prompt_hook(seat: &str, record: &Map<String, Value>) -> Result<&'
     }
 }
 
-/// Ensure a seat's prompt hook file and (for Devin) its MCP header-file config are ready before launch.
-pub fn ensure_for_seat(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>) -> Result<(), String> {
+/// Ensure a seat's prompt hook file and (for Devin) its MCP header-file config are ready before launch, passing the
+/// actual `fleet_home` so isolated `agy` account `hooks.json` symlinks are classified through [`crate::home::agy_link_is_ours`].
+pub fn ensure_for_seat(seat: &str, record: &Map<String, Value>, fleet_home: &Path, settings: &Map<String, Value>) -> Result<(), String> {
     require_prompt_hook(seat, record)?;
-    install(seat, record, settings, true).map(|_| ())
+    install(seat, record, fleet_home, settings, true).map(|_| ())
 }
 
 /// What a seat's hook files are beside what fleet writes now ([`seat_hooks`]).
@@ -167,12 +168,12 @@ pub enum SeatHooks {
 /// --hooks`' plan and its apply are this one call, so neither can answer for a seat the other does not. WHY: the
 /// apply ran a second renderer that knew only agy and a `hooks_file` word, and put two marker keys in a Claude
 /// file; the plan asked nobody. A Devin seat's red hooks dot outlived the repair its own plan promised.
-pub fn seat_hooks(seat: &str, record: &Map<String, Value>, seats_root: &Path, settings: &Map<String, Value>, apply: bool) -> Result<SeatHooks, String> {
+pub fn seat_hooks(seat: &str, record: &Map<String, Value>, seats_root: &Path, fleet_home: &Path, settings: &Map<String, Value>, apply: bool) -> Result<SeatHooks, String> {
     if crate::vendor_trust::vendor_cli(record).as_deref() == Some("opencode") {
         return opencode_hooks(record, seats_root, settings, apply).map(SeatHooks::of);
     }
     match program_row(record) {
-        Some(program) if program.hooks.is_some() => Ok(install(seat, record, settings, apply)?.map_or(SeatHooks::Unnamed, SeatHooks::of)),
+        Some(program) if program.hooks.is_some() => Ok(install(seat, record, fleet_home, settings, apply)?.map_or(SeatHooks::Unnamed, SeatHooks::of)),
         _ => Ok(SeatHooks::Hookless),
     }
 }
@@ -194,7 +195,7 @@ pub fn taken_up(record: &Map<String, Value>) -> &'static str {
     }
 }
 
-/// Resolve `<cli>=<path>` from `seats.vendor_cli_hooks_file` (array of expanded words, or legacy single string for `agy`).
+/// Resolve `<cli>=<path>` from `seats.vendor_cli_hooks_file` (array of expanded words, or single string for `agy`).
 pub(crate) fn hooks_file_for<'a>(settings: &'a Map<String, Value>, cli: &str) -> Option<&'a str> {
     match settings.get(AGY_FILE_KEY) {
         Some(Value::Array(words)) => words
@@ -209,9 +210,82 @@ pub(crate) fn hooks_file_for<'a>(settings: &'a Map<String, Value>, cli: &str) ->
     }
 }
 
+/// For an `agy` seat launching under an isolated `HOME=` whose `.gemini/config` is NOT the same canonical directory as
+/// `shared_path.parent()`, return `<acct_home>/.gemini/config/hooks.json`.
+fn agy_seat_hooks_link(record: &Map<String, Value>, shared_path: &Path) -> Option<PathBuf> {
+    let cmd = trimmed(record, "agent_cmd")?;
+    let user_home = shared_path
+        .parent()
+        .and_then(|p| (p.file_name().and_then(|n| n.to_str()) == Some("config")).then(|| p.parent()).flatten())
+        .and_then(|p| (p.file_name().and_then(|n| n.to_str()) == Some(".gemini")).then(|| p.parent()).flatten());
+    let acct_home = match user_home {
+        Some(uh) => crate::foldcarry::launch_home_for(cmd, uh)?,
+        None => crate::foldcarry::launch_home(cmd)?,
+    };
+    let acct_cfg = acct_home.join(".gemini/config");
+    if let (Some(shared_cfg), Ok(acct_real)) = (shared_path.parent(), fs::canonicalize(&acct_cfg)) {
+        if fs::canonicalize(shared_cfg).ok().as_deref() == Some(acct_real.as_path()) {
+            return None;
+        }
+    }
+    Some(acct_cfg.join("hooks.json"))
+}
+
+/// Ensure `<acct_home>/.gemini/config/hooks.json` links to `shared_path` for an isolated `agy` account home without
+/// overwriting a user's regular file or foreign symlink (classified via [`crate::home::agy_link_is_ours`]).
+/// -> true when missing/stale Fleet-owned symlink (and linked when `apply`).
+// writes: <agy account home>/.gemini/config/hooks.json: linked to shared hooks when missing or fleet-owned stale, never over a user's file or foreign symlink; shipped seats.vendor_cli_hooks_file
+fn ensure_agy_account_hooks_link(link_path: &Path, shared_path: &Path, fleet_home: &Path, apply: bool) -> Result<bool, String> {
+    let shared_real = fs::canonicalize(shared_path).ok();
+    match fs::symlink_metadata(link_path) {
+        Ok(md) if md.file_type().is_symlink() => {
+            if shared_real.is_some() && fs::canonicalize(link_path).ok() == shared_real {
+                return Ok(false);
+            }
+            let to = fs::read_link(link_path)
+                .map_err(|e| format!("{} could not be read: {e}", link_path.display()))?;
+            let acct_cfg = link_path.parent().unwrap_or(Path::new("/"));
+            let real_cfg = fs::canonicalize(acct_cfg).unwrap_or_else(|_| acct_cfg.to_path_buf());
+            let shared_cfg = shared_path.parent().unwrap_or(Path::new("/"));
+            if !crate::home::agy_link_is_ours(&real_cfg, &to, fleet_home, shared_cfg) {
+                return Err(format!(
+                    "{} is a symlink to {} (not fleet's); refusing to overwrite",
+                    link_path.display(),
+                    to.display()
+                ));
+            }
+            if !apply {
+                return Ok(true);
+            }
+            fs::remove_file(link_path)
+                .map_err(|e| format!("{} could not be unlinked: {e}", link_path.display()))?;
+            std::os::unix::fs::symlink(shared_path, link_path)
+                .map_err(|e| format!("{} could not be linked to {}: {e}", link_path.display(), shared_path.display()))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !apply {
+                return Ok(true);
+            }
+            if let Some(parent) = link_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("{} parent could not be made: {e}", link_path.display()))?;
+            }
+            std::os::unix::fs::symlink(shared_path, link_path)
+                .map_err(|e| format!("{} could not be linked to {}: {e}", link_path.display(), shared_path.display()))?;
+            Ok(true)
+        }
+        Ok(_) => Err(format!(
+            "{} is an existing non-symlink file; refusing to overwrite",
+            link_path.display()
+        )),
+        Err(e) => Err(format!("{} could not be inspected: {e}", link_path.display())),
+    }
+}
+
 /// The install itself. -> whether a file differed from what fleet writes now (and, when `apply`, was written); None when the
 /// record names no folder its hook file is in.
-fn install(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>, apply: bool) -> Result<Option<bool>, String> {
+fn install(seat: &str, record: &Map<String, Value>, fleet_home: &Path, settings: &Map<String, Value>, apply: bool) -> Result<Option<bool>, String> {
     let program = require_prompt_hook(seat, record)?;
     let hook_home = program.hooks.unwrap_or("unknown");
     if hook_home == AGY_HOOK_HOME {
@@ -220,15 +294,20 @@ fn install(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value
         let fail = |why: String| format!("{seat} (program {}, hook home {hook_home}): {why}", program.name);
         let path = trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "agy"))
             .ok_or_else(|| fail(format!("{AGY_FILE_KEY} has no agy= word: agy's hooks file is unnamed")))?;
-        return ensure_agy(Path::new(path), settings, apply).map(Some).map_err(fail);
+        let shared = Path::new(path);
+        let mut changed = ensure_agy(shared, settings, apply).map_err(&fail)?;
+        if let Some(link_path) = agy_seat_hooks_link(record, shared) {
+            if ensure_agy_account_hooks_link(&link_path, shared, fleet_home, apply).map_err(&fail)? {
+                changed = true;
+            }
+        }
+        return Ok(Some(changed));
     }
     if hook_home == CODEX_HOOK_HOME {
         // codex reads the host's one hooks file (`seats.vendor_cli_hooks_file` codex=, default ~/.codex/hooks.json).
         let fail = |why: String| format!("{seat} (program {}, hook home {hook_home}): {why}", program.name);
         let path = trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "codex"))
-            .ok_or_else(|| fail(format!(
-                "{AGY_FILE_KEY} has no codex= word: codex's hooks file is unnamed; run `fleet settings set {AGY_FILE_KEY} --add {CODEX_HOOKS_DEFAULT_WORD} --because \"codex hooks\"` (or add `{CODEX_HOOKS_DEFAULT_WORD}`)"
-            )))?;
+            .ok_or_else(|| fail(format!("{AGY_FILE_KEY} has no codex= word: codex's hooks file is unnamed; add `codex=~/.codex/hooks.json` to {AGY_FILE_KEY}")))?;
         return ensure_codex(Path::new(path), settings, apply).map(Some).map_err(fail);
     }
     let mut stale = hook_file(hook_home, record).map(|path| ensure_hook_file(seat, program, hook_home, &path, settings, apply)).transpose()?;
@@ -259,7 +338,24 @@ pub(crate) fn holds_guard(record: &Map<String, Value>, settings: &Map<String, Va
     let Some(hook_home) = program_row(record).and_then(|program| program.hooks) else { return false };
     let agy = hook_home == AGY_HOOK_HOME;
     let path = if agy {
-        trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "agy")).map(PathBuf::from)
+        let Some(shared) = trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "agy")).map(PathBuf::from) else {
+            return false;
+        };
+        if let Some(link_path) = agy_seat_hooks_link(record, &shared) {
+            match fs::symlink_metadata(&link_path) {
+                Ok(md) if md.file_type().is_symlink() => {
+                    if fs::canonicalize(&link_path).ok() == fs::canonicalize(&shared).ok() {
+                        Some(shared)
+                    } else {
+                        None
+                    }
+                }
+                Ok(_) => Some(link_path),
+                Err(_) => None,
+            }
+        } else {
+            Some(shared)
+        }
     } else if hook_home == CODEX_HOOK_HOME {
         trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "codex")).map(PathBuf::from)
     } else {
@@ -298,6 +394,87 @@ const CLIENT_ENV: &str = "GOMAXPROCS=1";
 /// Claude Code's own switch (code.claude.com/docs/en/deep-links): without it an agent's first message makes its home's
 /// `claude` the program that opens `claude-cli://` links for the whole account, an app in ~/Applications on a Mac.
 const DEEP_LINKS: &str = "disableDeepLinkRegistration";
+
+/// The setting naming how many days Claude Code keeps transcripts before startup cleanup deletes them.
+pub const CLEANUP_DAYS_KEY: &str = "corpus.claude_cleanup_days";
+/// Claude Code's `settings.json` key that controls transcript retention days (default 30 if absent).
+const CLEANUP_DAYS: &str = "cleanupPeriodDays";
+
+/// Raise `cleanupPeriodDays` in a Claude seat home's `settings.json` to at least `corpus.claude_cleanup_days`
+/// (shipped default 36500); never lowers a larger numeric value and preserves all other keys. A malformed setting
+/// skips the raise rather than blocking seat start. -> whether `doc` changed.
+fn raise_claude_cleanup_days(doc: &mut Map<String, Value>, settings: &Map<String, Value>) -> bool {
+    let Some(want) = settings
+        .get(CLEANUP_DAYS_KEY)
+        .or_else(|| crate::duty::shipped_defaults().get(CLEANUP_DAYS_KEY))
+        .and_then(Value::as_i64)
+        .filter(|&days| days > 0)
+    else {
+        return false;
+    };
+    let ok = doc.get(CLEANUP_DAYS).is_some_and(|v| match v {
+        Value::Number(n) => n
+            .as_i64()
+            .map(|h| h >= want)
+            .or_else(|| n.as_u64().map(|h| h >= want as u64))
+            .or_else(|| n.as_f64().filter(|d| d.is_finite()).map(|d| d >= want as f64))
+            .unwrap_or(false),
+        _ => false,
+    });
+    if ok {
+        return false;
+    }
+    doc.insert(CLEANUP_DAYS.to_owned(), json!(want));
+    true
+}
+
+/// The footer's switch and the folder its readings are kept in (`fleetc statusline`, read by fleetd-planner
+/// statusreading.rs).
+pub const STATUSLINE_KEY: &str = "alive.statusline";
+pub const STATUSLINE_DIR_KEY: &str = "statusline.dir";
+/// Which seats get the footer while the switch is off (`*` all), and how often Claude Code redraws it.
+pub const STATUSLINE_SEATS_KEY: &str = "statusline.seats";
+pub const STATUSLINE_REFRESH_KEY: &str = "statusline.refresh_s";
+/// Words the hook settings' builder resolves and the writer alone reads: the named seats' config homes, and the folder
+/// of the free-slots memos the footer counts helpers from.
+pub const STATUSLINE_HOMES: &str = "statusline homes";
+pub const STATUSLINE_MEMOS: &str = "statusline memos";
+/// What fleet's statusLine command begins with: how the next writer knows its own line from the owner's.
+pub const STATUSLINE_MARK: &str = ": fleet statusline;";
+/// Where the line that stood there before fleet's is kept, so the switch off puts it back.
+const STATUSLINE_WAS: &str = "fleetStatusLineWas";
+
+/// With the switch on, or the home a named seat's, a Claude home's `statusLine` runs fleet's one client; else fleet's line leaves and the one it
+/// replaced returns. A home fleet never wrote a line into is left as it is. -> whether `doc` changed.
+fn place_statusline(doc: &mut Map<String, Value>, settings: &Map<String, Value>, home: &Path) -> bool {
+    let ours = doc.get("statusLine").and_then(|line| line.get("command")).and_then(Value::as_str)
+        .is_some_and(|command| command.starts_with(STATUSLINE_MARK));
+    let text = |key: &str| settings.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let real = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let named = settings.get(STATUSLINE_HOMES).and_then(Value::as_array)
+        .is_some_and(|homes| homes.iter().any(|h| h.as_str().is_some_and(|h| Path::new(h) == real)));
+    if named || settings.get(STATUSLINE_KEY).and_then(Value::as_bool) == Some(true) {
+        let (Some(estate), Some(dir)) = (text(ESTATE_ROOT_KEY).or_else(|| text(ESTATE_ROOT_LEGACY_KEY)), text(STATUSLINE_DIR_KEY))
+        else { return false };
+        let memos = text(STATUSLINE_MEMOS).map(|memos| format!(" --memos {memos}")).unwrap_or_default();
+        let command = format!("{STATUSLINE_MARK} {CLIENT_ENV} exec {}/live/bin/fleetc statusline --dir {dir}{memos}", estate.trim_end_matches('/'));
+        let mut want = json!({"type": "command", "command": command});
+        if let Some(every) = settings.get(STATUSLINE_REFRESH_KEY).and_then(Value::as_u64).filter(|s| *s > 0) {
+            want["refreshInterval"] = json!(every);
+        }
+        if doc.get("statusLine") == Some(&want) { return false; }
+        if let Some(was) = doc.insert("statusLine".to_owned(), want).filter(|_| !ours) {
+            doc.insert(STATUSLINE_WAS.to_owned(), was);
+        }
+        return true;
+    }
+    if !ours { return false; }
+    match doc.remove(STATUSLINE_WAS) {
+        Some(was) => doc.insert("statusLine".to_owned(), was),
+        None => doc.remove("statusLine"),
+    };
+    true
+}
 
 /// Seed the whole key, never individual fields: even a partial operator value is authoritative.
 /// The catalog stores JSON objects as text; accept an already decoded object in a settings map too.
@@ -351,7 +528,9 @@ fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, 
         if unlinked {
             doc.insert(DEEP_LINKS.to_owned(), json!("disable"));
         }
-        Ok(!hooks_current || seeded || unlinked)
+        let retained = claude && raise_claude_cleanup_days(doc, settings);
+        let footed = claude && path.parent().is_some_and(|home| place_statusline(doc, settings, home));
+        Ok(!hooks_current || seeded || unlinked || retained || footed)
     }).map_err(|e| fail(e.to_string()))?;
     // The file is the seat's alone, and so is the copy kept beside it: either may hold a token.
     if wrote && apply { narrow(path).map_err(|e| fail(e.to_string()))?; }
@@ -367,8 +546,6 @@ pub enum Shape { Claude, Devin, Codex }
 
 /// The seat catalog's hook home for Codex CLI (`crate::recipe::FAMILIES`).
 const CODEX_HOOK_HOME: &str = "codex-hooks";
-/// The shipped default `seats.vendor_cli_hooks_file` word for Codex CLI, named in refusals when missing.
-const CODEX_HOOKS_DEFAULT_WORD: &str = "codex=~/.codex/hooks.json";
 /// The events Codex CLI 0.179.0 declares wire schemas for and fleetd serves.
 const CODEX_EVENTS: [&str; 10] = [
     "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop",
@@ -654,9 +831,7 @@ fn ensure_codex(path: &Path, settings: &Map<String, Value>, apply: bool) -> Resu
 /// it again; if absent or holding none, leave it alone (a codex seat's start installs it, as [`converge_agy`]).
 pub fn converge_codex(settings: &Map<String, Value>) -> String {
     let Some(path) = hooks_file_for(settings, "codex").map(Path::new) else {
-        return format!(
-            "unnamed ({AGY_FILE_KEY} has no codex= word; run `fleet settings set {AGY_FILE_KEY} --add {CODEX_HOOKS_DEFAULT_WORD} --because \"codex hooks\"`)"
-        );
+        return format!("unnamed ({AGY_FILE_KEY} has no codex= word; add `codex=~/.codex/hooks.json` to {AGY_FILE_KEY})");
     };
     match read_json_object(path) {
         Ok(Some(doc)) if !fleets(CODEX_HOOK_HOME, &doc).is_empty() => match ensure_codex(path, settings, true) {
@@ -898,6 +1073,17 @@ fn place_rows(hooks_obj: &mut Map<String, Value>, mut rows: Map<String, Value>) 
     hooks_obj.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
 }
 
+/// How a hook file differs from what the writer would leave, in plain words. All empty: it would be left as it is.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Differences {
+    /// No row of fleet's at all (a retired client's row is none): fleet is asked nothing.
+    pub no_row: bool,
+    /// An event or a tool fleet is never asked about.
+    pub unasked: Vec<String>,
+    /// Another command text, a time limit, a grouping, a row fleet does not write: it is asked all the same.
+    pub other: Vec<String>,
+}
+
 /// What fleet would write now into each kind of hook file, worked out once: [`fleet_rows`]' rows for a Claude
 /// settings file and for a Devin config, [`agy_hooks`] for agy's file, and OpenCode's plugin. The seats page
 /// compares a seat's file with it. WHY: the page's hooks badge was green as soon as one command named fleet's
@@ -963,19 +1149,19 @@ impl HookRows {
         }))
     }
 
-    /// Each way `doc` differs from what the writer would leave, in plain words, a row or a tool fleet is never asked about
-    /// first; empty when the writer would leave it as it is. None as in [`HookRows::written`].
-    pub fn differences(&self, hook_home: &str, doc: &Map<String, Value>) -> Option<Result<Vec<String>, String>> {
+    /// Each way `doc` differs from what the writer would leave, by kind ([`Differences`]). None as in [`HookRows::written`].
+    pub fn differences(&self, hook_home: &str, doc: &Map<String, Value>) -> Option<Result<Differences, String>> {
         let written = match self.written(hook_home, doc)? {
             Ok(written) => written,
             Err(why) => return Some(Err(why)),
         };
         if written == *doc {
-            return Some(Ok(Vec::new()));
+            return Some(Ok(Differences::default()));
         }
-        let (had, wants) = (fleets(hook_home, doc), fleets(hook_home, &written));
+        let (mut had, wants) = (fleets(hook_home, doc), fleets(hook_home, &written));
+        had.retain(|h| !h.hook.get("command").and_then(Value::as_str).is_some_and(is_retired_fleet_command));
         if had.is_empty() && !wants.is_empty() {
-            return Some(Ok(vec!["no row of fleet's".to_owned()]));
+            return Some(Ok(Differences { no_row: true, ..Differences::default() }));
         }
         let (mut unasked, mut other) = (Vec::new(), Vec::new());
         for want in &wants {
@@ -1010,11 +1196,10 @@ impl HookRows {
         for had in had.iter().filter(|had| !wants.iter().any(|want| want.event == had.event)) {
             other.push(format!("a {} row fleet does not write", had.event));
         }
-        unasked.append(&mut other);
-        if unasked.is_empty() {
-            unasked.push("fleet's rows are grouped another way than fleet writes them".to_owned());
+        if unasked.is_empty() && other.is_empty() {
+            other.push("fleet's rows are grouped another way than fleet writes them".to_owned());
         }
-        Some(Ok(unasked))
+        Some(Ok(Differences { no_row: false, unasked, other }))
     }
 }
 
@@ -1128,11 +1313,12 @@ pub(crate) fn with_code_mode(doc: &mut Map<String, Value>, on: bool) -> Result<b
     }
 }
 
-/// Converge `env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` on one Claude home's `settings.json`.
-/// Returns `Ok(true)` when rewritten, `Ok(false)` when unchanged (or absent when `!create_if_absent`).
+/// Converge `env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` on one Claude home's `settings.json`; without `backups`, asks what
+/// it would refuse without writing.
+/// Returns `Ok(true)` when rewritten (or would rewrite), `Ok(false)` when unchanged (or absent when `!create_if_absent`).
 // writes: <claude home>/settings.json; named door.hook_homes
-pub(crate) fn converge_code_mode_file(home: &Path, on: bool, create_if_absent: bool, backups: &Path) -> Result<bool, String> {
-    update_json(&home.join("settings.json"), Some(backups), |doc, existed| {
+pub(crate) fn converge_code_mode_file(home: &Path, on: bool, create_if_absent: bool, backups: Option<&Path>) -> Result<bool, String> {
+    update_json(&home.join("settings.json"), backups, |doc, existed| {
         if existed || (create_if_absent && on) { with_code_mode(doc, on) } else { Ok(false) }
     }).map_err(|e| e.to_string())
 }
@@ -1170,6 +1356,7 @@ pub(crate) fn converge_homes_with_code_mode(
                 let before = hooks_obj.clone();
                 fleet_rows(hooks_obj, settings, Shape::Claude)?;
                 changed = *hooks_obj != before;
+                changed |= place_statusline(doc, settings, home);
             }
             if coded || !hooked { changed |= with_code_mode(doc, opted_homes.contains(&real))?; }
             Ok(changed)
@@ -1325,7 +1512,7 @@ mod hardening_audit_tests {
         record.insert("harness".into(), json!(crate::recipe::VENDOR_CLI));
         record.insert("cli".into(), json!("grok"));
         record.insert("config_home".into(), json!(dir.to_str().unwrap()));
-        ensure_for_seat("fleet-main-grok", &record, &settings).expect("install");
+        ensure_for_seat("fleet-main-grok", &record, &dir, &settings).expect("install");
         let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let hooks = doc["hooks"].as_object().expect("hooks");
         for ev in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionStart", "PreCompact"] {
@@ -1346,7 +1533,7 @@ mod hardening_audit_tests {
         assert!(pre.starts_with("Bash|Monitor|Read|Write|Edit|MultiEdit|NotebookEdit|Agent|^Task$|^TaskStop$|Workflow|Skill|SendMessage|Grep|Glob|__|^run_terminal_command$"), "{pre}");
         assert_eq!(hooks["PostToolUse"][0]["matcher"], json!("*"));
         // A second install changes nothing: each event keeps one row, and its command is not doubled.
-        ensure_for_seat("fleet-main-grok", &record, &settings).expect("reinstall");
+        ensure_for_seat("fleet-main-grok", &record, &dir, &settings).expect("reinstall");
         let doc2: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         for (ev, rows) in doc2["hooks"].as_object().unwrap() {
             assert_eq!(rows.as_array().unwrap().len(), 1, "{ev} is doubled: {rows}");
@@ -1383,10 +1570,10 @@ mod hardening_audit_tests {
         record.insert("harness".into(), json!(crate::recipe::CLAUDE_NATIVE));
         record.insert("config_home".into(), json!(dir.to_str().unwrap()));
         assert_eq!(program_row(&record).and_then(|f| f.hooks), Some("claude-settings"), "a claude seat's home");
-        let refused = ensure_for_seat("seat-a", &record, &settings).expect_err("no restart wait setting");
+        let refused = ensure_for_seat("seat-a", &record, &dir, &settings).expect_err("no restart wait setting");
         assert!(refused.contains(RESTART_WAIT_KEY), "the refusal names the setting: {refused}");
         settings.insert(RESTART_WAIT_KEY.into(), json!(2800));
-        ensure_for_seat("seat-a", &record, &settings).expect("converge");
+        ensure_for_seat("seat-a", &record, &dir, &settings).expect("converge");
         let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let ups = &doc["hooks"]["UserPromptSubmit"];
         assert_eq!(ups[0]["hooks"][0]["command"], json!(owner), "the owner's own row is untouched: {ups}");
@@ -1401,14 +1588,14 @@ mod hardening_audit_tests {
         assert_eq!(doc["hooks"]["PreCompact"][0]["hooks"][0]["timeout"], json!(10));
         assert!(doc["hooks"]["PreCompact"][0]["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_RESTART_WAIT_MS=2800 FLEET_HOOK_PATIENCE_MS=6000 exec "));
         settings.insert(RESTART_WAIT_KEY.into(), json!(3000));
-        ensure_for_seat("seat-a", &record, &settings).expect("converge at 3000");
+        ensure_for_seat("seat-a", &record, &dir, &settings).expect("converge at 3000");
         let bridged = stale(3000, "runtime/live").replace("FLEET_HOOK_PATIENCE_MS=", "GOMAXPROCS=1 FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=");
         let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["hooks"]["SubagentStop"][0]["hooks"][0]["command"], json!(bridged));
         // A launch that finds the file already converged writes nothing.
         let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
-        ensure_for_seat("seat-a", &record, &settings).expect("again");
+        ensure_for_seat("seat-a", &record, &dir, &settings).expect("again");
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp, "an unchanged home is not rewritten");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1522,7 +1709,7 @@ mod hardening_audit_tests {
         let mut record = Map::new();
         record.insert("harness".into(), json!(crate::recipe::CLAUDE_NATIVE));
         record.insert("config_home".into(), json!(dir.to_str().unwrap()));
-        ensure_for_seat("fixture-claude", &record, &settings).expect("converge");
+        ensure_for_seat("fixture-claude", &record, &dir, &settings).expect("converge");
         let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let groups = doc["hooks"]["PreToolUse"].as_array().unwrap();
         let commands: Vec<&str> = groups.iter()
@@ -1558,5 +1745,55 @@ mod hardening_audit_tests {
             parse_devin_mcp_servers(&ok_settings).unwrap(),
             vec![("srv".to_owned(), "https://example.com/mcp".to_owned())]
         );
+    }
+
+    /// danger: false-green: holds_guard must reject an unlinked isolated agy account home while accepting linked homes and whole-dir symlinks.
+    #[test]
+    fn holds_guard_requires_isolated_agy_home_hooks_link_and_accepts_whole_dir_symlink() {
+        let dir = std::env::temp_dir().join(format!("seathooks-agy-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let shared_cfg = dir.join(".gemini/config");
+        let acct1 = dir.join(".fleet/agy-homes/acct1");
+        let acct2 = dir.join(".fleet/agy-homes/acct2");
+        fs::create_dir_all(&shared_cfg).unwrap();
+        fs::create_dir_all(acct1.join(".gemini/config")).unwrap();
+        fs::create_dir_all(acct2.join(".gemini")).unwrap();
+        std::os::unix::fs::symlink(&shared_cfg, acct2.join(".gemini/config")).unwrap();
+
+        let shared_hooks = shared_cfg.join("hooks.json");
+        fs::write(
+            &shared_hooks,
+            json!({
+                AGY_NAME: {
+                    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "/opt/live/bin/fleetc hook --event agy:PreToolUse"}]}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut settings = Map::new();
+        settings.insert(AGY_FILE_KEY.into(), json!([format!("agy={}", shared_hooks.display())]));
+
+        let mk = |home: &Path| {
+            json!({
+                "harness": crate::recipe::VENDOR_CLI,
+                "family": "gemini-agy",
+                "agent_cmd": format!("env HOME={} /opt/bin/agy", home.display()),
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let rec1 = mk(&acct1);
+        let rec2 = mk(&acct2);
+
+        assert!(!holds_guard(&rec1, &settings), "unlinked acct1 must not report guarded");
+        assert!(holds_guard(&rec2, &settings), "acct2 whole-dir symlink must report guarded");
+
+        std::os::unix::fs::symlink(&shared_hooks, acct1.join(".gemini/config/hooks.json")).unwrap();
+        assert!(holds_guard(&rec1, &settings), "linked acct1 must report guarded");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

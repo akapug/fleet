@@ -1,16 +1,21 @@
-//! After a red test run the seat's next context holds the red itself: test, file:line, message, both values. What its
+//! After a red test run the seat's next context holds the red itself: test, file:line, the assertion, both values. What its
 //! command filtered away is read from the fab job's own log on this host. A run whose output already shows it stays silent.
+//! What a test printed is data: it stands under a line that names the job and the minute, each line behind a mark, without
+//! any line that reads as an order (red.rs `Printed`), and not at all once main holds the cure.
 //! Only a failure from the runner that was actually invoked, or from a fab job's log read back by its job id
-//! (`fab tail`, `fab job log`, a grep or script over the attempt log), counts.
-use std::collections::BTreeMap;
+//! (`fab tail`, `fab job log`, a grep or script over the attempt log), counts. A log that was only read counts only for the
+//! seat that submitted the job or a caller who stands in its project (whose_red::owner): else the call is silent.
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fleetd_infra::shell;
 use serde_json::{Map, Value};
 
 use super::red;
+use super::whose_red::Own;
 
 // Bound both the error text lowercased for exit detection and each output tail searched for a name.
 const OUTPUT_WINDOW_BYTES: usize = 64 * 1024;
@@ -32,6 +37,8 @@ const LOG_HEAD_BYTES: u64 = 8 * 1024;
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
 const LOG_PIECE_BYTES: usize = 128 * 1024;
 const LOG_BUDGET: Duration = Duration::from_millis(40);
+// Asking fab whose the jobs of a log that was read are, all of a call's together.
+const OWNER_BUDGET: Duration = Duration::from_secs(1);
 // A command to run again is copied whole or not at all; a longer one is named by its filter.
 const MAX_AGAIN_BYTES: usize = 400;
 // A command can name many jobs; the note tells one red.
@@ -43,6 +50,12 @@ const WHOSE: &str = "  whose red: ";
 /// carries it, for the reader who cut the end of the log off.
 const ONLY_RED: &str = "[fab.test.command] only the red again";
 const AGAIN: &str = "  only the red again";
+/// What ends the first line of a note of a log that was only read, before the job's id.
+const READ: &str = " (read back, not a run of this command: job_";
+/// The line above what the test printed, and the mark before each line of it: no program and no person writes an order so.
+const PRINTED: &str = "  printed by the test";
+const MARK: &str = "  | ";
+const LEFT_OUT: &str = "  (";
 
 /// Advice only. `caller` is the call's own environment (`Call::peer_environ`). The answer adapter decides whether the note reaches
 /// this harness.
@@ -67,28 +80,80 @@ pub(crate) fn note(
     let results = || crate::settle::expand_dir(&config.global_dir, &config.settings, home, "fabd_node.root", None).join("state/results");
     let word = |w: &String| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./+-".contains(&b));
     let debugger = (!assistant.is_empty() && assistant.iter().all(word)).then(|| assistant.join(" "));
-    let (mut names, mut job) = (Vec::new(), None);
-    let told = run.tell(results, debugger.as_deref(), &mut names, &mut job);
+    let (mut names, mut job, mut failures) = (Vec::new(), None, HashMap::new());
+    let clock = |at: SystemTime| {
+        let at = fleetd_infra::time::UtcTimestamp::from_system_time(at)?.format_utc_seconds();
+        fleetd_chat::ownerclock::OwnerClock::of(&fleetd_chat::settings::Settings::new(&config.global_dir)).when(&at)
+    };
+    let by = Cell::new(None);
+    let owner = |job: &str| {
+        let until = by.get().unwrap_or_else(|| Instant::now() + OWNER_BUDGET);
+        by.set(Some(until));
+        super::whose_red::owner(config, caller, payload, job, until)
+    };
+    let mut read = None;
+    let told = run.tell(results, clock, debugger.as_deref(), &mut names, &mut job, &mut failures, owner, &mut read);
+    // A log that was only read, and no job of it is the caller's.
+    if !run.ran && read.is_none() {
+        return None;
+    }
     let dir = crate::settle::inject_seen_dir(&config.global_dir, &config.settings, home);
     // Of a red the output already shows whole, only its name stands above the line that says whose it is.
-    let note = told.clone().or_else(|| Some(head(names.first()?, "", names.len())))?;
-    let hold = pending.reserve(&dir, payload, &note)?;
-    let whose = super::whose_red::line(config, caller, payload, &names, run.jobs.is_empty(), job.as_deref()).map(|l| format!("\n{WHOSE}{l}"));
-    let again = run.again(results, job.as_deref()).map(|l| format!("\n{AGAIN}{l}"));
-    (told.is_some() || whose.is_some() || again.is_some()).then(|| (format!("{note}{}{}", whose.unwrap_or_default(), again.unwrap_or_default()), hold))
+    let is_told = told.is_some();
+    let mut note = match told {
+        Some(note) => note,
+        None => Told { test: names.first()?.clone(), lines: vec![head(names.first()?, "", names.len())] },
+    };
+    if let (false, Some(job), Some(first)) = (run.ran, job.as_deref().and_then(|j| j.strip_prefix("job_")), note.lines.first_mut()) {
+        first.push_str(&format!("{READ}{job})"));
+    }
+    let mut hold = pending.reserve(&dir, payload, &note.key())?;
+    let tip = read.as_ref().and_then(|r| r.tip.as_deref());
+    let whose = super::whose_red::line(config, caller, payload, &names, &note.test, &failures, run.jobs.is_empty(), job.as_deref(), tip);
+    // Main holds the cure: the way on is main's commit, never the old red's text or its rerun.
+    let cured = whose.as_ref().is_some_and(|w| w.cured);
+    if cured {
+        let whole = note.key();
+        note.lines.truncate(1);
+        if note.key() != whole {
+            hold = pending.reserve(&dir, payload, &note.key())?;
+        }
+    }
+    let again = run.again(results, job.as_deref()).filter(|_| !cured).map(|l| format!("{AGAIN}{l}"));
+    let more: Vec<String> = whose.map(|w| format!("{WHOSE}{}", w.line)).into_iter().chain(again).collect();
+    (is_told || !more.is_empty()).then(|| ([note.lines, more].concat().join("\n"), hold))
+}
+
+/// What is told of one red: its first line and the lines under it.
+struct Told {
+    test: String,
+    lines: Vec<String>,
+}
+
+impl Told {
+    fn key(&self) -> String {
+        key(self.lines.iter().map(String::as_str))
+    }
 }
 
 fn head(test: &str, place: &str, count: usize) -> String {
     let of = if count > 1 { format!(" (1 of {count} red)") } else { String::new() };
+    let test = if red::orders(test) { "a test whose name reads like an order" } else { test };
     format!("{NOTE}{test}{place}{of}")
 }
 
-/// The whole note in a delivered answer's context: its first line and the indented lines under it, but for the line that says
-/// whose red it is, whose ages change with every run, and the one with the command.
+/// What makes a note news: all of it but the job and the minute, whose red it is, whose ages change with every run, and the
+/// command.
+fn key<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let news = lines.filter(|l| ![WHOSE, AGAIN, PRINTED, LEFT_OUT].iter().any(|p| l.starts_with(p)));
+    news.map(|l| l.split_once(READ).filter(|_| l.starts_with(NOTE)).map_or(l, |(head, _)| head)).collect::<Vec<_>>().join("\n")
+}
+
+/// The key of the note in a delivered answer's context: its first line and the indented lines under it.
 pub(crate) fn delivered(context: &str) -> Option<String> {
     let mut lines = context.lines().skip_while(|l| !l.starts_with(NOTE));
     let head = lines.next()?;
-    Some(std::iter::once(head).chain(lines.take_while(|l| l.starts_with("  ")).filter(|l| !l.starts_with(WHOSE) && !l.starts_with(AGAIN))).collect::<Vec<_>>().join("\n"))
+    Some(key(std::iter::once(head).chain(lines.take_while(|l| l.starts_with("  ")))))
 }
 
 struct Run<'a> {
@@ -97,7 +162,7 @@ struct Run<'a> {
     /// The runner's failure is proved by its exit or its own summary. Unproved, the job's log has to show it.
     proved: bool,
     jobs: Vec<String>,
-    /// The command that ran, read through the trap wrapper, and whether it ran the job itself or only read its log.
+    /// The command that ran, read through the trap wrapper, and whether it ran the tests itself or only read a job's log.
     command: std::borrow::Cow<'a, str>,
     ran: bool,
 }
@@ -105,9 +170,13 @@ struct Run<'a> {
 impl Run<'_> {
     /// What the output leaves out of the first failure; `names` gets every test this run is proved to have failed, and `of` the
     /// job that failed them: the one whose log says so, else the only one named.
-    fn tell(&self, results: impl Fn() -> PathBuf, debugger: Option<&str>, names: &mut Vec<String>, of: &mut Option<String>) -> Option<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn tell(&self, results: impl Fn() -> PathBuf, clock: impl Fn(SystemTime) -> Option<String>, debugger: Option<&str>, names: &mut Vec<String>, of: &mut Option<String>, failures: &mut HashMap<String, String>, mut owner: impl FnMut(&str) -> Option<Own>, read: &mut Option<Own>) -> Option<Told> {
         *of = self.jobs.first().filter(|_| self.jobs.len() == 1).cloned();
-        let mut seen: Vec<red::Reds> = self.texts.iter().map(|t| red::read(tail(t))).collect();
+        // Of several jobs read, what the answer shows can be another's: only a log of the caller's own job is then told.
+        let mixed = !self.ran && self.jobs.len() > 1;
+        let proved = self.proved && !mixed;
+        let mut seen: Vec<red::Reds> = self.texts.iter().filter(|_| !mixed).map(|t| red::read(tail(t))).collect();
         let told = seen.iter().find_map(|r| r.told()).cloned();
         let mut shown: Vec<String> = Vec::new();
         for name in seen.iter().flat_map(|r| &r.names) {
@@ -115,22 +184,48 @@ impl Run<'_> {
                 shown.push(name.clone());
             }
         }
-        if self.proved {
+        let record_failures = |seen: &[red::Reds], names: &[String], failures: &mut HashMap<String, String>| {
+            for name in names {
+                if let Some(line) = seen.iter().find_map(|r| r.failure_line(name)) {
+                    failures.insert(name.clone(), line);
+                }
+            }
+        };
+        if proved {
             names.clone_from(&shown);
+            record_failures(&seen, names, failures);
         }
         if told.as_ref().is_some_and(red::Red::valued) {
+            if !self.ran {
+                *read = of.as_deref().and_then(owner);
+            }
             return None;
         }
         let by = Instant::now() + LOG_BUDGET;
-        let logs = || self.jobs.iter().map_while(|job| (Instant::now() < by).then(|| job_log(&results().join(job), LOG_TAIL_BYTES / self.jobs.len() as u64, by).map(|log| (job, log)))).flatten().map(|(job, log)| (red::read(&log), log, job));
+        let logs = || self.jobs.iter().map_while(|job| (Instant::now() < by).then(|| job_log(&results().join(job), LOG_TAIL_BYTES / self.jobs.len() as u64, by).map(|log| (job, log)))).flatten().map(|(job, (log, at))| (red::read(&log), log, job, at));
         // Of several jobs, the one whose failure the output names; else the first that is red.
-        let mut red_logs: Vec<_> = logs().filter(|(r, log, _)| !r.names.is_empty() && (self.proved || window(log).any(|l| Runner::JobLog.failed(l)))).collect();
+        let mut red_logs: Vec<_> = logs().filter(|(r, log, ..)| !r.names.is_empty() && (proved || window(log).any(|l| Runner::JobLog.failed(l)))).collect();
         let at = red_logs.iter().position(|(r, ..)| r.names.iter().any(|n| shown.iter().any(|s| red::same(n, s)))).unwrap_or(0);
-        let log = (at < red_logs.len()).then(|| red_logs.swap_remove(at)).map(|(red, _, job)| {
+        // The preferred one first; of a log only read, the first that is the caller's.
+        let order = (at..red_logs.len()).chain(0..at.min(red_logs.len()));
+        let picked = order.into_iter().find(|&i| {
+            self.ran || {
+                *read = owner(red_logs[i].2);
+                read.is_some()
+            }
+        });
+        if !self.ran && picked.is_none() {
+            // No red log on this host: the output's red is told only of the one job read.
+            let only = of.as_deref().filter(|_| red_logs.is_empty())?;
+            *read = Some(owner(only)?);
+        }
+        let mut ended = None;
+        let log = picked.map(|i| red_logs.swap_remove(i)).map(|(red, _, job, at)| {
             *of = Some(job.clone());
+            ended = clock(at);
             red
         });
-        if log.is_none() && !self.proved {
+        if log.is_none() && !proved {
             return None;
         }
         if let Some(log) = &log {
@@ -139,6 +234,7 @@ impl Run<'_> {
         let count = names.len();
         let from_log = log.is_some();
         seen.splice(0..0, log);
+        record_failures(&seen, names, failures);
         let mut red = seen.iter().filter(|r| r.told().is_some()).chain(&seen).find_map(red::Reds::first)?;
         let known = told.is_some();
         // Nothing the output did not say already is worth a line.
@@ -146,29 +242,55 @@ impl Run<'_> {
         if let Some(told) = told {
             // The output shows the failure but no values: only the values are news.
             if !red.valued() || !red::same(&red.test, &told.test) {
-                red = red::Red { message: Vec::new(), ..told };
+                red = red::Red { message: red::Printed::default(), ..told };
             }
         }
         // The message is nowhere: the command's own filter cut it, in the job too. The whole text is one run away.
-        let cut = (!known && !red.has_message()).then(|| self.cut(from_log)).flatten();
-        let ask = debugger.filter(|_| cut.is_none() && !red.valued()).and_then(|d| Some(format!("  values: {d} debug --test {}", selector(&seen, &red.test)?)));
+        let cut = (!known && !red.has_message()).then(|| self.cut(from_log, read.as_ref().is_some_and(|r| r.seat))).flatten();
+        let ask = debugger.filter(|_| cut.is_none() && !red.valued() && !red::orders(&red.test)).and_then(|d| Some(format!("  values: {d} debug --test {}", selector(&seen, &red.test)?)));
         if ask.is_none() && cut.is_none() && (again || red.message.is_empty() && (known || red.place.is_none())) {
             return None;
         }
-        let place = red.place.map(|p| format!(" at {p}")).unwrap_or_default();
-        Some(std::iter::once(head(&red.test, &place, count)).chain(red.message.iter().map(|l| format!("  {l}"))).chain(cut).chain(ask).collect::<Vec<_>>().join("\n"))
+        let place = red.place.filter(|p| !red::orders(p)).map(|p| format!(" at {p}")).unwrap_or_default();
+        let mut lines = vec![head(&red.test, &place, count)];
+        lines.extend(self.printed(&red.message, of.as_deref(), ended));
+        lines.extend(cut.into_iter().chain(ask));
+        Some(Told { test: red.test, lines })
+    }
+
+    // What the test printed, under the line that says so.
+    fn printed(&self, message: &red::Printed, job: Option<&str>, ended: Option<String>) -> Vec<String> {
+        if message.is_empty() {
+            return Vec::new();
+        }
+        let by = match (job, ended) {
+            (Some(job), Some(at)) => format!(" in {job}, {at}"),
+            (Some(job), None) => format!(" in {job}"),
+            (None, _) if self.ran => " this command ran".to_owned(),
+            (None, _) => " in a log this command read".to_owned(),
+        };
+        let mut lines = vec![format!("{PRINTED}{by}:")];
+        lines.extend(message.lines.iter().map(|l| format!("{MARK}{l}")));
+        if message.left_out > 0 {
+            let s = if message.left_out == 1 { "" } else { "s" };
+            let whole = job.map_or("this command's own output".to_owned(), |job| format!("fab job log {job}"));
+            lines.push(format!("{LEFT_OUT}{} line{s} left out: they read like orders; whole text: {whole})", message.left_out));
+        }
+        lines
     }
 
     // What the job's last lines say after ONLY_RED, from the output or else from the end of the job's log.
     fn again(&self, results: impl Fn() -> PathBuf, job: Option<&str>) -> Option<String> {
-        let said = |text: &str| window(text).filter_map(|l| l.strip_prefix(ONLY_RED)).last().map(str::to_owned);
-        self.texts.iter().find_map(|t| said(t)).or_else(|| said(&job_log(&results().join(job?), OUTPUT_WINDOW_BYTES as u64, Instant::now() + LOG_BUDGET)?))
+        let said = |text: &str| window(text).filter_map(|l| l.strip_prefix(ONLY_RED)).last().filter(|l| !red::orders(l)).map(str::to_owned);
+        let shown = self.texts.iter().filter(|_| self.ran || self.jobs.len() == 1);
+        shown.map(String::as_str).find_map(said).or_else(|| said(&job_log(&results().join(job?), OUTPUT_WINDOW_BYTES as u64, Instant::now() + LOG_BUDGET)?.0))
     }
 
     // One line that says why no message is here, with the run that shows it. A job's log not on this host may hold it.
-    fn cut(&self, from_log: bool) -> Option<String> {
+    fn cut(&self, from_log: bool, own_seat: bool) -> Option<String> {
         if !self.ran {
-            return from_log.then(|| "  no message in the job's log either: run that job again without the filter in its command".to_owned());
+            // Only the seat that submitted the job can run it again.
+            return (from_log && own_seat).then(|| "  no message in the job's log either: run that job again without the filter in its command".to_owned());
         }
         if !from_log && !self.jobs.is_empty() {
             return None;
@@ -195,8 +317,9 @@ fn quoted(test: &str) -> Option<String> {
     safe(test).map(str::to_owned).or_else(|| vitest.then(|| format!("'{}'", test.replace('\'', r"'\''"))))
 }
 
-// The newest attempt's log of one job, where fabd keeps it on this host; on another host there is none to read.
-fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<String> {
+// The newest attempt's log of one job, where fabd keeps it on this host, and when it was last written; on another host there is
+// none to read.
+fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<(String, SystemTime)> {
     // fail-open-allow: the note is advice; a log that cannot be read is the same as a job run elsewhere
     let logs = std::fs::read_dir(dir).ok()?.filter_map(|e| {
         let e = e.ok()?;
@@ -205,7 +328,7 @@ fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<String> {
         let meta = e.metadata().ok().filter(|m| named && m.is_file())?;
         Some((meta.modified().ok()?, meta.len(), e.path()))
     });
-    let (_, len, path) = logs.max()?;
+    let (written, len, path) = logs.max()?;
     // fail-open-allow: as above
     let mut file = std::fs::File::open(path).ok()?;
     let mut text = Vec::new();
@@ -219,7 +342,7 @@ fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<String> {
     let mut rest = file.take(tail);
     loop {
         match rest.read(&mut piece).ok()? {
-            0 => return Some(red::plain(&String::from_utf8_lossy(&text))),
+            0 => return Some((red::plain(&String::from_utf8_lossy(&text)), written)),
             n => text.extend_from_slice(&piece[..n]),
         }
         if Instant::now() > by {
@@ -276,13 +399,14 @@ fn run<'a>(payload: &'a Map<String, Value>, failure_event: bool, trap_root: &Pat
     // fab names its own job in the run's output, whatever script ran in it.
     let own: Vec<&str> = texts.iter().flat_map(|t| window(t)).filter_map(|l| job_ids(l.strip_prefix("fab: job ")?).next()).collect();
     let (runner, own_exit) = runner(command, trap_root).or_else(|| (!own.is_empty()).then_some((Runner::JobLog, false)))?;
+    // A command that runs no runner and names a job reads it, whatever lines of fab its output repeats.
+    let ran = !matches!(runner, Runner::JobLog) || !names_a_job(command);
     // The runner's own exit decides when the command returns it; a success is never overridden.
     if own_exit && exit == 0 {
         return None;
     }
     // A hidden exit counts as failed only on the runner's own failure summary, never on a name line alone.
     let proved = own_exit && exit > 0 || texts.iter().flat_map(|t| window(t)).any(|line| runner.failed(line));
-    let ran = !own.is_empty() || !names_a_job(command);
     let mut jobs: Vec<String> = Vec::new();
     for job in own.into_iter().chain(job_ids(command)) {
         if jobs.len() < MAX_JOBS && !jobs.iter().any(|j| j == job) {

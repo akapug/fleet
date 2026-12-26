@@ -6,7 +6,7 @@
 use crate::decisions::DecisionStore;
 use crate::owner_reads::{
     burn_family_names, config_backups_dir, find_codex_member, format_utc_min,
-    has_parent_dir, inspect_home_auth, is_project_modules_json, load_accounts_state,
+    has_parent_dir, inspect_home_auth, is_project_modules_json, load_accounts_doc, load_accounts_state,
     now_epoch, read_config_backups, read_friction_dial, read_json_opt, read_regular,
     read_settings_map, resolve_estate_config_path, sorted_json_paths, valid_word_token,
     ACCOUNT_FIELDS, DIAL_KEY, DIAL_MAX, DIAL_MIN,
@@ -187,7 +187,7 @@ fn post_accounts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
         .clamp(0.1, 600.0);
     let path = store.global_dir().join("accounts.json");
     let _g = lock_for_wait(&path, fleetd_infra::time::safe_duration_secs(lock_wait_s))?;
-    let (mut rows, cur_rev) = load_accounts_state(store).map_err(e503)?;
+    let (mut rows, cur_rev, is_map) = load_accounts_doc(store).map_err(e503)?;
     if cur_rev != rev {
         return Err(e409("it changed since this form opened; reload it and make the change again. Nothing was saved.", "conflict"));
     }
@@ -233,6 +233,27 @@ fn post_accounts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
         rows.insert(id.to_owned(), Value::Object(merged));
         format!("Saved {id}.")
     };
+    if is_map {
+        // Only the row this write touched changes: it goes back by short name with no `id` (the key is it), and every
+        // other row and `version` stay as they were. The revision is the file's own digest.
+        let (mut doc, _) = read_json_opt(&path, store.max_bytes()).map_err(e503)?.ok_or_else(|| e503("the accounts list vanished under its lock"))?;
+        let held = doc.get_mut("accounts").and_then(Value::as_object_mut).ok_or_else(|| e503("the accounts list is no map"))?;
+        let taken_off = !rows.contains_key(id);
+        match rows.remove(id) {
+            Some(Value::Object(mut row)) => { row.remove("id"); held.insert(id.to_owned(), Value::Object(row)); }
+            _ => { held.remove(id); }
+        }
+        // A name taken off is kept as taken off, so that no seeding brings it back.
+        if let Some(gone) = doc.get_mut("removed").and_then(Value::as_array_mut) {
+            gone.retain(|name| name.as_str() != Some(id));
+            if taken_off { gone.push(json!(id)); }
+        } else if taken_off {
+            doc["removed"] = json!([id]);
+        }
+        write_json_atomic(&path, &doc)?;
+        let (_, new_rev) = load_accounts_state(store).map_err(e503)?;
+        return Ok(json!({"ok": true, "said": done, "revision": new_rev}));
+    }
     let list: Vec<Value> = rows.into_values().collect();
     let new_rev = hex_encode(&sha256(&[&serde_json::to_vec(&list).unwrap_or_default()]))[..16].to_owned();
     write_json_atomic(&path, &json!({"revision": new_rev, "accounts": list}))?;
@@ -835,6 +856,34 @@ mod account_settings_tests {
         let busy = post_accounts(&store, &p2).unwrap_err();
         assert_eq!(busy.0, 503);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The inventory is stored as a MAP by short name (28 members live): the owner form read only a list and answered 503 on it.
+    #[test]
+    fn accounts_form_reads_and_saves_the_map_the_inventory_is_stored_as() {
+        let (dir, store) = tmp_store("map");
+        let path = store.global_dir().join("accounts.json");
+        let mut rows = Map::new();
+        for n in 0..28 {
+            rows.insert(format!("acct-{n}"), json!({"vendor": "openai", "plan": "pro", "good_for": "code", "not_for": "none", "reach": "all", "count": 1}));
+        }
+        fs::write(&path, json!({"version": 1, "accounts": rows, "removed": {}}).to_string()).unwrap();
+
+        let (held, rev) = load_accounts_state(&store).unwrap();
+        assert_eq!(held.len(), 28);
+        let mut payload = Map::new();
+        payload.insert("action".into(), json!("save"));
+        payload.insert("id".into(), json!("acct-3"));
+        payload.insert("revision".into(), json!(rev));
+        payload.insert("fields".into(), json!({"notes": "kept"}));
+        post_accounts(&store, &payload).unwrap();
+
+        let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let map = after["accounts"].as_object().expect("still a map by short name");
+        assert_eq!((map.len(), after["version"].clone(), map["acct-3"]["notes"].clone()), (28, json!(1), json!("kept")));
+        assert!(map["acct-3"].get("id").is_none(), "the key is the id");
+        assert_eq!(load_accounts_state(&store).unwrap().0.len(), 28);
         let _ = fs::remove_dir_all(&dir);
     }
 }

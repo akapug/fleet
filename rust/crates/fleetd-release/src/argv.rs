@@ -16,9 +16,12 @@ use serde::{Deserialize, Serialize};
 const RUN_GONE: &str = "fab release follow run is gone, nothing flipped: the release follower puts releases live from its own timer, \
 fleet-release-follow; `fab release follow status --channel current` says where it stands, and an urgent one is asked for with \
 `fab release follow --break-glass SHA --actor NAME --reason TEXT --channel current`";
-/// The channel word of the follower that puts releases live.
+/// The shipped channel word of the follower that puts releases live (`release.follow.channel`).
 pub(crate) const FOLLOWER_CHANNEL: &str = "current";
-const USAGE: &str = "usage: fab release follow [status | --break-glass SHA --reason TEXT [--actor NAME] [--ttl SECS]]\n\
+
+/// `--channel` takes the configured word; the shipped one stays good, so a unit written before a rename still runs.
+pub fn is_channel_word(word: &str, channel: &str) -> bool { word == channel || word == FOLLOWER_CHANNEL }
+const USAGE: &str = "usage: fab release follow [status | --break-glass SHA --reason TEXT [--actor NAME] [--ttl SECS] [--now]]\n\
   | daily\n\
   | proofs [--json | --ask SHA]\n\
   | export <sha> [--repo PATH] [--to BARE_REPO] [--check [--onto MAIN | --all-tracked] | --dry-run] [--names-file PATH] [--needles-file PATH] [--pull TEXT] [--json]\n\
@@ -40,6 +43,7 @@ const FOLLOW_GRAMMAR: Grammar<'static> = Grammar {
         val_flag("--reason", Repeat::Reject),
         val_flag("--actor", Repeat::Reject),
         val_flag("--ttl", Repeat::Reject),
+        switch_flag("--now", Repeat::Reject),
         val_flag("--rollback", Repeat::Reject),
         val_flag("--channel", Repeat::Reject),
     ],
@@ -204,11 +208,16 @@ impl ParsedReleaseCommand {
 
 /// Parse argv after `fab release` (e.g., `["follow", "status"]`).
 pub fn parse_release_argv(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
+    parse_release_argv_for(args, FOLLOWER_CHANNEL)
+}
+
+/// [`parse_release_argv`] where the follower's channel word is `channel`.
+pub fn parse_release_argv_for(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, ReleaseError> {
     let Some(head) = args.first().map(String::as_str) else {
         return Err(ReleaseError::Usage(USAGE.to_owned()));
     };
     match head {
-        "follow" => parse_follow(&args[1..]),
+        "follow" => parse_follow(&args[1..], channel),
         "daily" if args.len() == 1 => Ok(ParsedReleaseCommand::Daily),
         "proofs" => match &args[1..] {
             [] => Ok(ParsedReleaseCommand::Proofs),
@@ -223,12 +232,12 @@ pub fn parse_release_argv(args: &[String]) -> Result<ParsedReleaseCommand, Relea
             }
             parse_export_tree(&args[1..])
         }
-        "door" => parse_door(&args[1..]),
+        "door" => parse_door(&args[1..], channel),
         _ => Err(ReleaseError::Usage(USAGE.to_owned())),
     }
 }
 
-fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
+fn parse_follow(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, ReleaseError> {
     let parsed = argv::parse(FOLLOW_GRAMMAR, args)
         .map_err(|err| ReleaseError::Usage(err.to_string()))?;
     let pos: Vec<&str> = parsed.remaining.iter().map(|t| t.text.as_str()).collect();
@@ -239,8 +248,8 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     let rollback = flag_value(&parsed, "--rollback");
     let follower = match flag_value(&parsed, "--channel").as_deref() {
         None => false,
-        Some(FOLLOWER_CHANNEL) => true,
-        Some(other) => return Err(ReleaseError::Usage(format!("fab release follow knows --channel {FOLLOWER_CHANNEL} alone, not {other}"))),
+        Some(word) if is_channel_word(word, channel) => true,
+        Some(other) => return Err(ReleaseError::Usage(format!("fab release follow knows --channel {channel} alone, not {other}"))),
     };
 
     if let Some(target_sha) = rollback {
@@ -259,7 +268,7 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     if let Some(sha) = break_glass {
         if !pos.is_empty() {
             return Err(ReleaseError::Usage(
-                "usage: fab release follow --break-glass SHA [--reason TEXT] [--actor NAME] [--ttl SECS]"
+                "usage: fab release follow --break-glass SHA [--reason TEXT] [--actor NAME] [--ttl SECS] [--now]"
                     .to_owned(),
             ));
         }
@@ -274,15 +283,17 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
             actor: flag_value(&parsed, "--actor").unwrap_or_default(),
             reason: flag_value(&parsed, "--reason").unwrap_or_default(),
             ttl_secs,
+            now: has_flag(&parsed, "--now"),
         }));
     }
 
     if flag_value(&parsed, "--reason").is_some()
         || flag_value(&parsed, "--actor").is_some()
         || flag_value(&parsed, "--ttl").is_some()
+        || has_flag(&parsed, "--now")
     {
         return Err(ReleaseError::Usage(
-            "--reason/--actor/--ttl require --break-glass".to_owned(),
+            "--reason/--actor/--ttl/--now require --break-glass".to_owned(),
         ));
     }
 
@@ -338,7 +349,7 @@ fn parse_export_tree(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseErr
     })
 }
 
-fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
+fn parse_door(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, ReleaseError> {
     let parsed = argv::parse(DOOR_GRAMMAR, args)
         .map_err(|err| ReleaseError::Usage(err.to_string()))?;
     let pos: Vec<&str> = parsed.remaining.iter().map(|t| t.text.as_str()).collect();
@@ -349,7 +360,7 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     };
     let explicit_channel = flag_value(&parsed, "--channel");
     let gc_follower = match (sub, explicit_channel.as_deref()) {
-        ("gc", Some(FOLLOWER_CHANNEL)) => GcFollower::Only,
+        ("gc", Some(word)) if is_channel_word(word, channel) => GcFollower::Only,
         ("gc", None) => GcFollower::Also,
         _ => GcFollower::Skip,
     };

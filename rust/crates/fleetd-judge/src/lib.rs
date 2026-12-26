@@ -1,20 +1,6 @@
-//! The Judge of duty 4 and what drives it on a server-owned repository: the evaluator (`judge`), the runner that lays
-//! out a snapshot and runs a check in it (`runner`), one destination's land queue (`queue`), and the coordinator that joins
-//! them behind fab's land RPCs (`bridge`, its receipts in `bridge_receipts`). It is a crate of its own so that fleetd-fab
-//! can serve those RPCs without linking fleetd-gates: a change to the gates then retests nothing of fab's.
+//! Git object ID and artifact tree primitives shared by fab and gates.
 
-pub mod bridge;
-pub mod bridge_receipts;
-pub mod judge;
-pub mod queue;
-pub mod runner;
-
-use fleetd_infra::crypto::{hex_decode_lower, hex_encode};
-
-/// The crate's process-wide memo: the Judge's blob digests.
-pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
-    judge::census()
-}
+use fleetd_infra::crypto::hex_decode_lower;
 
 /// A full Git object ID, not a ref, abbreviation, or Git's null OID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,13 +23,6 @@ impl GitOid {
             bytes => OidBytes::Sha256(bytes.try_into().ok()?),
         };
         Some(Self(oid))
-    }
-
-    pub fn to_hex(&self) -> String {
-        match self.0 {
-            OidBytes::Sha1(bytes) => hex_encode(&bytes),
-            OidBytes::Sha256(bytes) => hex_encode(&bytes),
-        }
     }
 }
 

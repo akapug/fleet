@@ -26,6 +26,8 @@ const ANCESTOR_CACHE_CAP: usize = 4096;
 const MERGE_BASE_CACHE_CAP: usize = 4096;
 /// Maximum repositories whose parsed `packed-refs` map is memoized in-process.
 const PACKED_REFS_CACHE_CAP: usize = 64;
+/// Maximum sparse binary-searched ref or prefix answers cached per repository under one `FileStamp`.
+const PACKED_REFS_SPARSE_CAP: usize = 512;
 /// Maximum bytes read from `.git`, `HEAD`, loose refs, or `packed-refs` during zero-spawn lookup.
 const REF_FILE_MAX: u64 = 16 << 20;
 const SMALL_REF_MAX: u64 = 64 << 10;
@@ -268,6 +270,39 @@ pub fn merge_base_oid<E>(
         .map(|(_, common)| common)
         .unwrap_or_else(|| cache_repo_key(repo));
     OidPairCache::get_or_compute(merge_base_cache(), MERGE_BASE_CACHE_CAP, (repo_key, lo, hi), compute)
+}
+
+static COMMIT_TIME_CACHE: OnceLock<Mutex<OidPairCache<i64>>> = OnceLock::new();
+
+fn commit_time_cache() -> &'static Mutex<OidPairCache<i64>> {
+    COMMIT_TIME_CACHE.get_or_init(|| {
+        crate::heap::register(|| {
+            use crate::heap::Reading;
+            let r = Reading::new(
+                "infra.revlist_cache.commit_time_cache",
+                "revlist_cache.rs:COMMIT_TIME_CACHE",
+                "immutable commit-time cache",
+            )
+            .bound(ANCESTOR_CACHE_CAP);
+            let Some(held) = COMMIT_TIME_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(OidPairCache::default())
+    })
+}
+
+/// Cached `git show -s --format=%ct <sha>` for an immutable 40/64-hex commit OID. A spec that is not a full OID
+/// bypasses the cache, and an `Err` is never cached.
+pub fn commit_time<E>(repo: &Path, sha: &str, compute: impl FnOnce() -> Result<i64, E>) -> Result<i64, E> {
+    let Some(sha) = normalize_oid(sha) else {
+        return compute();
+    };
+    let repo_key = gitdirs_no_spawn(repo)
+        .map(|(_, common)| common)
+        .unwrap_or_else(|| cache_repo_key(repo));
+    OidPairCache::get_or_compute(commit_time_cache(), ANCESTOR_CACHE_CAP, (repo_key, sha.clone(), sha), compute)
 }
 
 fn cache_repo_key(repo: &Path) -> PathBuf {
@@ -690,10 +725,21 @@ fn safe_rel_ref(name: &str) -> bool {
         && name.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
+enum PackedRefsData {
+    /// Complete parsed map of `packed-refs` (small/unsorted files or full scans).
+    Full(HashMap<String, Option<String>>),
+    /// Stat-keyed memoized answers from O(log N) binary search over a large sorted `packed-refs`,
+    /// keeping cold lookups O(log N) and repeated warm lookups at 0 disk bytes.
+    Sparse {
+        refs: HashMap<String, PackedRefStatus>,
+        prefixes: HashMap<String, PackedPrefixStatus>,
+    },
+}
+
 struct PackedRefsEntry {
     seq: u64,
     stamp: FileStamp,
-    refs: HashMap<String, Option<String>>,
+    data: PackedRefsData,
 }
 
 #[derive(Default)]
@@ -702,8 +748,101 @@ struct PackedRefsCache {
     repos: HashMap<PathBuf, PackedRefsEntry>,
 }
 
+impl PackedRefsCache {
+    fn ensure_slot(&mut self, key: &Path) {
+        if self.repos.len() >= PACKED_REFS_CACHE_CAP && !self.repos.contains_key(key) {
+            if let Some(oldest) = self
+                .repos
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.repos.remove(&oldest);
+            }
+        }
+    }
+
+    fn put_full(&mut self, key: PathBuf, stamp: FileStamp, refs: HashMap<String, Option<String>>) {
+        self.ensure_slot(&key);
+        let seq = self.seq.wrapping_add(1);
+        self.seq = seq;
+        self.repos.insert(key, PackedRefsEntry { seq, stamp, data: PackedRefsData::Full(refs) });
+    }
+
+    fn put_sparse_ref(&mut self, key: PathBuf, stamp: FileStamp, full_ref: &str, status: PackedRefStatus) {
+        self.ensure_slot(&key);
+        let seq = self.seq.wrapping_add(1);
+        self.seq = seq;
+        match self.repos.get_mut(&key) {
+            Some(entry) if entry.stamp == stamp => {
+                entry.seq = seq;
+                if let PackedRefsData::Sparse { refs, .. } = &mut entry.data {
+                    if refs.len() >= PACKED_REFS_SPARSE_CAP && !refs.contains_key(full_ref) {
+                        refs.clear();
+                    }
+                    refs.insert(full_ref.to_owned(), status);
+                }
+            }
+            _ => {
+                let mut refs = HashMap::new();
+                refs.insert(full_ref.to_owned(), status);
+                self.repos.insert(
+                    key,
+                    PackedRefsEntry {
+                        seq,
+                        stamp,
+                        data: PackedRefsData::Sparse { refs, prefixes: HashMap::new() },
+                    },
+                );
+            }
+        }
+    }
+
+    fn put_sparse_prefix(&mut self, key: PathBuf, stamp: FileStamp, prefix: &str, status: PackedPrefixStatus) {
+        self.ensure_slot(&key);
+        let seq = self.seq.wrapping_add(1);
+        self.seq = seq;
+        match self.repos.get_mut(&key) {
+            Some(entry) if entry.stamp == stamp => {
+                entry.seq = seq;
+                if let PackedRefsData::Sparse { prefixes, .. } = &mut entry.data {
+                    if prefixes.len() >= PACKED_REFS_SPARSE_CAP && !prefixes.contains_key(prefix) {
+                        prefixes.clear();
+                    }
+                    prefixes.insert(prefix.to_owned(), status);
+                }
+            }
+            _ => {
+                let mut prefixes = HashMap::new();
+                prefixes.insert(prefix.to_owned(), status);
+                self.repos.insert(
+                    key,
+                    PackedRefsEntry {
+                        seq,
+                        stamp,
+                        data: PackedRefsData::Sparse { refs: HashMap::new(), prefixes },
+                    },
+                );
+            }
+        }
+    }
+}
+
 static PACKED_REFS_CACHE: LazyLock<Mutex<PackedRefsCache>> =
     LazyLock::new(|| Mutex::new(PackedRefsCache::default()));
+
+/// Outcome of a stat-keyed, memoized prefix check in `<common>/packed-refs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedPrefixStatus {
+    /// At least one valid ref in `packed-refs` starts with the requested prefix.
+    Present,
+    /// `packed-refs` was conclusively read and contains no ref starting with the requested prefix.
+    Absent,
+    /// `packed-refs` does not exist.
+    Missing,
+    /// `packed-refs` is a symlink, non-regular, oversized, unreadable, or non-UTF-8 (fail closed).
+    Unreadable,
+}
 
 /// Outcome of a stat-keyed, memoized lookup in `<common>/packed-refs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -785,12 +924,14 @@ fn with_packed_refs<R>(
     };
     {
         let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        if cache.repos.get(&key).is_some_and(|e| e.stamp == stamp) {
+        if cache.repos.get(&key).is_some_and(|e| e.stamp == stamp && matches!(e.data, PackedRefsData::Full(_))) {
             let seq = cache.seq.wrapping_add(1);
             cache.seq = seq;
             if let Some(entry) = cache.repos.get_mut(&key) {
                 entry.seq = seq;
-                return Ok(query(&entry.refs));
+                if let PackedRefsData::Full(refs) = &entry.data {
+                    return Ok(query(refs));
+                }
             }
         }
     }
@@ -832,26 +973,7 @@ fn with_packed_refs<R>(
     let answer = query(&refs);
     {
         let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        if cache.repos.len() >= PACKED_REFS_CACHE_CAP && !cache.repos.contains_key(&key) {
-            if let Some(oldest) = cache
-                .repos
-                .iter()
-                .min_by_key(|(_, e)| e.seq)
-                .map(|(k, _)| k.clone())
-            {
-                cache.repos.remove(&oldest);
-            }
-        }
-        let seq = cache.seq.wrapping_add(1);
-        cache.seq = seq;
-        cache.repos.insert(
-            key,
-            PackedRefsEntry {
-                seq,
-                stamp: actual_stamp,
-                refs,
-            },
-        );
+        cache.put_full(key, actual_stamp, refs);
     }
     Ok(answer)
 }
@@ -899,6 +1021,103 @@ fn maybe_peel_at(file: &std::fs::File, next_offset: u64, sha: String) -> String 
     sha
 }
 
+#[cfg(unix)]
+enum SortedPackedOpen {
+    Ready(std::fs::File, FileStamp, u64, u64),
+    Missing,
+    Unreadable,
+    Fallback,
+}
+
+#[cfg(unix)]
+fn stable_open_stamp(file: &std::fs::File, open_stamp: FileStamp) -> Option<FileStamp> {
+    file.metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| FileStamp::from_meta(&m))
+        .filter(|post| *post == open_stamp)
+}
+
+#[cfg(unix)]
+fn open_sorted_packed_refs(path: &Path, max_bytes: u64) -> SortedPackedOpen {
+    let file = match crate::fs::open_no_follow(path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return SortedPackedOpen::Missing;
+        }
+        Err(_) => return SortedPackedOpen::Unreadable,
+    };
+    let Ok(meta) = file.metadata() else {
+        return SortedPackedOpen::Unreadable;
+    };
+    if !meta.is_file() || meta.len() > max_bytes {
+        return SortedPackedOpen::Unreadable;
+    }
+    let open_stamp = FileStamp::from_meta(&meta);
+    let file_len = meta.len();
+    if file_len < SORTED_PACKED_REFS_MIN_BYTES {
+        return SortedPackedOpen::Fallback;
+    }
+    let mut head = [0u8; 256];
+    let Ok(head_n) = read_at_upto(&file, 0, &mut head) else {
+        return SortedPackedOpen::Fallback;
+    };
+    let Some(nl) = head[..head_n].iter().position(|&b| b == b'\n') else {
+        return SortedPackedOpen::Fallback;
+    };
+    let Ok(header) = std::str::from_utf8(&head[..nl]) else {
+        return SortedPackedOpen::Fallback;
+    };
+    let Some(traits) = header.trim_end_matches('\r').strip_prefix("# pack-refs with:") else {
+        return SortedPackedOpen::Fallback;
+    };
+    if !traits.split_whitespace().any(|t| t == "sorted") {
+        return SortedPackedOpen::Fallback;
+    }
+    SortedPackedOpen::Ready(file, open_stamp, (nl + 1) as u64, file_len)
+}
+
+#[cfg(unix)]
+enum ProbeLine<'a> {
+    Ref { line_start: u64, line_end: u64, oid: &'a str, refname: &'a str },
+    ShrinkHi(u64),
+    Abort,
+}
+
+#[cfg(unix)]
+fn probe_sorted_ref<'a>(file: &std::fs::File, mid: u64, hi: u64, probe: &'a mut [u8]) -> ProbeLine<'a> {
+    let max_probe = probe.len().min((hi - mid) as usize);
+    let Ok(n) = read_at_upto(file, mid, &mut probe[..max_probe]) else {
+        return ProbeLine::Abort;
+    };
+    let slice = &probe[..n];
+    let Some(first_nl) = slice.iter().position(|&b| b == b'\n') else {
+        return ProbeLine::Abort;
+    };
+    let mut rel = first_nl + 1;
+    while rel < slice.len() {
+        let Some(next_nl_off) = slice[rel..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let line_start = mid.saturating_add(rel as u64);
+        let line_end = line_start.saturating_add((next_nl_off + 1) as u64);
+        let raw_line = &slice[rel..rel + next_nl_off];
+        rel += next_nl_off + 1;
+        if raw_line.is_empty() || raw_line[0] == b'^' || raw_line[0] == b'#' {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            return ProbeLine::Abort;
+        };
+        let Some((oid, refname)) = line.trim_end_matches('\r').split_once(' ') else {
+            return ProbeLine::Abort;
+        };
+        return ProbeLine::Ref { line_start, line_end, oid, refname: refname.trim() };
+    }
+    let next_hi = mid.saturating_add((first_nl + 1) as u64);
+    if next_hi < hi { ProbeLine::ShrinkHi(next_hi) } else { ProbeLine::Abort }
+}
+
 /// O(log N) lookup of `full_ref` inside a `sorted` `packed-refs` file larger than 64 KiB using `pread`,
 /// avoiding reading the whole multi-MB file on cold misses or unsettled writes.
 ///
@@ -914,90 +1133,47 @@ pub fn binary_search_sorted_packed_ref(
     max_bytes: u64,
     peel: bool,
 ) -> Option<PackedRefStatus> {
-    let file = match crate::fs::open_no_follow(path, OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-            return Some(PackedRefStatus::Missing);
-        }
-        Err(_) => return Some(PackedRefStatus::Unreadable),
-    };
-    let Ok(meta) = file.metadata() else {
-        return Some(PackedRefStatus::Unreadable);
-    };
-    if !meta.is_file() || meta.len() > max_bytes {
-        return Some(PackedRefStatus::Unreadable);
-    }
-    let file_len = meta.len();
-    if file_len < SORTED_PACKED_REFS_MIN_BYTES {
-        return None;
-    }
+    binary_search_sorted_packed_ref_stamped(path, full_ref, max_bytes, peel).map(|(_, status)| status)
+}
 
-    let mut head = [0u8; 256];
-    let head_n = read_at_upto(&file, 0, &mut head).ok()?;
-    let nl = head[..head_n].iter().position(|&b| b == b'\n')?;
-    let header = std::str::from_utf8(&head[..nl]).ok()?.trim_end_matches('\r');
-    let traits = header.strip_prefix("# pack-refs with:")?;
-    if !traits.split_whitespace().any(|t| t == "sorted") {
-        return None;
-    }
-
-    let mut lo = (nl + 1) as u64;
+#[cfg(unix)]
+fn binary_search_sorted_packed_ref_stamped(
+    path: &Path,
+    full_ref: &str,
+    max_bytes: u64,
+    peel: bool,
+) -> Option<(Option<FileStamp>, PackedRefStatus)> {
+    let (file, open_stamp, mut lo, file_len) = match open_sorted_packed_refs(path, max_bytes) {
+        SortedPackedOpen::Ready(f, stamp, start, len) => (f, stamp, start, len),
+        SortedPackedOpen::Missing => return Some((None, PackedRefStatus::Missing)),
+        SortedPackedOpen::Unreadable => return Some((None, PackedRefStatus::Unreadable)),
+        SortedPackedOpen::Fallback => return None,
+    };
     let mut hi = file_len;
     let mut probe = vec![0u8; SORTED_PACKED_REFS_PROBE_BYTES];
 
     while hi.saturating_sub(lo) > SORTED_PACKED_REFS_LINEAR_WINDOW {
         let mid = lo + (hi - lo) / 2;
-        let max_probe = probe.len().min((hi - mid) as usize);
-        let n = read_at_upto(&file, mid, &mut probe[..max_probe]).ok()?;
-        let slice = &probe[..n];
-        let first_nl = slice.iter().position(|&b| b == b'\n')?;
-        let mut rel = first_nl + 1;
-        let parsed = loop {
-            if rel >= slice.len() {
-                break None;
-            }
-            let Some(next_nl_off) = slice[rel..].iter().position(|&b| b == b'\n') else {
-                break None;
-            };
-            let line_start = mid.saturating_add(rel as u64);
-            let line_end = line_start.saturating_add((next_nl_off + 1) as u64);
-            let raw_line = &slice[rel..rel + next_nl_off];
-            rel += next_nl_off + 1;
-            if raw_line.is_empty() || raw_line[0] == b'^' || raw_line[0] == b'#' {
-                continue;
-            }
-            let line = std::str::from_utf8(raw_line).ok()?.trim_end_matches('\r');
-            let (oid, refname) = line.split_once(' ')?;
-            break Some((line_start, line_end, oid, refname.trim()));
-        };
-        let Some((line_start, line_end, oid, refname)) = parsed else {
-            // Only peeled/comment lines remained before `hi`; shrink `hi` to the first newline after `mid` if it makes progress.
-            let next_hi = mid.saturating_add((first_nl + 1) as u64);
-            if next_hi < hi {
-                hi = next_hi;
-                continue;
-            }
-            return None;
-        };
-        match refname.as_bytes().cmp(full_ref.as_bytes()) {
-            std::cmp::Ordering::Equal => {
-                return Some(match normalize_sha(oid) {
-                    Some(sha) => PackedRefStatus::Resolved(if peel { maybe_peel_at(&file, line_end, sha) } else { sha }),
-                    None => PackedRefStatus::PresentInvalid,
-                });
-            }
-            std::cmp::Ordering::Less => {
-                if line_end <= lo {
-                    return None;
+        match probe_sorted_ref(&file, mid, hi, &mut probe) {
+            ProbeLine::ShrinkHi(next_hi) => hi = next_hi,
+            ProbeLine::Abort => return None,
+            ProbeLine::Ref { line_start, line_end, oid, refname } => match refname.as_bytes().cmp(full_ref.as_bytes()) {
+                std::cmp::Ordering::Equal => {
+                    let status = match normalize_sha(oid) {
+                        Some(sha) => PackedRefStatus::Resolved(if peel { maybe_peel_at(&file, line_end, sha) } else { sha }),
+                        None => PackedRefStatus::PresentInvalid,
+                    };
+                    return Some((stable_open_stamp(&file, open_stamp), status));
                 }
-                lo = line_end;
-            }
-            std::cmp::Ordering::Greater => {
-                if line_start >= hi {
-                    return None;
+                std::cmp::Ordering::Less => {
+                    if line_end <= lo { return None; }
+                    lo = line_end;
                 }
-                hi = line_start;
-            }
+                std::cmp::Ordering::Greater => {
+                    if line_start >= hi { return None; }
+                    hi = line_start;
+                }
+            },
         }
     }
 
@@ -1025,10 +1201,11 @@ pub fn binary_search_sorted_packed_ref(
                     }
                 }
             }
-            return Some(match found.take() {
+            let status = match found.take() {
                 Some(sha) => PackedRefStatus::Resolved(sha),
                 None => PackedRefStatus::PresentInvalid,
-            });
+            };
+            return Some((stable_open_stamp(&file, open_stamp), status));
         }
         if line_start_rel >= hi_rel {
             break;
@@ -1042,24 +1219,26 @@ pub fn binary_search_sorted_packed_ref(
             std::cmp::Ordering::Equal => {
                 let sha = normalize_sha(oid);
                 if !peel {
-                    return Some(match sha {
+                    let status = match sha {
                         Some(s) => PackedRefStatus::Resolved(s),
                         None => PackedRefStatus::PresentInvalid,
-                    });
+                    };
+                    return Some((stable_open_stamp(&file, open_stamp), status));
                 }
                 matched = Some(sha);
             }
-            std::cmp::Ordering::Greater => return Some(PackedRefStatus::Absent),
+            std::cmp::Ordering::Greater => return Some((stable_open_stamp(&file, open_stamp), PackedRefStatus::Absent)),
             std::cmp::Ordering::Less => {}
         }
     }
     if let Some(found) = matched {
-        return Some(match found {
+        let status = match found {
             Some(sha) => PackedRefStatus::Resolved(sha),
             None => PackedRefStatus::PresentInvalid,
-        });
+        };
+        return Some((stable_open_stamp(&file, open_stamp), status));
     }
-    Some(PackedRefStatus::Absent)
+    Some((stable_open_stamp(&file, open_stamp), PackedRefStatus::Absent))
 }
 
 #[cfg(not(unix))]
@@ -1072,10 +1251,91 @@ pub fn binary_search_sorted_packed_ref(
     None
 }
 
-/// Look up `full_ref` in `<common>/packed-refs`, memoizing the parsed map per repository keyed by
-/// `(dev, ino, len, mtime, ctime)` so N packed worktrees read `packed-refs` at most once per repo.
-/// On cache miss for large (`>= 64 KiB`) `sorted` `packed-refs` files, binary-searches directly in O(log N)
-/// bytes instead of reading the whole file.
+#[cfg(not(unix))]
+fn binary_search_sorted_packed_ref_stamped(
+    _path: &Path,
+    _full_ref: &str,
+    _max_bytes: u64,
+    _peel: bool,
+) -> Option<(Option<FileStamp>, PackedRefStatus)> {
+    None
+}
+
+/// O(log N) prefix probe inside a `sorted` `packed-refs` file larger than 64 KiB using `pread`,
+/// avoiding reading the whole multi-MB file on cold misses or unsettled writes.
+///
+/// Returns `Some((stable_stamp, status))` when answered conclusively (present, absent, missing, or unreadable), or
+/// `None` when the file is small (`< 64 KiB`), lacks `# pack-refs with: ... sorted`, or hits an
+/// unusual/malformed line so the caller falls back to full-file parsing.
+#[cfg(unix)]
+fn binary_search_sorted_packed_ref_prefix_stamped(
+    path: &Path,
+    prefix: &str,
+    max_bytes: u64,
+) -> Option<(Option<FileStamp>, PackedPrefixStatus)> {
+    let (file, open_stamp, mut lo, mut hi) = match open_sorted_packed_refs(path, max_bytes) {
+        SortedPackedOpen::Ready(f, stamp, start, len) => (f, stamp, start, len),
+        SortedPackedOpen::Missing => return Some((None, PackedPrefixStatus::Missing)),
+        SortedPackedOpen::Unreadable => return Some((None, PackedPrefixStatus::Unreadable)),
+        SortedPackedOpen::Fallback => return None,
+    };
+    let mut probe = vec![0u8; SORTED_PACKED_REFS_PROBE_BYTES];
+
+    while hi.saturating_sub(lo) > SORTED_PACKED_REFS_LINEAR_WINDOW {
+        let mid = lo + (hi - lo) / 2;
+        match probe_sorted_ref(&file, mid, hi, &mut probe) {
+            ProbeLine::ShrinkHi(next_hi) => hi = next_hi,
+            ProbeLine::Abort => return None,
+            ProbeLine::Ref { line_start, line_end, oid, refname } => {
+                if refname.starts_with(prefix) {
+                    return normalize_sha(oid)
+                        .map(|_| (stable_open_stamp(&file, open_stamp), PackedPrefixStatus::Present));
+                }
+                if refname.as_bytes() < prefix.as_bytes() {
+                    if line_end <= lo { return None; }
+                    lo = line_end;
+                } else {
+                    if line_start >= hi { return None; }
+                    hi = line_start;
+                }
+            }
+        }
+    }
+
+    let scan_len = usize::try_from(hi.saturating_sub(lo)).ok()?;
+    let mut tail = vec![0u8; scan_len];
+    let n = read_at_upto(&file, lo, &mut tail).ok()?;
+    let body = std::str::from_utf8(&tail[..n]).ok()?;
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let (oid, refname) = line.split_once(' ')?;
+        let refname = refname.trim();
+        if refname.starts_with(prefix) {
+            return normalize_sha(oid)
+                .map(|_| (stable_open_stamp(&file, open_stamp), PackedPrefixStatus::Present));
+        }
+        if refname.as_bytes() > prefix.as_bytes() {
+            return Some((stable_open_stamp(&file, open_stamp), PackedPrefixStatus::Absent));
+        }
+    }
+    Some((stable_open_stamp(&file, open_stamp), PackedPrefixStatus::Absent))
+}
+
+#[cfg(not(unix))]
+fn binary_search_sorted_packed_ref_prefix_stamped(
+    _path: &Path,
+    _prefix: &str,
+    _max_bytes: u64,
+) -> Option<(Option<FileStamp>, PackedPrefixStatus)> {
+    None
+}
+
+/// Look up `full_ref` in `<common>/packed-refs`, memoizing the parsed map (or sparse binary-searched answers
+/// on large sorted files) per repository keyed by `(dev, ino, len, mtime, ctime)` so warm lookups read 0 bytes
+/// and cold lookups on large (`>= 64 KiB`) `sorted` files binary-search in O(log N) bytes.
 /// Fails closed on symlinks, non-regular files, oversized files (> 16 MiB), or read/UTF-8 errors.
 pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatus {
     let key = cache_repo_key(common);
@@ -1089,12 +1349,29 @@ pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatu
                 cache.seq = seq;
                 if let Some(entry) = cache.repos.get_mut(&key) {
                     entry.seq = seq;
-                    return answer_from_map(&entry.refs, full_ref);
+                    match &entry.data {
+                        PackedRefsData::Full(refs) => return answer_from_map(refs, full_ref),
+                        PackedRefsData::Sparse { refs, .. } => {
+                            if let Some(status) = refs.get(full_ref) {
+                                return status.clone();
+                            }
+                        }
+                    }
                 }
             }
             drop(cache);
             if md.len() >= SORTED_PACKED_REFS_MIN_BYTES {
-                if let Some(status) = binary_search_sorted_packed_ref(&packed_path, full_ref, REF_FILE_MAX, true) {
+                if let Some((actual_stamp, status)) =
+                    binary_search_sorted_packed_ref_stamped(&packed_path, full_ref, REF_FILE_MAX, true)
+                {
+                    if matches!(status, PackedRefStatus::Missing | PackedRefStatus::Unreadable) {
+                        evict_packed_refs(&key);
+                    } else if let Some(st) = actual_stamp {
+                        PACKED_REFS_CACHE
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .put_sparse_ref(key, st, full_ref, status.clone());
+                    }
                     return status;
                 }
             }
@@ -1107,10 +1384,73 @@ pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatu
     }
 }
 
-/// Whether `<common>/packed-refs` contains any ref whose name starts with `prefix` (reusing `PACKED_REFS_CACHE`).
+/// Whether `<common>/packed-refs` contains any ref whose name starts with `prefix`,
+/// preserving the distinction between `Absent`, `Missing`, and `Unreadable` (fail-closed).
+/// Hits `PACKED_REFS_CACHE` when warm (0 bytes read), or O(log N) binary-searches large sorted
+/// `packed-refs` files without reading the entire file and memoizes the result under `FileStamp`.
+pub fn packed_refs_has_prefix_status(common: &Path, prefix: &str) -> PackedPrefixStatus {
+    let key = cache_repo_key(common);
+    let packed_path = key.join("packed-refs");
+    if let Ok(md) = std::fs::symlink_metadata(&packed_path) {
+        if md.is_file() && md.len() <= REF_FILE_MAX {
+            let stamp = FileStamp::from_meta(&md);
+            let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.repos.get(&key).is_some_and(|e| e.stamp == stamp) {
+                let seq = cache.seq.wrapping_add(1);
+                cache.seq = seq;
+                if let Some(entry) = cache.repos.get_mut(&key) {
+                    entry.seq = seq;
+                    match &entry.data {
+                        PackedRefsData::Full(refs) => {
+                            return if refs.keys().any(|k| k.starts_with(prefix)) {
+                                PackedPrefixStatus::Present
+                            } else {
+                                PackedPrefixStatus::Absent
+                            };
+                        }
+                        PackedRefsData::Sparse { prefixes, .. } => {
+                            if let Some(&status) = prefixes.get(prefix) {
+                                return status;
+                            }
+                        }
+                    }
+                }
+            }
+            drop(cache);
+            if md.len() >= SORTED_PACKED_REFS_MIN_BYTES {
+                if let Some((actual_stamp, status)) =
+                    binary_search_sorted_packed_ref_prefix_stamped(&packed_path, prefix, REF_FILE_MAX)
+                {
+                    if matches!(status, PackedPrefixStatus::Missing | PackedPrefixStatus::Unreadable) {
+                        evict_packed_refs(&key);
+                    } else if let Some(st) = actual_stamp {
+                        PACKED_REFS_CACHE
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .put_sparse_prefix(key, st, prefix, status);
+                    }
+                    return status;
+                }
+            }
+        }
+    }
+    match with_packed_refs(common, |refs| refs.keys().any(|k| k.starts_with(prefix))) {
+        Ok(true) => PackedPrefixStatus::Present,
+        Ok(false) => PackedPrefixStatus::Absent,
+        Err(PackedRefsReadErr::Missing) => PackedPrefixStatus::Missing,
+        Err(PackedRefsReadErr::Unreadable) => PackedPrefixStatus::Unreadable,
+    }
+}
+
+/// Whether `<common>/packed-refs` contains any ref whose name starts with `prefix` (reusing `PACKED_REFS_CACHE`
+/// and O(log N) binary search on large sorted `packed-refs`).
 /// Returns `None` when `packed-refs` is missing, symlinked, oversized (> 16 MiB), or unreadable.
 pub fn packed_refs_has_prefix(common: &Path, prefix: &str) -> Option<bool> {
-    with_packed_refs(common, |refs| refs.keys().any(|k| k.starts_with(prefix))).ok()
+    match packed_refs_has_prefix_status(common, prefix) {
+        PackedPrefixStatus::Present => Some(true),
+        PackedPrefixStatus::Absent => Some(false),
+        PackedPrefixStatus::Missing | PackedPrefixStatus::Unreadable => None,
+    }
 }
 
 fn lookup_packed_ref(common: &Path, full_ref: &str) -> Option<String> {
@@ -1234,14 +1574,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// danger: stuck: cold or unsettled lookups against multi-MB sorted packed-refs read the entire file every call
-    #[test]
-    fn sorted_packed_refs_lookup_uses_binary_search_instead_of_full_read() {
+    fn make_sorted_packed_dir(tag: &str, body: &str) -> (PathBuf, PathBuf) {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!("fleet-packed-bsearch-{}-{nanos}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("fleet-{tag}-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let git = base.join(".git");
         std::fs::create_dir_all(&git).unwrap();
+        assert!(body.len() > 1_200_000);
+        std::fs::write(git.join("packed-refs"), body.as_bytes()).unwrap();
+        (base, git)
+    }
+
+    /// danger: stuck: cold or unsettled lookups against multi-MB sorted packed-refs read the entire file every call
+    #[test]
+    fn sorted_packed_refs_lookup_uses_binary_search_instead_of_full_read() {
         let mut body = String::from("# pack-refs with: peeled fully-peeled sorted \n");
         let target_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f60000";
         let peeled_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
@@ -1262,8 +1608,7 @@ mod tests {
                 body.push_str(&format!("^{peeled_sha}\n"));
             }
         }
-        assert!(body.len() > 1_200_000);
-        std::fs::write(git.join("packed-refs"), body.as_bytes()).unwrap();
+        let (base, git) = make_sorted_packed_dir("packed-bsearch", &body);
 
         #[cfg(target_os = "linux")]
         {
@@ -1293,6 +1638,50 @@ mod tests {
                 d < 256 * 1024,
                 "5 cold lookups on >1.2 MiB sorted packed-refs must binary-search (< 256 KiB, got {d} B)"
             );
+            let w0 = crate::proc::thread_read_bytes().expect("rchar");
+            assert_eq!(lookup_packed_ref_status(&git, "refs/heads/lane/item-08000-padding-for-realistic-ref-length"), PackedRefStatus::Resolved(target_sha.to_owned()));
+            assert_eq!(lookup_packed_ref_status(&git, "refs/heads/lane/item-08000-missing"), PackedRefStatus::Absent);
+            let wd = crate::proc::thread_read_bytes().expect("rchar").saturating_sub(w0);
+            assert!(wd < 1024, "warm ref lookups must hit sparse PACKED_REFS_CACHE (< 1 KiB incl. /proc/self/io, got {wd} B)");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// danger: stuck: prefix lookup on multi-MB sorted packed-refs reads the entire file on cold or unsettled misses
+    #[test]
+    fn sorted_packed_refs_prefix_uses_binary_search_instead_of_full_read() {
+        let mut body = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for i in 0..15_000u32 {
+            body.push_str(&format!("{sha} refs/heads/lane/item-{i:05}-padding-for-realistic-ref-length\n"));
+        }
+        body.push_str(&format!("{sha} refs/rescue/workgc/room-1/{sha}\n"));
+        for i in 0..1_000u32 {
+            body.push_str(&format!("{sha} refs/tags/v-{i:05}-padding-for-realistic-ref-length\n"));
+        }
+        let (base, git) = make_sorted_packed_dir("packed-pfx", &body);
+
+        #[cfg(target_os = "linux")]
+        {
+            let b = crate::proc::thread_read_bytes().expect("rchar");
+            assert_eq!(packed_refs_has_prefix(&git, "refs/rescue/workgc/"), Some(true));
+            assert_eq!(packed_refs_has_prefix(&git, "refs/rescue/absent/"), Some(false));
+            assert_eq!(packed_refs_has_prefix(&git, "refs/heads/lane/"), Some(true));
+            assert_eq!(packed_refs_has_prefix(&git, "refs/zzz/none/"), Some(false));
+            assert_eq!(packed_refs_has_prefix(&git, "refs/aaa/none/"), Some(false));
+            let d = crate::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+            assert!(
+                d < 256 * 1024,
+                "5 cold prefix lookups on >1.2 MiB sorted packed-refs must binary-search (< 256 KiB, got {d} B)"
+            );
+            let w0 = crate::proc::thread_read_bytes().expect("rchar");
+            assert_eq!(packed_refs_has_prefix(&git, "refs/rescue/workgc/"), Some(true));
+            assert_eq!(packed_refs_has_prefix(&git, "refs/rescue/absent/"), Some(false));
+            assert_eq!(packed_refs_has_prefix(&git, "refs/heads/lane/"), Some(true));
+            assert_eq!(packed_refs_has_prefix(&git, "refs/zzz/none/"), Some(false));
+            assert_eq!(packed_refs_has_prefix(&git, "refs/aaa/none/"), Some(false));
+            let wd = crate::proc::thread_read_bytes().expect("rchar").saturating_sub(w0);
+            assert!(wd < 1024, "5 warm prefix lookups must hit sparse PACKED_REFS_CACHE (< 1 KiB incl. /proc/self/io, got {wd} B)");
         }
         let _ = std::fs::remove_dir_all(&base);
     }

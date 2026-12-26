@@ -9,16 +9,19 @@ const CATALOGS: [&str; 2] = ["src/settings/shipped_fleet.json", "src/settings/sh
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=FLEET_SETTINGS_CASES");
-    let catalogs = if env::var_os("FLEET_SETTINGS_CASES").is_some() { &CATALOGS[..] } else { &[] };
+    let want_cases = env::var_os("FLEET_SETTINGS_CASES").is_some();
     let mut cases: BTreeMap<String, String> = BTreeMap::new();
-    for rel in catalogs {
+    for rel in CATALOGS {
+        // A changed text reruns this script: the parse below is the only thing in a check that sees one.
         println!("cargo:rerun-if-changed={rel}");
-        let raw = fs::read_to_string(rel).unwrap_or_else(|e| panic!("{rel}: {e}")); // fail-open-allow: a build script, no fleetd-infra; an unreadable catalog stops the build
-        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let doc = parse(rel);
         let keys = doc
             .get("keys")
             .and_then(serde_json::Value::as_object)
             .unwrap_or_else(|| panic!("{rel} holds no keys object"));
+        if !want_cases {
+            continue;
+        }
         for key in keys.keys() {
             let name = case_name(key);
             if let Some(other) = cases.insert(name.clone(), key.clone()) {
@@ -35,6 +38,13 @@ fn main() {
     }
     let dest = Path::new(&env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("settings_read_cases.rs");
     fs::write(&dest, out).unwrap_or_else(|e| panic!("{}: {e}", dest.display()));
+}
+
+/// The shipped catalog as parsed JSON. A file that does not parse ends the build with serde_json's own line and column,
+/// which is the only place a check sees the text at all: the program reads it when it runs, not when it is type-checked.
+fn parse(rel: &str) -> serde_json::Value {
+    let raw = fs::read_to_string(rel).unwrap_or_else(|e| panic!("{rel}: {e}")); // fail-open-allow: a build script, no fleetd-infra; an unreadable catalog stops the build
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{rel}: does not parse: {e}"))
 }
 
 /// The case for a key: its `.` written `__`, which ledger/row_checks.py reverses. A key that would not round-trip (an

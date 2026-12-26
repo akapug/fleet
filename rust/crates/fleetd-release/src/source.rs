@@ -2,11 +2,13 @@
 //!
 //! It is the newest release that ran live and stood (its post-flip watch passed, or its successor replaced it unharmed), that
 //! HARM-1 found no wrong allow in, and on which every test of the project has an answer and none is red. One of which any of
-//! this is not known is passed over, and said. None is taken for want of a better one, and no setting takes a part of it away.
+//! this is not known is passed over, and said. So is one that a row keeps from going live (`fab release follow not-without`). None is taken for want of a better one, and no setting takes a part of it away.
 
 use crate::answers;
 use crate::proofs::{expand_path, flips, harm1_gate, harm1_receipt, harm1_store, STATE_DIR};
+use crate::release_follow_rows;
 use crate::release_follow_watch::WATCH_ENDS_KEPT;
+use crate::release_follower::RealHost;
 use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::routeread::project_identity;
 use fleetd_land::answered::{self, OwnRun, RequiredChecks, Stand};
@@ -19,6 +21,8 @@ use std::path::{Path, PathBuf};
 
 /// So long after it stood a release that may go out is new enough for the day's.
 const FRESH_S: u64 = 6 * 3600;
+/// The most one git question of a row may take.
+const ROW_GIT_S: u64 = 60;
 
 pub(crate) struct Ask<'a> {
     pub(crate) global: &'a Path,
@@ -35,8 +39,10 @@ pub(crate) struct Source {
     pub(crate) passed_over: Vec<(String, String)>,
     /// The newest that lacks nothing but its HARM-1 run.
     pub(crate) lacks_run: Option<String>,
-    /// The newest that lacks nothing but a clean HARM-1, which its run did not give, in words. None if a newer one was clean: that
-    /// fault is cured, whichever it was.
+    /// The newest that stood, when no HARM-1 run of it has ended, whatever else it lacks: a wrong allow is found while it is young.
+    pub(crate) newest_not_run: Option<String>,
+    /// What the HARM-1 run of the newest that has one found, in words. None if a newer one was clean: that fault is cured,
+    /// whichever it was.
     pub(crate) harm1_red: Option<String>,
     /// The newest that lacks only what a run may ask once more ([`few`]) and was not asked yet.
     pub(crate) asks: Option<String>,
@@ -47,28 +53,48 @@ pub(crate) struct Source {
     pub(crate) whole: Vec<String>,
     /// Which of those passed over that stood lacks least.
     near: Option<usize>,
+    /// The newest of those passed over that a row keeps back, and that row in its words, or why the rows do not read.
+    held: Option<(String, String)>,
     /// The flip or watch that is open now.
     open: Option<String>,
 }
 
 impl Source {
+    /// What a row keeps back, in one line.
+    pub(crate) fn held(&self) -> Option<String> {
+        self.held.as_ref().map(|(sha, row)| format!("{} is kept back by {row}", &sha[..12]))
+    }
+
     /// What was passed over, and what the nearest of them lacks.
     pub(crate) fn why(&self) -> String {
         let Some((sha, lacks)) = self.near.map(|n| &self.passed_over[n]) else {
-            let fell = self.passed_over.iter().take(3).map(|(sha, why)| format!("{}: {why}", &sha[..12]));
-            return ["no release that ran live stood".to_owned()].into_iter().chain(fell).chain(self.open.clone()).collect::<Vec<_>>().join("; ");
+            let none = if self.held.is_some() { "no release that ran live may go out" } else { "no release that ran live stood" };
+            let fell = self.passed_over.iter().filter(|(sha, _)| self.held.as_ref().is_none_or(|(h, _)| h != sha)).take(3).map(|(sha, why)| format!("{}: {why}", &sha[..12]));
+            return [none.to_owned()].into_iter().chain(self.held()).chain(fell).chain(self.open.clone()).collect::<Vec<_>>().join("; ");
         };
         let than = if self.found.is_some() { "newer " } else { "" };
-        format!("{} {than}passed over, none may go out; nearest is {}: {lacks}", self.passed_over.len(), &sha[..12])
+        let held = self.held().map(|h| format!("; {h}")).unwrap_or_default();
+        format!("{} {than}passed over, none may go out; nearest is {}: {lacks}{held}", self.passed_over.len(), &sha[..12])
     }
 }
 
 pub(crate) fn newest(ask: &Ask) -> Result<Source, String> {
     let flips = flips(ask.follower_estate, ask.cfg, ask.now_secs)?;
     let (mut found, mut seen, mut ran) = (None, BTreeSet::new(), Vec::new());
+    // What a row keeps from going live does not go out either, and a row that does not read may be about any commit.
+    let rows = release_follow_rows::standing_in(ask.follower_estate);
+    let mut git = RealHost { timeout_s: ROW_GIT_S, lag_page: &|_, _, _| Err("this pass pages nobody".to_owned()) };
+    let mut held = None;
     for end in flips.ends.iter().rev() {
         if seen.insert(end.sha.as_str()) {
-            ran.push((end.sha.clone(), flips.stood(&end.sha)));
+            let stood = flips.stood(&end.sha).and_then(|()| match release_follow_rows::refuses(&rows, &mut git, ask.repo, &end.sha) {
+                None => Ok(()),
+                Some(row) => {
+                    held.get_or_insert_with(|| (end.sha.clone(), row.clone()));
+                    Err(row)
+                }
+            });
+            ran.push((end.sha.clone(), stood));
         }
     }
     let stood: Vec<String> = ran.iter().filter(|(_, stood)| stood.is_ok()).map(|(sha, _)| sha.clone()).collect();
@@ -86,8 +112,9 @@ pub(crate) fn newest(ask: &Ask) -> Result<Source, String> {
         said.stands
     };
     let store = harm1_store(ask.cfg, ask.global);
-    let mut said = Source { found: None, passed_over: Vec::new(), lacks_run: None, harm1_red: None, asks: None, asks_all: None, whole: Vec::new(), near: None, open: flips.open };
+    let mut said = Source { found: None, passed_over: Vec::new(), lacks_run: None, newest_not_run: None, harm1_red: None, asks: None, asks_all: None, whole: Vec::new(), near: None, held, open: flips.open };
     let no_receipt = |sha: &str| std::fs::symlink_metadata(harm1_receipt(&store, sha)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    said.newest_not_run = stood.first().filter(|sha| no_receipt(sha)).cloned();
     let kept_whole = Whole::read(ask.global);
     let (mut least, mut clean) = (None, false);
     // The newest unlisted one that HARM-1 passed, and the newest that it was not run on: what it refused is not worth its tests.
@@ -130,8 +157,12 @@ pub(crate) fn newest(ask: &Ask) -> Result<Source, String> {
                     clean = true;
                     (Some((n, false)), why)
                 }
-                (Some((n, why)), Err(_)) => {
-                    if lists && all_of_next.is_none() && no_receipt(&sha) {
+                (Some((n, why)), Err(red)) => {
+                    if !no_receipt(&sha) {
+                        if !clean && said.harm1_red.is_none() {
+                            said.harm1_red = Some(red);
+                        }
+                    } else if lists && all_of_next.is_none() {
                         all_of_next = Some(sha.clone());
                     }
                     (Some((n, true)), format!("{why}; and HARM-1 has not passed it"))

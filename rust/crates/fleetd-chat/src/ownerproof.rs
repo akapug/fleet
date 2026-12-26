@@ -524,7 +524,7 @@ pub(crate) fn dm_with_said(store: &ChatStore, to: &str, owner: &str, text: &str,
     let text = if text.contains(words) { format!("{text} (typed on his signed-in device, record {shown})") }
         else { format!("The owner typed this on his signed-in device (record {shown}): \"{words}\"\n{text}") };
     // The row's id stands before the row does, so the record names the row he can open.
-    let place = crate::post::keyed_id(owner.trim(), &id);
+    let place = crate::post::keyed_id_for_room(&room, owner.trim(), &id);
     let row = json!({"id": id, "at": ts, "session": null, "seat": null, "to": to, "speaker": owner.to_lowercase(), "speaker_by": "console",
                      "device": from.from.word(), "device_name": from.name, "place": {"room": room, "record": place}, "text": words});
     let kept = keep_row(store, &settings, row)?;

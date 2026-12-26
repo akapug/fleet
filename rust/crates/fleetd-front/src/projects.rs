@@ -357,7 +357,7 @@ fn set_up(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) ->
         return None;
     }
     let only: Vec<String> = args.iter().filter(|a| *a != "--apply").cloned().collect();
-    let preview = add(layers, global, &only, cwd, None);
+    let preview = add_inner(layers, global, &only, cwd, None, true);
     let (path, name) = placed(args, cwd).ok()?; // fail-open-allow: add refuses it in its own words
     if preview.rc != 0 || trunk_git(Path::new(&path), &["for-each-ref", "--count=1", "refs/heads", "refs/remotes"], false).out.trim().is_empty() {
         return None;
@@ -397,6 +397,17 @@ fn placed(args: &[String], cwd: Option<&str>) -> Result<(String, String), String
 }
 
 fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>, caller: Option<&Value>) -> fleetd_infra::duty::CliAnswer {
+    add_inner(layers, global, args, cwd, caller, false)
+}
+
+fn add_inner(
+    layers: &Layers,
+    global: &Path,
+    args: &[String],
+    cwd: Option<&str>,
+    caller: Option<&Value>,
+    may_replace_trunk: bool,
+) -> fleetd_infra::duty::CliAnswer {
     use fleetd_infra::duty::CliAnswer;
     use fleetd_store::registry_write::{register_git, Refusal as RegRefusal, Request};
     const ADD_USAGE: &str = "projects add <path> [--name NAME] [--reason TEXT] [--remote NAME] [--trunk refs/heads/BRANCH] [--test COMMAND|none] [--quick COMMAND|none] [--risky found|none|PATTERN,...] [--public yes|no] [--even-red] [--apply] | <path> --list-only [--apply]";
@@ -423,15 +434,33 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>, calle
         RegRefusal::ValueError(sentence) => CliAnswer::refuse(1, format!("fleet projects add: {sentence}")),
         RegRefusal::Unchanged(line) => CliAnswer::out(0, vec![line]),
     };
+    let check_trunk = |root: &Path| -> Result<(), String> {
+        let Some(t) = trunk else { return Ok(()) };
+        if may_replace_trunk {
+            // `project_setup::Setup::write` handles explicit `--trunk`/`--remote` replacement and records the prior
+            // values for `forget`; still fail closed on a syntactically invalid branch ref here.
+            if !trunk_git(root, &["check-ref-format", t], false).ok() {
+                return Err(format!("{t} is not a literal git branch ref"));
+            }
+            return Ok(());
+        }
+        declare_trunk_config(root, t, opt(args, "--remote"), false).map(|_| ())
+    };
     // One that was forgotten comes back as it was: its team and what else was written about it are kept with it.
     let archived = layer_strict(&layers.authored).ok().and_then(|auth| Some(auth.get("forgotten_projects")?.get(&name)?.get("record")?.get("path")?.as_str()? == path)); // fail-open-allow: the write door reads it again
+    let mut restored = false;
     if archived == Some(true) {
+        // Validate explicit --trunk fail-closed BEFORE restoring (never un-forget on a bad or conflicting ref).
+        if let Err(why) = check_trunk(Path::new(&path)) {
+            return CliAnswer::refuse(2, format!("fleet projects add: {why}"));
+        }
         if !apply {
             return CliAnswer::out(0, vec![format!("fleet projects: dry-run add {name} ({path}): it was forgotten and comes back as it was"), "  repeat with --apply to register it".into()]);
         }
         if let Err(e) = fleetd_store::registry_write::restore(&layers.projection, &layers.authored, &name, true, wait) {
             return refuse(e);
         }
+        restored = true;
     }
     let preview = Request { name: &name, path: &path, reason: &reason, apply: false, expect: None };
     let plan = match register_git(&layers.projection, &layers.authored, &preview, wait) {
@@ -440,17 +469,15 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>, calle
     };
     let rec_path = plan.record.get("path").and_then(PyJson::as_str).unwrap_or("").to_string();
     // Validate explicit --trunk fail-closed BEFORE applying registry changes (never leave half-registered on bad ref).
-    if let Some(t) = trunk {
-        if let Err(why) = declare_trunk_config(Path::new(&rec_path), t, opt(args, "--remote"), false) {
-            return CliAnswer::refuse(2, format!("fleet projects add: {why}"));
-        }
+    if let Err(why) = check_trunk(Path::new(&rec_path)) {
+        return CliAnswer::refuse(2, format!("fleet projects add: {why}"));
     }
     let plan = if apply {
         let write = Request { name: &name, path: &path, reason: &reason, apply: true, expect: Some(plan.expect.as_str()) };
         match register_git(&layers.projection, &layers.authored, &write, wait) {
             Ok(written) => written,
-            // On the list already: its trunk may still be owed.
-            Err(RegRefusal::Unchanged(_)) if trunk.is_some() => plan,
+            // On the list already (or just restored above): trunk declaration and team summary still run.
+            Err(RegRefusal::Unchanged(_)) if trunk.is_some() || restored => plan,
             Err(e) => return refuse(e),
         }
     } else {
@@ -459,6 +486,7 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>, calle
     let field = |k: &str| plan.record.get(k).and_then(PyJson::as_str).unwrap_or("").to_string();
     let rec_path = field("path");
     let trunk_line = match trunk {
+        Some(_) if may_replace_trunk => String::new(),
         Some(t) => match declare_trunk_config(Path::new(&rec_path), t, opt(args, "--remote"), apply) {
             Ok(decl) => format!(
                 "  trunk: {} {} on {} (git config fab.trunkRef / fab.trunkRemote)",
@@ -1036,5 +1064,151 @@ mod join_team_tests {
         let said = ask("other", json!(["seats.manage"]));
         assert!(said.contains("stands already") && team().unwrap().members.len() == 1, "{said}");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod add_realm_read_tests {
+    use super::*;
+
+    fn init_repo(root: &Path) {
+        std::fs::create_dir_all(root).unwrap();
+        let git = |args: &[&str]| {
+            let ran = trunk_git(root, args, false);
+            assert!(ran.ok(), "{args:?}: {}", ran.err);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["-c", "user.name=a", "-c", "user.email=a@example.invalid", "commit", "-qm", "init"]);
+    }
+
+    fn setup_forgotten(tag: &str) -> (PathBuf, PathBuf, PathBuf, Layers) {
+        let home = std::env::temp_dir().join(format!("projects-add-14935-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let global = home.join(".fleet/_global");
+        let state_root = global.join("fleetd-front");
+        let fab_global = home.join(".fab/_global");
+        let repo = home.join("shop");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::create_dir_all(&fab_global).unwrap();
+        init_repo(&repo);
+        let layers = Layers {
+            projection: global.join("registry.json"),
+            authored: fab_global.join("projects.json"),
+        };
+        let words: Vec<String> = [repo.to_str().unwrap(), "--list-only", "--apply"].into_iter().map(str::to_owned).collect();
+        let first = add(&layers, &global, &words, None, None);
+        assert_eq!(first.rc, 0, "initial add failed: {first:?}");
+        let forgot = fleetd_store::registry_write::forget_standing(
+            &layers.projection,
+            &layers.authored,
+            "shop",
+            true,
+            std::time::Duration::from_secs(5),
+        );
+        assert!(forgot.is_ok(), "forget failed: {forgot:?}");
+        // Mirror `project_setup::forget` unsetting repo-local trunk config.
+        let _ = trunk_git(&repo, &["config", "--local", "--unset-all", "fab.trunkRef"], false);
+        let _ = trunk_git(&repo, &["config", "--local", "--unset-all", "fab.trunkRemote"], false);
+        (home, global, repo, layers)
+    }
+
+    /// danger: refusal: bad `--trunk` on a forgotten project must fail closed without restoring it in the registry
+    #[test]
+    fn forgotten_project_bad_trunk_fails_closed_without_restoring() {
+        let (home, global, repo, layers) = setup_forgotten("bad-trunk");
+        let words: Vec<String> = [
+            repo.to_str().unwrap(),
+            "--trunk",
+            "refs/heads/bad..ref",
+            "--list-only",
+            "--apply",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let res = add(&layers, &global, &words, None, None);
+        assert_eq!(res.rc, 2, "bad --trunk must refuse at rc 2: {res:?}");
+        let auth = layer_strict(&layers.authored).unwrap();
+        assert!(
+            auth.get("forgotten_projects").and_then(|f| f.get("shop")).is_some(),
+            "bad --trunk mutated registry and un-forgot shop: {auth:?}"
+        );
+        let rows = layers.rows().unwrap();
+        assert!(
+            !rows.iter().any(|(n, _)| n == "shop"),
+            "bad --trunk restored shop into active merged registry: {rows:?}"
+        );
+        // Dry-run with bad --trunk must also refuse instead of reporting rc 0.
+        let dry_words: Vec<String> = [
+            repo.to_str().unwrap(),
+            "--trunk",
+            "refs/heads/bad..ref",
+            "--list-only",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let dry = add(&layers, &global, &dry_words, None, None);
+        assert_eq!(dry.rc, 2, "dry-run bad --trunk on forgotten project must refuse: {dry:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// danger: false-green: re-adding a forgotten project without `--trunk` must not lie "no change needed" or skip trunk declaration
+    #[test]
+    fn forgotten_project_readd_without_trunk_applies_and_declares_trunk() {
+        let (home, global, repo, layers) = setup_forgotten("readd-no-trunk");
+        let words: Vec<String> = [repo.to_str().unwrap(), "--list-only", "--apply"].into_iter().map(str::to_owned).collect();
+        let res = add(&layers, &global, &words, None, None);
+        assert_eq!(res.rc, 0, "re-add failed: {res:?}");
+        let joined = res.lines.join("\n");
+        assert!(
+            joined.contains("applied add shop") && !joined.contains("no change needed"),
+            "restored forgotten project lied unchanged or skipped applied summary: {joined}"
+        );
+        let got_ref = trunk_git(&repo, &["config", "--local", "--get", "fab.trunkRef"], false);
+        assert_eq!(got_ref.out.trim(), "refs/heads/main", "re-add skipped declaring fab.trunkRef: {got_ref:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// danger: refusal: `fleet projects add PATH --trunk NEW` must reach project-setup when overriding an existing declaration, while `--list-only` still refuses
+    #[test]
+    fn set_up_allows_trunk_override_for_project_setup_while_list_only_refuses() {
+        let home = std::env::temp_dir().join(format!("projects-add-14935-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let global = home.join(".fleet/_global");
+        let fab_global = home.join(".fab/_global");
+        let repo = home.join("shop");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&fab_global).unwrap();
+        init_repo(&repo);
+        assert!(trunk_git(&repo, &["config", "--local", "fab.trunkRef", "refs/heads/master"], false).ok());
+        assert!(trunk_git(&repo, &["config", "--local", "fab.trunkRemote", "origin"], false).ok());
+        let layers = Layers {
+            projection: global.join("registry.json"),
+            authored: fab_global.join("projects.json"),
+        };
+        let args: Vec<String> = [repo.to_str().unwrap(), "--trunk", "refs/heads/main"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let setup_ans = set_up(&layers, &global, &args, None);
+        assert!(
+            setup_ans.as_ref().is_some_and(|v| v.get("exec").is_some()),
+            "set_up blocked project-setup on explicit --trunk override: {setup_ans:?}"
+        );
+        let list_only_args: Vec<String> = [repo.to_str().unwrap(), "--trunk", "refs/heads/main", "--list-only"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let list_only = add(&layers, &global, &list_only_args, None, None);
+        assert_eq!(list_only.rc, 2, "--list-only must still refuse replacing an existing declaration: {list_only:?}");
+        let bad_args: Vec<String> = [repo.to_str().unwrap(), "--trunk", "refs/heads/bad..ref"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(set_up(&layers, &global, &bad_args, None), None, "set_up must still refuse malformed --trunk");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

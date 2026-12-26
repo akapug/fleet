@@ -647,6 +647,19 @@ fn field(map: &Map<String, Value>, key: &str) -> Value {
 pub fn read_checkin(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = args.as_str().ok_or("mood.checkin takes the seat, a string")?;
     let dir = ctx.global_dir.join(".state");
+    let front = ctx.global_dir.join(fleetd_chat::store::FRONT_STATE_DIR);
+    let is_test = [front.as_path(), ctx.global_dir.as_path()]
+        .into_iter()
+        .filter(|root| root.is_dir())
+        .any(|root| {
+            fleetd_seats::record::record_read(root, seat)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| fleetd_seats::record::is_test_seat(&rec))
+        });
+    if is_test {
+        return Ok(json!({ "now": ctx.now_epoch, "state_dir": dir.to_str(), "own": { "word": "steady", "at": ctx.now_epoch }, "last": Value::Null }));
+    }
     let (mut own, mut last) = (Value::Null, Value::Null);
     if let Some(key) = seat_key(seat) {
         let own_is_system = match seat_file(&mood_dir(&dir).join(format!("{key}.json"))) {

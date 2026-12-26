@@ -41,6 +41,16 @@ pub fn resume_line(resumed: &Result<usize, String>, age: &str, took_s: f64, ledg
     format!("fleetd: task fold: {how} in {took_s:.2} s; {ledgers} ledgers read {read} B ({proved} B of it proving resumed prefixes), {events} events parsed")
 }
 
+/// One line for a start: what it took up where it stood instead of reading whole, and the seconds that spared.
+pub(crate) fn stood_line(members: (u64, usize), members_s: f64, record: &Result<f64, String>, took_s: f64) -> String {
+    let (whole_s, native) = match record {
+        Ok(s) => (members_s + s, "the task record".to_owned()),
+        Err(why) => (members_s, format!("the task record read whole ({why})")),
+    };
+    let spared = (whole_s - took_s).max(0.0);
+    format!("fleetd: task start: {} of {} ledgers and {native} from where they stood, in {took_s:.2} s; read whole they took {whole_s:.2} s: {spared:.2} s saved", members.0, members.1)
+}
+
 #[derive(Debug, Default)]
 pub struct SaveLatch {
     saved: Vec<(String, Saved)>,

@@ -59,7 +59,7 @@ Every other line of the server goes to its log, `~/.fleet/_global/fleetd-front/f
 
 Two causes look alike and are not alike. A source that a harness wrote and then abandoned, and that nothing else refers to, is quarantined: move it out of the directory cv scans (a folder of your own, with the undo command written beside it) and run the pass again. A source that holds sessions you need stays where it is; the reader of that harness has to give it back. Do not delete either one.
 
-The hub's own Antigravity store can hold such an abandoned file: `~/.gemini/antigravity-cli/conversations/<uuid>.db` is a one-page SQLite file with no tables at all when the Antigravity CLI opened a conversation and wrote nothing to it. `cv doctor` calls it `unsupported Antigravity native steps schema`, and one such file turns every index pass red.
+Antigravity's store can hold such an abandoned file: `~/.gemini/antigravity-cli/conversations/<uuid>.db` is a one-page SQLite file with no tables at all when the Antigravity CLI opened a conversation and wrote nothing to it. `cv doctor` calls it `unsupported Antigravity native steps schema`, and one such file turns every index pass red.
 
 ## A Fab server of your own
 

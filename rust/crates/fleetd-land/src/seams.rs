@@ -4,7 +4,7 @@
 //! `Time`, the log and the repository under `Enter` are other ones there.
 
 use crate::clocks::Mark;
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, Oid, Place, Proof, Request, TestId, Touched};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, NoneOwed, Oid, Place, Proof, Request, TestId, Touched};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
 
@@ -28,6 +28,8 @@ pub enum For {
     Chosen,
     Behind,
     Blame,
+    /// Whether a commit builds that nobody asks onto main ([Run::spare]). Nothing comes of it but the answer.
+    Try,
 }
 
 /// One check on one place.
@@ -63,7 +65,7 @@ pub trait Run: Send + Sync {
     }
     /// The same until `off`: then the answer has come from elsewhere, what was sent for this call is called off, and nothing else.
     fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, _off: &AtomicBool) -> Vec<Proof> {
-        self.run_but(asks, not_on)
+        if not_on.is_empty() { self.run(asks) } else { self.run_but(asks, not_on) }
     }
     /// There is one place only and never a second box: its red counts as it is.
     fn one_place(&self) -> bool {
@@ -97,6 +99,11 @@ pub trait Run: Send + Sync {
     fn usual_ms(&self, _check: &Check) -> Option<u64> {
         None
     }
+    /// One check in a warm place that nobody needs, one at a time and never as an ordinary job. It leaves no trace that any
+    /// other check is judged by. None: there are no warm places here.
+    fn spare(&self, _ask: &Ask) -> Option<Proof> {
+        None
+    }
 }
 
 /// A. Puts a change on main, or says at once why not. Changes that touch different things do not wait for each other: the
@@ -125,6 +132,11 @@ pub trait Enter: Send + Sync {
     /// commits can have landed since. An `Enter` around another one passes this on.
     fn lacks(&self, _branch: &str, _tip: &Oid) -> Result<Vec<Lack>, Fault> {
         Ok(Vec::new())
+    }
+    /// The commit that took this branch's own landing out of main, where this commit holds it and main still lacks the work.
+    /// An `Enter` around another one passes this on.
+    fn taken_back(&self, _branch: &str, _tip: &Oid) -> Result<Option<Oid>, Fault> {
+        Ok(None)
     }
     /// Takes this one landing of a change out of main. None: it is out already, and nothing was done.
     fn undo_at(&self, change: &ChangeId, _commit: &Oid, because: &Because) -> Result<Option<Entered>, Fault> {
@@ -348,6 +360,10 @@ impl Past {
 /// change as merged. `past` is the pre-folded per-test summary of answers from the log and prior runs. Pure: no clock, no network.
 pub trait Choose: Send + Sync {
     fn choose(&self, place: &Place, touched: &Touched, past: &Past, core_ms: u64) -> Choice;
+    /// Whether the test names a danger it guards at the newest listed head. Who cannot say says yes.
+    fn guards(&self, _test: &TestId) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,6 +378,8 @@ pub struct Choice {
     pub tests: Vec<Picked>,
     /// Tests that reach the change and did not fit. Their clocks run behind it.
     pub left_out: usize,
+    /// Why `tests` is empty, said by a chooser that had a list to choose from. None with no test: it gave no answer.
+    pub none_owed: Option<NoneOwed>,
 }
 
 /// C. A place that can run the tests of one project, and lists them: one listing of a head serves all its tests, and the heads
@@ -379,6 +397,11 @@ pub trait Shop: Run {
     /// Some(Err(why)): a part ended before its whole-listing line; no listing stands and the caller goes the old way (`list`, then `each`).
     fn round_parts(&self, _place: &Place, _wall_ms: u64, _said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
         None
+    }
+    /// Whether the time of this answer is that test's alone: the runner measured it for it, or its job asked nothing else.
+    /// A share of a job, or the time between two looks at it, says nothing of how long the test takes.
+    fn timed_alone(&self, _proof: &Proof) -> bool {
+        true
     }
 }
 
@@ -445,6 +468,9 @@ impl<T: Run + ?Sized> Run for &T {
     fn usual_ms(&self, check: &Check) -> Option<u64> {
         (**self).usual_ms(check)
     }
+    fn spare(&self, ask: &Ask) -> Option<Proof> {
+        (**self).spare(ask)
+    }
 }
 impl<T: Time + ?Sized> Time for &T {
     fn now_ms(&self) -> u64 {
@@ -454,6 +480,9 @@ impl<T: Time + ?Sized> Time for &T {
 impl<T: Choose + ?Sized> Choose for &T {
     fn choose(&self, place: &Place, touched: &Touched, past: &Past, core_ms: u64) -> Choice {
         (**self).choose(place, touched, past, core_ms)
+    }
+    fn guards(&self, test: &TestId) -> bool {
+        (**self).guards(test)
     }
 }
 impl<T: Shop + ?Sized> Shop for &T {
@@ -465,6 +494,9 @@ impl<T: Shop + ?Sized> Shop for &T {
     }
     fn round_parts(&self, place: &Place, wall_ms: u64, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
         (**self).round_parts(place, wall_ms, said)
+    }
+    fn timed_alone(&self, proof: &Proof) -> bool {
+        (**self).timed_alone(proof)
     }
 }
 

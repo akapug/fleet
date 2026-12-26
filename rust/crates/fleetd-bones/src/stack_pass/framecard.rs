@@ -25,8 +25,9 @@ pub const USER_HZ: u64 = 100;
 
 /// The stack items whose number has a parts source here, by the item name the stack prints, and that source's kind.
 /// Code names, not a tunable: a renamed item renames here.
-const ITEM_KINDS: [(&str, &str); 4] = [
+const ITEM_KINDS: [(&str, &str); 5] = [
     ("bones clock cpu", "front_cpu"),
+    ("bones clock job", "clock_job"),
     ("hook p99", "hook_p99"),
     ("hook steady-state p99", "hook_p99"),
     ("task births", "births"),
@@ -131,6 +132,8 @@ pub struct Facts<'a> {
     pub rungs: Option<&'a BTreeMap<String, RungEvent>>,
     /// The births slice the look took (births.rs `attribute`); None: not taken this look.
     pub births_from: Option<&'a Slice>,
+    /// The newest sub-part timings recorded by the broken `bones clock job` (`Ctx::time_part`), if any.
+    pub clock_job_parts: Option<&'a (String, Vec<crate::clock::PartSpent>)>,
 }
 
 /// A thread name's prefix: the name up to its first number, less the separators before it (`hook-after-3` ->
@@ -321,10 +324,41 @@ fn rungs(table: Option<&BTreeMap<String, RungEvent>>, settings: &FrameCardSettin
     format!("rungs by wall since start: {}", named.join(", "))
 }
 
+fn clock_job_parts_line(facts: &Facts, settings: &FrameCardSettings) -> String {
+    let Some((job, recorded)) = facts.clock_job_parts else {
+        return "PARTS: bones clock job: UNKNOWN (no sub-part timings available for this clock job; check fleet q clock --passes)".into();
+    };
+    if recorded.is_empty() {
+        return format!("PARTS: bones clock job ({job}): UNKNOWN (no sub-part timings recorded by {job} yet; check fleet q clock --passes)");
+    }
+    let mut ranked = recorded.clone();
+    ranked.sort_by(|a, b| b.cpu_ms.total_cmp(&a.cpu_ms).then_with(|| a.name.cmp(&b.name)));
+    let total: f64 = ranked.iter().map(|p| p.cpu_ms.max(0.0)).sum();
+    let top = settings.top.min(ranked.len());
+    let mut named: Vec<String> = ranked[..top]
+        .iter()
+        .map(|p| {
+            let share = if total > 0.0 { format!(" {}", pct(p.cpu_ms, total)) } else { String::new() };
+            let read = match p.read_bytes {
+                Some(b) if b >= 1024 * 1024 => format!(" {:.1}MB", b as f64 / (1024.0 * 1024.0)),
+                Some(b) if b >= 64 * 1024 => format!(" {:.0}KB", b as f64 / 1024.0),
+                _ => String::new(),
+            };
+            format!("{} {:.1}ms{share}{read}", p.name, p.cpu_ms)
+        })
+        .collect();
+    let rest_ms: f64 = ranked[top..].iter().map(|p| p.cpu_ms.max(0.0)).sum();
+    if ranked.len() > top && rest_ms > 0.0 {
+        named.push(format!("{} other parts {:.1}ms {}", ranked.len() - top, rest_ms, pct(rest_ms, total)));
+    }
+    format!("PARTS: bones clock job ({job}): {}", named.join(", "))
+}
+
 /// One `PARTS:` line for `kind` (a source name), or the UNKNOWN line of a number with no parts source here.
 fn parts(kind: &str, facts: &Facts, settings: &FrameCardSettings) -> String {
     match kind {
         "front_cpu" => front_cpu(facts, settings),
+        "clock_job" => clock_job_parts_line(facts, settings),
         "hook_p99" => format!(
             "PARTS: hook p99 by front: {}; {}",
             fronts(facts.native, facts.python_steady),

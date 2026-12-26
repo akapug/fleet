@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ fn safe_duration_secs(secs: f64, lo: f64, hi: f64) -> Duration {
 }
 const SPEC_FILENAME: &str = "front.route.owner.json";
 const UNREADABLE_HOLD: &str = "wall-hold deadline is unreadable; the gate cannot be reopened on a guess";
+pub const FOLLOW_EXIT: i32 = 75;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrontSpec {
@@ -41,6 +42,8 @@ pub struct FrontSpec {
     pub chat_dir: PathBuf,
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_root: Option<PathBuf>,
 }
 
 impl FrontSpec {
@@ -58,6 +61,19 @@ impl FrontSpec {
             None => Ok(600.0), // the catalog ships 600
             Some(v) => v.as_f64().ok_or_else(|| "proxy.freeze_front_follow_settle_s is no number of seconds".to_owned()),
         }
+    }
+    fn follow_s(&self) -> f64 {
+        match self.settings.get("proxy.freeze_front_follow_s") {
+            None => 60.0, // the catalog ships 60
+            Some(v) => v.as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        }
+    }
+    fn follow_spread_s(&self) -> f64 { self.s_f64("proxy.freeze_front_follow_spread_s", 600.0) }
+    fn artifact_root(&self) -> Option<PathBuf> {
+        let raw = self.settings.get(crate::seathooks::ARTIFACT_ROOT_KEY).and_then(Value::as_str)?.trim();
+        if raw.is_empty() { return None; }
+        let p = if raw.starts_with('/') { PathBuf::from(raw) } else { self.global_dir().join(raw) };
+        Some(p)
     }
     pub fn freeze_record_dir(&self) -> String { self.s_str("proxy.freeze_record_dir", FREEZE_RECORD_DIR) }
     pub fn knobs(&self) -> crate::freezer::Knobs {
@@ -129,6 +145,7 @@ pub struct GateMetrics {
     pub held_total_s: f64,
     pub awaiting_status: u64,
     pub awaiting_status_max: u64,
+    pub connections: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,7 +153,8 @@ pub struct HealthDoc {
     pub front: String,
     pub seat: String,
     pub upstream_port: u16,
-    pub follows: bool,
+    /// The release this front runs on: the live release's name when the follow check found the link moved, else the release this code tree runs from.
+    pub follows: Option<String>,
     pub pid: u32,
     pub closed: bool,
     pub until: Option<f64>,
@@ -429,6 +447,34 @@ fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Run every front's follow check once, recording the first decision it makes.
+fn look_follow(fronts: &[Arc<Front>], flag: &Mutex<Option<String>>) {
+    for f in fronts {
+        let looked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.follow_check()));
+        match looked {
+            Ok(Some(live)) => { *lock_unpoison(flag) = Some(live); break; }
+            Ok(None) => {}
+            Err(_) => eprintln!("wallfront: a follow check failed; this front stays on its release"),
+        }
+    }
+}
+
+fn drift(artifact_root: &Path, here: &Path) -> Option<String> {
+    let real_here = fs::canonicalize(here).unwrap_or_else(|_| here.to_path_buf());
+    let real_root = fs::canonicalize(artifact_root).unwrap_or_else(|_| artifact_root.to_path_buf());
+    // This code must run from a release directly under `<root>/releases` (the door's live link names one).
+    let releases = real_root.join("releases");
+    let real_releases = fs::canonicalize(&releases).unwrap_or_else(|_| releases.clone());
+    if real_here.parent()? != real_releases.as_path() { return None; }
+    // The live link is `<root>/front`; resolve it and take the release name it names.
+    let link = real_root.join("front");
+    let resolved = fs::canonicalize(&link).ok()?;
+    if resolved.parent()? != real_releases.as_path() { return None; }
+    let live = resolved.file_name()?.to_string_lossy().to_string();
+    let here_name = real_here.file_name()?.to_string_lossy().to_string();
+    (live != here_name).then_some(live)
+}
+
 fn parse_chunk_size(line: &str, msg: &str) -> io::Result<usize> {
     usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, msg))
@@ -665,6 +711,9 @@ struct Front {
     custody: Mutex<()>,
     owing: Mutex<crate::walldoor::Owing>,
     stop: Arc<AtomicBool>,
+    connections: Arc<AtomicIsize>,
+    /// When this front may next run its follow check, as a monotonic instant.
+    follow_at: Mutex<Option<Instant>>,
 }
 
 impl Front {
@@ -707,7 +756,7 @@ impl Front {
                 forget_owed(&owed_path);
             }
         }
-        Ok(Self { spec, hold_path, owed_path, clock, freezer, headroom, waker, pager, gate: (Mutex::new(state), Condvar::new()), custody: Mutex::new(()), owing: Mutex::new(owing), stop })
+        Ok(Self { spec, hold_path, owed_path, clock, freezer, headroom, waker, pager, gate: (Mutex::new(state), Condvar::new()), custody: Mutex::new(()), owing: Mutex::new(owing), stop, connections: Arc::new(AtomicIsize::new(0)), follow_at: Mutex::new(None) })
     }
 
     fn owe_wall(&self, reset_at: f64, now: f64) {
@@ -760,13 +809,23 @@ impl Front {
         self.gate.1.notify_all();
     }
 
+    fn running_root(&self) -> Option<PathBuf> {
+        self.spec.release_root.clone().or_else(crate::identity::running_release_root)
+    }
+
+    fn release_on(&self) -> Option<String> {
+        let here = self.running_root()?;
+        here.file_name().map(|n| n.to_string_lossy().to_string())
+    }
+
     fn health(&self) -> HealthDoc {
         let s = lock_unpoison(&self.gate.0);
         let mut m = s.metrics.clone();
+        m.connections = i64::try_from(self.connections.load(Ordering::Acquire)).unwrap_or(i64::MAX);
         (m.wait_total_s, m.wait_max_s, m.wait_last_s, m.held_total_s) = (round4(m.wait_total_s), round4(m.wait_max_s), m.wait_last_s.map(round4), round4(m.held_total_s));
         HealthDoc {
             front: "wallhold".into(), seat: self.spec.seat.clone(), upstream_port: self.spec.upstream_port,
-            follows: true, pid: std::process::id(), closed: s.until.is_some(), until: s.until,
+            follows: self.release_on(), pid: std::process::id(), closed: s.until.is_some(), until: s.until,
             reprobe_at: s.until.and(s.next_probe), gate: m,
         }
     }
@@ -897,7 +956,8 @@ impl Front {
                         if guard.until.is_none() { guard.probing = false; continue; }
                         is_probe = true; break;
                     }
-                    if now >= deadline {
+                    // A probe on its way says in a moment whether the gate opens: nobody gives up beside it.
+                    if now >= deadline && !guard.probing {
                         if guard.next_probe.is_some() { guard.orphan = Some(req.clone()); }
                         guard.metrics.held = guard.metrics.held.saturating_sub(1);
                         guard.metrics.held_total_s += began.elapsed().as_secs_f64();
@@ -980,9 +1040,17 @@ impl Front {
             }
             return;
         }
-        if let Ok(Some(answer)) = self.request(&req, false) {
-            let _ = write_upstream_answer(&mut stream, &req.method, answer);
-        }
+        let answer = match self.request(&req, false) {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return,
+            Err(why) => UpstreamAnswer::Buffered {
+                status: 503,
+                reason: "Service Unavailable".into(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: json!({"type": "error", "error": {"type": "api_error", "message": format!("fleet wall front: {why}")}}).to_string().into_bytes(),
+            },
+        };
+        let _ = write_upstream_answer(&mut stream, &req.method, answer);
     }
 
     fn tick(self: &Arc<Self>) {
@@ -1009,6 +1077,51 @@ impl Front {
         }
         self.continue_owed();
         self.gate.1.notify_all();
+    }
+
+    /// Returns the live release's name when the front should follow (and stops its listener); the CLI loop observes it
+    /// and leaves with [`FOLLOW_EXIT`]. A decision is a value, not an exit, so a test reads it without killing itself.
+    fn follow_check(&self) -> Option<String> {
+        let every = self.spec.follow_s();
+        if every <= 0.0 { return None; }
+        let now = Instant::now();
+        {
+            let mut at = lock_unpoison(&self.follow_at);
+            if at.is_some_and(|last| now < last) { return None; }
+            *at = Some(now + Duration::from_secs_f64(every)); // duration-secs-f64-allow: floats proxy.freeze_front_follow_s
+        }
+        if !self.idle() { return None; }
+        let artifact_root = self.spec.artifact_root()?;
+        let here = self.running_root()?;
+        let live = drift(&artifact_root, &here)?;
+        if !self.settled() { return None; }
+        // Stop this front's listener so the manager restarts it on the release live then.
+        self.stop.store(true, Ordering::Release);
+        self.gate.1.notify_all();
+        Some(live)
+    }
+
+    fn idle(&self) -> bool {
+        if self.connections.load(Ordering::Acquire) != 0 { return false; }
+        let g = lock_unpoison(&self.gate.0);
+        if g.metrics.held != 0 || g.metrics.awaiting_status != 0 || g.probing || g.orphan.is_some() { return false; }
+        drop(g);
+        // A turn owed to this seat keeps the front from leaving: the owed turn is a request still to be sent.
+        let owing = lock_unpoison(&self.owing);
+        !owing.owed.get(&self.spec.seat).is_some_and(|o| !o.done)
+    }
+
+    fn settled(&self) -> bool {
+        let Some(artifact_root) = self.spec.artifact_root() else { return false };
+        let link = artifact_root.join("front");
+        let changed = match fs::symlink_metadata(&link) {
+            Ok(md) => md.modified().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(f64::NAN)).unwrap_or(f64::NAN),
+            Err(_) => return false,
+        };
+        if !changed.is_finite() { return false; }
+        let settle = self.spec.follow_settle_s().unwrap_or(600.0);
+        let wait = settle + self.spec.follow_spread_s() * crate::home::follow_share(&self.spec.route);
+        crate::record::now_epoch() >= changed + wait
     }
 }
 
@@ -1041,6 +1154,9 @@ pub struct WallfrontManager {
     pager: Option<Arc<dyn LeadPager>>,
     listeners: Arc<Mutex<BTreeMap<PathBuf, ListenerEntry>>>,
     stop_all: Arc<AtomicBool>,
+    /// Set when a front's follow check decides the relay should leave with [`FOLLOW_EXIT`] onto the release live then.
+    /// The maint thread sets it; the CLI loop observes it and exits, so the decision is a value a test can read.
+    follow: Arc<Mutex<Option<String>>>,
     maint_thread: Mutex<Option<JoinHandle<()>>>,
     sweep_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1050,10 +1166,20 @@ impl WallfrontManager {
 
     pub fn with_headroom(clock: SharedClock, freezer: Arc<dyn Freezer>, headroom: Arc<dyn HeadroomProbe>) -> Self {
         let (listeners, stop_all) = (Arc::new(Mutex::new(BTreeMap::<PathBuf, ListenerEntry>::new())), Arc::new(AtomicBool::new(false)));
-        let (l_bg, s_bg) = (Arc::clone(&listeners), Arc::clone(&stop_all));
+        let follow = Arc::new(Mutex::new(None));
+        let (l_bg, s_bg, f_bg) = (Arc::clone(&listeners), Arc::clone(&stop_all), Arc::clone(&follow));
         let maint = thread::spawn(move || while !s_bg.load(Ordering::Acquire) {
             let fronts: Vec<Arc<Front>> = lock_unpoison(&l_bg).values().map(|e| Arc::clone(&e.front)).collect();
-            let closed = fronts.iter().fold(false, |acc, f| { f.tick(); acc || f.is_closed() });
+            let mut closed = false;
+            for f in &fronts {
+                f.tick();
+                closed |= f.is_closed();
+            }
+            // A front's follow check decides the relay should leave onto the release live then: record it so the CLI loop
+            // exits with FOLLOW_EXIT. The front already stopped its own listener.
+            // One front's follow check must never take this thread: the manager's health, follow and tick loop for
+            // EVERY listener runs here, so a panic in one front's check used to stop every other front answering too.
+            if lock_unpoison(&f_bg).is_none() { look_follow(&fronts, &f_bg); }
             thread::sleep(Duration::from_millis(if closed { 10 } else { 50 }));
         });
         // The sweep has its own thread: a thaw the kernel is slow to settle waits up to proxy.freeze_verify_s, and the
@@ -1069,7 +1195,7 @@ impl WallfrontManager {
                 thread::sleep(Duration::from_millis(100));
             }
         });
-        Self { clock, freezer, headroom, waker: None, pager: None, listeners, stop_all, maint_thread: Mutex::new(Some(maint)), sweep_thread: Mutex::new(Some(sweeper)) }
+        Self { clock, freezer, headroom, waker: None, pager: None, listeners, stop_all, follow, maint_thread: Mutex::new(Some(maint)), sweep_thread: Mutex::new(Some(sweeper)) }
     }
 
     pub fn with_continue(mut self, waker: Option<Arc<dyn ContinueWaker>>, pager: Option<Arc<dyn LeadPager>>) -> Self {
@@ -1097,8 +1223,12 @@ impl WallfrontManager {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         last_emfile_log = None;
+                        front_bg.connections.fetch_add(1, Ordering::AcqRel);
                         let f = Arc::clone(&front_bg);
-                        thread::spawn(move || f.handle_connection(stream));
+                        thread::spawn(move || {
+                            f.handle_connection(stream);
+                            f.connections.fetch_sub(1, Ordering::AcqRel);
+                        });
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
@@ -1157,8 +1287,13 @@ impl WallfrontManager {
 
     pub fn tick_all(&self) {
         let fronts: Vec<Arc<Front>> = lock_unpoison(&self.listeners).values().map(|e| Arc::clone(&e.front)).collect();
-        for f in fronts { f.tick(); }
+        for f in &fronts { f.tick(); }
+        // The follow check runs once per `proxy.freeze_front_follow_s` inside `tick`'s cadence; `tick_all` calls it too
+        // so a test's explicit tick observes the decision without waiting on the maint thread.
+        look_follow(&fronts, &self.follow);
     }
+
+    pub fn follow_pending(&self) -> Option<String> { lock_unpoison(&self.follow).clone() }
 
     pub fn health_all(&self) -> Vec<HealthDoc> {
         lock_unpoison(&self.listeners).values().map(|e| e.front.health()).collect()
@@ -1214,7 +1349,7 @@ fn sweep_listeners(listeners: &Mutex<BTreeMap<PathBuf, ListenerEntry>>, clock: &
                     s.settings = merged;
                     s
                 }
-                None => FrontSpec { seat: seat.to_owned(), upstream_port: 0, port: 0, route: PathBuf::new(), fleet_home: fleet_home.clone(), state_root: state_root.clone(), chat_dir: chat_dir.clone(), settings: home_settings.clone() },
+                None => FrontSpec { seat: seat.to_owned(), upstream_port: 0, port: 0, route: PathBuf::new(), fleet_home: fleet_home.clone(), state_root: state_root.clone(), chat_dir: chat_dir.clone(), settings: home_settings.clone(), release_root: None },
             };
             one.seat = seat.to_owned();
             if one.reprobe_s() <= 0.0 { return HeadroomStatus::Unknown; }
@@ -1376,9 +1511,30 @@ pub mod cli {
                 }
             })
         });
-        while let Ok(ControlSignal::Reload) = sigs.wait() {
-            for (p, why) in &mgr.reload_specs(&collect(&specs, &seats_dir)).errors { let _ = writeln!(err, "wallfront: reload {}: {why}", p.display()); }
-            mgr.tick_all();
+        // A follow decision (a front at rest onto a settled live release) ends the relay with FOLLOW_EXIT for the
+        // manager to restart it there; a signal is the only other thing that wakes this loop, so wait in bounded slices
+        // and check the follow flag between them.
+        loop {
+            let signal = match sigs.wait_timeout(Duration::from_millis(250)) {
+                Ok(s) => s,
+                Err(e) => { let _ = writeln!(err, "wallfront: signals: {e}; stopping"); ControlSignal::Terminate },
+            };
+            if let Some(live) = mgr.follow_pending() {
+                let _ = writeln!(err, "wall-hold front: release {} is live; exiting {} for the manager to restart it there",
+                    live.chars().take(12).collect::<String>(), FOLLOW_EXIT);
+                stop_reload.store(true, Ordering::Release);
+                mgr.shutdown();
+                if let Some(h) = reload_handle { let _ = h.join(); }
+                return FOLLOW_EXIT;
+            }
+            match signal {
+                ControlSignal::Terminate => break,
+                ControlSignal::Reload => {
+                    for (p, why) in &mgr.reload_specs(&collect(&specs, &seats_dir)).errors { let _ = writeln!(err, "wallfront: reload {}: {why}", p.display()); }
+                    mgr.tick_all();
+                }
+                ControlSignal::Timeout => {}
+            }
         }
         stop_reload.store(true, Ordering::Release);
         mgr.shutdown();
@@ -1415,6 +1571,7 @@ mod hardening_tests {
             state_root: PathBuf::from("/tmp/fleet/_global/.state"),
             chat_dir: PathBuf::from("/tmp/fleet/_global/.state/chat"),
             settings,
+            release_root: None,
         };
         let timeout_s = spec.upstream_timeout_s();
         assert!(Duration::try_from_secs_f64(timeout_s).is_ok(), "upstream_timeout_s must fit Duration: {timeout_s}");

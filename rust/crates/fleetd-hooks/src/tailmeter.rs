@@ -116,6 +116,8 @@ struct EventRow {
     count: u64,
 }
 
+fleetd_infra::heap_size!(EventRow; hist);
+
 /// The calls a seat waited on at THIS front, by what became of them, over the retained minutes, steady state only: `answered` (the whole wall of every call this engine ended, from its arrival on the socket to its answer) and `handed_back` (the wall until this engine answered `not_moved`, which the client then runs again on the Python front).
 #[derive(Debug, Default, Clone)]
 pub struct FrontTail {
@@ -133,6 +135,36 @@ pub struct FrontTail {
 }
 
 impl FrontTail {
+    /// Non-blocking heap census readings for `FrontTail`'s recent-call ring and minute histograms.
+    pub(crate) fn census(tail: &std::sync::Mutex<Self>) -> Vec<fleetd_infra::heap::Reading> {
+        use fleetd_infra::heap::{bytes_of, peek, take_sampled, Reading};
+        let recent = Reading::new(
+            "hooks.tail.recent",
+            "tailmeter.rs:FrontTail::recent",
+            "RECENT_MAX_CALLS (65536) / RECENT_KEEP_S (300 s)",
+        )
+        .bound(RECENT_MAX_CALLS);
+        let minutes = Reading::new(
+            "hooks.tail.minutes",
+            "tailmeter.rs:FrontTail::minutes",
+            "hook_tail.keep_minutes",
+        );
+        match peek(tail) {
+            Ok(t) => {
+                let cfg = MeterCfg::of(&t.settings);
+                let recent_bytes = (t.recent.capacity() * std::mem::size_of::<(f64, u32, bool)>()) as u64;
+                let _ = take_sampled();
+                let recent = recent.entries(t.recent.len()).bytes(recent_bytes);
+                let minutes = minutes
+                    .bound(cfg.keep as usize + 1 + cfg.last_bin as usize + 1)
+                    .entries(t.minutes.len() + t.startup_hist.len())
+                    .bytes(bytes_of(&t.minutes).saturating_add(bytes_of(&t.startup_hist)));
+                vec![recent, minutes]
+            }
+            Err(why) => vec![recent.skipped(why), minutes.skipped(why)],
+        }
+    }
+
     /// A meter on the estate's resolved bounds.
     pub fn with_settings(settings: TailSettings) -> Self {
         Self {

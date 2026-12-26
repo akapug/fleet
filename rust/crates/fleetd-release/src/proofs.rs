@@ -74,6 +74,8 @@ fn answers_unit(sha: &str) -> String {
 }
 
 const HARM1_RUN_FILE: &str = "harm1-run.json";
+/// Seconds between two HARM-1 runs of releases that lack something else too: each takes minutes of a test machine.
+const HARM1_EARLY_S: u64 = 3600;
 /// Where a release's boot in a virtual machine is filed, one receipt per release (`scripts/release-vm-boot`), under the
 /// fleet global; /health?tab=release reads the newest one of the live release or of one it descends from.
 pub const VM_BOOT_DIR: &str = ".state/release-vm-boot";
@@ -330,6 +332,9 @@ pub(crate) fn harm1_store(cfg: &BTreeMap<String, Value>, global: &Path) -> Strin
 #[derive(Serialize, Deserialize)]
 struct RunRecord {
     sha: String,
+    /// What was asked: a release's whole list and the few answers that it lacks after that are two runs of one unit's name.
+    #[serde(default)]
+    what: String,
     unit: String,
     at: u64,
 }
@@ -342,6 +347,12 @@ struct OwedRun<'a> {
     record: &'a str,
     receipt: PathBuf,
     words: Vec<String>,
+}
+
+/// Whether the pass started a HARM-1 run, of any release, in the last `secs`.
+fn harm1_started_within(state_dir: &Path, secs: u64, now_secs: u64) -> bool {
+    let last = read_regular(&state_dir.join(HARM1_RUN_FILE)).ok().and_then(|raw| serde_json::from_slice::<RunRecord>(&raw).ok());
+    last.is_some_and(|r| now_secs < r.at.saturating_add(secs))
 }
 
 enum RunStart {
@@ -405,7 +416,7 @@ fn start_run(launch: Option<&Launch>, run: &OwedRun, state_dir: &Path, repo: &Pa
         return Some(Pending(format!("its {what} run waits for unit {}, which has release {}", other.unit, &other.sha[..other.sha.floor_char_boundary(12)])));
     }
     let runs = alive(unit);
-    let previous = last.filter(|r| r.sha == sha);
+    let previous = last.filter(|r| r.sha == sha && r.what == what);
     if let Some(run) = previous.as_ref().filter(|r| now_secs < r.at.saturating_add(HARM1_RUN_S)) {
         if run.unit != *unit || run.at > now_secs {
             return Some(Refused(format!("its {what} start record does not establish the age of unit {unit}")));
@@ -431,7 +442,7 @@ fn start_run(launch: Option<&Launch>, run: &OwedRun, state_dir: &Path, repo: &Pa
         Ok(ran) => return Some(Refused(format!("its {what} run did not start ({} exited {:?}: {}); the next pass tries again", words[0], ran.code(), ran.err_text().trim()))),
         Err(e) => return Some(Refused(format!("its {what} run did not start ({}: {e}); the next pass tries again", words[0]))),
     }
-    let record = serde_json::to_vec(&RunRecord { sha: sha.to_owned(), unit: unit.clone(), at: now_secs }).unwrap_or_default();
+    let record = serde_json::to_vec(&RunRecord { sha: sha.to_owned(), what: what.to_owned(), unit: unit.clone(), at: now_secs }).unwrap_or_default();
     if let Err(e) = replace_atomic(&path, &record, ReplaceOptions { mode: 0o600 }) {
         return Some(Refused(format!("started its {what} run, unit {unit} (its start record did not write: {e})")));
     }
@@ -616,7 +627,8 @@ pub(crate) fn serve(settings: &ReleaseSettings, as_json: bool, now_secs: u64) ->
                     found.said.push(format!("which releases have every answer is not kept: {why}"));
                 }
             }
-            if let Some(sha) = &got.lacks_run {
+            let early = got.newest_not_run.as_ref().filter(|_| launch.is_some() && !harm1_started_within(&state_dir, HARM1_EARLY_S, now_secs));
+            if let Some(sha) = got.lacks_run.as_ref().or(early) {
                 found.run(HARM1, sha, start_harm1(launch, &harm1_store(&cfg, global), &state_dir, &repo, sha, now_secs));
             }
             let few = got.asks.as_ref().map(|sha| (sha, "missing answers", answers::receipt(global, sha)));

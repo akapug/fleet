@@ -3,7 +3,7 @@ use crate::settings::Settings;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
 use fleetd_infra::time::age_hm;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub(crate) use fleetd_infra::json::truthy_opt as truthy;
@@ -131,6 +131,10 @@ fn one_meter(prior: &Value, reading: &Value) -> Value {
     }
     let newest = if updated(reading) > updated(prior) { reading } else { prior };
     if !reads(prior) {
+        let dead = |r: &Value| r.get("error").is_some_and(|e| sign_in_ended(&words(Some(e))));
+        if dead(prior) != dead(reading) {
+            return if dead(prior) { reading.clone() } else { prior.clone() };
+        }
         return newest.clone();
     }
     let theirs: BTreeMap<String, Option<f64>> = prior["windows"].as_array().into_iter().flatten()
@@ -346,6 +350,11 @@ pub fn pane_event_words(why: &str) -> bool {
 pub fn sign_in_ended(why: &str) -> bool {
     let text = why.to_lowercase();
     SIGN_IN_ENDED_WORDS.iter().any(|w| text.contains(w))
+}
+
+/// The reader's own staleness reason (the host reading carried no error, only aged past `orcaread.max_age_s`).
+pub fn reading_stale(why: Option<&Value>) -> bool {
+    why.is_some_and(|w| words(Some(w)).starts_with("pane host reading stale"))
 }
 
 pub fn is_rate_limit(why: &str) -> bool {
@@ -668,9 +677,30 @@ pub fn account_readings(rec: Option<&Value>, s: &Settings, now: f64) -> Map<Stri
     out
 }
 
+/// Choose the best pane-host reading among duplicates of the same identity: a live reading with windows beats a
+/// non-dead reading (idle/stale/transient), which beats a dead copy whose sign-in ended ("Sign in again"); ties
+/// break on newest observation timestamp, then `active`.
+pub fn best_reading<'a>(iter: impl IntoIterator<Item = &'a Value>) -> Option<&'a Value> {
+    let rank = |r: &Value| -> (u8, f64, bool) {
+        let has_wins = r["windows"].as_array().is_some_and(|w| !w.is_empty());
+        let ok = has_wins && !truthy(r.get("why")) && !truthy(r.get("error"));
+        let dead = r.get("why").or_else(|| r.get("error")).is_some_and(|w| sign_in_ended(&words(Some(w))));
+        let tier = if ok { 3 } else if has_wins { 2 } else if !dead { 1 } else { 0 };
+        let at = num(r.get("observed_at")).or_else(|| num(r.get("updated_at"))).unwrap_or(f64::NEG_INFINITY);
+        let active = r.get("active") == Some(&json!(true));
+        (tier, at, active)
+    };
+    iter.into_iter().max_by(|a, b| {
+        let (ta, oa, aa) = rank(a);
+        let (tb, ob, ab) = rank(b);
+        ta.cmp(&tb).then(oa.total_cmp(&ob)).then(aa.cmp(&ab))
+    })
+}
+
 /// THE ONE IDENTITY GATE: the reading of the account whose opaque identity key is `identity`, or None.
 pub fn reading_of<'a>(readings: &'a Map<String, Value>, provider: &str, identity: &str) -> Option<&'a Value> {
-    readings.iter().find(|(k, r)| k.starts_with(&format!("{provider}:")) && r.get("identity_key") == Some(&json!(identity))).map(|(_, r)| r)
+    let prefix = format!("{provider}:");
+    best_reading(readings.iter().filter(|(k, r)| k.starts_with(&prefix) && r.get("identity_key") == Some(&json!(identity))).map(|(_, r)| r))
 }
 
 /// Why the account the masked `label` names has no reading `reading_of` gives.
@@ -852,6 +882,33 @@ pub struct Pass {
     rates: RateLimits,
 }
 
+/// `{provider:masked -> Some(identity_key)}` for managed inactive accounts still listed in `result[provider]["accounts"]`
+/// (excluding `activeAccountId`, stale homes, and ambiguous masked addresses).
+fn listed_inactive(result: &Value) -> BTreeMap<String, Option<String>> {
+    let mut active_keys = BTreeSet::new();
+    let mut listed: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for provider_name in ["codex", "claude"] {
+        let active_id = result.get(provider_name).and_then(|p| p.get("activeAccountId")).filter(|v| truthy(Some(v)));
+        for row in account_rows(result, provider_name) {
+            let Some(id) = row.get("id").filter(|v| truthy(Some(v))) else { continue };
+            let (Some(address), None) = address_of(result, provider_name, id) else { continue };
+            let key = format!("{provider_name}:{}", mask_identity(&address));
+            if active_id == Some(id) {
+                active_keys.insert(key);
+                continue;
+            }
+            let identity = crate::autoswitch::rule::measured_key(&address);
+            listed.entry(key)
+                .and_modify(|slot| if slot.as_deref() != Some(identity.as_str()) { *slot = None; })
+                .or_insert(Some(identity));
+        }
+    }
+    for key in active_keys {
+        listed.remove(&key);
+    }
+    listed
+}
+
 impl Pass {
     pub fn new(root: &Path, rates: RateLimits) -> Pass {
         Pass { root: root.to_path_buf(), rates }
@@ -863,7 +920,30 @@ impl Pass {
         let previous = try_load_versioned(&path, RECORD_V, "families")?.unwrap_or_else(|| json!({}));
         let min_s = s.number("orcaread.refresh_min_s").unwrap_or(900.0);
         let (refresh, why) = refresh_plan(&previous, now, min_s);
-        let mut rec = read_once((self.rates)(s.number("orcaread.timeout_s"), refresh), now);
+        let answer = (self.rates)(s.number("orcaread.timeout_s"), refresh);
+        let listed = answer.as_ref().ok().map(listed_inactive);
+        let mut rec = read_once(answer, now);
+        if let (Some(listed), Some(prev_accts), Some(accts)) = (
+            listed.as_ref(),
+            previous.get("accounts").and_then(Value::as_object),
+            rec.get_mut("accounts").and_then(Value::as_object_mut),
+        ) {
+            for (key, older) in prev_accts {
+                if accts.contains_key(key) {
+                    continue;
+                }
+                let Some(identity) = older.get("identity_key").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                if listed.get(key).is_some_and(|id| id.as_deref() == Some(identity)) {
+                    let mut kept = older.clone();
+                    if let Some(m) = kept.as_object_mut() {
+                        m.insert("active".into(), json!(false));
+                    }
+                    accts.insert(key.clone(), kept);
+                }
+            }
+        }
         rec["refresh"] = refresh_state(previous.get("refresh").unwrap_or(&Value::Null), &rec, now, refresh, why, min_s,
                                        s.number("orcaread.refresh_max_s").unwrap_or(3600.0));
         let collected = num(previous.get("at"));

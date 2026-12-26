@@ -492,6 +492,19 @@ impl NodeBooking {
     pub fn is_yielded(&self) -> bool { self.extra.get("yielded").is_some_and(Value::is_object) }
     /// A core booking's count (`fab book HOST --cores N`): placement takes these out of the node's claim capacity.
     pub fn booked_cores(&self) -> Option<u64> { self.extra.get("cores").and_then(Value::as_u64).filter(|c| *c > 0) }
+    /// Whether `actor` made it for the name that holds it: a seat books under its own name, and fab knows the seat by its principal.
+    pub fn made_by(&self, actor: &str) -> bool { self.extra.get(crate::placement_health::BOOKED_BY_KEY).and_then(Value::as_str) == Some(actor) }
+    /// The seat or session that asks (`from`, node.book `from`: what the caller's client says of itself) is the one
+    /// that made it.
+    pub fn made_from(&self, from: &Value) -> bool {
+        let made = self.extra.get(crate::placement_health::BOOKED_FROM_KEY);
+        ["seat", "session"].iter().any(|k| from.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty() && made.and_then(|m| m.get(*k)).and_then(Value::as_str) == Some(v)))
+    }
+    /// Asked with `--whole WHY`: a restart, a cool-down or a reading that wants the node empty. Idle is what it is for,
+    /// so it is lent to nobody and stands until its hours end or its holder ends it.
+    pub fn asked_whole(&self) -> bool { self.extra.get("whole").and_then(Value::as_str).is_some() }
+    /// Its run started on whole cores held apart from fab's jobs (`--fixed`, engine::fixed_booking): they are lent to nobody.
+    pub fn is_fixed(&self) -> bool { self.extra.contains_key("fixed_cpus") }
     /// A memory booking's GiB (`fab book HOST --mem-gb N`): placement judges the node's memory less these.
     pub fn booked_mem_gb(&self) -> Option<u64> { self.extra.get("mem_gb").and_then(Value::as_u64).filter(|m| *m > 0) }
     /// A booking of the whole node (neither cores nor memory named, `fab book HOST --whole WHY`): fab places nothing there while it is live and not yielded.
@@ -908,6 +921,27 @@ pub trait FabStore: Send {
 
     fn job_beyond_snapshot(&self, _job_id: &str) -> Result<Option<StoreSnapshot>, FabError> {
         Ok(None)
+    }
+
+    /// Read `job_id` directly from durable backing storage (not in-memory cache alone) to verify persistence
+    /// before retiring fast output storage. In-memory test stores return their snapshot copy.
+    fn read_back_job(&self, job_id: &str) -> Result<Option<JobRecord>, FabError> {
+        Ok(self.snapshot().jobs.get(job_id).cloned())
+    }
+
+    /// Mutate and durably commit a finished job's `extra` metadata even if the job lies beyond the in-memory
+    /// snapshot load window (`store.finished_jobs_load_bytes`).
+    fn persist_job_extra(
+        &mut self,
+        job_id: &str,
+        update: &mut dyn FnMut(&mut JobRecord) -> Result<(), FabError>,
+    ) -> Result<Option<JobRecord>, FabError> {
+        let Some(job) = self.snapshot_mut().jobs.get_mut(job_id) else {
+            return Ok(None);
+        };
+        update(job)?;
+        self.commit()?;
+        Ok(self.snapshot().jobs.get(job_id).cloned())
     }
 
     /// The jobs of `project` whose id starts with `start`, at most two: one, or more than one, is all a reader asks.

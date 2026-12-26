@@ -1,27 +1,34 @@
-//! It is the harness pass's other half and runs in the same look (`bones.seat_harness.look_s`), off the clock. A look reads the
-//! dots once, from the page's own evaluator (fleetd-console seat_card, bound by the front through [`SeatsDuty::with_dots`]):
-//! one evaluator, so the pass and the page never answer differently. Each bad dot of a seat at work gets its remedy, what a
-//! start of that seat would write there, and the dots are read again. A dot still bad after `bones.seat_harness.max_asks`
-//! tries is paged ONCE; the page is not said again until the dot has been green at a look.
+//! It is the harness pass's other half, on the same worker every `seats.dot_look_s`, off the clock. A look reads the list
+//! once, from the page's own function (fleetd-console, bound by the front through [`SeatsDuty::with_dots`]). It copies no
+//! rule of that column: what the page leaves out (a standing choice, a waiter inside its grace) is no sign here, and what
+//! the page puts in is one. A sign with a remedy gets it, what a start of that seat would write there, and the list is read
+//! again. A sign still there after `bones.seat_harness.max_asks` tries is told ONCE; the same sign of the same seat is not
+//! told again within a day, nor before it has been gone at a look.
+//!
+//! A sign a setting holds on purpose (the harness half's "not asked: ...") is told once with that reason, which names the
+//! setting, and again only when the reason changes. Every other harness sign is left to the harness half, which asks and
+//! pages by itself.
 //!
 //! Remedies: hooks and mcps, the start's own home writer ([`crate::seathooks::ensure_for_seat`], `ensure_opencode`); rules, the
-//! start's guide render; skills, the skills link sync over that one home. The waiter is re-armed by the beacon keeper's own
-//! pass (fleetd-chat beaconpass), so this one only looks again. A face is the seat's own to invent: the seat is asked for it
-//! once, with the command. Every other dot is a person's (a login, a folder, a seat name no command takes): two looks, then
-//! the page. The harness dot is the other half's, which asks and pages by itself.
+//! start's guide render; skills, the skills link sync over that one home; beacon and waiter, the beacon keeper (fleetd-chat
+//! beaconpass `rearm_one`) asked for that one seat at once, with its own limits. A look at which the keeper only waits (the
+//! seat is in a turn, or is arming itself) is no try. A face is the seat's own to invent: the seat is asked for it once,
+//! with the command. Every other sign is a person's: two looks, then the page.
 //!
-//! A RED dot is listed for every seat gate 10's culture reading counts ([`LIVE_SEAT_STATES`], which that reading uses too), so
-//! the gate and this pass never go over two lists: a resting, frozen or cut off seat's files are written again like any
-//! other's. A red harness dot is listed and left to the harness half to ask and page. A yellow dot is acted on only for a
-//! seat at work ([`AT_WORK`]), and not when marked `standing`, a fact nobody is to act on (a name its owner has yet to
-//! rename, a program with no hooks). A seat that does not run is left alone.
-//! `seats.dot_remedies` off: nothing is written and nobody is paged; the page still shows every dot.
+//! A red sign is told for a seat in any live state; any other waits while a rest stands for the seat. A sign counts as gone
+//! only at a look of a seat at work and not resting: the column says little of the others.
+//! A sign that has not read once since this pass started is no sign of the agent and spends no try: the server reads slowly
+//! just after a start. One still unread after `seats.dots.first_read_s` is told in ONE line about the reader, never one per
+//! agent.
+//!
+//! `seats.dot_remedies` off: nothing is written and nobody is paged; the page still shows every sign.
 
 use crate::bodies::{keep_record, num, on, read_record, words, Emitted, Pass, Seams};
-use crate::harnessver::{LOOK_KEY, MAX_ASKS_KEY};
+use crate::harnessver::MAX_ASKS_KEY;
+use crate::told::{CULTURE_SIGN, SILENT_SIGN};
 use crate::SeatsDuty;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,20 +36,32 @@ use std::sync::Arc;
 pub const RECORD: &str = "seat-dots.json";
 /// The event every remedy and page is filed as.
 pub const EVENT: &str = "seat.dot";
+/// Seconds between two looks at the dots.
+pub const LOOK_KEY: &str = "seats.dot_look_s";
+/// The default of [`LOOK_KEY`]: two looks and the read between them fit in the five minutes a broken cell has to be told.
+pub const LOOK_S: f64 = 120.0;
 /// The act's switch.
 pub const ENABLED_KEY: &str = "seats.dot_remedies";
 pub const UNREAD_TELL_KEY: &str = "seats.dot_unread_tell";
+/// Seconds a sign may stay unread after a start before the reader is told of; 0: such a sign is counted like any other.
+pub const FIRST_READ_KEY: &str = "seats.dots.first_read_s";
+/// The default of [`FIRST_READ_KEY`].
+const FIRST_READ_S: f64 = 900.0;
 /// Who hears of a dot, or a stale binary, that its remedy did not move.
 pub const PAGE_SEAT_KEY: &str = "bones.seat_harness.page_seat";
+/// Within this, the same sign of the same seat is not told twice.
+const DAY_S: f64 = 86_400.0;
+/// What stands before the reason in a reading a setting holds back (crate::harnessver).
+const HELD: &str = "not asked: ";
 /// How a seat with no face gets one.
 const FACE_COMMAND: &str = "`fleet seat face <glyph>`";
-/// The states of a live seat: gate 10's culture reading fails on a red trait of any of these, so this pass lists each.
+/// The states of a live seat, gate 10's culture reading's and this pass's.
 pub const LIVE_SEAT_STATES: [&str; 8] = ["Listening", "Working", "Paused", "Unattended", "Frozen", "Not listening", "Stuck", "Cut off"];
 /// The states of a seat at work. Paused, Frozen and Cut off are a rest or a wall; every other state is a seat that does not run.
 pub const AT_WORK: [&str; 5] = ["Listening", "Working", "Unattended", "Not listening", "Stuck"];
 
-/// One seat as the Agents page draws it: its state, and each dot as `{"color", "detail"}`, with `"standing": true` on a yellow
-/// one nobody is to act on.
+/// One seat as the Agents page draws it: its state, and each sign of its "Not all right" column as `{"color", "detail"}`,
+/// red, yellow, or unknown for one that did not read. A key that is not here is all right.
 #[derive(Clone, Debug)]
 pub struct SeatDots {
     pub seat: String,
@@ -52,6 +71,9 @@ pub struct SeatDots {
 
 /// Every seat's dots, read now.
 pub type DotsFn = Arc<dyn Fn() -> Result<Vec<SeatDots>, String> + Send + Sync>;
+/// The beacon keeper asked for one seat, off its clock -> (whether that was a try, what it did and the command by hand).
+/// fleetd-chat depends on this crate, so the front binds it ([`SeatsDuty::bind_keeper`]).
+pub type KeeperFn = Arc<dyn Fn(&str) -> (bool, String) + Send + Sync>;
 
 /// The seat a stuck dot or a stuck stale binary is paged to: its own setting, else the estate's lead, else the trunk keeper's
 /// escalation seat.
@@ -68,12 +90,12 @@ pub(crate) fn page(seams: &Seams, said: &str, key: &str) -> Result<String, Strin
     Ok(to)
 }
 
-/// One [FYI] row to that seat when a paged dot returns to green, under `key`.
+/// One [FYI] row to that seat, under `key`.
 pub(crate) fn tell_recovered(seams: &Seams, said: &str, key: &str) -> Result<String, String> {
     let (Some(tell), Some(to)) = (&seams.tell, page_seat(&seams.setting)) else {
         return Err(format!("no page target ({PAGE_SEAT_KEY}, seats.integrator_seat, tasks.trunk_keeper.escalation_seat) or no delivery is bound"));
     };
-    tell(&to, &format!("[FYI] @{to} {said}"), key).map_err(|e| format!("recovery to {to} not delivered ({e})"))?;
+    tell(&to, &format!("[FYI] @{to} {said}"), key).map_err(|e| format!("word to {to} not delivered ({e})"))?;
     Ok(to)
 }
 
@@ -81,89 +103,85 @@ pub struct Watch {
     duty: Arc<SeatsDuty>,
     seams: Seams,
     why: Option<String>,
+    /// When this pass first looked.
+    started: Option<f64>,
+    never_read: NeverRead,
 }
 
-/// What a look reads of one non-green dot. Under `UNREAD_TELL_KEY`, a cell whose reader could not read it (unknown, grey
-/// or empty color, not marked standing) is also tracked as `unreadable: true` without running file-writing remedies.
+/// Each seat looked at since the start, with the signs that have not read once: since when, and whether the line about the
+/// reader has said them.
+type NeverRead = BTreeMap<String, BTreeMap<String, Unread>>;
+
+struct Unread {
+    since: f64,
+    why: String,
+    told: bool,
+}
+
+/// One sign a look reads.
 struct Bad {
     seat: String,
     dot: String,
     color: String,
     detail: String,
-    unreadable: bool,
 }
 
-/// A previously-paged dot that returned to green on a live seat.
+impl Bad {
+    fn red(&self) -> bool { self.color == "red" }
+    fn unreadable(&self) -> bool { self.color == "unknown" }
+}
+
+/// A told sign that is gone.
 struct Recovered {
     key: String,
     seat: String,
     dot: String,
-    detail: String,
     paged: f64,
 }
 
-fn badge_color(badge: &Value) -> String {
-    badge
-        .get("color")
-        .and_then(Value::as_str)
-        .or_else(|| badge.get("dot").and_then(Value::as_str))
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-}
-
-fn badge_detail(badge: &Value) -> String {
-    badge
-        .get("detail")
-        .and_then(Value::as_str)
-        .or_else(|| badge.get("reading").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("not read")
-        .to_owned()
-}
-
-fn is_green_color(color: &str) -> bool {
-    matches!(color, "green" | "ok")
-}
-
-fn is_unreadable_color(color: &str) -> bool {
-    !matches!(color, "green" | "ok" | "red" | "bad" | "yellow" | "warn")
-}
-
-fn bad_dots(rows: &[SeatDots], unread_tell: bool) -> BTreeMap<String, Bad> {
+fn signs(rows: &[SeatDots], unread_tell: bool) -> BTreeMap<String, Bad> {
     let mut out = BTreeMap::new();
-    for row in rows.iter().filter(|r| LIVE_SEAT_STATES.contains(&r.state.as_str())) {
-        let at_work = AT_WORK.contains(&row.state.as_str());
-        for (dot, badge) in &row.dots {
-            let color = badge_color(badge);
-            let standing = badge.get("standing") == Some(&json!(true));
-            let red = color == "red" || color == "bad";
-            let asked = at_work && dot != "harness" && (color == "yellow" || color == "warn") && !standing;
-            let unreadable = unread_tell && at_work && !standing && is_unreadable_color(&color);
-            if !red && !asked && !unreadable {
+    for row in rows {
+        // A seat on another computer has no program here: of it only its silence and its skills out of step are told.
+        let far = row.state == crate::state::ELSEWHERE;
+        if !far && !LIVE_SEAT_STATES.contains(&row.state.as_str()) {
+            continue;
+        }
+        for (dot, sign) in row.dots.iter().filter(|(dot, _)| !far || of_a_guest(dot)) {
+            let text = |k: &str| sign.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let color = match text("color") { "red" => "red", "yellow" => "yellow", _ => "unknown" };
+            if color == "unknown" && !unread_tell {
                 continue;
             }
-            let shown_color = if color.is_empty() { "unknown".to_owned() } else { color };
-            let detail = if unreadable {
-                badge_detail(badge)
-            } else {
-                badge.get("detail").and_then(Value::as_str).unwrap_or("").to_owned()
-            };
-            out.insert(format!("{}/{dot}", row.seat), Bad { seat: row.seat.clone(), dot: dot.clone(), color: shown_color, detail, unreadable });
+            out.insert(format!("{}/{dot}", row.seat), Bad { seat: row.seat.clone(), dot: dot.clone(), color: color.into(), detail: text("detail").to_owned() });
         }
     }
     out
 }
 
+/// The signs of a seat on another computer: nothing here mends them, and its keeper hears of them.
+fn of_a_guest(dot: &str) -> bool { matches!(dot, SILENT_SIGN | CULTURE_SIGN) }
+
+/// Whether this row is an active seat at work (not Unattended, resting/walled, or stopped).
+fn active_row(row: &SeatDots) -> bool {
+    AT_WORK.contains(&row.state.as_str()) && row.state != "Unattended"
+}
+
+/// When the pass last looked and how many seconds it was to wait for the next; None: it never has, or its record does
+/// not read.
+pub fn looked(global: &Path) -> Option<(f64, f64)> {
+    let record = read_record(&global.join(".state").join(RECORD)).ok().flatten()?;
+    Some((record.get("looked")?.as_f64()?, record.get("every")?.as_f64()?))
+}
+
 impl Watch {
     pub fn new(duty: Arc<SeatsDuty>, seams: Seams) -> Self {
-        Self { duty, seams, why: None }
+        Self { duty, seams, why: None, started: None, never_read: NeverRead::new() }
     }
 
     fn look(&mut self, read: &DotsFn, now: f64) -> Result<Vec<Emitted>, String> {
         let s = self.seams.setting.clone();
-        let (tries, look_s) = (num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64, num(&s, LOOK_KEY, 900.0));
+        let (tries, look_s) = (num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64, num(&s, LOOK_KEY, LOOK_S));
         let unread_tell = on(&s, UNREAD_TELL_KEY);
         let path = self.duty.fleet_global().join(".state").join(RECORD);
         let mut book: Map<String, Value> = match read_record(&path).map_err(|e| format!("{RECORD} {e}"))? {
@@ -176,62 +194,63 @@ impl Watch {
             Err(why) => self.why = Some(format!("the faces' names were not checked: {why}")),
         }
         let rows = read()?;
-        let mut bad = bad_dots(&rows, unread_tell);
-        // A dot that is good again ends its count. Under `UNREAD_TELL_KEY`, a previously-paged dot that returns to green
-        // on a live seat is told once before leaving the book. A dot that was not looked at keeps its own: a seat that
-        // does not run, and the yellow/unreadable dot of a seat at rest.
-        let keep_entry = |key: &String, e: &Value| {
-            bad.contains_key(key)
-                || rows.iter().any(|r| {
-                    e["seat"] == json!(r.seat)
-                        && (!LIVE_SEAT_STATES.contains(&r.state.as_str())
-                            || (e["color"] != json!("red") && e["color"] != json!("bad") && !AT_WORK.contains(&r.state.as_str())))
-                })
+        let mut bad = signs(&rows, unread_tell);
+        let started = *self.started.get_or_insert(now);
+        let first_read = num(&s, FIRST_READ_KEY, FIRST_READ_S);
+        if unread_tell && first_read > 0.0 {
+            self.hold_back(&rows, &mut bad, now);
+            self.tell_unread(&rows, started, first_read, now);
+        }
+        let readings = crate::harnessver::readings(self.duty.fleet_global());
+        let held = |dot: &Bad| {
+            (dot.dot == "harness").then(|| readings.get(&dot.seat).and_then(|r| r["why"].as_str()?.split_once(HELD)).map(|(_, why)| why.to_owned())).flatten()
         };
+        // A sign that is gone ends its count. A told one is kept for a day, so that it is not told twice within it, and is
+        // told once more as gone. Gone is said only of a seat at work and not resting.
         let mut recovered: Vec<Recovered> = Vec::new();
-        if unread_tell {
-            for (key, e) in &book {
-                if keep_entry(key, e) {
-                    continue;
-                }
-                let Some(paged) = e["paged"].as_f64() else { continue };
-                let (Some(seat), Some(dot)) = (e["seat"].as_str(), e["dot"].as_str()) else { continue };
-                let Some(row) = rows.iter().find(|r| r.seat == seat) else { continue };
-                if e["color"] != json!("red") && e["color"] != json!("bad") && self.at_rest(seat, now) {
-                    continue;
-                }
-                let Some(badge) = row.dots.get(dot) else { continue };
-                let color = badge_color(badge);
-                if is_green_color(&color) || badge.get("standing") == Some(&json!(true)) {
-                    recovered.push(Recovered {
-                        key: key.clone(),
-                        seat: seat.to_owned(),
-                        dot: dot.to_owned(),
-                        detail: badge_detail(badge),
-                        paged,
-                    });
-                }
+        for (key, e) in &mut book {
+            if bad.contains_key(key) {
+                if let Some(entry) = e.as_object_mut() { entry.remove("gone"); }
+                continue;
+            }
+            let (Some(seat), Some(dot), Some(paged)) = (e["seat"].as_str(), e["dot"].as_str(), e["paged"].as_f64()) else { continue };
+            if e["gone"].is_null() && self.looked_over(&rows, seat, dot, now) {
+                recovered.push(Recovered { key: key.clone(), seat: seat.to_owned(), dot: dot.to_owned(), paged });
             }
         }
-        let mut retry_recovery: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        if !recovered.is_empty() {
-            match self.page_recovered(&recovered) {
-                Ok(to) => {
-                    for dot in &recovered {
-                        out.push((EVENT.to_owned(), dot.key.clone(), json!({"seat": dot.seat, "dot": dot.dot, "action": "recovered", "color": "green", "detail": dot.detail, "to": to})));
-                    }
-                }
+        let mut told_gone = true;
+        // A guest's sign ends by what it does itself (it speaks, it fetches), and nobody needs a row for that.
+        let new: Vec<&Recovered> = recovered.iter().filter(|dot| !of_a_guest(&dot.dot) && book[&dot.key]["cured"] != json!(true)).collect();
+        if unread_tell && !new.is_empty() {
+            match self.page_recovered(&new) {
+                Ok(to) => for dot in &new {
+                    out.push((EVENT.to_owned(), dot.key.clone(), json!({"seat": dot.seat, "dot": dot.dot, "action": "recovered", "color": "green", "to": to})));
+                },
                 Err(why) => {
                     self.why = Some(why);
-                    retry_recovery.extend(recovered.into_iter().map(|d| d.key));
+                    told_gone = false;
                 }
             }
         }
-        book.retain(|key, e| keep_entry(key, e) || retry_recovery.contains(key));
+        if told_gone {
+            for dot in &recovered {
+                book[&dot.key]["gone"] = json!(now);
+                book[&dot.key]["cured"] = json!(true);
+            }
+        }
+        book.retain(|key, e| {
+            bad.contains_key(key)
+                || match e["paged"].as_f64() {
+                    Some(paged) => e["gone"].is_null() || now - paged < DAY_S,
+                    None => !self.looked_over(&rows, e["seat"].as_str().unwrap_or(""), e["dot"].as_str().unwrap_or(""), now),
+                }
+        });
 
         let mut acted = false;
+        // The keeper is asked once a look for a seat, whether one of its two signs is out or both.
+        let mut keeper: BTreeMap<String, (bool, String)> = BTreeMap::new();
         for (key, dot) in &bad {
-            if dot.color != "red" && dot.color != "bad" && self.at_rest(&dot.seat, now) {
+            if !dot.red() && self.at_rest(&dot.seat, now) {
                 continue;
             }
             let entry = book.entry(key.clone()).or_insert_with(|| json!({"seat": dot.seat, "dot": dot.dot, "since": now, "tries": 0}));
@@ -243,40 +262,160 @@ impl Watch {
             if !entry["paged"].is_null() || tried >= tries || fresh {
                 continue;
             }
-            let (wrote, said) = if dot.unreadable {
-                (false, "the cell could not be read; looked again without writing".into())
+            let (counts, wrote, said) = if dot.unreadable() {
+                (true, false, "the sign could not be read; looked again without writing".into())
+            } else if matches!(dot.dot.as_str(), "beacon" | "waiter") {
+                let (counts, said) = keeper.entry(dot.seat.clone()).or_insert_with(|| self.ask_keeper(&dot.seat)).clone();
+                (counts, false, said)
             } else {
-                self.remedy(&dot.seat, &dot.dot, tried == 0)
+                let (wrote, said) = self.remedy(&dot.seat, &dot.dot, tried == 0);
+                (true, wrote, said)
             };
             acted |= wrote;
-            entry["tries"] = json!(tried + 1);
+            let tried = tried + u64::from(counts);
+            entry["tries"] = json!(tried);
             entry["at"] = json!(now);
             entry["said"] = json!(said);
             out.push((EVENT.to_owned(), key.clone(), json!({"seat": dot.seat, "dot": dot.dot, "action": if wrote { "remedy" } else { "look" },
-                "color": dot.color, "detail": dot.detail, "try": tried + 1, "said": said})));
+                "color": dot.color, "detail": dot.detail, "try": tried, "said": said})));
         }
         if acted {
             match read() {
-                Ok(rows) => bad = bad_dots(&rows, unread_tell),
-                Err(why) => self.why = Some(format!("the dots did not read after the remedies: {why}")),
+                Ok(rows) => {
+                    bad = signs(&rows, unread_tell);
+                    bad.retain(|_, dot| !self.never_read.get(&dot.seat).is_some_and(|unread| unread.contains_key(&dot.dot)));
+                }
+                Err(why) => self.why = Some(format!("the signs did not read after the remedies: {why}")),
             }
         }
-        let stuck: Vec<&Bad> = bad.iter().filter(|(key, dot)| {
-            (dot.dot != "harness" || dot.unreadable)
-                && book.get(*key).is_some_and(|e| e["paged"].is_null() && e["tries"].as_u64().unwrap_or(0) >= tries)
-        }).map(|(_, dot)| dot).collect();
-        if !stuck.is_empty() {
-            match self.page(&stuck, &book, tries) {
-                Ok(to) => for dot in &stuck {
-                    let key = format!("{}/{}", dot.seat, dot.dot);
-                    book[&key]["paged"] = json!(now);
-                    out.push((EVENT.to_owned(), key, json!({"seat": dot.seat, "dot": dot.dot, "action": "page", "color": dot.color, "detail": dot.detail, "to": to})));
-                },
+        // What has had its tries: held signs by their reason, told once a reason; every other once.
+        let mut stuck: Vec<&Bad> = Vec::new();
+        let mut on_purpose: BTreeMap<String, Vec<&Bad>> = BTreeMap::new();
+        for (key, dot) in &bad {
+            let Some(e) = book.get(key).filter(|e| e["tries"].as_u64().unwrap_or(0) >= tries) else { continue };
+            match held(dot) {
+                Some(why) if e["held"] != json!(why) => on_purpose.entry(why).or_default().push(dot),
+                Some(_) => {}
+                None if e["paged"].is_null() && (dot.dot != "harness" || dot.unreadable()) => stuck.push(dot),
+                None => {}
+            }
+        }
+        let mut told: Vec<(&Bad, &str, Option<&String>, String)> = Vec::new();
+        let (guests, stuck): (Vec<&Bad>, Vec<&Bad>) = stuck.into_iter().partition(|dot| of_a_guest(&dot.dot));
+        for dot in guests {
+            match self.tell_keeper(dot, now) {
+                Ok(to) => told.push((dot, "page", None, to)),
                 Err(why) => self.why = Some(why),
             }
         }
-        keep_record(&path, &json!({"v": 1, "dots": book})).map_err(|e| format!("{RECORD} not written ({e})"))?;
+        if !stuck.is_empty() {
+            match self.page(&stuck, &book, tries) {
+                Ok(to) => told.extend(stuck.iter().map(|dot| (*dot, "page", None, to.clone()))),
+                Err(why) => self.why = Some(why),
+            }
+        }
+        for (reason, dots) in &on_purpose {
+            match self.tell_held(reason, dots, &book) {
+                Ok(to) => told.extend(dots.iter().map(|dot| (*dot, "held", Some(reason), to.clone()))),
+                Err(why) => self.why = Some(why),
+            }
+        }
+        for (dot, action, reason, to) in told {
+            let key = format!("{}/{}", dot.seat, dot.dot);
+            book[&key]["paged"] = json!(now);
+            if let Some(reason) = reason { book[&key]["held"] = json!(reason); }
+            out.push((EVENT.to_owned(), key, json!({"seat": dot.seat, "dot": dot.dot, "action": action, "color": dot.color, "detail": dot.detail, "to": to})));
+        }
+        keep_record(&path, &json!({"v": 1, "looked": now, "every": look_s, "dots": book})).map_err(|e| format!("{RECORD} not written ({e})"))?;
         Ok(out)
+    }
+
+    /// Take out of `bad` every sign that has not read once since the start: those of a seat's first look at work that did
+    /// not read, until a look reads them.
+    fn hold_back(&mut self, rows: &[SeatDots], bad: &mut BTreeMap<String, Bad>, now: f64) {
+        self.never_read.retain(|seat, _| rows.iter().any(|r| r.seat == *seat));
+        for row in rows.iter().filter(|r| active_row(r)) {
+            let unread = |dot: &String| bad.get(&format!("{}/{dot}", row.seat)).filter(|b| b.unreadable());
+            match self.never_read.get_mut(&row.seat) {
+                Some(never) => never.retain(|dot, u| match unread(dot) {
+                    Some(b) => {
+                        u.why.clone_from(&b.detail);
+                        true
+                    }
+                    None => false,
+                }),
+                None => {
+                    let first = row.dots.keys().filter_map(|dot| Some((dot.clone(), Unread { since: now, why: unread(dot)?.detail.clone(), told: false }))).collect();
+                    self.never_read.insert(row.seat.clone(), first);
+                }
+            }
+        }
+        bad.retain(|_, dot| !self.never_read.get(&dot.seat).is_some_and(|unread| unread.contains_key(&dot.dot)));
+    }
+
+    /// ONE row about the reader for every sign it has not read once in `first_read` seconds.
+    fn tell_unread(&mut self, rows: &[SeatDots], started: f64, first_read: f64, now: f64) {
+        let mut reasons: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut due: Vec<(String, String)> = Vec::new();
+        for (seat, never) in &self.never_read {
+            if !rows.iter().any(|r| r.seat == *seat && active_row(r)) || self.at_rest(seat, now) {
+                continue;
+            }
+            for (dot, unread) in never.iter().filter(|(_, u)| !u.told && now - u.since >= first_read) {
+                reasons.entry(unread.why.clone()).or_default().insert(dot.clone());
+                due.push((seat.clone(), dot.clone()));
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        let agents: BTreeSet<&String> = due.iter().map(|(seat, _)| seat).collect();
+        let why: Vec<String> = reasons.iter().map(|(why, dots)| format!("{}: {why}", dots.iter().cloned().collect::<Vec<_>>().join(", "))).collect();
+        let body = format!("{} sign(s) of {} agent(s) on the Agents page have not been read once in {} minutes, so nothing is known of them. What did not read: {}",
+                           due.len(), agents.len(), (first_read / 60.0).round(), why.join(" | "));
+        match page(&self.seams, &body, &format!("bones/seat-dots/unread/{}/{}", started as i64, now as i64)) {
+            Ok(_) => {
+                for (seat, dot) in due {
+                    if let Some(unread) = self.never_read.get_mut(&seat).and_then(|never| never.get_mut(&dot)) {
+                        unread.told = true;
+                    }
+                }
+            }
+            Err(why) => self.why = Some(why),
+        }
+    }
+
+    /// Whether this look would have seen that sign of that seat: the seat was at work, not resting, and had none of it.
+    fn looked_over(&self, rows: &[SeatDots], seat: &str, dot: &str, now: f64) -> bool {
+        rows.iter().any(|r| r.seat == seat && (active_row(r) || (of_a_guest(dot) && r.state == crate::state::ELSEWHERE)) && !r.dots.contains_key(dot))
+            && !self.at_rest(seat, now)
+    }
+
+    /// A guest's sign goes to its keeper: whoever let it in, else its project's lead. Never the page seat first: who
+    /// added it knows the person and the computer.
+    fn tell_keeper(&self, dot: &Bad, now: f64) -> Result<String, String> {
+        let global = self.duty.fleet_global();
+        let tell = self.seams.tell.as_ref().ok_or("no delivery is bound, so no keeper heard of its guest")?;
+        let register = self.duty.seat_register();
+        let record = register.get_map(&dot.seat).map_err(|e| format!("{}'s record did not read: {e}", dot.seat))?.unwrap_or_default();
+        let other = |name: &String| !name.eq_ignore_ascii_case(&dot.seat);
+        let setting = |key: &str| Some((self.seams.setting)(key)).filter(|v| !v.is_null());
+        let to = crate::told::added_by(global, &dot.seat)
+            .filter(|by| register.get_map(by).ok().flatten().is_some())
+            .and_then(|by| crate::lead::reached(global, self.duty.chat_dir(), &by, now))
+            .filter(other)
+            .or_else(|| self.duty.lead_candidates(&record, &setting).into_iter().find(other))
+            .or_else(|| page_seat(&self.seams.setting))
+            .ok_or_else(|| format!("{} has a sign and no keeper: nobody who let it in, no lead", dot.seat))?;
+        let seat = &dot.seat;
+        let (what, then) = if dot.dot == CULTURE_SIGN {
+            ("works by other skills than today's", "have it fetch them (`fleet-call culture tar`, or run its setup again)")
+        } else {
+            ("is not heard from", "look whether its computer and its session are up")
+        };
+        let body = format!("[ACT] @{to} your guest {seat} {what}: {}. Please {then} (`fleet seat check {seat}`); this ends by itself.", dot.detail);
+        tell(&to, &body, &format!("bones/seat-dots/{}/{seat}", dot.dot)).map_err(|e| format!("{to} not reached about {seat} ({e})"))?;
+        Ok(to)
     }
 
     /// Whether a rest stands for this seat, or its rest record does not read: either way it is left alone.
@@ -293,7 +432,8 @@ impl Watch {
     fn remedy(&self, seat: &str, dot: &str, first: bool) -> (bool, String) {
         match dot {
             "hooks" | "mcps" | "rules" | "skills" => {}
-            "waiter" => return (false, "the beacon keeper re-arms a seat with no waiter at each of its passes".into()),
+            SILENT_SIGN => return (false, "it ends by itself when the agent speaks".into()),
+            CULTURE_SIGN => return (false, "the guest fetches today's bundle itself (its call \"culture\")".into()),
             "harness" => return (false, "the seat-harness half of this pass asks a seat to relaunch, and pages one it cannot move".into()),
             "face" => return (false, if first { self.ask_face(seat) } else { format!("the seat claims its own: {FACE_COMMAND}") }),
             _ => return (false, "no command of fleet's mends this dot".into()),
@@ -302,6 +442,14 @@ impl Watch {
             Ok(Some(record)) => (true, self.mend(seat, dot, &record).unwrap_or_else(|why| format!("the remedy failed: {why}"))),
             Ok(None) => (false, "it has no record".into()),
             Err(e) => (false, format!("its record did not read: {e}")),
+        }
+    }
+
+    /// The beacon keeper asked for this one seat: the remedy of its beacon and its waiter.
+    fn ask_keeper(&self, seat: &str) -> (bool, String) {
+        match self.duty.keeper() {
+            Some(keeper) => keeper(seat),
+            None => (true, format!("no beacon keeper is bound; by hand: fleet seat type {seat} --text 'arm your inbox beacon now: fleet chat wait --seat {seat} --replace --follow'")),
         }
     }
 
@@ -326,17 +474,18 @@ impl Watch {
     fn mend(&self, seat: &str, dot: &str, record: &Map<String, Value>) -> Result<String, String> {
         let global = self.duty.fleet_global();
         match dot {
-            "rules" => Ok(match crate::duty::render_guide(&self.duty, seat, record)? {
+            "rules" => Ok(match crate::duty::render_guide(&self.duty, seat, record, true)? {
                 Some(path) => format!("its guide was rendered again into {}", path.display()),
                 None => "its program gets no guide from fleet".into(),
             }),
             "skills" => self.skills(global, seat, record),
             _ => {
                 let settings = crate::duty::hook_settings(global);
+                let fleet_home = global.parent().unwrap_or(global);
                 if crate::vendor_trust::vendor_cli(record).as_deref() == Some("opencode") {
                     crate::seathooks::ensure_opencode(record, &global.join("seats"), &settings)?;
                 } else {
-                    crate::seathooks::ensure_for_seat(seat, record, &settings)?;
+                    crate::seathooks::ensure_for_seat(seat, record, fleet_home, &settings)?;
                 }
                 Ok("its hook file was written again, as a start writes it".into())
             }
@@ -368,19 +517,27 @@ impl Watch {
         let lines: Vec<String> = stuck.iter().map(|dot| {
             format!("{} {} is {}: {} (tried: {})", dot.seat, dot.dot, dot.color, dot.detail, entry(dot)["said"].as_str().unwrap_or("nothing"))
         }).collect();
-        let body = format!("{} seat dot(s) on the Agents page are not green after {tries} tries, and are not tried again until they have been: {}",
+        let body = format!("{} sign(s) on the Agents page are still there after {tries} tries, and are not tried again until they have been gone: {}",
                            stuck.len(), lines.join(" | "));
         let first = stuck[0];
         let key = format!("bones/seat-dots/stuck/{}/{}/{}/{}", first.seat, first.dot, entry(first)["since"].as_f64().unwrap_or(0.0) as i64, stuck.len());
         page(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) stay bad, and {why}", stuck.len()))
     }
+    /// ONE row for the signs a setting holds back for one reason.
+    fn tell_held(&self, reason: &str, dots: &[&Bad], book: &Map<String, Value>) -> Result<String, String> {
+        let lines: Vec<String> = dots.iter().map(|dot| format!("{} {}", dot.seat, dot.dot)).collect();
+        let body = format!("{} sign(s) on the Agents page are held on purpose, not asked: {reason}: {}. Said again only when the reason changes.",
+                           dots.len(), lines.join(", "));
+        let since = book[&format!("{}/{}", dots[0].seat, dots[0].dot)]["since"].as_f64().unwrap_or(0.0) as i64;
+        tell_recovered(&self.seams, &body, &format!("bones/seat-dots/held/{}/{}/{since}/{reason}", dots[0].seat, dots[0].dot))
+    }
     /// ONE row for every previously-paged dot that returned to green on this look.
-    fn page_recovered(&self, recovered: &[Recovered]) -> Result<String, String> {
+    fn page_recovered(&self, recovered: &[&Recovered]) -> Result<String, String> {
         let lines: Vec<String> = recovered.iter().map(|dot| {
-            format!("{} {} is green again ({})", dot.seat, dot.dot, dot.detail)
+            format!("{} {} is good again", dot.seat, dot.dot)
         }).collect();
-        let body = format!("{} seat dot(s) on the Agents page are back to green: {}", recovered.len(), lines.join(" | "));
-        let first = &recovered[0];
+        let body = format!("{} sign(s) on the Agents page are good again: {}", recovered.len(), lines.join(" | "));
+        let first = recovered[0];
         let key = format!("bones/seat-dots/green/{}/{}/{}/{}", first.seat, first.dot, first.paged as i64, recovered.len());
         tell_recovered(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) returned to green, and {why}", recovered.len()))
     }

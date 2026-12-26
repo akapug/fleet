@@ -732,7 +732,7 @@ impl Toy {
                     _ if job.tell.is_none() => 1,
                     (_, Check::Secrets | Check::Types(_)) => 0,
                     (For::Out | For::Door | For::Guarded | For::Chosen, _) => 2,
-                    (For::Main | For::Behind, _) => 3,
+                    (For::Main | For::Behind | For::Try, _) => 3,
                 };
                 b.core_s[on] += spent;
                 let stood = self.now() - job.asked;
@@ -930,7 +930,7 @@ impl Toy {
             For::Door | For::Guarded => 1,
             For::Blame => 2,
             For::Chosen => 3,
-            For::Behind => 4,
+            For::Behind | For::Try => 4,
         };
         let job = Job { rank, seq: self.next(), ask: ask.clone(), not_on: not_on.clone(), core_s, asked: self.now(), tell: Some(tell), off };
         if matches!(ask.check, Check::Test(_)) {
@@ -1539,7 +1539,7 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
     };
     // The log begins with the seed on main and every test green there.
     let first = Place { commit: oid(&seed), tree: oid(&git(&toy.repo, &["rev-parse", &format!("{seed}^{{tree}}")])), parent: oid(&seed) };
-    let landed = Landed { change: ChangeId("seed".into()), author: "toy".into(), place: first.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false };
+    let landed = Landed { change: ChangeId("seed".into()), author: "toy".into(), place: first.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None };
     if left.is_none() {
         toy.append(0, Event::Landed(landed)).expect("the log takes the seed");
     }
@@ -1577,6 +1577,7 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
         guard: None,
         door_core_ms: s.f("door_core_ms") as u64,
         chosen_core_ms: s.f("chosen_core_ms") as u64,
+        log_keep_days: fleetd_land::kinds::DEFAULT_LOG_KEEP_DAYS,
     };
     let close = hours * 3600.0;
     let mut rng = Rng(s.f("seed") as u64 ^ u64::MAX);

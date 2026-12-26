@@ -1,9 +1,12 @@
 //! What a failed test run says about its first failure: the test, the line, the message and both values, read from the
 //! runner's own text (cargo, go, pytest, unittest, vitest) or from the block fab's failure_debug.sh prints after it.
+use fleetd_infra::programtext::{MACHINE_OPENERS, UPKEEP_WIRES};
+use fleetd_infra::transcript::REPL_TOOLS;
+
+use crate::settle::GUARDED;
 
 // A message is quoted, never the whole diff: the note must stay shorter than reading the log again.
-const MAX_MESSAGE_LINES: usize = 4;
-const MAX_LINE_CHARS: usize = 220;
+const MAX_LINE_BYTES: usize = 220;
 // How far below its header a failure's own lines may start (a long custom message before left/right, a vitest diff).
 const MAX_BODY_LINES: usize = 60;
 const FAB_BLOCK: &str = "[fab.test.failure_debug] ";
@@ -12,7 +15,81 @@ const FAB_BLOCK: &str = "[fab.test.failure_debug] ";
 pub(crate) struct Red {
     pub(crate) test: String,
     pub(crate) place: Option<String>,
-    pub(crate) message: Vec<String>,
+    pub(crate) message: Printed,
+}
+
+/// What a failed test printed, as far as a note may show it: the assertion's own line and its two values.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Printed {
+    pub(crate) lines: Vec<String>,
+    /// The lines of a text with an order in it that are not shown.
+    pub(crate) left_out: usize,
+    /// First continuation line when no comparison sides exist (e.g. stderr under `directory build: exit status 2`), used only for failure-line comparison.
+    pub(crate) detail: Option<String>,
+}
+
+impl PartialEq for Printed {
+    fn eq(&self, other: &Self) -> bool {
+        self.lines == other.lines && self.left_out == other.left_out
+    }
+}
+
+impl Printed {
+    /// `body` is the whole message, so that an order below the lines shown is seen too; `value` tells its lines with a value.
+    fn of<'a>(body: impl IntoIterator<Item = &'a str>, value: fn(&str) -> bool) -> Self {
+        let body: Vec<&str> = body.into_iter().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let Some((&head, rest)) = body.split_first() else { return Self::default() };
+        // What a debugger cut out of a text can be an order.
+        if !body.iter().any(|l| orders(l) || l.contains(" characters more)")) {
+            let side_lines = sides(rest, value);
+            let detail = side_lines.is_empty().then(|| rest.first().copied()).flatten().map(str::to_owned);
+            return Self { lines: std::iter::once(head).chain(side_lines).map(short).collect(), left_out: 0, detail };
+        }
+        // Its other lines belong to the order. What the runner wrote does not, nor a value without one.
+        let runners = ["assertion `left == right` failed", "assertion `left != right` failed", "assertion `left matches right` failed"];
+        let Some(asserted) = runners.into_iter().find(|r| head.starts_with(r)) else {
+            return Self { lines: Vec::new(), left_out: body.len(), detail: None };
+        };
+        let values = sides(rest, side).into_iter().filter(|l| !orders(l));
+        let lines: Vec<String> = std::iter::once(asserted).chain(values).map(short).collect();
+        let left_out = body.len() - lines.len() + usize::from(asserted != head);
+        Self { lines, left_out, detail: None }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.left_out == 0
+    }
+}
+
+/// Whether a printed line holds what an agent could take for its own work: a call of a tool, or the words a program opens a
+/// message to an agent with.
+pub(crate) fn orders(line: &str) -> bool {
+    // A value is printed with its line breaks escaped: the `n` of `\n` is no letter of the word after it.
+    let starts = |before: &str| {
+        !before.ends_with(|c: char| c.is_alphanumeric() || c == '_') || before.strip_suffix(['n', 'r', 't']).is_some_and(|b| b.ends_with('\\'))
+    };
+    let called = |tool: &&str| line.match_indices(*tool).any(|(at, _)| line[at + tool.len()..].starts_with('(') && starts(&line[..at]));
+    GUARDED.iter().chain(&REPL_TOOLS).any(called)
+        || MACHINE_OPENERS.iter().chain(UPKEEP_WIRES).chain(&["mcp__", "[ACT]", "[fleet"]).any(|m| line.contains(m))
+}
+
+// The first line with a value, and the first of the other side.
+fn sides<'a>(rest: &[&'a str], value: fn(&str) -> bool) -> Vec<&'a str> {
+    let word = |l: &str| l.split([' ', ':', '\t']).next().map(str::to_owned);
+    let mut values = rest.iter().copied().filter(|l| value(l));
+    let first = values.next();
+    let other = first.and_then(|f| values.find(|l| word(l) != word(f)));
+    first.into_iter().chain(other).collect()
+}
+
+// `left: 1`, `expected: 1`, `actual  : 2`.
+fn side(line: &str) -> bool {
+    ["left", "right", "expected", "actual", "got", "want"].iter().any(|s| line.strip_prefix(s).is_some_and(|l| l.trim_start().starts_with(':')))
+}
+
+// A side, or a changed line of a diff.
+fn changed(line: &str) -> bool {
+    side(line) || (line.starts_with("- ") || line.starts_with("+ ")) && line.len() > 4 && !matches!(line, "- Expected" | "+ Received")
 }
 
 impl Red {
@@ -23,8 +100,8 @@ impl Red {
 
     /// A message that names a comparison without its two values.
     fn lacks_sides(&self) -> bool {
-        let has = |side: &str| self.message.iter().any(|l| l.contains(side));
-        self.message.first().is_some_and(|l| l.starts_with("assertion `left ") || l.starts_with("assertion failed: `(left "))
+        let has = |side: &str| self.message.lines.iter().any(|l| l.contains(side));
+        self.message.left_out == 0 && self.message.lines.first().is_some_and(|l| l.starts_with("assertion `left ") || l.starts_with("assertion failed: `(left "))
             && !(has("left:") && has("right:"))
     }
 
@@ -36,7 +113,7 @@ impl Red {
     /// Whether the message holds what the run saw, not only the asserted source text.
     pub(crate) fn valued(&self) -> bool {
         let bare = |l: &String| ["assertion failed: ", "assert "].iter().any(|p| l.starts_with(p)) && !l.contains("==");
-        !self.message.is_empty() && !self.lacks_sides() && !(self.message.len() == 1 && self.message.iter().all(bare))
+        self.has_message() && !(self.message.left_out == 0 && self.message.lines.len() == 1 && self.message.lines.iter().all(bare))
     }
 }
 
@@ -54,6 +131,32 @@ pub(crate) struct Reds {
 impl Reds {
     pub(crate) fn told(&self) -> Option<&Red> {
         self.shown.iter().chain(&self.block).find(|r| r.told())
+    }
+
+    /// First failure words recorded for `test`, or None when redacted, bare without values, or absent.
+    pub(crate) fn failure_line(&self, test: &str) -> Option<String> {
+        let bare = |lines: &[String]| {
+            lines.len() == 1
+                && matches!(
+                    lines[0].as_str(),
+                    "assertion `left == right` failed"
+                        | "assertion `left != right` failed"
+                        | "assertion `left matches right` failed"
+                        | "assertion failed: `(left == right)`"
+                        | "assertion failed: `(left != right)`"
+                )
+        };
+        self.shown.iter().chain(&self.block).find_map(|r| {
+            (same(&r.test, test) && r.message.left_out == 0 && !r.message.lines.is_empty() && !bare(&r.message.lines)).then(|| {
+                r.message
+                    .lines
+                    .iter()
+                    .map(String::as_str)
+                    .chain(r.message.detail.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+        })
     }
 
     /// The first failure whose lines are here, best told first; a bare name when that is all there is.
@@ -183,7 +286,7 @@ fn panics(reds: &mut Reds, loose: Vec<Red>, lines: &[&str]) {
             // A Go panic ends the run: its message, and the first test file in its stack.
             let place = lines[at..].iter().find_map(|l| go_place(l.split(" +0x").next()?)).map(|(p, _)| p);
             if let Some(test) = reds.names.last().cloned() {
-                reds.show(Red { test, place, message: vec![short(lines[at])] });
+                reds.show(Red { test, place, message: Printed::of([lines[at]], side) });
             }
         }
     }
@@ -213,7 +316,7 @@ fn checkouts(text: &str) -> Vec<String> {
 
 fn short(line: &str) -> String {
     let line = line.trim();
-    match line.char_indices().nth(MAX_LINE_CHARS) {
+    match line.char_indices().find(|(at, c)| at + c.len_utf8() > MAX_LINE_BYTES) {
         Some((at, _)) => format!("{}...", &line[..at]),
         None => line.to_owned(),
     }
@@ -236,27 +339,26 @@ fn panicked(line: &str) -> Option<(&str, &str)> {
 
 // The lines under a panic header: its message, then both sides of a comparison. A filter leaves another line there, such
 // as a test's name from cargo's closing list.
-fn message(rest: &[&str]) -> Vec<String> {
+fn message(rest: &[&str]) -> Printed {
     let noise = |l: &str| {
         ["note: ", "stack backtrace", "test ", "thread '", "failures:", "FAILED", "error: ", "fab: ", "fabd-node: ", "---- ", "---", "[fab"]
             .iter()
             .any(|p| l.starts_with(p))
     };
     let body: Vec<&str> = rest.iter().take(MAX_BODY_LINES).take_while(|l| !noise(l)).copied().collect();
-    let side = |l: &&&str| ["left:", "right:"].iter().any(|s| l.trim_start().starts_with(s));
     let listed = |l: &str| l.starts_with("    ") && l.contains("::") && !l.trim().contains(' ');
-    let Some(head) = body.first().filter(|l| !l.trim().is_empty() && !listed(l)) else { return Vec::new() };
-    let sides: Vec<&&str> = body[1..].iter().filter(side).take(2).collect();
-    let more = body[1..].iter().take_while(|l| !l.trim().is_empty()).filter(|l| !side(l)).take(MAX_MESSAGE_LINES - 1 - sides.len());
-    std::iter::once(head).chain(more).chain(sides).map(|l| short(l)).collect()
+    if body.first().is_none_or(|l| l.trim().is_empty() || listed(l)) {
+        return Printed::default();
+    }
+    Printed::of(body, side)
 }
 
-fn rust_body(section: &[&str]) -> (Option<String>, Vec<String>) {
+fn rust_body(section: &[&str]) -> (Option<String>, Printed) {
     if let Some((at, (_, place))) = section.iter().enumerate().find_map(|(at, l)| Some((at, panicked(l)?))) {
         return (Some(place.to_owned()), message(&section[at + 1..]));
     }
     // A test that returned Err has no line of its own.
-    (None, section.iter().filter(|l| l.starts_with("Error: ")).take(1).map(|l| short(l)).collect())
+    (None, Printed::of(section.iter().copied().skip_while(|l| !l.starts_with("Error: ")), side))
 }
 
 fn go_place(line: &str) -> Option<(String, &str)> {
@@ -268,7 +370,7 @@ fn go_place(line: &str) -> Option<(String, &str)> {
 }
 
 // Go prints a test's lines under its verdict, or above it with -v.
-fn go_body(before: &[&str], rest: &[&str], name: &str) -> (Option<String>, Vec<String>) {
+fn go_body(before: &[&str], rest: &[&str], name: &str) -> (Option<String>, Printed) {
     let edge = |l: &&&str| {
         let l = l.trim_start();
         !(l.starts_with("--- ") || l.starts_with("=== ") || l.starts_with("FAIL") || l.starts_with("ok ") || l.starts_with("[fab"))
@@ -280,11 +382,11 @@ fn go_body(before: &[&str], rest: &[&str], name: &str) -> (Option<String>, Vec<S
     for body in [under, above] {
         if let Some((at, (place, told))) = body.iter().enumerate().find_map(|(at, l)| Some((at, go_place(l)?))) {
             let more = body[at + 1..].iter().take_while(|l| go_place(l).is_none()).map(|l| l.trim());
-            let quiet = |l: &&str| !l.is_empty() && !l.starts_with("Error Trace:");
-            return (Some(place), std::iter::once(told).chain(more).filter(quiet).take(MAX_MESSAGE_LINES).map(short).collect());
+            let quiet = |l: &&str| !l.starts_with("Error Trace:");
+            return (Some(place), Printed::of(std::iter::once(told).chain(more).filter(quiet), changed));
         }
     }
-    (None, Vec::new())
+    (None, Printed::default())
 }
 
 // `____ TestA.test_b ____`, pytest's header over one failure.
@@ -298,9 +400,9 @@ fn pytest_body(section: &[&str], name: &str) -> Option<Red> {
         let (place, told) = l.split_once(": ").or_else(|| Some((l.strip_suffix(':')?, "")))?;
         (place.contains(".py:") && is_place(place) && !told.contains(' ')).then_some(place)
     })?;
-    let told = section.iter().filter_map(|l| l.strip_prefix("E  ")).filter(|l| !l.trim().is_empty());
+    let told = section.iter().filter_map(|l| l.strip_prefix("E  "));
     let file = place.split(':').next()?;
-    Some(Red { test: format!("{file}::{}", name.replace('.', "::")), place: Some(place.to_owned()), message: told.take(MAX_MESSAGE_LINES).map(short).collect() })
+    Some(Red { test: format!("{file}::{}", name.replace('.', "::")), place: Some(place.to_owned()), message: Printed::of(told, changed) })
 }
 
 // pytest's closing line has the node id its header only half names.
@@ -311,7 +413,7 @@ fn pytest_name(reds: &mut Reds, node: &str, told: &str) {
         let old = std::mem::replace(&mut red.test, node.to_owned());
         reds.names.iter_mut().filter(|n| **n == old).for_each(|n| node.clone_into(n));
     } else {
-        reds.show(Red { test: node.to_owned(), place: None, message: Some(told).filter(|t| !t.is_empty()).map(short).into_iter().collect() });
+        reds.show(Red { test: node.to_owned(), place: None, message: Printed::of([told], side) });
     }
 }
 
@@ -324,14 +426,14 @@ fn unittest(line: &str) -> Option<String> {
     (plain(test) && plain(class)).then(|| if class.ends_with(test) { class.to_owned() } else { format!("{class}.{test}") })
 }
 
-fn traceback(section: &[&str]) -> (Option<String>, Vec<String>) {
+fn traceback(section: &[&str]) -> (Option<String>, Printed) {
     let frame = |l: &str| {
         let (file, rest) = l.trim_start().strip_prefix("File \"")?.split_once("\", line ")?;
         Some(format!("{file}:{}", rest.split(',').next()?))
     };
-    let Some(at) = section.iter().rposition(|l| frame(l).is_some()) else { return (None, Vec::new()) };
-    let told = section[at + 1..].iter().skip_while(|l| l.starts_with(' ')).take_while(|l| !l.is_empty() && !l.starts_with("---"));
-    (frame(section[at]), told.take(MAX_MESSAGE_LINES).map(|l| short(l)).collect())
+    let Some(at) = section.iter().rposition(|l| frame(l).is_some()) else { return (None, Printed::default()) };
+    let told = section[at + 1..].iter().copied().skip_while(|l| l.starts_with(' ')).take_while(|l| !l.starts_with("---"));
+    (frame(section[at]), Printed::of(told, changed))
 }
 
 /// `FAIL  file.test.ts > suite > title`, with vitest's project word before the file dropped: the test as the debugger takes it.
@@ -344,17 +446,17 @@ pub(crate) fn vitest(line: &str) -> Option<&str> {
 }
 
 // The error under one or more FAIL lines, the first changed lines of its diff, and the first frame in a test file.
-fn vitest_body(rest: &[&str]) -> (Option<String>, Vec<String>) {
+fn vitest_body(rest: &[&str]) -> (Option<String>, Printed) {
     let body = rest.iter().skip_while(|l| vitest(l).is_some()).take(MAX_BODY_LINES);
     let body: Vec<&str> = body.take_while(|l| vitest(l).is_none() && !l.starts_with("⎯⎯") && !l.starts_with("[fab")).copied().collect();
     let Some(head) = body.iter().position(|l| !l.is_empty()).filter(|&at| body[at].contains("rror: ") || body[at].contains("rror") && body[at].ends_with(':')) else {
-        return (None, Vec::new());
+        return (None, Printed::default());
     };
     let frames = || body.iter().filter_map(|l| l.trim_start().strip_prefix("❯ ")?.split(' ').rfind(|w| is_place(w.trim_matches(|c| c == '(' || c == ')'))));
     let place = frames().find(|p| p.contains(".test.") || p.contains(".spec.")).or_else(|| frames().next());
-    let changed = |sign: &'static str| body[head + 1..].iter().find(move |l| l.starts_with(sign) && !matches!(**l, "- Expected" | "+ Received") && l.len() > 4);
-    let told = std::iter::once(&body[head]).chain(changed("- ")).chain(changed("+ "));
-    (place.map(|p| p.trim_matches(|c| c == '(' || c == ')').to_owned()), told.map(|l| short(l)).collect())
+    // Under the first frame stands the test's own source, which nothing printed.
+    let told = body[head..].iter().copied().take_while(|l| !l.trim_start().starts_with("❯ "));
+    (place.map(|p| p.trim_matches(|c| c == '(' || c == ')').to_owned()), Printed::of(told, changed))
 }
 
 // fab's own answer under its selector line: stopped in a debugger, or failed, read from the binary alone. A stop at the first body line says the test passed alone: no failing place.
@@ -362,7 +464,7 @@ fn block(id: &str, rest: &[&str]) -> Option<Red> {
     let said = rest.first()?.strip_prefix("pa debug: ")?;
     let place = said.strip_prefix("stopped at ").or_else(|| said.strip_prefix("failed at "))?.split_once(" (").filter(|(_, why)| !why.contains("first body line"))?.0;
     let body = || rest[1..].iter().take_while(|l| l.starts_with("  ")).map(|l| l.trim());
-    let failed: Vec<String> = body().filter_map(|l| l.strip_prefix("failed: ")).flat_map(|l| l.split("; ")).map(short).take(MAX_MESSAGE_LINES).collect();
-    let operands = || body().take(1).filter(|l| !["locals:", "ran:", "more:", "why:", "from ", "called from "].iter().any(|p| l.starts_with(p))).map(short).collect();
+    let failed = Printed::of(body().filter_map(|l| l.strip_prefix("failed: ")).flat_map(|l| l.split("; ")), side);
+    let operands = || Printed::of(body().take(1).filter(|l| !["locals:", "ran:", "more:", "why:", "from ", "called from "].iter().any(|p| l.starts_with(p))), side);
     Some(Red { test: id.trim().to_owned(), place: Some(place.to_owned()), message: if failed.is_empty() { operands() } else { failed } })
 }

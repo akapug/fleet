@@ -142,6 +142,8 @@ pub trait SeatSide: Send + Sync {
     fn hookless(&self, record: &Map<String, Value>) -> bool;
     /// A seat on another person's machine, whose waiting row starts a session there (fleetd-seats guestdoor.rs).
     fn guest(&self, _seat: &str) -> bool { false }
+    /// A guest whose sessions its own person starts: no row starts one.
+    fn guest_reads_itself(&self, _seat: &str) -> bool { false }
     /// The seat's last proven turn (`state.last_turn`), `None` unread.
     fn last_turn(&self, session: Option<&str>, now: f64) -> Option<f64>;
     /// When the live run's newest turn opened (`state._hook_edges(...)[1]`), `Err` when its hook record is unread.
@@ -631,14 +633,18 @@ struct BacklogSettingsKey {
     broadcast_lead_only: bool,
     broadcast_any_room: bool,
     broadcast_act_crosses_projects: bool,
+    owner_names: Vec<String>,
+    lean: bool,
+    urgent_words: Vec<String>,
+    urgent_over_fyi_words: Vec<String>,
+    dm_ask_words: Vec<String>,
 }
 
-/// Settled per-seat backlog census reading, reused while every consulted room, ack, journal, cursor, and setting stays unchanged.
+/// Settled per-seat backlog census reading, reused while every consulted room, ack, journal, cursor, and backlog setting stays unchanged.
 struct CachedBacklog {
     asked: String,
     others: Vec<String>,
     scope_fp: String,
-    settings_stamp: crate::statkey::Stamp,
     settings_key: BacklogSettingsKey,
     rooms: Vec<String>,
     basis: String,
@@ -691,15 +697,21 @@ impl Beacons {
     pub fn with_plane(mut self, plane: Arc<WakePlane>) -> Self { self.plane = Some(plane); self }
 
     fn backlog_settings_key(&self) -> BacklogSettingsKey {
+        let s = self.settings.snapshot();
         BacklogSettingsKey {
-            rooms_from_index: self.settings.int("beacons.census_rooms_from_index"),
-            room_bytes: self.settings.int("beacons.census_room_bytes"),
-            pass_bytes: self.settings.int("beacons.census_pass_bytes"),
-            sessions_kept: self.settings.int("beacons.census_sessions_kept"),
-            pair_room_addressed: self.settings.flag("chat.pair_room_addressed"),
-            broadcast_lead_only: self.settings.flag("wake.broadcast_lead_only"),
-            broadcast_any_room: self.settings.flag("wake.broadcast_any_room"),
-            broadcast_act_crosses_projects: self.settings.flag("wake.broadcast_act_crosses_projects"),
+            rooms_from_index: s.int("beacons.census_rooms_from_index"),
+            room_bytes: s.int("beacons.census_room_bytes"),
+            pass_bytes: s.int("beacons.census_pass_bytes"),
+            sessions_kept: s.int("beacons.census_sessions_kept"),
+            pair_room_addressed: s.flag("chat.pair_room_addressed"),
+            broadcast_lead_only: s.flag("wake.broadcast_lead_only"),
+            broadcast_any_room: s.flag("wake.broadcast_any_room"),
+            broadcast_act_crosses_projects: s.flag("wake.broadcast_act_crosses_projects"),
+            owner_names: crate::needs_act::owner_names(&s),
+            lean: s.flag("chat.lean"),
+            urgent_words: s.words("needs_act.urgent_words"),
+            urgent_over_fyi_words: s.words("needs_act.urgent_over_fyi_words"),
+            dm_ask_words: s.words("chat.dm_ask_words"),
         }
     }
 
@@ -746,14 +758,25 @@ impl Beacons {
         let mut reading = self.read_source_backlog(seat, asked, scope, now, also);
         for row in &mut reading.evidence.owed_rows {
             let Some(lane) = row["room"].as_str().filter(|r| r.starts_with(crate::store::DM_PREFIX)) else { continue };
-            // Only room routes have same-row proof. Match restroute::deliver's keyed copy, not just its id.
+            // Only room routes have same-row proof. Match restroute::deliver's keyed copy, not just its id: a copy of one
+            // original names it, a copy shared by a service's notices carries their text's digest.
             let delivered = match (row["routed_to"].as_str(), row["id"].as_str()) {
                 (Some(to), Some(id)) if !id.is_empty() => {
-                    let key = format!("rest-route:{lane}:{id}:{}", to.to_lowercase());
+                    let original = crate::span_index::find_last_by_id(&self.store, lane, id).ok().flatten()
+                        .and_then(|r| serde_json::to_value(r).ok());
+                    let Some(original) = original.as_ref().and_then(Value::as_object) else {
+                        row["routed"] = json!(false);
+                        continue;
+                    };
+                    let (key, shared) = crate::restroute::copy_key(lane, to, original);
+                    let (field, want) = match &shared {
+                        Some((digest, _)) => (crate::restroute::ROUTED_DIGEST, digest.as_str()),
+                        None => (crate::restroute::ROUTED_ROW, id),
+                    };
                     let copy_id = crate::post::keyed_id(SENDER, &key);
                     crate::span_index::find_last_by_id(&self.store, &crate::store::dm_room(to), &copy_id)
                         .ok().flatten().is_some_and(|copy| copy.from == SENDER
-                            && copy.extra.get(crate::restroute::ROUTED_ROW).and_then(Value::as_str) == Some(id))
+                            && copy.extra.get(field).and_then(Value::as_str) == Some(want))
                 }
                 _ => false,
             };
@@ -790,22 +813,16 @@ impl Beacons {
         };
         let mut listed = BTreeSet::new();
         let rooms: Vec<String> = choice.rooms.iter().filter(|r| listed.insert(r.as_str())).cloned().collect();
-        let settings_file = fleetd_infra::fs::effective_settings_root(&self.store.global_dir).join("settings.json");
-        let settings_stamp = crate::statkey::settled_or_absent(&settings_file);
         let settings_key = self.backlog_settings_key();
         let scope_fp = self.backlog.rooms().fingerprint(scope);
-        let before = settings_stamp.and_then(|s_stamp| {
-            let stamps = self.backlog_input_stamps(seat, asked_str, &others, &rooms)?;
-            Some((s_stamp, stamps))
-        });
-        if let Some((s_stamp, ref stamps)) = before {
+        let before = self.backlog_input_stamps(seat, asked_str, &others, &rooms);
+        if let Some(ref stamps) = before {
             let hit = {
                 let cache = self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache.get(&seat_key).filter(|entry| {
                     entry.asked == asked_str
                         && entry.others == others
                         && entry.scope_fp == scope_fp
-                        && entry.settings_stamp == s_stamp
                         && entry.settings_key == settings_key
                         && entry.basis == choice.basis
                         && entry.rooms == rooms
@@ -822,8 +839,8 @@ impl Beacons {
             && reading.evidence.bounded.is_empty()
             && reading.evidence.estate.0 == "complete";
         if cacheable {
-            if let Some((s_stamp, stamps)) = before {
-                let still_settled = crate::statkey::settled_or_absent(&settings_file) == Some(s_stamp)
+            if let Some(stamps) = before {
+                let still_settled = self.backlog_settings_key() == settings_key
                     && self.backlog_input_stamps(seat, asked_str, &others, &rooms).as_ref() == Some(&stamps);
                 if still_settled {
                     let mut cache = self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -834,7 +851,6 @@ impl Beacons {
                         asked: asked_str.to_owned(),
                         others,
                         scope_fp,
-                        settings_stamp: s_stamp,
                         settings_key,
                         rooms,
                         basis: choice.basis,
@@ -986,7 +1002,7 @@ impl Beacons {
         if awake.is_empty() { return out; }
         let (registered, reg_why) = self.snapshot(Some(&awake), now);
         let registered = fold_former_names(registered, &mut |name| self.seats.current_name(name));
-        let (known, roster_failed) = crate::roster::roster_checked(&self.store);
+        let (known, roster_failed) = crate::roster::roster_checked_shared(&self.store);
         // A census walked inside the last 2 seconds (e.g. milliseconds earlier by programs()/verdicts() in the same
         // capacity-board call, or freshly walked inside procs_held_with_age) is already fresh: re-walking /proc for
         // vacant/deaf seats doubles every capacity-board call from 16 MB to 32 MB.
@@ -1154,9 +1170,15 @@ impl Beacons {
         let turn_at = self.seats.last_turn(asked.as_deref(), now);
         let owed_at = &read.evidence.owed_at;
         let names: Vec<String> = crate::roster::aliases_for(&self.store, seat).into_iter().collect();
+        let restarting = crate::look::restarting(&self.store, seat);
         let kept: Vec<bool> = read.evidence.owed_rows.iter()
             .map(|row| row.as_object()
-                .map(|m| crate::needs_act::needs_act(&self.settings, m, &names))
+                .map(|m| {
+                    crate::needs_act::needs_act(&self.settings, m, &names)
+                        && (!restarting
+                            || crate::needs_act::owner_message(m, &self.settings)
+                            || crate::look::direct_order(&self.store, &self.settings, seat, m, now))
+                })
                 .unwrap_or(true))
             .collect();
         let fresh_ats: Vec<f64> = owed_at.iter().copied().enumerate()
@@ -1229,6 +1251,9 @@ impl Beacons {
         // A seat marked down takes no wake on purpose, as one at rest does: no alarm asks it to re-arm.
         else if let Some(down) = fleetd_seats::wake::rest::down_of(&record) {
             (word, why) = ("RESTING".to_owned(), fleetd_seats::wake::rest::describe_down(&down));
+        }
+        else if let Some((topic, ended)) = fleetd_seats::wake::rest::sleeping_expert(&record, now) {
+            (word, why) = ("RESTING".to_owned(), format!("asleep with its goal ended at {ended}; a question opens it with `fleet expert ask {topic}`"));
         }
         if let (Some(reg_why), true, false) = (reg_why, live.is_empty(), pane) {
             (word, why) = ("UNPROVEN".to_owned(), reg_why.to_owned());
@@ -1618,6 +1643,7 @@ impl SeatSide for SeatsReads {
     }
 
     fn guest(&self, seat: &str) -> bool { self.seats.guest_sessions(seat).is_some() }
+    fn guest_reads_itself(&self, seat: &str) -> bool { self.seats.guest_sessions(seat) == Some(0) }
 
     fn last_turn(&self, session: Option<&str>, now: f64) -> Option<f64> {
         let (call, opened, ended) = fleetd_seats::gather::hook_edges(&self.global_dir, session?, now)?;
@@ -2105,8 +2131,22 @@ mod down_verdict_reuse_tests {
         let target = store.room_path(&dm_room("lead-seat"));
         let mut wrong: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
         wrong["routed_row"] = json!("another-original");
-        fs::write(target, format!("{wrong}\n")).unwrap();
+        fs::write(&target, format!("{wrong}\n")).unwrap();
         assert_eq!(pass(&latch).len(), 1, "the keyed id alone is not proof");
+        // A service's notice that another seat got first: one shared copy proves this second original too.
+        fs::remove_file(&target).unwrap();
+        let mut second = dm.clone();
+        second["origin"] = json!("fleetd");
+        let mut first = second.clone();
+        (first["id"], first["dm"], first["to"], first["text"]) = (json!("aa0000000010"), json!("seat-b"), json!(["seat-b"]), json!("@seat-b help"));
+        fs::write(store.room_path(&lane), format!("{second}\n")).unwrap();
+        let _again = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        for original in [&first, &second] {
+            let from_lane = dm_room(original["dm"].as_str().unwrap());
+            crate::restroute::deliver(&store, &from_lane, original.as_object().unwrap()).unwrap().unwrap();
+        }
+        assert!(pass(&latch).is_empty(), "the second original counts as handed over");
+        assert_eq!(fs::read_to_string(&target).unwrap().lines().count(), 1, "one copy");
     }
 
     #[test]
@@ -2241,6 +2281,80 @@ mod down_verdict_reuse_tests {
         let after_rotate = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_540.0, &[]);
         let rotated_ids: Vec<&str> = after_rotate.evidence.owed_rows.iter().filter_map(|r| r["id"].as_str()).collect();
         assert_eq!(rotated_ids, vec!["r3"], "rotating room log must invalidate backlog cache immediately");
+    }
+
+    /// danger: stuck: unrelated settings.json writes bust backlog_cache for every seat on fleetd-beacon-pass, burning 38-59 MB per pass; relevant settings must still invalidate
+    #[test]
+    fn backlog_cache_survives_unrelated_settings_write_and_invalidates_on_relevant() {
+        let root = std::env::temp_dir().join(format!(
+            "beacon-settings-key-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let chat = global.join("chat");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let pad = "p".repeat(512);
+        let mut lines = String::new();
+        for i in 0..80 {
+            lines.push_str(&json!({"id": format!("n{i}"), "from": "other", "ts": "2026-12-13T16:59:00Z", "text": pad}).to_string());
+            lines.push('\n');
+        }
+        lines.push_str(&json!({"id": "r1", "from": "lead", "ts": "2026-12-13T17:00:00Z", "text": "@seat-a check"}).to_string());
+        lines.push('\n');
+        lines.push_str(&json!({"id": "r-own", "from": "alice", "origin": "approved-window", "ts": "2026-12-13T17:00:10Z", "text": "please check this @all"}).to_string());
+        lines.push('\n');
+        fs::write(store.room_path("main"), lines).unwrap();
+        fs::write(
+            global.join("settings.json"),
+            serde_json::to_vec(&json!({"beacons.undrained_s": 600, "wake.broadcast_lead_only": true})).unwrap(),
+        )
+        .unwrap();
+        let roster = json!({"seat-a": {"last_seen": 1_797_183_000.0, "session": "11111111-1111-1111-1111-111111111101", "home_room": "main"}});
+        fs::write(store.chat_dir.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
+
+        let _s1 = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+        let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
+        let beacons = Beacons::new(store.clone(), Settings::new(&global), reads, &proc_dir);
+        let scope = crate::deliverable::seat_scope(&store, "seat-a", 1_797_183_500);
+
+        let cold = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_500.0, &[]);
+        let cold_ids: Vec<&str> = cold.evidence.owed_rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(cold_ids, vec!["r1"]);
+        let bytes_cold = beacons.backlog.kept().bytes_read;
+        assert!(bytes_cold > 16_000, "cold pass must read room log: {bytes_cold}");
+        assert!(beacons.backlog_cache.lock().unwrap().contains_key("seat-a"));
+
+        // Unrelated setting write (both immediately inside racy window and after settling) must NOT evict or miss backlog_cache.
+        fs::write(
+            global.join("settings.json"),
+            serde_json::to_vec(&json!({"beacons.undrained_s": 999, "wake.broadcast_lead_only": true})).unwrap(),
+        )
+        .unwrap();
+        let _hot = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_510.0, &[]);
+        assert!(beacons.backlog_cache.lock().unwrap().contains_key("seat-a"), "unrelated settings write (racy) must NOT evict backlog_cache");
+        let _s2 = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let _warm = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_520.0, &[]);
+        assert_eq!(beacons.backlog.kept().bytes_read, bytes_cold, "unrelated settings write (settled) must hit backlog_cache");
+
+        // Relevant setting change (chat.owner_names makes r-own an owner @all broadcast) must invalidate immediately.
+        fs::write(
+            global.join("settings.json"),
+            serde_json::to_vec(&json!({"beacons.undrained_s": 999, "wake.broadcast_lead_only": true, "chat.owner_names": ["alice"]})).unwrap(),
+        )
+        .unwrap();
+        let after = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_530.0, &[]);
+        let after_ids: Vec<&str> = after.evidence.owed_rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(after_ids, vec!["r1", "r-own"], "relevant chat.owner_names change must invalidate backlog_cache");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2815,18 +2929,24 @@ mod light_tests {
         let now = 1_796_504_400.0;
         let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"))
             .with_global_dir(global.clone());
-        for (seat, desired_down) in [
+        // danger: reached-people: an expert asleep with its goal ended must read RESTING and say the command that
+        // opens it, or the beacon pass calls it unreachable and the asker is told nothing.
+        // The last two seats are its controls: they must still alarm.
+        let stopped = json!({"by": "an-expert", "at": "2026-12-25T20:38:03Z"});
+        let mark = |until: f64| json!({"topic": "the front", "sid": "sid", "until": until});
+        for (seat, extra) in [
             ("rested-seat", None),
-            ("down-seat", Some(json!({"by": "owner", "at": "2026-12-20T00:00:00Z", "reason": "paused"}))),
-            ("deaf-seat", None),
+            ("down-seat", Some(json!({"desired_down": {"by": "owner", "at": "2026-12-20T00:00:00Z", "reason": "paused"}}))),
+            ("sleeping-expert", Some(json!({"expert": mark(now - 3600.0), "stopped": stopped.clone()}))),
+            ("awake-expert", Some(json!({"expert": mark(now + 3600.0), "stopped": stopped.clone()}))),
+            ("stopped-plain", Some(json!({"stopped": stopped}))),
         ] {
-            let mut rec = json!({
-                "seat": seat,
-                "harness": "claude",
-                "ts": "2023-11-14T22:13:20Z",
-            });
-            if let Some(dd) = desired_down {
-                rec["desired_down"] = dd;
+            let mut rec = json!({"seat": seat, "harness": "claude", "ts": "2023-11-14T22:13:20Z"});
+            if let Some(extra) = extra {
+                let serde_json::Value::Object(more) = extra else { unreachable!() };
+                for (k, v) in more {
+                    rec[k] = v;
+                }
             }
             let serde_json::Value::Object(mut map) = rec else { unreachable!() };
             fleetd_seats::record::put_map(&reg, seat, &mut map).unwrap();
@@ -2849,7 +2969,10 @@ mod light_tests {
         let settings = Settings::new(&global);
         let rdr = reader(wake, reads, store, settings);
 
-        let names = vec!["rested-seat".to_string(), "down-seat".to_string(), "deaf-seat".to_string()];
+        let names = vec![
+            "rested-seat".to_string(), "down-seat".to_string(), "deaf-seat".to_string(),
+            "sleeping-expert".to_string(), "awake-expert".to_string(), "stopped-plain".to_string(),
+        ];
         let ans = rdr(&names, now);
         let _ = fs::remove_dir_all(&root);
 
@@ -2859,5 +2982,15 @@ mod light_tests {
         assert_eq!(down_v, "RESTING", "desired_down seat must read RESTING, not DEAF: {down_w}");
         let (deaf_v, deaf_w) = ans.get("deaf-seat").and_then(|v| v.as_ref()).expect("deaf verdict");
         assert_eq!(deaf_v, beacons::DEAF, "non-resting down seat must stay DEAF: {deaf_w}");
+
+        // The sleeping expert reads RESTING (not in EDGE, so no reach row) and names the command that opens it.
+        let (sleep_v, sleep_w) = ans.get("sleeping-expert").and_then(|v| v.as_ref()).expect("sleeping expert verdict");
+        assert_eq!(sleep_v, "RESTING", "a sleeping expert must read RESTING, not DEAF: {sleep_w}");
+        assert!(sleep_w.contains("fleet expert ask the front") && sleep_w.contains("goal ended"), "{sleep_w}");
+        // Controls: the alarms that must NOT change.
+        let (awake_v, awake_w) = ans.get("awake-expert").and_then(|v| v.as_ref()).expect("awake expert verdict");
+        assert_eq!(awake_v, beacons::DEAF, "an expert whose window still stands must still alarm: {awake_w}");
+        let (plain_v, plain_w) = ans.get("stopped-plain").and_then(|v| v.as_ref()).expect("stopped seat verdict");
+        assert_eq!(plain_v, beacons::DEAF, "a stopped seat with no expert mark must still alarm: {plain_w}");
     }
 }

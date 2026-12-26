@@ -2,7 +2,7 @@
 use crate::settings::catalog;
 use crate::settings::products::Product;
 use crate::settings::val;
-use fleetd_infra::fs::{read_regular, replace_atomic, HeldDirectory, ReplaceError, ReplaceOptions};
+use fleetd_infra::fs::{read_regular, replace_in_place, HeldDirectory, InPlaceError, ReplaceOptions};
 use serde_json::{Map, Value};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -22,6 +22,10 @@ const UPSTREAM_KEYS: &[&str] = &[
     "openai-compatibility", "claude-api-key", "codex-api-key", "gemini-api-key", "vertex-api-key", "oauth-model-alias",
 ];
 const ANTHROPIC_SURFACE: &str = "anthropic-messages";
+/// The host whose Chat Completions refuses function tools together with a reasoning effort. A key for it renders as
+/// `codex-api-key`, the one block the proxy sends to `<base-url>/responses` (its codex_executor_stream.go); every
+/// other provider card stays `openai-compatibility`.
+const RESPONSES_HOST: &str = "api.openai.com";
 
 type YamlMap = Vec<(String, YamlVal)>;
 
@@ -133,7 +137,7 @@ fn upstream_identity(config: &YamlMap, recorded_provider: Option<&str>) -> Optio
         }
         Some(())
     };
-    for (key, openai) in [("openai-compatibility", true), ("claude-api-key", false)] {
+    for (key, openai) in [("openai-compatibility", true), ("claude-api-key", false), ("codex-api-key", false)] {
         for entry in identity_rows(map_get(config, key))? {
             if !matches!(entry, YamlVal::Map(_)) {
                 return None;
@@ -179,21 +183,19 @@ pub struct ProxySpec<'a> {
     pub key: &'a str,
 }
 
-/// What a render-proxy came to. The rename of the temp file over `config.yaml` is the only commit point: before it nothing
-/// is written (`Err` from [`render_proxy_held`]); after it the file IS written, and a failed directory sync after the rename is
-/// said beside "written", never as "not written".
+/// What a render-proxy came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Published {
     /// The rendered bytes equal the file's: nothing was written.
     Unchanged,
-    /// The file was replaced; `Err` names a directory sync that failed after the rename.
+    /// The file was written in place; `Err` names a sync that failed after the bytes landed.
     Written(Result<(), String>),
 }
 
-/// Publish only `config.yaml`, composing it in memory before the shared atomic replacement.
+/// Publish only `config.yaml`, composing it in memory before the shared in-place write.
 /// The caller validates `dir` and keeps any coordination lock held. `spec.dir` supplies the logical
 /// seat name only; all seat-local reads and publication use the same held `dir`. An `Err` means the
-/// replacement did not happen; a post-rename sync failure is `Published::Written(Err(_))`.
+/// write failed; a sync failure after the bytes landed is `Published::Written(Err(_))`.
 // writes: fleet's own
 pub fn render_proxy_held(
     spec: &ProxySpec<'_>,
@@ -230,18 +232,18 @@ pub fn render_proxy_held(
     if existing.as_deref() == Some(dumped.as_str()) {
         return Ok(Published::Unchanged);
     }
-    publish_config_with(&dumped, |name, data, options| dir.replace_atomic(name, data, options))
+    publish_config_with(&dumped, |name, data, options| dir.replace_in_place(name, data, options))
 }
 
-/// Keep the fault seam at the shared publisher's typed boundary, not at a path-based rename.
+/// Keep the fault seam at the shared publisher's typed boundary, not at a path-based write.
 fn publish_config_with(
     dumped: &str,
-    replace: impl FnOnce(&OsStr, &[u8], ReplaceOptions) -> Result<(), ReplaceError>,
+    replace: impl FnOnce(&OsStr, &[u8], ReplaceOptions) -> Result<(), InPlaceError>,
 ) -> Result<Published, String> {
     match replace(OsStr::new("config.yaml"), dumped.as_bytes(), ReplaceOptions { mode: 0o600 }) {
         Ok(()) => Ok(Published::Written(Ok(()))),
-        Err(ReplaceError::NotPublished(e)) => Err(format!("config.yaml was not published ({})", e.kind())),
-        Err(ReplaceError::PublishedButNotSynced(e)) => Ok(Published::Written(Err(e.kind().to_string()))),
+        Err(InPlaceError::Write(e)) => Err(format!("config.yaml write failed ({})", e.kind())),
+        Err(InPlaceError::Sync(e)) => Ok(Published::Written(Err(e.kind().to_string()))),
     }
 }
 
@@ -339,8 +341,8 @@ fn render_into(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf
         fleetd_infra::codex_pool_policy::ensure_valid(policy_path)?;
     }
     if existing.as_deref() != Some(dumped.as_str()) {
-        replace_atomic(&path, dumped.as_bytes(), ReplaceOptions { mode: 0o600 })
-            .map_err(|e| format!("config.yaml write failed: {e}"))?;
+        replace_in_place(&path, dumped.as_bytes(), ReplaceOptions { mode: 0o600 })
+            .map_err(|e| format!("config.yaml {e}"))?;
     }
     Ok(path)
 }
@@ -501,6 +503,14 @@ struct ProviderCard {
     session_header: Option<String>,
 }
 
+impl ProviderCard {
+    /// Whether this card's upstream is spoken to over the Responses interface ([`RESPONSES_HOST`]).
+    fn responses(&self) -> bool {
+        let host = self.base.as_deref().and_then(|b| b.split_once("://")).map(|(_, rest)| rest.split(['/', ':']).next().unwrap_or(""));
+        host.is_some_and(|h| h.eq_ignore_ascii_case(RESPONSES_HOST))
+    }
+}
+
 fn provider_card(global_dir: &Path, name: &str) -> ProviderCard {
     let none = || ProviderCard { base: None, surface: None, session_header: None };
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
@@ -563,6 +573,9 @@ fn entry_is_mine(entry: &YamlVal, provider: &str) -> bool {
     }
 }
 
+/// Answers `(openai-compatibility, codex-api-key)`: a card that answers [`ProviderCard::responses`] has its own rows in the
+/// second list and none in the first, its key moved over from the old shape. A key in the old shape (a render-proxy seed) is
+/// the newer one and stands over the carried one.
 fn openai_entries(
     record: &Map<String, Value>,
     provider: &str,
@@ -571,7 +584,7 @@ fn openai_entries(
     aliases: &[String],
     extra_words: &[String],
     named: &[String],
-) -> Result<Vec<YamlVal>, String> {
+) -> Result<(Vec<YamlVal>, Vec<YamlVal>), String> {
     let seat = record.get("seat").and_then(Value::as_str).unwrap_or("");
     let named_provider = if provider.is_empty() { "?" } else { provider };
     let upstream = record
@@ -594,14 +607,15 @@ fn openai_entries(
             "{seat}: provider {named_provider} names no base url and no config.yaml carries one"
         ));
     };
-    let carried: Vec<YamlVal> = match existing.iter().find(|(k, _)| k == "openai-compatibility") {
-        Some((_, YamlVal::Seq(items))) => items
-            .iter()
-            .filter(|i| matches!(i, YamlVal::Map(_)))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
+    let carried_rows = |key: &str| -> Vec<YamlVal> {
+        match map_get(existing, key) {
+            Some(YamlVal::Seq(items)) => items.iter().filter(|i| matches!(i, YamlVal::Map(_))).cloned().collect(),
+            _ => Vec::new(),
+        }
     };
+    let carried = carried_rows("openai-compatibility");
+    let own_base = |e: &YamlVal| e.get("base-url").and_then(YamlVal::as_str) == Some(base.as_str());
+    let (own_codex, mut codex): (Vec<YamlVal>, Vec<YamlVal>) = carried_rows("codex-api-key").into_iter().partition(own_base);
     let mut keys: Vec<String> = Vec::new();
     for entry in carried.iter().filter(|e| entry_is_mine(e, provider)) {
         if let Some(YamlVal::Seq(rows)) = entry.get("api-key-entries") {
@@ -616,6 +630,10 @@ fn openai_entries(
                 }
             }
         }
+    }
+    if keys.is_empty() {
+        let own = own_codex.iter().filter_map(|e| e.get("api-key").and_then(YamlVal::as_str)).map(str::trim);
+        keys.extend(own.filter(|k| !k.is_empty()).map(str::to_owned));
     }
     if keys.is_empty() {
         return Err(format!(
@@ -633,6 +651,18 @@ fn openai_entries(
     taken.extend(aliases.iter().cloned());
     for (name, alias) in extra_model_rows(extra_words, named, &taken) {
         models.push(model_row(&name, &alias));
+    }
+    if card.responses() {
+        for key in &keys {
+            codex.push(YamlVal::Map(vec![
+                kv("api-key", YamlVal::Str(key.clone())),
+                kv("base-url", YamlVal::Str(base.clone())),
+                // An API key is its owner's own: the proxy does not send it under the vendor CLI's name.
+                kv("disable-codex-cloaking", YamlVal::Bool(true)),
+                kv("models", YamlVal::Seq(models.clone())),
+            ]));
+        }
+        return Ok((carried.into_iter().filter(|e| !entry_is_mine(e, provider)).collect(), codex));
     }
     let mut entry = vec![
         ("name".to_owned(), YamlVal::Str(provider.to_owned())),
@@ -670,9 +700,9 @@ fn openai_entries(
     if !placed {
         let mut all = vec![rendered];
         all.extend(carried);
-        Ok(all)
+        Ok((all, codex))
     } else {
-        Ok(out)
+        Ok((out, codex))
     }
 }
 
@@ -701,11 +731,21 @@ fn render(
         .unwrap_or("");
     let card = provider_card(global_dir, provider);
     let is_openai = is_openai_kind(record, global_dir, existing, s)?;
-    let aliases = if oauth.is_some() || is_openai {
+    let mut aliases = if oauth.is_some() || is_openai {
         s.words("proxy.config_frontmatter_aliases")?
     } else {
         Vec::new()
     };
+    if is_openai {
+        // The ids the tier words mean today, so a new Claude generation is routed the day the seats ask for it.
+        for word in s.words("seat.model_tier_models")? {
+            let id = word.split_once('=').map_or("", |(_, id)| id.trim());
+            let id = id.strip_suffix("[1m]").unwrap_or(id);
+            if !id.is_empty() && !aliases.iter().any(|a| a == id) {
+                aliases.push(id.to_owned());
+            }
+        }
+    }
 
     let carried_secret = map_get(existing, "remote-management")
         .and_then(|v| v.get("secret-key"))
@@ -762,15 +802,25 @@ fn render(
 
     if is_openai {
         let extra = s.words("proxy.config_extra_models")?;
-        let entries = openai_entries(record, provider, &card, existing, &aliases, &extra, named)?;
-        map_set(&mut out, "openai-compatibility", YamlVal::Seq(entries));
+        let (openai, codex) = openai_entries(record, provider, &card, existing, &aliases, &extra, named)?;
+        if card.responses() {
+            // The proxy adds its own image_generation tool to every codex request; on an API key that is billed per image,
+            // which the token ledger behind capacity.api_credit_budgets does not see.
+            map_set(&mut out, "disable-image-generation", YamlVal::Bool(true));
+        }
+        for (block, rows) in [("openai-compatibility", openai), ("codex-api-key", codex)] {
+            if !rows.is_empty() {
+                map_set(&mut out, block, YamlVal::Seq(rows));
+            }
+        }
     }
 
     // Carry every unowned top-level key from the existing file.
     for (k, v) in existing {
         let owned = HEAD_KEYS.contains(&k.as_str())
             || RETRY_KEYS.contains(&k.as_str())
-            || (oauth.is_some() && OAUTH_KEYS.contains(&k.as_str()));
+            || (oauth.is_some() && OAUTH_KEYS.contains(&k.as_str()))
+            || (is_openai && matches!(k.as_str(), "openai-compatibility" | "codex-api-key"));
         if !owned && map_get(&out, k).is_none() {
             out.push((k.clone(), v.clone()));
         }
@@ -805,7 +855,8 @@ fn render(
         for (key, val) in [
             ("request-retry", YamlVal::Int(s.int("proxy.request_retry")?)),
             ("max-retry-interval", YamlVal::Int(s.int("proxy.max_retry_interval_s")?)),
-            ("disable-cooling", YamlVal::Bool(s.bool("proxy.disable_cooling")?)),
+            // Never true: a refused request would go straight back into the same full minute (338 429s in 8.5 minutes).
+            ("disable-cooling", YamlVal::Bool(false)),
             ("per-minute-rate-limit-max-absorbs", YamlVal::Int(s.int("proxy.per_minute_max_absorbs")?)),
         ] {
             map_set(&mut out, key, val);
@@ -1303,18 +1354,18 @@ mod publication_tests {
     use super::*;
 
     #[test]
-    fn replacement_faults_are_redacted_on_the_correct_side_of_rename() {
+    fn replacement_faults_are_redacted_on_the_correct_side_of_the_write() {
         let error = || io::Error::new(io::ErrorKind::PermissionDenied, "made-up-private-detail");
         let dumped = "synthetic: true\n";
         let refused = publish_config_with(dumped, |name, data, options| {
             assert_eq!(name, OsStr::new("config.yaml"));
             assert_eq!(data, dumped.as_bytes());
             assert_eq!(options.mode, 0o600);
-            Err(ReplaceError::NotPublished(error()))
+            Err(InPlaceError::Write(error()))
         });
-        assert_eq!(refused, Err(format!("config.yaml was not published ({})", error().kind())));
+        assert_eq!(refused, Err(format!("config.yaml write failed ({})", error().kind())));
 
-        let unsynced = publish_config_with(dumped, |_, _, _| Err(ReplaceError::PublishedButNotSynced(error())));
+        let unsynced = publish_config_with(dumped, |_, _, _| Err(InPlaceError::Sync(error())));
         assert_eq!(unsynced, Ok(Published::Written(Err(error().kind().to_string()))));
     }
 }

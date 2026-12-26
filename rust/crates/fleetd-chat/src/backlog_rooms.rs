@@ -78,6 +78,7 @@ fn slim_backlog_row(row: &mut Row) {
 }
 
 struct CachedSpan {
+    stat: RoomStat,
     base: u64,
     end: u64,
     probe: [u8; 32],
@@ -103,7 +104,8 @@ impl CachedSpan {
 
 struct RoomWindowEntry {
     tick: u64,
-    stat: RoomStat,
+    dev: u64,
+    ino: u64,
     spans: Vec<CachedSpan>,
 }
 
@@ -169,6 +171,12 @@ fn slice_span(span: &CachedSpan, at: &RoomStat, pos: u64, want_end: u64) -> Opti
     })
 }
 
+fn span_still_valid(span: &CachedSpan, at: &RoomStat) -> bool {
+    span.stat.dev == at.dev
+        && span.stat.ino == at.ino
+        && (span.stat.size < at.size || (span.stat.size == at.size && span.stat.ctime_ns == at.ctime_ns))
+}
+
 impl RoomWindowCache {
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
@@ -182,42 +190,73 @@ impl RoomWindowCache {
         }
     }
 
+    fn prune_invalid(&mut self, path: &Path, at: &RoomStat) {
+        let mut drop_room = false;
+        if let Some(entry) = self.rooms.get_mut(path) {
+            if entry.dev != at.dev || entry.ino != at.ino {
+                drop_room = true;
+            } else {
+                let mut removed = 0usize;
+                entry.spans.retain(|s| {
+                    if span_still_valid(s, at) {
+                        true
+                    } else {
+                        removed = removed.saturating_add(s.bytes());
+                        false
+                    }
+                });
+                self.total_bytes = self.total_bytes.saturating_sub(removed);
+                drop_room = entry.spans.is_empty();
+            }
+        }
+        if drop_room {
+            self.remove_room(path);
+        }
+    }
+
     fn plan(&mut self, path: &Path, at: &RoomStat, pos: u64, want_end: u64) -> WindowPlan {
-        let same_inode = self
-            .rooms
-            .get(path)
-            .is_some_and(|e| e.stat.dev == at.dev && e.stat.ino == at.ino);
-        if !same_inode {
-            self.remove_room(path);
-            return WindowPlan::Miss;
-        }
-        let is_exact = self.rooms.get(path).is_some_and(|e| e.stat == *at);
-        let is_grown = self.rooms.get(path).is_some_and(|e| at.size > e.stat.size);
-        if !is_exact && !is_grown {
-            self.remove_room(path);
-            return WindowPlan::Miss;
-        }
+        self.prune_invalid(path, at);
         let tick = self.next_tick();
         let Some(entry) = self.rooms.get_mut(path) else {
             return WindowPlan::Miss;
         };
         entry.tick = tick;
-        if is_exact {
-            for span in &entry.spans {
-                if span.base <= pos && want_end <= span.end {
-                    if let Some(win) = slice_span(span, at, pos, want_end) {
-                        return WindowPlan::Hit(win);
-                    }
+        // Pass 1: exact stat hit with zero I/O.
+        for span in &entry.spans {
+            if span.stat == *at && span.base <= pos && want_end <= span.end {
+                if let Some(win) = slice_span(span, at, pos, want_end) {
+                    return WindowPlan::Hit(win);
                 }
             }
         }
+        // Pass 2: room grew past span.end, span still covers [pos, want_end] — verify probe with 0 data reads.
         for (index, span) in entry.spans.iter().enumerate() {
-            let prefix = is_exact && pos < span.base && want_end >= span.base && want_end <= span.end;
-            if prefix || (boundary_index(span, pos).is_some() && (is_grown || want_end > span.end)) {
+            if span.stat.size < at.size && span.base <= pos && want_end <= span.end && boundary_index(span, pos).is_some() {
                 return WindowPlan::Extend {
-                    index, prior: entry.stat, base: span.base, end: span.end, probe: span.probe, resume: span.resume_at(),
+                    index, prior: span.stat, base: span.base, end: span.end, probe: span.probe, resume: span.resume_at(),
                 };
             }
+        }
+        // Pass 3: smallest incremental prefix/suffix/append delta without stealing a disjoint sibling span.
+        let mut best: Option<(u64, usize)> = None;
+        for (index, span) in entry.spans.iter().enumerate() {
+            let exact = span.stat == *at;
+            let prefix = exact && pos < span.base && want_end >= span.base && want_end <= span.end;
+            let suffix = boundary_index(span, pos).is_some()
+                && (pos < span.end || span.base == span.end)
+                && (span.stat.size < at.size || want_end > span.end);
+            if prefix || suffix {
+                let delta = if prefix { span.base - pos } else { want_end.saturating_sub(span.resume_at()) };
+                if best.is_none_or(|(d, _)| delta < d) {
+                    best = Some((delta, index));
+                }
+            }
+        }
+        if let Some((_, index)) = best {
+            let span = &entry.spans[index];
+            return WindowPlan::Extend {
+                index, prior: span.stat, base: span.base, end: span.end, probe: span.probe, resume: span.resume_at(),
+            };
         }
         WindowPlan::Miss
     }
@@ -238,14 +277,13 @@ impl RoomWindowCache {
         }
     }
 
-    fn insert_span(&mut self, path: PathBuf, at: RoomStat, span: CachedSpan) {
+    fn insert_span(&mut self, path: PathBuf, span: CachedSpan) {
+        let at = span.stat;
         let bytes = span.bytes();
         if bytes > ROOM_WINDOW_CACHE_MAX_BYTES {
             return;
         }
-        if self.rooms.get(&path).is_some_and(|e| e.stat != at) {
-            self.remove_room(&path);
-        }
+        self.prune_invalid(&path, &at);
         self.evict_for(bytes, &path);
         if self.total_bytes.saturating_add(bytes) > ROOM_WINDOW_CACHE_MAX_BYTES {
             return;
@@ -255,7 +293,7 @@ impl RoomWindowCache {
         let entry = self
             .rooms
             .entry(path.clone())
-            .or_insert_with(|| RoomWindowEntry { tick, stat: at, spans: Vec::new() });
+            .or_insert_with(|| RoomWindowEntry { tick, dev: at.dev, ino: at.ino, spans: Vec::new() });
         entry.tick = tick;
         entry.spans.push(span);
         if self.rooms.len() > ROOM_WINDOW_CACHE_MAX_ROOMS {
@@ -325,7 +363,7 @@ impl ChatRooms {
         #[cfg(test)]
         PASS_WINDOW_DISK_READS.with(|c| c.set(c.get() + 1));
         let cur = Value::Object(cursor::state(at.dev, at.ino, pos, None, None, false, 0, cursor::Anchor::Start));
-        let mut win = delivery::window(&self.store, room, &cur, Some(cap as usize)).ok()??;
+        let mut win = delivery::window_holding(&self.store, room, &cur, Some(cap as usize), false).ok()??;
         for (row, _, _) in &mut win.entries {
             if let Some(r) = row.as_mut() {
                 slim_backlog_row(r);
@@ -362,8 +400,23 @@ impl Rooms for ChatRooms {
     type Scope = Scope;
 
     fn fingerprint(&self, scope: &Scope) -> String {
-        json!({"aliases": scope.aliases, "home": scope.home, "mute": scope.mute, "project_only": scope.project_only,
-               "tracked": scope.tracked})
+        let s = self.settings.snapshot();
+        json!({
+            "aliases": scope.aliases,
+            "home": scope.home,
+            "mute": scope.mute,
+            "project_only": scope.project_only,
+            "tracked": scope.tracked,
+            "pair_room_addressed": s.flag("chat.pair_room_addressed"),
+            "broadcast_lead_only": s.flag("wake.broadcast_lead_only"),
+            "broadcast_any_room": s.flag("wake.broadcast_any_room"),
+            "broadcast_act_crosses_projects": s.flag("wake.broadcast_act_crosses_projects"),
+            "owner_names": crate::needs_act::owner_names(&s),
+            "lean": s.flag("chat.lean"),
+            "urgent_words": s.words("needs_act.urgent_words"),
+            "urgent_over_fyi_words": s.words("needs_act.urgent_over_fyi_words"),
+            "dm_ask_words": s.words("chat.dm_ask_words"),
+        })
         .to_string()
     }
 
@@ -451,25 +504,30 @@ impl Rooms for ChatRooms {
             match plan {
                 WindowPlan::Hit(win) => return Some(win),
                 WindowPlan::Extend { index, prior, base, end, probe, resume } => {
-                    // Take only the planned generation. No I/O under the mutex and no
-                    // promotion of unrelated spans when the room grows.
+                    // Take only this planned span. Preserve sibling spans across appends so other seats'
+                    // cached windows in the same room survive without cold re-reads.
                     let taken = {
                         let mut cache = self.room_windows.lock().unwrap_or_else(|e| e.into_inner());
-                        let span = cache.rooms.get_mut(&path).filter(|room| room.stat == prior).and_then(|room| {
+                        let span = cache.rooms.get_mut(&path).and_then(|room| {
                             let s = room.spans.get(index)?;
-                            if (s.base, s.end, s.probe, s.resume_at()) != (base, end, probe, resume) { return None; }
+                            if (s.stat, s.base, s.end, s.probe, s.resume_at()) != (prior, base, end, probe, resume) {
+                                return None;
+                            }
                             Some(room.spans.swap_remove(index))
                         });
                         if let Some(s) = &span {
                             cache.total_bytes = cache.total_bytes.saturating_sub(s.bytes());
-                            if prior != *at || cache.rooms[&path].spans.is_empty() { cache.remove_room(&path); }
+                            if cache.rooms.get(&path).is_some_and(|r| r.spans.is_empty()) {
+                                cache.remove_room(&path);
+                            }
                         }
                         span
                     };
                     if let Some(mut span) = taken {
                         if prior != *at && read_probe(&path, at, base, end) != Some(probe) {
-                            // The raw delivery cache has a shorter tail probe. A known
-                            // mismatch here must not fall through to its stale bytes.
+                            // Overwrite/rewrite detected: fail-closed and evict all sibling spans for this room
+                            // plus delivery's raw tail cache.
+                            self.room_windows.lock().unwrap_or_else(|e| e.into_inner()).remove_room(&path);
                             delivery::evict_room_tail(&path);
                         } else {
                             let prefix = pos < base;
@@ -496,9 +554,15 @@ impl Rooms for ChatRooms {
                             };
                             if complete {
                                 if let Some(win) = slice_span(&span, at, pos, want_end) {
-                                    if let Some(next) = read_probe(&path, at, span.base, span.end) {
+                                    let next_probe = if delta.is_some() {
+                                        read_probe(&path, at, span.base, span.end)
+                                    } else {
+                                        Some(span.probe)
+                                    };
+                                    if let Some(next) = next_probe {
                                         span.probe = next;
-                                        self.room_windows.lock().unwrap_or_else(|e| e.into_inner()).insert_span(path, *at, span);
+                                        span.stat = *at;
+                                        self.room_windows.lock().unwrap_or_else(|e| e.into_inner()).insert_span(path, span);
                                     }
                                     return Some(win);
                                 }
@@ -512,11 +576,11 @@ impl Rooms for ChatRooms {
             if matches_room_stat(&got, at, pos) {
                 if let Some(probe) = read_probe(&path, at, pos, want_end) {
                     let entries = got.entries.clone();
-                    let span = CachedSpan { base: pos, end: want_end, probe, row_heap: row_heap(&entries), entries };
+                    let span = CachedSpan { stat: *at, base: pos, end: want_end, probe, row_heap: row_heap(&entries), entries };
                     self.room_windows
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert_span(path, *at, span);
+                        .insert_span(path, span);
                 }
             }
             return Some(Window { dev: got.dev?, ino: got.ino?, base: got.base, entries: got.entries, truncated: got.truncated });
@@ -810,6 +874,67 @@ mod tests {
             }
             assert_eq!(PASS_WINDOW_DISK_READS.with(std::cell::Cell::get), 2, "pass {pass} must not thrash >48 MiB rooms");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// danger: stuck: extending one seat's span after a small room append wipes sibling seats' cached spans in RoomWindowCache, forcing 2 MiB cold re-reads per seat on fleetd-beacon-pass
+    #[test]
+    fn multi_seat_room_windows_survive_append_without_cold_reread_and_fail_closed_on_rewrite() {
+        use std::io::Write;
+        let (dir, rooms) = temp("multi-seat-append");
+        let path = rooms.store.room_path("shared");
+        // > 3.3 MiB room with cap = 1.1 MiB (> delivery.rs 1 MiB TAIL_CACHE_MAX_ENTRY_BYTES, matching live 2 MiB room cap).
+        let pad = "p".repeat(11 * 1024);
+        let mut body = String::with_capacity(320 * 11_500);
+        let mut offsets = Vec::new();
+        for i in 0..310usize {
+            offsets.push(body.len() as u64);
+            body.push_str(&json!({"id": format!("m{i:04}"), "ts": "2026-12-25T00:00:00Z", "from": "seat-x", "text": format!("@all msg {i} {pad}")}).to_string());
+            body.push('\n');
+        }
+        std::fs::write(&path, &body).unwrap();
+        let st1 = rooms.stat("shared").unwrap().unwrap();
+        let cap = 1100 * 1024u64;
+        let p0 = offsets[0];
+        let p1 = offsets[100];
+        let p2 = offsets[200];
+
+        // Cold pass: 3 seats at distinct cursor offsets cache 3 spans for the same room.
+        let w0 = rooms.window("shared", &st1, p0, cap).unwrap();
+        let w1 = rooms.window("shared", &st1, p1, cap).unwrap();
+        let w2 = rooms.window("shared", &st1, p2, cap).unwrap();
+        assert!(!w0.entries.is_empty() && !w1.entries.is_empty() && !w2.entries.is_empty());
+
+        // Append one 200 B message (typical live traffic between beacon passes).
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{}", json!({"id": "m0310", "ts": "2026-12-25T00:01:00Z", "from": "seat-x", "text": "@all appended"})).unwrap();
+        drop(f);
+        let st2 = rooms.stat("shared").unwrap().unwrap();
+
+        PASS_WINDOW_DISK_READS.with(|c| c.set(0));
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let a0 = rooms.window("shared", &st2, p0, cap).unwrap();
+        let a1 = rooms.window("shared", &st2, p1, cap).unwrap();
+        let a2 = rooms.window("shared", &st2, p2, cap).unwrap();
+        let used = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        let raw_reads = PASS_WINDOW_DISK_READS.with(std::cell::Cell::get);
+
+        let fresh = ChatRooms::new(rooms.store.clone(), rooms.settings.clone());
+        assert_eq!(a0.entries, fresh.window("shared", &st2, p0, cap).unwrap().entries);
+        assert_eq!(a1.entries, fresh.window("shared", &st2, p1, cap).unwrap().entries);
+        assert_eq!(a2.entries, fresh.window("shared", &st2, p2, cap).unwrap().entries);
+        assert!(raw_reads <= 1, "only tail span p2 should read appended delta, got {raw_reads} raw window reads");
+        assert!(used < 64 * 1024, "3 warm seat windows after 200 B append read {used} B (expected < 64 KiB, not cold 1.1 MiB re-reads)");
+
+        // Fail-closed overwrite check: rewriting interior bytes at head + growing must invalidate and read updated rows.
+        let mut mutated = std::fs::read_to_string(&path).unwrap();
+        mutated = mutated.replacen("msg 0 ", "mod 0 ", 1);
+        mutated.push_str(&json!({"id": "m0311", "ts": "2026-12-25T00:02:00Z", "from": "seat-x", "text": "@all after-rewrite"}).to_string());
+        mutated.push('\n');
+        std::fs::write(&path, mutated).unwrap();
+        let st3 = rooms.stat("shared").unwrap().unwrap();
+        let after_rw = rooms.window("shared", &st3, p0, cap).unwrap();
+        assert!(after_rw.entries[0].0.as_ref().unwrap()["text"].as_str().unwrap().contains("mod 0 "));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

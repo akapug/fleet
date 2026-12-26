@@ -40,6 +40,7 @@ const PRIOR_ART = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?PRIOR-ART`?[ \t]*:[ \t]*([^\
 const PRIOR_ART_INLINE = /(?<![A-Za-z0-9_-])PRIOR-ART`?[ \t]*:[ \t]*((?:(?!(?<=[ \t])(?!PRIOR-ART)[A-Z][A-Z-]{2,}:)[^\n])*)/gu;
 const OWNER_CLEARED = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?OWNER-CLEARED-NEW`?[ \t]*:[ \t]*([^\n]*)/giu;
 const OPS_LINE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?OPS`?[ \t]*:[ \t]*\S/iu;
+const OPS_INLINE = /(?<![A-Za-z0-9_-])OPS`?[ \t]*:[ \t]*\S/u;
 const NONE_FOUND = /^none-found(?![\p{L}\p{N}_-])/iu;
 const STOPPED = /(?<![\p{L}\p{N}_-])stopped[ \t]*:[ \t]*(?![ \t]*(?:<|$|\||todo(?![\p{L}\p{N}_])|tbd(?![\p{L}\p{N}_])))[^|\n]*[\p{L}\p{N}]/iu;
 const PLACEHOLDER = /^(?:todo|tbd|none|n\/?a|pending|\.{2,}|\u2026)(?![\p{L}\p{N}_])/iu;
@@ -124,7 +125,7 @@ function newWorkOwed(brief: string): string[] {
   const starts = lineAnswers(PRIOR_ART, brief).filter((a) => a !== "");
   const prior = starts.length ? starts : lineAnswers(PRIOR_ART_INLINE, brief).filter((a) => a !== "");
   if (prior.length === 0) {
-    if (!OPS_LINE.test(brief)) {
+    if (!OPS_LINE.test(brief) && !OPS_INLINE.test(brief)) {
       owed.push("no PRIOR-ART line, so no predecessor search is shown: `PRIOR-ART: <sha:path:line or lane> | stopped: <why/where>` per predecessor, or `PRIOR-ART: none-found <the sweep run>` with `OWNER-CLEARED-NEW: <the owner's chat row or word id>`.");
     }
     return owed;

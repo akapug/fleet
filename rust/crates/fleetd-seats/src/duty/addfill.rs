@@ -210,18 +210,27 @@ fn checkout(folder: &str) -> Option<(PathBuf, PathBuf)> {
     Some((top, main))
 }
 
+/// Project name of `folder`: its registered project (matched by git main checkout or the folder itself), else the main
+/// git checkout's folder name when valid. Shared by `fleet seat add` autofill and `fleet expert open`.
+pub(super) fn project_of_folder(global_dir: &Path, folder: &str) -> Result<Option<String>, String> {
+    let registered = crate::team::registered(global_dir).map_err(|e| format!("the project registry did not read ({e})"))?;
+    let git = checkout(folder);
+    let candidate = git.as_ref().map(|(_, main)| main.as_path()).unwrap_or_else(|| Path::new(folder));
+    let real = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let by_reg = registered.iter()
+        .find(|(_, rec)| rec.get("path").and_then(Value::as_str).and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p == real))
+        .map(|(key, rec)| rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key).to_owned());
+    Ok(by_reg.or_else(|| git.as_ref().and_then(|(_, main)| {
+        let main = std::fs::canonicalize(main).unwrap_or_else(|_| main.clone());
+        main.file_name().and_then(|n| n.to_str()).filter(|n| crate::record::valid_name(n)).map(str::to_owned)
+    })))
+}
+
 fn folder(duty: &SeatsDuty, asked_from: Option<&str>, seat: &str, flags: &mut Flags, said: &mut Vec<String>) -> Result<(), String> {
     let named = flags.get("--cwd").or_else(|| flags.get("--worktree")).cloned();
     let Some(from) = named.clone().or_else(|| asked_from.filter(|c| !c.is_empty()).map(str::to_owned)) else { return Ok(()) };
     let git = checkout(&from);
-    let registered = crate::team::registered(&duty.global_dir).map_err(|e| format!("the project registry did not read ({e})"))?;
-    let here = git.as_ref().and_then(|(_, main)| {
-        let main = std::fs::canonicalize(main).unwrap_or_else(|_| main.clone());
-        registered.iter()
-            .find(|(_, rec)| rec.get("path").and_then(Value::as_str).and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p == main))
-            .map(|(key, rec)| rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key).to_owned())
-            .or_else(|| main.file_name().and_then(|n| n.to_str()).map(str::to_owned))
-    });
+    let here = if git.is_some() { project_of_folder(&duty.global_dir, &from)? } else { None };
     if !flags.contains_key("--project") {
         let Some(name) = here.clone().filter(|n| crate::record::valid_name(n)) else {
             return Err(format!("{from} is no git checkout with a name for a project; type `fleet seat add {seat} --project NAME`"));

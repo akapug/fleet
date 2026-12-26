@@ -183,7 +183,49 @@ pub fn call(socket: &str, key: &Path, request: &Value, timeout: Duration) -> Res
     ask(&Value::Object(req))
 }
 
+/// What the writer said to one row asked of it before this front commits it.
+pub enum Asked {
+    /// It read the row and refused it, in these words: nothing is written anywhere.
+    Refused(Vec<String>, i64),
+    /// It wrote the row: its answer.
+    Wrote(Map<String, Value>),
+    /// It was not reached, or did not take this seat's key: the row waits in the outbox.
+    Waits,
+}
+
+/// Ask the writer for one row now, after every older kept one. A caller that waits for the answer hears the writer's
+/// refusal as its own; `within` bounds the wait below the call's deadline.
+pub fn ask(root: &Path, key_of: &KeyOf, seat: &str, post: &Value, within: Duration, tell: &Tell<'_>) -> Result<Asked, ChatError> {
+    let conf = settings(root)?;
+    let (Some(writer), Some(key)) = (conf.writer.as_deref(), key_of(seat).filter(|p| p.exists())) else { return Ok(Asked::Waits) };
+    if !pending(root).is_empty() && drain_telling(root, key_of, &call, tell)?.get("unreachable").is_some() {
+        return Ok(Asked::Waits);
+    }
+    let timeout = fleetd_infra::time::safe_duration_secs(conf.timeout_s).min(within);
+    let Ok(reply) = call(writer, &key, post, timeout) else { return Ok(Asked::Waits) };
+    let data = reply.get("data").and_then(Value::as_object).filter(|_| reply.get("ok").and_then(Value::as_bool) == Some(true));
+    Ok(match data {
+        Some(d) if d.contains_key("wrote") => Asked::Wrote(d.clone()),
+        Some(d) => Asked::Refused(
+            d.get("notes").and_then(Value::as_array).map(|a| a.iter().map(crate::render::py_str).collect()).unwrap_or_default(),
+            d.get("rc").and_then(Value::as_i64).filter(|rc| *rc != 0).unwrap_or(2),
+        ),
+        None => Asked::Waits,
+    })
+}
+
+/// Told of each kept post the writer refused: the seat, the row it signed, the writer's words.
+pub type Tell<'a> = dyn Fn(&str, &Value, &str) + Send + Sync + 'a;
+
+/// One drain at a time: the watch's thread and a post's `ask` move the same files.
+static DRAINING: Mutex<()> = Mutex::new(());
+
 pub fn drain(root: &Path, key_of: &KeyOf, call: &Call<'_>) -> Result<Value, ChatError> {
+    drain_telling(root, key_of, call, &|_, _, _| {})
+}
+
+fn drain_telling(root: &Path, key_of: &KeyOf, call: &Call<'_>, tell: &Tell<'_>) -> Result<Value, ChatError> {
+    let _one = DRAINING.lock().unwrap_or_else(|e| e.into_inner());
     let conf = settings(root)?;
     let Some(writer) = conf.writer.as_deref() else {
         return Ok(json!({"drained": false, "why": format!("no writer in {SETTINGS_FILE}")}));
@@ -254,6 +296,9 @@ pub fn drain(root: &Path, key_of: &KeyOf, call: &Call<'_>) -> Result<Value, Chat
         let stem = name.strip_suffix(".json").unwrap_or(&name);
         let _ = replace_atomic(&aside.join(format!("{stem}.why")), format!("{why}\n").as_bytes(), ReplaceOptions { mode: 0o600 });
         refused += 1;
+        if let (false, Some(seat), Some(row)) = (block, seat, doc.get("row")) {
+            tell(seat, row, &why);
+        }
         entries.push(said("refused", why));
     }
     let mut out = json!({"drained": true, "writer": writer, "pending": kept.len(), "delivered": delivered, "held": held, "refused": refused, "entries": entries});
@@ -266,13 +311,14 @@ pub fn drain(root: &Path, key_of: &KeyOf, call: &Call<'_>) -> Result<Value, Chat
 pub struct Watch {
     root: PathBuf,
     key_of: KeyOf,
+    tell: Arc<Tell<'static>>,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Watch {
-    pub fn new(root: PathBuf, key_of: KeyOf) -> Self {
-        Self { root, key_of, stop: Arc::new(AtomicBool::new(false)), thread: Mutex::new(None) }
+    pub fn new(root: PathBuf, key_of: KeyOf, tell: Arc<Tell<'static>>) -> Self {
+        Self { root, key_of, tell, stop: Arc::new(AtomicBool::new(false)), thread: Mutex::new(None) }
     }
 
     pub fn start(&self) {
@@ -280,8 +326,8 @@ impl Watch {
         if slot.is_some() {
             return;
         }
-        let (root, key_of, stop) = (self.root.clone(), Arc::clone(&self.key_of), Arc::clone(&self.stop));
-        *slot = std::thread::Builder::new().name("room-outbox".into()).spawn(move || run(&root, &key_of, &stop)).ok();
+        let (root, key_of, tell, stop) = (self.root.clone(), Arc::clone(&self.key_of), Arc::clone(&self.tell), Arc::clone(&self.stop));
+        *slot = std::thread::Builder::new().name("room-outbox".into()).spawn(move || run(&root, &key_of, &*tell, &stop)).ok();
     }
 
     pub fn stop(&self) {
@@ -293,13 +339,13 @@ impl Watch {
     }
 }
 
-fn run(root: &Path, key_of: &KeyOf, stop: &AtomicBool) {
+fn run(root: &Path, key_of: &KeyOf, tell: &Tell<'_>, stop: &AtomicBool) {
     let mut said: Option<String> = None;
     while !stop.load(Ordering::SeqCst) {
         let seen = KICK.0.lock().map(|n| *n).unwrap_or(0);
         let (wait, got) = match fleetd_infra::dutyio::fold("room-outbox", || settings(root)) {
             Ok(conf) => {
-                let got = conf.writer.is_some().then(|| fleetd_infra::dutyio::fold("room-outbox", || drain(root, key_of, &call)).unwrap_or_else(|e| json!({"drained": false, "why": e.to_string()})));
+                let got = conf.writer.is_some().then(|| fleetd_infra::dutyio::fold("room-outbox", || drain_telling(root, key_of, &call, tell)).unwrap_or_else(|e| json!({"drained": false, "why": e.to_string()})));
                 (conf.poll_s, got)
             }
             Err(e) => (10.0, Some(json!({"drained": false, "why": e.to_string()}))),

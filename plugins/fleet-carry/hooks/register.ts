@@ -301,12 +301,12 @@ export const tailStart = (messages: readonly SessionMessage[], coreStart: number
   return start
 }
 
-// An unpinned last grant leaves no current card to contradict a retained one. Even if the replacement
-// cannot fit or the plugin fails, only keep synthetic carries that contain no standing instructions.
+// An unpinned last grant or changed SETTLED line leaves no current head to contradict a retained one. Even if the
+// replacement cannot fit or the plugin fails, only keep synthetic carries that contain no standing or settled head.
 function withoutStaleHead(result: SessionCompactResult): SessionCompactResult {
   if (!result.messages) return result
   const messages = result.messages.filter((m: SessionMessage) => !m.text.startsWith(TAG) ||
-    (!m.text.includes('STANDING GRANTS (') && !m.text.includes('HIS STANDING RULES,')))
+    (!m.text.includes('STANDING GRANTS (') && !m.text.includes('HIS STANDING RULES,') && !m.text.includes('SETTLED WITH THE OWNER')))
   return messages.length === result.messages.length ? result : { ...result, messages }
 }
 

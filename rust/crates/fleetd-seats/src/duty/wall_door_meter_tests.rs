@@ -139,6 +139,36 @@ fn the_look_that_ends_the_rest_at_the_meters_reset_does_not_rest_it_again() {
 }
 
 #[test]
+fn a_running_turn_writing_after_the_wall_closes_as_resumed_while_draft_and_pre_wall_output_do_not() {
+    struct FixedWaker(&'static str, &'static str);
+    impl walldoor::Waker for FixedWaker {
+        fn resume(&self, _: &str, _: &str, _: &str) -> Result<Option<(String, String)>, String> {
+            Ok(Some((self.0.to_owned(), self.1.to_owned())))
+        }
+        fn typed_rows(&self, _: &str) -> BTreeMap<String, Value> { BTreeMap::new() }
+    }
+    let end = metered() + GRACE;
+    for (label, status, detail, want_resumed) in [
+        ("writing after wall", "running", "its pane wrote output 0s ago", true),
+        ("output before wall", "running", "its pane wrote output 10s ago", false),
+        ("draft in input box", "held", "its input box holds a draft; nothing was typed", false),
+    ] {
+        let e = Estate::grok();
+        e.look(ended() + 600.0);
+        let door = Door::new(&e.global).with_answered(Arc::new(|_, _, _| walldoor::Answer::Not("no reply of its model since then reads".into())));
+        let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
+        let tell = |_: &str, text: &str, _: &str| e.told.borrow_mut().push(text.to_owned());
+        let waker = FixedWaker(status, detail);
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None };
+        door.tick(&seams, end + 1.0);
+        assert_eq!(e.entry()["resumed"].is_number(), want_resumed, "{label}: {}", e.entry());
+        if want_resumed {
+            assert!(e.entry()["resume_said"].as_str().is_some_and(|s| s.starts_with("it works again: its pane writes since ")), "{label}: {}", e.entry());
+        }
+    }
+}
+
+#[test]
 fn a_rest_a_hand_ended_early_is_not_written_again_for_a_meter_seconds_apart() {
     let e = Estate::grok();
     e.look(ended() + 600.0);
@@ -452,6 +482,7 @@ fn a_wall_lift_before_its_date_binds_the_pane_waker() {
 /// (`switchrule.excluded_homes`) must never be lifted early (whether excluded at entry, added later, or switched
 /// onto); unreadable settings and non-email / unreadable / empty `.claude.json` must fail closed; a manual rest
 /// set by a hand over the wall rest must never be lifted.
+// danger: stuck: an account excluded after the wall keeps a seat that left it resting to the wall's date.
 #[test]
 fn an_excluded_home_or_unreadable_settings_or_non_email_is_never_lifted_early() {
     // (a) Excluded at entry: never lifted when `.claude.json` changes.
@@ -466,7 +497,19 @@ fn an_excluded_home_or_unreadable_settings_or_non_email_is_never_lifted_early() 
     let lines = e.look(ended() + 720.0);
     assert!(e.rest().ended.is_none(), "an excluded home must never be lifted: {lines:?} {:?}", e.rest());
 
-    // (b) Excluded added after entry, or destination is excluded: never lifted.
+    // (b) The account that was left is excluded after entry: only the account the home names now counts.
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    let home = on_pool_home(&e, "pool-a@example.com");
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    fs::write(e.global.join("settings.json"), json!({"switchrule.excluded_homes": ["pool-a@example.com"]}).to_string()).unwrap();
+    on_pool_home(&e, "pool-b@example.com");
+    let lines = e.look(ended() + 720.0);
+    assert!(e.rest().ended.is_some(), "an excluded account that was left holds nothing: {lines:?} {:?}", e.rest());
+
+    // (b2) The destination is excluded: never lifted.
     let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
     let home = on_pool_home(&e, "pool-a@example.com");
     let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();

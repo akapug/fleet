@@ -105,12 +105,14 @@ pub fn summary(window_rows: &[Value], now_s: f64) -> Value {
 }
 
 /// The `status.read` waits document: the window, its rows, the summary by priority, and what the jobs that ended in it
-/// held, used and left idle by kind (crate::job_kinds::by_kind).
+/// held, used and left idle by kind (crate::job_kinds::by_kind) and used outside their view
+/// (crate::job_view::by_path).
 pub fn read(snap: &StoreSnapshot, readable: impl Fn(&JobRecord) -> bool, since_s: u64, until_s: u64, now_s: f64) -> Value {
     let window_rows = rows(snap, &readable, since_s, until_s);
     let summary = summary(&window_rows, now_s.min(until_s as f64));
     let by_kind = crate::job_kinds::by_kind(snap.jobs.values().filter(|j| readable(j)), since_s.saturating_mul(1000), until_s.saturating_mul(1000));
-    let mut doc = json!({ "since": since_s, "until": until_s, "window_s": until_s.saturating_sub(since_s), "rows": window_rows, "summary": summary, "by_kind": by_kind });
+    let outside = crate::job_view::by_path(snap.jobs.values().filter(|j| readable(j)), since_s.saturating_mul(1000), until_s.saturating_mul(1000));
+    let mut doc = json!({ "since": since_s, "until": until_s, "window_s": until_s.saturating_sub(since_s), "rows": window_rows, "summary": summary, "by_kind": by_kind, "outside_view": outside });
     if let Some(held) = snap.finished_held_since_ms.filter(|ms| since_s.saturating_mul(1000) < *ms) {
         doc[HELD_SINCE_KEY] = json!(held as f64 / MS_PER_S);
     }

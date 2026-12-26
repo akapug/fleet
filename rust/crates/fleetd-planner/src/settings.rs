@@ -39,6 +39,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("runnext.move_never_words", r#"["login","credential","key","secret","money","release","public","delete","private"]"#),
     // Work moves down the tier list: the always-on seats are paired before a frontier seat (planlead.rs `match_pairs`).
     ("runnext.tier_fill", "true"),
+    ("tasks.tier_briefs", r#"["none=claude,codex,gpt,opus,anthropic-api-opus,openai-api-astra","say=gemini-agy,antigravity,gemini","default=brief"]"#),
+    ("tasks.tier_brief_grace_h", "48"),
+    ("tasks.tier_brief_min_pct", "80"),
     ("capacity.teammate_families", r#"["savant","qwen4","devin"]"#),
     // How long a row the tick offered is not offered again (0 keeps no memory).
     ("runnext.pair_repeat_s", "43200"),
@@ -55,6 +58,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("alive.feedback", "true"),
     ("plan.reliability_window_s", "3600"),
     ("plan.reliability_low", "0.75"),
+    ("tasks.due_max_h", r#"["P0=2","P1=6","P2=16"]"#),
     ("subagent_cap.default", "1"),
     ("subagent_cap.declared_uncapped_width", "12"),
     ("subagent_cap.live_max_age_s", "14400"),
@@ -168,6 +172,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("evenpace.plan_weights", r#"[]"#),
     ("evenpace.pool_overrides", r#"[]"#),
     ("capacity.homed_pools", r#"[]"#),
+    ("capacity.private_projects", "[]"),
     ("capacity.banked_resets", r#"[]"#),
     ("evenpace.drain_order", r#""earliest_reset""#),
     ("evenpace.drain_pin", r#"[]"#),
@@ -195,6 +200,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // in the ledger's last this many bytes, after which the rows past it have outlived it.
     ("planner.modes_tail_bytes", "65536"),
     ("stopguard.slots_memo_s", "300"),
+    ("stopguard.slots_shell_snapshot_s", "15"),
     ("stopguard.spawn_recount_s", "2"),
     ("stopguard.unread_recount_s", "30"),
     ("mood.measured_window_s", "3600"),
@@ -246,7 +252,19 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // lanes: a two-hour burn that swings either side of break-even moves the mode at most once an hour, and a family's
     // lanes ramp 10 -> 0 over five hours, never in one pass.
     ("capacity.mode_min_dwell_s", "3600"),
+    // The hub's roof on growth (hubroof.rs): the wait of a landing job it stops at, and how old a reading may be.
+    ("capacity.hub_roof_land_wait_min", "3"),
+    ("capacity.hub_roof_max_age_s", "300"),
     ("capacity.lane_step_max", "2"),
+    ("capacity.loop_test.mode", r#""shadow""#),
+    ("capacity.loop_test.factor", "1.5"),
+    ("capacity.loop_test.weak_factor", "2"),
+    ("capacity.loop_test.least_pct", "3"),
+    ("capacity.loop_test.by_meter", "[]"),
+    ("capacity.door_b.mode", r#""off""#),
+    ("capacity.door_b.lead_model_roof", "[]"),
+    ("capacity.door_b.timed_bounds", "[]"),
+    ("capacity.door_b.card_gates", "[]"),
     ("capacity.mode.refill_waste_pct", "10"),
     ("capacity.mode.refill_waste_within_h", "24"),
     ("capacity.mode.refill_waste_max_age_s", "1800"),
@@ -342,18 +360,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.native_fresh_s", "4200"),
     ("capacity.rule_word_days", "1"),
     ("home.intent_log_file", r#""intent-log.txt""#),
-    ("capacity.burn_to_reset.logins", "[]"),
-    ("capacity.burn_to_reset.stop_5h_pct", "80"),
-    ("capacity.burn_to_reset.wall_5h_pct", "100"),
-    ("capacity.burn_to_reset.week_full_pct", "100"),
-    ("capacity.burn_to_reset.reset_drop_pct", "50"),
-    ("capacity.burn_to_reset.pace_slack_pct", "5"),
-    ("capacity.burn_to_reset.raise_step", "2"),
-    ("capacity.burn_to_reset.calm_load5", "16"),
-    ("capacity.burn_to_reset.calm_s", "600"),
-    ("capacity.burn_to_reset.loadavg_file", r#""/proc/loadavg""#),
-    ("capacity.burn_to_reset.state_file", r#"".state/burn-to-reset.json""#),
-    ("capacity.burn_to_reset.state_max_bytes", "1048576"),
     ("capacity.expiry_notice_lead_s", "86400"),
     ("capacity.expiry_notice_state_file", r#"".state/cap-expiry-notice.json""#),
     ("capacity.expiry_notice_state_max_bytes", "1048576"),
@@ -366,6 +372,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("orcaread.refresh_max_s", "3600"),
     ("orcaread.record_name", r#""longtail-usage.json""#),
     ("orcaread.history_name", r#""longtail-usage-history.jsonl""#),
+    // The status lines' own readings, shown beside the pane host's (statusreading.rs).
+    ("statusline.dir", r#""{global}/.state/statusline""#),
+    ("statusline.reading_max_age_s", "3600"),
+    ("statusline.differ_pct", "3"),
     ("usageread.enabled", "true"),
     ("usageread.first_s", "45"),
     ("usageread.poll_s", "60"),
@@ -766,6 +776,12 @@ impl Settings {
         Settings { doc: by_word(&std::sync::Arc::new(doc)) }
     }
 
+    /// Typed settings reader backed by this override document and `SettingSpec` definitions.
+    pub fn spec(&self) -> fleetd_infra::settings_spec::SpecReader<'_> {
+        let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+        fleetd_infra::settings_spec::SpecReader::from_map(&self.doc, now)
+    }
+
     /// Whether a setting of this root names the key, so its value is not only the shipped one.
     pub(crate) fn overridden(&self, key: &str) -> bool {
         self.doc.contains_key(key)
@@ -777,8 +793,16 @@ impl Settings {
     }
 
     fn shipped(key: &str) -> Option<Value> {
-        DEFAULTS.iter().find(|(k, _)| *k == key)
+        DEFAULTS
+            .iter()
+            .find(|(k, _)| *k == key)
             .and_then(|(_, v)| fleetd_infra::json::decode(v.as_bytes()).ok())
+            .or_else(|| {
+                fleetd_infra::settings_spec::planner::ALL
+                    .iter()
+                    .find(|spec| spec.key == key)
+                    .map(|spec| spec.kind.default_json())
+            })
     }
 
     /// Compose the store's timed view with this duty's shipped fallback, without changing its raw readers.
@@ -860,34 +884,397 @@ pub fn write_words(root: &Path, key: &str, before: &[String], value: &[String], 
 }
 
 /// The settings-ledger rows for `key`, oldest first: (`change` before, after, why, who, ts). An absent ledger has none.
-/// The ledger is read a line at a time (`fleetd_infra::lines`), never whole.
+/// The ledger is read a line at a time (`fleetd_infra::lines`), never whole, and cached incrementally per path+key
+/// using `(dev, ino, offset)` + 256-byte head/tail fingerprints so warm `capacity-probe` and `publisher` passes read
+/// only appended bytes while still refusing symlinks and detecting any in-place rewrite or truncation.
 pub fn ledger_rows(root: &Path, key: &str) -> Result<Vec<Value>, String> {
+    let mut got = ledger_rows_many(root, &[key])?;
+    Ok(got.remove(key).unwrap_or_default())
+}
+
+const LEDGER_ROWS_MAX_FILES: usize = 8;
+const LEDGER_ROWS_MAX_KEYS_PER_FILE: usize = 64;
+const LEDGER_ROWS_MAX_BYTES: usize = 8 << 20;
+const LEDGER_ROWS_MAX_KEY_BYTES: usize = 2 << 20;
+const LEDGER_FINGERPRINT_BYTES: u64 = 256;
+
+struct LedgerFileEntry {
+    tick: u64,
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    marks: (Vec<u8>, Vec<u8>),
+    /// `key -> (last_used_tick, approx_bytes, rows)` for complete `\n`-terminated lines up to `offset`.
+    tracked: std::collections::HashMap<String, (u64, usize, Vec<Value>)>,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct LedgerRowsCache {
+    tick: u64,
+    total_bytes: usize,
+    files: std::collections::HashMap<PathBuf, LedgerFileEntry>,
+}
+
+impl LedgerRowsCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn drop_path(&mut self, path: &Path) {
+        if let Some(old) = self.files.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn evict_to(&mut self, keep_bytes: usize, keep_files: usize) {
+        while self.files.len() > keep_files || self.total_bytes > keep_bytes {
+            let Some(oldest) = self
+                .files
+                .iter()
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(p, _)| p.clone())
+            else {
+                break;
+            };
+            self.drop_path(&oldest);
+        }
+    }
+}
+
+static LEDGER_ROWS_CACHE: std::sync::OnceLock<std::sync::Mutex<LedgerRowsCache>> =
+    std::sync::OnceLock::new();
+
+fn ledger_rows_cache() -> &'static std::sync::Mutex<LedgerRowsCache> {
+    LEDGER_ROWS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "planner.settings.ledger_rows_cache",
+                "settings.rs:LEDGER_ROWS_CACHE",
+                "incremental fingerprint-verified settings-changes.jsonl per-key cache",
+            )
+            .bound(LEDGER_ROWS_MAX_FILES * LEDGER_ROWS_MAX_KEYS_PER_FILE)
+            .bound_bytes(LEDGER_ROWS_MAX_BYTES as u64);
+            let Some(cache) = LEDGER_ROWS_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(cache, |r, c| {
+                let keys: usize = c.files.values().map(|f| f.tracked.len()).sum();
+                r.entries(keys).bytes(c.total_bytes as u64)
+            })])
+        });
+        std::sync::Mutex::new(LedgerRowsCache::default())
+    })
+}
+
+fn ledger_marks(file: &mut std::fs::File, offset: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let n = offset.min(LEDGER_FINGERPRINT_BYTES) as usize;
+    let mut head = vec![0u8; n];
+    if n > 0 {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_exact(&mut head).ok()?;
+    }
+    let mut tail = vec![0u8; n];
+    if n > 0 {
+        file.seek(SeekFrom::Start(offset - n as u64)).ok()?;
+        file.read_exact(&mut tail).ok()?;
+    }
+    Some((head, tail))
+}
+
+fn row_approx_bytes(v: &Value) -> usize {
+    fleetd_infra::heap::bytes_of(v) as usize + std::mem::size_of::<Value>()
+}
+
+fn entry_approx_bytes(path: &Path, entry: &LedgerFileEntry) -> usize {
+    let base = path.as_os_str().len()
+        + entry.marks.0.len()
+        + entry.marks.1.len()
+        + 128;
+    let keys: usize = entry
+        .tracked
+        .iter()
+        .map(|(k, (_, b, _))| k.len() + b + 64)
+        .sum();
+    base.saturating_add(keys)
+}
+
+/// Stream lines from `start` of `file`, delivering complete `\n`-terminated rows into `complete`
+/// (returning the new end offset after the last complete line) and any trailing unterminated row
+/// into `trailing` without advancing `complete_end` past it.
+fn scan_ledger_span(
+    file: &mut std::fs::File,
+    start: u64,
+    keys_before_split: &[String],
+    split_offset: u64,
+    keys_after_split: &[String],
+    complete: &mut std::collections::BTreeMap<String, Vec<Value>>,
+    trailing: &mut std::collections::BTreeMap<String, Vec<Value>>,
+) -> Result<u64, String> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("the settings ledger did not read ({e})"))?;
+    let mut reader = fleetd_infra::lines::Lines::new(&*file, start);
+    let mut complete_end = start;
+    while let Some(line) = reader
+        .next_line()
+        .map_err(|e| format!("the settings ledger did not read ({e})"))?
+    {
+        if line.over_long {
+            return Err("the settings ledger did not read (a line past fleetd.ledger_line_max_bytes)".to_owned());
+        }
+        let raw = line.bytes().strip_suffix(b"\r").unwrap_or_else(|| line.bytes());
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| "the settings ledger did not read (stream did not contain valid UTF-8)".to_owned())?;
+        let active = if line.at < split_offset { keys_before_split } else { keys_after_split };
+        if !active.is_empty() && active.iter().any(|k| text.contains(k.as_str())) {
+            if let Ok(row) = fleetd_infra::json::decode::<Value>(text.as_bytes()) {
+                if let Some(rk) = row["key"].as_str() {
+                    if active.iter().any(|k| k == rk) {
+                        let dest = if line.terminated { &mut *complete } else { &mut *trailing };
+                        dest.entry(rk.to_owned()).or_default().push(row);
+                    }
+                }
+            }
+        }
+        if line.terminated {
+            complete_end = line.at.saturating_add(line.len);
+        }
+    }
+    Ok(complete_end)
+}
+
+/// Read rows for several keys of `<root>/settings-changes.jsonl` in at most one ledger pass, backed by a
+/// bounded incremental per-path+key cache verified by `(dev, ino, offset)` and 256-byte head/tail marks.
+pub(crate) fn ledger_rows_many(
+    root: &Path,
+    keys: &[&str],
+) -> Result<std::collections::BTreeMap<String, Vec<Value>>, String> {
+    let path = root.join(LEDGER);
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     // fail-open-allow: NotFound is the absent ledger; every other open error is carried to the caller.
-    let file = match fleetd_infra::fs::open_no_follow(&root.join(LEDGER), &mut opts, true) {
+    let mut file = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("the settings ledger did not read ({e})")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut guard) = ledger_rows_cache().lock() {
+                guard.drop_path(&path);
+            }
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(e) => {
+            if let Ok(mut guard) = ledger_rows_cache().lock() {
+                guard.drop_path(&path);
+            }
+            return Err(format!("the settings ledger did not read ({e})"));
+        }
     };
-    if !file
-        .metadata()
-        .map_err(|e| format!("the settings ledger did not read ({e})"))?
-        .is_file()
-    {
-        return Err("the settings ledger did not read (not a regular file)".to_owned());
-    }
-    let mut rows = Vec::new();
-    for line in fleetd_infra::lines::Lines::new(file, 0).text() {
-        let line = line.map_err(|e| format!("the settings ledger did not read ({e})"))?;
-        if !line.contains(key) {
-            continue;
+    let meta = match file.metadata() {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            if let Ok(mut guard) = ledger_rows_cache().lock() {
+                guard.drop_path(&path);
+            }
+            return Err("the settings ledger did not read (not a regular file)".to_owned());
         }
-        if let Some(row) = fleetd_infra::json::decode::<Value>(line.as_bytes()).ok().filter(|row| row["key"] == key) {
-            rows.push(row);
+        Err(e) => {
+            if let Ok(mut guard) = ledger_rows_cache().lock() {
+                guard.drop_path(&path);
+            }
+            return Err(format!("the settings ledger did not read ({e})"));
+        }
+    };
+    let wanted: Vec<String> = {
+        let mut set = std::collections::BTreeSet::new();
+        for &k in keys {
+            if !k.is_empty() {
+                set.insert(k.to_owned());
+            }
+        }
+        set.into_iter().collect()
+    };
+    if wanted.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    let len = meta.len();
+
+    // Extract any existing cached entry for `path` without holding the global cache lock during file I/O.
+    let prior = ledger_rows_cache()
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            guard.files.remove(&path).inspect(|old| {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.approx_bytes);
+            })
+        });
+
+    let valid_prior = prior.filter(|entry| {
+        entry.dev == dev
+            && entry.ino == ino
+            && entry.offset <= len
+            && ledger_marks(&mut file, entry.offset).as_ref() == Some(&entry.marks)
+    });
+
+    let mut entry = match valid_prior {
+        Some(mut entry) => {
+            let missing: Vec<String> = wanted
+                .iter()
+                .filter(|k| !entry.tracked.contains_key(k.as_str()))
+                .cloned()
+                .collect();
+            let mut complete = std::collections::BTreeMap::new();
+            let mut trailing = std::collections::BTreeMap::new();
+            let new_offset = if missing.is_empty() {
+                if len > entry.offset {
+                    let all_tracked: Vec<String> = entry.tracked.keys().cloned().collect();
+                    scan_ledger_span(
+                        &mut file,
+                        entry.offset,
+                        &[],
+                        entry.offset,
+                        &all_tracked,
+                        &mut complete,
+                        &mut trailing,
+                    )?
+                } else {
+                    entry.offset
+                }
+            } else {
+                let mut all_after: std::collections::BTreeSet<String> =
+                    entry.tracked.keys().cloned().collect();
+                all_after.extend(missing.iter().cloned());
+                let after_vec: Vec<String> = all_after.into_iter().collect();
+                scan_ledger_span(
+                    &mut file,
+                    0,
+                    &missing,
+                    entry.offset,
+                    &after_vec,
+                    &mut complete,
+                    &mut trailing,
+                )?
+            };
+            // Merge newly read complete rows into entry.tracked; build caller answer including trailing.
+            let mut out = std::collections::BTreeMap::new();
+            for (k, new_rows) in complete {
+                let extra_bytes: usize = new_rows.iter().map(row_approx_bytes).sum();
+                if let Some((_, bytes, rows)) = entry.tracked.get_mut(&k) {
+                    if bytes.saturating_add(extra_bytes) <= LEDGER_ROWS_MAX_KEY_BYTES {
+                        rows.extend(new_rows);
+                        *bytes = bytes.saturating_add(extra_bytes);
+                    } else {
+                        let mut combined = std::mem::take(rows);
+                        combined.extend(new_rows);
+                        entry.tracked.remove(&k);
+                        if wanted.iter().any(|w| w == &k) {
+                            out.insert(k, combined);
+                        }
+                    }
+                } else if extra_bytes <= LEDGER_ROWS_MAX_KEY_BYTES {
+                    entry.tracked.insert(k, (0, extra_bytes, new_rows));
+                } else if wanted.iter().any(|w| w == &k) {
+                    out.insert(k, new_rows);
+                }
+            }
+            for k in &missing {
+                if !entry.tracked.contains_key(k) && !out.contains_key(k) {
+                    entry.tracked.insert(k.clone(), (0, 0, Vec::new()));
+                }
+            }
+            if new_offset > entry.offset {
+                if let Some(m) = ledger_marks(&mut file, new_offset) {
+                    entry.offset = new_offset;
+                    entry.marks = m;
+                }
+            }
+            for k in &wanted {
+                let rows = out
+                    .entry(k.clone())
+                    .or_insert_with(|| entry.tracked.get(k).map(|(_, _, r)| r.clone()).unwrap_or_default());
+                if let Some(tail_rows) = trailing.remove(k) {
+                    rows.extend(tail_rows);
+                }
+            }
+            (entry, out)
+        }
+        None => {
+            let mut complete = std::collections::BTreeMap::new();
+            let mut trailing = std::collections::BTreeMap::new();
+            let new_offset = scan_ledger_span(
+                &mut file,
+                0,
+                &wanted,
+                0,
+                &wanted,
+                &mut complete,
+                &mut trailing,
+            )?;
+            let marks = ledger_marks(&mut file, new_offset).unwrap_or_default();
+            let mut tracked = std::collections::HashMap::new();
+            let mut out = std::collections::BTreeMap::new();
+            for k in &wanted {
+                let mut rows = complete.remove(k).unwrap_or_default();
+                let approx: usize = rows.iter().map(row_approx_bytes).sum();
+                if approx <= LEDGER_ROWS_MAX_KEY_BYTES {
+                    tracked.insert(k.clone(), (0, approx, rows.clone()));
+                }
+                if let Some(tail_rows) = trailing.remove(k) {
+                    rows.extend(tail_rows);
+                }
+                out.insert(k.clone(), rows);
+            }
+            let fresh = LedgerFileEntry {
+                tick: 0,
+                dev,
+                ino,
+                offset: new_offset,
+                marks,
+                tracked,
+                approx_bytes: 0,
+            };
+            (fresh, out)
+        }
+    };
+
+    if let Ok(mut guard) = ledger_rows_cache().lock() {
+        let tick = guard.next_tick();
+        entry.0.tick = tick;
+        for k in &wanted {
+            if let Some(slot) = entry.0.tracked.get_mut(k) {
+                slot.0 = tick;
+            }
+        }
+        while entry.0.tracked.len() > LEDGER_ROWS_MAX_KEYS_PER_FILE {
+            let Some(oldest_k) = entry
+                .0
+                .tracked
+                .iter()
+                .min_by_key(|(_, (t, _, _))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            entry.0.tracked.remove(&oldest_k);
+        }
+        entry.0.approx_bytes = entry_approx_bytes(&path, &entry.0);
+        if entry.0.approx_bytes <= LEDGER_ROWS_MAX_BYTES / 2 {
+            let need = LEDGER_ROWS_MAX_BYTES.saturating_sub(entry.0.approx_bytes);
+            guard.evict_to(need, LEDGER_ROWS_MAX_FILES.saturating_sub(1));
+            guard.total_bytes = guard.total_bytes.saturating_add(entry.0.approx_bytes);
+            guard.files.insert(path, entry.0);
         }
     }
-    Ok(rows)
+    Ok(entry.1)
 }
 
 /// Compare the compiled table, including multiline entries, with the two catalogs the CLI serves.
@@ -896,78 +1283,7 @@ pub fn ledger_rows(root: &Path, key: &str) -> Result<Vec<Value>, String> {
 fn planner_defaults_have_catalog_entries() {
     use fleetd_store::settings::catalog::Catalog;
     use std::collections::BTreeSet;
-    const OUTSTANDING: &[&str] = &[
-        "agentcost.checkpoint_every_s",
-        "autoswitch.agy_accounts",
-        "autoswitch.agy_binary",
-        "autoswitch.agy_data_dir",
-        "autoswitch.agy_enabled",
-        "autoswitch.agy_home_own",
-        "autoswitch.agy_resume_prompt",
-        "autoswitch.agy_seats",
-        "autoswitch.agy_settle_s",
-        "autoswitch.agy_shared",
-        "autoswitch.agy_start_s",
-        "autoswitch.agy_usage_first_s",
-        "autoswitch.agy_usage_history_s",
-        "autoswitch.agy_usage_record",
-        "autoswitch.agy_usage_timeout_s",
-        "autoswitch.agy_wall_quiet_s",
-        "autoswitch.agy_weekly_bucket",
-        "autoswitch.agy_weekly_floor",
-        "autoswitch.claude_json_max_bytes",
-        "autoswitch.dialog_auto_send",
-        "autoswitch.dialog_last_rows",
-        "autoswitch.dialog_settle_s",
-        "autoswitch.owner_home",
-        "autoswitch.refusal_tail_bytes",
-        "autoswitch.resume_tail_bytes",
-        "autoswitch.state_max_bytes",
-        "autoswitch.token_margin_s",
-        "burn.certify_lock_wait_s",
-        "burn.record_max_bytes",
-        "capacity.expiry_notice_state_file",
-        "capacity.expiry_notice_state_max_bytes",
-        "capacity.owing_retell_s",
-        "capacity.width_hold_standdown",
-        "capacity.width_hold_states",
-        "capacity.width_umbrella_links",
-        "clock.zoneinfo_dir",
-        "codemode.cursor_idle_s",
-        "codemode.head_bytes",
-        "codemode.hours",
-        "codemode.lookback_hours",
-        "codemode.read_chunk_bytes",
-        "codemode.seek_grain_bytes",
-        "codemode.seek_probe_lines",
-        "codemode.slack_s",
-        "keyspend.cutoff_rows",
-        "planner.accounts_file",
-        "planner.catalog_file",
-        "planner.front_seats_dir",
-        "planner.keyspend_record",
-        "planner.meters_catalog",
-        "planner.meters_catalog_max_bytes",
-        "planner.modes_ledger",
-        "planner.modes_tail_bytes",
-        "planner.money_record",
-        "planner.pace_record",
-        "planner.pace_record_max_bytes",
-        "planner.roster_max_bytes",
-        "planner.seats_dir",
-        "planner.settings_lock_poll_s",
-        "planner.settings_lock_wait_s",
-        "planner.slots_dir",
-        "planner.slots_memo_max_bytes",
-        "planner.usage_record",
-        "planner.watch_buffer_bytes",
-        "planpace.record_max_bytes",
-        "seats.facts_cold_fold_mb_s",
-        "seats.native_harness",
-        "usagestated.lock_poll_s",
-        "usagestated.lock_wait_s",
-        "vendorread.state_walls",
-    ];
+    const OUTSTANDING: &[&str] = &["autoswitch.agy_seats"];
     let (fleet, fab) = Catalog::shipped_merged_arcs();
     let names: BTreeSet<_> = DEFAULTS.iter().map(|(name, _)| *name).collect();
     let missing: BTreeSet<_> = names.iter().copied().filter(|k| !fleet.has(k) && !fab.has(k)).collect();
@@ -976,6 +1292,24 @@ fn planner_defaults_have_catalog_entries() {
     let stale: Vec<_> = known.difference(&missing).collect();
     eprintln!("planner defaults: {} entries, {} distinct, {} missing", DEFAULTS.len(), names.len(), missing.len());
     assert!(added.is_empty() && stale.is_empty(), "uncatalogued defaults: {added:?}; remove resolved exceptions: {stale:?}");
+}
+
+/// danger: false-green: planner SettingSpec defaults silently drifting from DEFAULTS table
+#[test]
+fn planner_specs_match_defaults_table() {
+    for spec in fleetd_infra::settings_spec::planner::ALL {
+        let Some((_, raw)) = DEFAULTS.iter().find(|(k, _)| *k == spec.key) else {
+            continue;
+        };
+        let table_val: Value = fleetd_infra::json::decode(raw.as_bytes())
+            .unwrap_or_else(|e| panic!("DEFAULTS {} invalid JSON: {e}", spec.key));
+        let spec_val = spec.kind.default_json();
+        let equal = match (table_val.as_f64(), spec_val.as_f64()) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-12,
+            _ => table_val == spec_val,
+        };
+        assert!(equal, "{}: spec default {spec_val} != DEFAULTS {table_val}", spec.key);
+    }
 }
 
 #[cfg(test)]
@@ -1066,6 +1400,73 @@ mod hardening_w2_tests {
         let res = ledger_rows(&dir, "test.words");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err(), "ledger_rows must refuse symlinked ledger");
+    }
+
+    /// danger: stuck: ledger_rows rescans the full 5 MB settings-changes.jsonl on every capacity-probe and publisher pass
+    #[test]
+    fn ledger_rows_incremental_cache_skips_reread_and_catches_append_rewrite_symlink() {
+        use serde_json::json;
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("g5-14093-ledger-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LEDGER);
+        let first_line = json!({"ts": "2026-12-25T00:00:01Z", "key": "console.worker_devices", "who": "a", "change": [[], ["w1"]]}).to_string();
+        let rewritten_line = json!({"ts": "2026-12-25T00:00:01Z", "key": "console.worker_devices", "who": "Z", "change": [[], ["w1"]]}).to_string();
+        assert_eq!(first_line.len(), rewritten_line.len());
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            writeln!(f, "{first_line}").unwrap();
+            writeln!(f, "{}", json!({"ts": "2026-12-25T00:00:02Z", "key": "subagent_cap.by_family", "who": "b", "change": [[], ["s=1"]]})).unwrap();
+            let pad = "x".repeat(4000);
+            for i in 0..1000 {
+                writeln!(f, "{}", json!({"ts": "2026-12-25T00:00:03Z", "key": format!("other.key.{i}"), "why": &pad})).unwrap();
+            }
+            writeln!(f, "{}", json!({"ts": "2026-12-25T00:00:04Z", "key": "capacity.banked_resets", "who": "c", "change": [[], ["r1"]]})).unwrap();
+        }
+        let keys = ["console.worker_devices", "subagent_cap.by_family", "capacity.banked_resets"];
+        for k in keys {
+            assert_eq!(ledger_rows(&dir, k).unwrap().len(), 1);
+        }
+        // Warm repeated lookups across multiple keys must not rescan the 4 MB ledger.
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..10 {
+            for k in keys {
+                assert_eq!(ledger_rows(&dir, k).unwrap().len(), 1);
+            }
+        }
+        let warm_read = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(warm_read < 256 * 1024, "30 warm ledger_rows calls over 4 MB ledger must read < 256 KiB, got {warm_read} B");
+
+        // Append one row: must pick it up incrementally without rescanning the 4 MB prefix.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{}", json!({"ts": "2026-12-25T00:00:05Z", "key": "console.worker_devices", "who": "d", "change": [["w1"], ["w1", "w2"]]})).unwrap();
+        }
+        let mark2 = fleetd_infra::proc::thread_read_mark();
+        let after_append = ledger_rows(&dir, "console.worker_devices").unwrap();
+        let append_read = fleetd_infra::proc::thread_read_delta(mark2).unwrap_or(0);
+        assert_eq!(after_append.len(), 2);
+        assert_eq!(after_append[1]["who"], "d");
+        assert!(append_read < 128 * 1024, "append fold must read < 128 KiB, got {append_read} B");
+
+        // In-place head rewrite at same inode and same size must invalidate via fingerprint.
+        {
+            use std::io::Seek;
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(rewritten_line.as_bytes()).unwrap();
+        }
+        let after_rewrite = ledger_rows(&dir, "console.worker_devices").unwrap();
+        assert_eq!(after_rewrite[0]["who"], "Z", "in-place head rewrite must invalidate fingerprint");
+
+        // Replacing ledger with symlink must fail closed, never serve cached rows.
+        let target = dir.join("sym-target.jsonl");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(ledger_rows(&dir, "console.worker_devices").is_err(), "symlinked ledger must fail closed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

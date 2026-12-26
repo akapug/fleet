@@ -12,10 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The tools a Code Mode script runs in (Claude Code 2.1.330: Eo="REPL", _Z="Eval").
-pub const REPL_TOOLS: [&str; 2] = ["REPL", "Eval"];
-/// The informational row a resumed session gets when Code Mode is on but the session is pinned to the ordinary tools.
-pub const OFF_NOTE: &str = "isn't using it, so it continues with the ordinary tools";
+pub use fleetd_infra::transcript::{CODE_MODE_OFF_NOTE as OFF_NOTE, REPL_TOOLS};
 const FOLD_OF: &str = "is a fold of ";
 /// The row a fold of a listed seat ends with, which starts the resumed copy in Code Mode.
 const MODE_ROW: &str = r#"{"type":"repl-mode","replMode":true}"#;

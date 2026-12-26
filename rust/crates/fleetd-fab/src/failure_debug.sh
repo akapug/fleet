@@ -100,6 +100,7 @@ summary=$(
         END {
             if (name == "" && red && !method) name=panicker
             if (name == "" && refused != "") print "refused:" refused
+            if (green) print "green:1"
             if (unbuilt) print "unbuilt:1"
             if (told) print "ran:" (started > ended ? started : ended)
             if (passed && length(again) <= 65536) printf "%s", again
@@ -114,9 +115,9 @@ summary=$(
 )
 exec 3>&-
 # The parser and the command may finish in either order. Never evaluate log text.
-id='' exe='' red='' refused='' ran='' unbuilt='' targets=()
+id='' exe='' red='' green='' refused='' ran='' unbuilt='' targets=()
 while IFS= read -r item; do
-    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; red:*) red=1;; ran:*) ran=${item#ran:};; unbuilt:*) unbuilt=1;; refused:*) refused=${item#refused:};; target:*) targets+=("${item#target:}");; esac
+    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; red:*) red=1;; green:*) green=1;; ran:*) ran=${item#ran:};; unbuilt:*) unbuilt=1;; refused:*) refused=${item#refused:};; target:*) targets+=("${item#target:}");; esac
 done <<< "$summary"
 }
 # The test names that stand nowhere in this tree's Rust sources, neither in a file's text nor in its path: cargo would build and
@@ -157,9 +158,10 @@ fi
 if [[ -n $ended ]]; then set -- bash -c "$reds"; else watch "$@"; fi
 # The one command that runs only the red tests again. A command that runs none of them would look green, so every name is
 # the runner's own, whole and with --exact, and what decides whether a test exists or is ignored comes along from the job's
-# command; where that is not certain there is no line.
+# command; where that is not certain there is no line. The line keeps the form of the job itself: a `cd` into a folder that
+# holds a manifest comes along, and the manifest then fits that folder.
 red_again() {
-    local -a words; local word item last='' at=0 sets=0 manifest='' flags='' ignored='' left='' first='' all='' named=0 packages=() keys=() hint package key tests test run
+    local -a words; local word item last='' at=0 sets=0 manifest='' cd='' cargo_seen=0 flags='' ignored='' left='' first='' all='' named=0 packages=() keys=() hint package key tests test run
     local -A in_key=() tests_of=() has=()
     word=" $* " word=${word//[\'\"()\{\}]/ } word=${word//[;&|$'\n']/ ; }
     read -r -d '' -a words <<< "$word"
@@ -168,7 +170,11 @@ red_again() {
         case $last in
             -p|--package) packages+=("$word");;
             --manifest-path) [[ -z $manifest && -f $word ]] && manifest=$word;;
-            cd) [[ -z $manifest && -f $word/Cargo.toml ]] && manifest=${word%/}/Cargo.toml;;
+            # A cd before any cargo stands over every run: the line keeps it, and the manifest fits the folder.
+            cd) if [[ -f $word/Cargo.toml ]]; then
+                    [[ -z $manifest ]] && manifest=${word%/}/Cargo.toml
+                    (( !cargo_seen )) && [[ $word =~ ^[A-Za-z0-9_./-]*$ ]] && cd=${word%/}
+                fi;;
             --features|--profile|--target) [[ $flags == *" $last $word"* ]] || flags+=" $last $word";;
             -F) (( at == 1 )) && flags+=" -F $word";;
         esac
@@ -180,7 +186,7 @@ red_again() {
             export) sets=2;;
             CARGO_*) ;;
             [A-Za-z_]*=*) (( sets == 2 )) && return; sets=1;;
-            cargo) (( sets == 1 )) && return;;
+            cargo) cargo_seen=1; (( sets == 1 )) && return;;
             --package=*|--manifest-path=*)
                 [[ $word == --package=* ]] && packages+=("${word#*=}")
                 [[ $word == --manifest-path=* && -z $manifest && -f ${word#*=} ]] && manifest=${word#*=};;
@@ -193,6 +199,8 @@ red_again() {
     if [[ -z $manifest && ! -f Cargo.toml ]]; then
         for word in */Cargo.toml; do [[ -f $word ]] && manifest=$word && break; done
     fi
+    # The line keeps the job's own cd; the manifest then fits the folder it stands in.
+    [[ -n $cd && $manifest == "$cd/"* ]] && manifest=${manifest#"$cd"/}
     [[ $manifest == Cargo.toml ]] && manifest=''
     for item in "${targets[@]}"; do
         hint=${item%%|*} tests=${item#*|} package=''
@@ -225,6 +233,7 @@ red_again() {
         all+="${all:+ && }$run"
     done
     (( ${#keys[@]} > 1 )) && all="sh -c '$all'"
+    all="${cd:+cd $cd && }$all"
     printf '\n[fab.test.command] only the red again, the landing runs the rest behind main: fab test --repo . -- %s\n' "$all"
     [[ -z $left ]] || printf '[fab.test.command] also red, its tests are not named in this log: %s\n' "${left#, }"
 }
@@ -258,10 +267,12 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
         printf 'pa debug: not run: no time left on the job wall\n'
     elif path=$(type -P "$bin"); then
         (( cap <= left )) || cap=$left
-        # The tool has a cooperative deadline; enforce it also if the tool hangs.
-        # The binary that failed is still there: a debugger that takes it has nothing to build.
-        FAB_FAILED_TEST_EXE=$exe timeout -s KILL "$cap" "$path" --debug-inline --test "$id" --cap-s "$cap" </dev/null 2>/dev/null | head -c 8192
-        case ${PIPESTATUS[0]} in 124|137) printf 'pa debug: not stopped: time limit reached\n';; esac
+        # The tool has a cooperative deadline; enforce it also if the tool hangs. The binary that failed is still there: a
+        # debugger that takes it has nothing to build. A tool that answered and was ended late has answered: its last line
+        # is not "not stopped".
+        code=0 said=$(FAB_FAILED_TEST_EXE=$exe timeout -s KILL "$cap" "$path" --debug-inline --test "$id" --cap-s "$cap" </dev/null 2>/dev/null | head -c 8192; exit "${PIPESTATUS[0]}") || code=$?
+        [[ -z $said ]] || printf '%s\n' "$said"
+        case $said:$code in *'pa debug: '*) ;; *:124|*:137) printf 'pa debug: not stopped: time limit reached\n';; esac
     else
         printf 'pa debug: not run: %s unavailable on this worker\n' "$bin"
     fi
@@ -270,13 +281,13 @@ elif [[ $rc == 0 && $ran == 0 && -n $asked && -n $counted ]]; then
     printf '\n[fab.test.command] green, but NO test ran: none of what was asked has %s in its name\n' "${asked// / or }"
 elif [[ $rc == 0 && -n $bin ]]; then
     exact_names_ran "$@"
-elif [[ $rc != 0 && $refused == Cargo.toml ]]; then
+elif [[ ( $rc != 0 || -z $green ) && $refused == Cargo.toml ]]; then
     for at in */Cargo.toml; do
         [[ -f $at ]] || continue
         printf '\n[fab.test.command] cargo ran no test: the manifest here is %s. Add: --manifest-path %s\n' "$at" "$at"
         break
     done
-elif [[ $rc != 0 && -n $refused ]]; then
+elif [[ ( $rc != 0 || -z $green ) && -n $refused ]]; then
     # A test file taken into a suite is a module there and no target: say which target holds it now.
     read -r target package <<< "$refused"
     module=${target//-/_} files=$(timeout 10 find . -maxdepth 7 \( -name target -o -name node_modules -o -name .git \) -prune -o -path '*/tests/*.rs' -type f -print 2>/dev/null | sort)

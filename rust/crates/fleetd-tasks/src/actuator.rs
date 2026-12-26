@@ -2040,8 +2040,13 @@ pub(crate) fn serves_of(seat: &Value, row: &Value, any_project: &[String]) -> bo
 }
 
 /// `lane_advisor.row_ready` as (state, why) for the effect fence's recheck.
-pub(crate) fn row_ready_state(row: &Value, seat: &str, moving: bool) -> Result<(), (String, String)> {
-    row_ready(row, seat, moving).map_err(|r| (r.state.to_owned(), r.why))
+pub(crate) fn row_ready_state_in(
+    row: &Value,
+    seat: &str,
+    moving: bool,
+    global: Option<&Path>,
+) -> Result<(), (String, String)> {
+    row_ready_in(row, seat, moving, global).map_err(|r| (r.state.to_owned(), r.why))
 }
 
 /// `capacity.routing_headroom` for the effect fence's recheck.
@@ -2152,6 +2157,10 @@ fn policy_fence(
 }
 
 fn row_ready(row: &Value, seat: &str, moving: bool) -> Result<(), Refused> {
+    row_ready_in(row, seat, moving, None)
+}
+
+fn row_ready_in(row: &Value, seat: &str, moving: bool, global: Option<&Path>) -> Result<(), Refused> {
     let Some(status) = row.as_object().and_then(crate::record::work_status) else {
         return Err(refused(UNKNOWN, "row state unread"));
     };
@@ -2164,23 +2173,23 @@ fn row_ready(row: &Value, seat: &str, moving: bool) -> Result<(), Refused> {
             m.insert("owner".into(), Value::String(seat.to_owned()));
         }
     }
-    match row_reason(&owned, seat) {
+    match row_reason_in(&owned, seat, global) {
         Err(why) => Err(refused(UNKNOWN, why)),
         Ok(Some((why, unknown))) => Err(refused(if unknown { UNKNOWN } else { "FAIL" }, why)),
         Ok(None) => Ok(()),
     }
 }
 
-pub fn row_reason(row: &Value, seat: &str) -> Result<Option<(String, bool)>, &'static str> {
+pub fn row_reason_in(row: &Value, seat: &str, global: Option<&Path>) -> Result<Option<(String, bool)>, &'static str> {
     match row.as_object() {
-        Some(map) => row_reason_map(map, seat),
+        Some(map) => row_reason_map_in(map, seat, global),
         None => Ok(Some(("owned by nobody".to_owned(), false))),
     }
 }
 
-/// Same as [`row_reason`], reading a row map in place without cloning into a `Value`.
-pub fn row_reason_map(row: &Map<String, Value>, seat: &str) -> Result<Option<(String, bool)>, &'static str> {
-    if let Some(hold) = row_hold_map(row, Some(seat))? {
+/// Same as [`row_reason_in`], reading a row map in place without cloning into a `Value`.
+pub fn row_reason_map_in(row: &Map<String, Value>, seat: &str, global: Option<&Path>) -> Result<Option<(String, bool)>, &'static str> {
+    if let Some(hold) = row_hold_map_in(row, Some(seat), global)? {
         return Ok(Some(hold));
     }
     let owner = row.get("owner").map(py_str).unwrap_or_default();
@@ -2192,15 +2201,15 @@ pub fn row_reason_map(row: &Map<String, Value>, seat: &str) -> Result<Option<(St
 
 /// Why no seat may be offered the row, None when one may. The lead checks work before proposing an owner: no claim (even the
 /// current holder's) can be reused, and an unread blocker is not evidence of readiness.
-pub fn offer_hold(row: &Value) -> Option<String> {
+pub(crate) fn offer_hold_in(row: &Value, global: Option<&Path>) -> Option<String> {
     let map = row.as_object()?;
-    match row_hold_map(map, None) {
+    match row_hold_map_in(map, None, global) {
         Ok(hold) => hold.map(|(why, _)| why),
         Err(why) => Some(why.to_owned()),
     }
 }
 
-fn row_hold_map(row: &Map<String, Value>, seat: Option<&str>) -> Result<Option<(String, bool)>, &'static str> {
+fn row_hold_map_in(row: &Map<String, Value>, seat: Option<&str>, global: Option<&Path>) -> Result<Option<(String, bool)>, &'static str> {
     let refs: Vec<&str> = row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     for &r in &refs {
         if let Some(holder) = r.strip_prefix("claimed:") {
@@ -2225,37 +2234,49 @@ fn row_hold_map(row: &Map<String, Value>, seat: Option<&str>) -> Result<Option<(
             return Ok(Some((format!("waiting on lane {lane}"), false)));
         }
     }
-    if let Some((why, unknown)) = row_block_map(row).map_err(|()| "row ownership or blocker schema unread")? {
+    if let Some((why, unknown)) = row_block_map_at(row, global).map_err(|()| "row ownership or blocker schema unread")? {
         return Ok(Some((format!("blocked ({why})"), unknown)));
     }
     Ok(None)
 }
 
-/// Public wrapper over [`row_block`] returning `Option<(why, unknown)>` without a unit `Err`.
-pub fn row_blocker(row: &Value) -> Option<(String, bool)> {
-    row_block(row).ok().flatten()
+/// Wrapper over [`row_block_at`] returning `Option<(why, unknown)>` without a unit `Err`.
+pub fn row_blocker_in(row: &Value, global: Option<&Path>) -> Option<(String, bool)> {
+    row_block_at(row, global).ok().flatten()
 }
 
 pub(crate) fn row_block(row: &Value) -> Result<Option<(String, bool)>, ()> {
+    row_block_at(row, None)
+}
+
+pub(crate) fn row_block_at(row: &Value, global: Option<&Path>) -> Result<Option<(String, bool)>, ()> {
     match row.as_object() {
-        Some(map) => row_block_map(map),
+        Some(map) => row_block_map_at(map, global),
         None => Ok(None),
     }
 }
 
-fn row_block_map(row: &Map<String, Value>) -> Result<Option<(String, bool)>, ()> {
-    row_block_map_in(row, crate::archive::home_dir)
+fn row_block_map_at(row: &Map<String, Value>, global: Option<&Path>) -> Result<Option<(String, bool)>, ()> {
+    row_block_map_in(row, global, crate::archive::home_dir)
+}
+
+fn fleet_global_dir() -> Option<PathBuf> {
+    fleetd_infra::fabhome::fleet_home_in(&|k| std::env::var(k).ok()).map(|h| h.join("_global"))
 }
 
 #[cfg(test)]
 fn row_block_in(row: &Value, archives: impl FnOnce() -> Option<PathBuf>) -> Result<Option<(String, bool)>, ()> {
     match row.as_object() {
-        Some(map) => row_block_map_in(map, archives),
+        Some(map) => row_block_map_in(map, None, archives),
         None => Ok(None),
     }
 }
 
-fn row_block_map_in(row: &Map<String, Value>, archives: impl FnOnce() -> Option<PathBuf>) -> Result<Option<(String, bool)>, ()> {
+fn row_block_map_in(
+    row: &Map<String, Value>,
+    global: Option<&Path>,
+    archives: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<(String, bool)>, ()> {
     let empty = Vec::new();
     let blockers = match row.get("operation_blockers") {
         None | Some(Value::Null) => &empty,
@@ -2290,39 +2311,282 @@ fn row_block_map_in(row: &Map<String, Value>, archives: impl FnOnce() -> Option<
             }));
         }
     }
-    if let Some(found) = row.get("next").and_then(Value::as_str).and_then(|act| blocked_line(act.lines().next().unwrap_or(""))) {
-        return Ok(Some((format!("blocked: {found}"), false)));
-    }
-    if row.get("comment_archives").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+    let archives_dir = archives();
+    let archived_events = if row.get("comment_archives").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
         let as_value = Value::Object(row.clone());
-        let read = archives().ok_or_else(String::new).and_then(|dir| crate::archive::archived(&as_value, &dir, blocked_comment));
-        match read {
-            Ok(None) => {}
-            Ok(Some(found)) => return Ok(Some((format!("blocked: {found}"), false))),
+        match archives_dir.as_deref().ok_or_else(String::new).and_then(|dir| crate::archive::archived_block_events(&as_value, dir)) {
+            Ok(events) => events,
             Err(why) if why.is_empty() => return Ok(Some(("task comment archives unread: no fab home is named".into(), true))),
             Err(why) => return Ok(Some((format!("task comment archives unread: {why}"), true))),
         }
+    } else {
+        Vec::new()
+    };
+    let env_global;
+    let global_root = match global {
+        Some(root) => Some(root),
+        None => {
+            env_global = fleet_global_dir();
+            env_global.as_deref()
+        }
+    };
+    let project = row.get("project").or_else(|| row.get("about")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let extra = unblock_authority(global_root, project);
+    let found = fleetd_bones::row_block::active_row_block(row, &archived_events, |by| {
+        fleetd_bones::row_block::is_row_owner_or_extra(row, by, &extra)
+    });
+    Ok(found.map(|reason| (format!("blocked: {reason}"), false)))
+}
+
+#[derive(Clone, Default)]
+struct UnblockCacheEntry {
+    reg_stamp: Option<fleetd_infra::filecache::FileStamp>,
+    set_stamp: Option<fleetd_infra::filecache::FileStamp>,
+    authored_stamp: Option<fleetd_infra::filecache::FileStamp>,
+    base_allowed: Vec<String>,
+    project_leads: std::collections::HashMap<String, Option<String>>,
+}
+
+const UNBLOCK_CACHE_MAX: usize = 32;
+
+fn unblock_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, UnblockCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, UnblockCacheEntry>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new("tasks.actuator.unblock_authority", "actuator.rs:unblock_cache", "stamp-keyed project lead & owner authority for UNBLOCKED:")
+                .bound(UNBLOCK_CACHE_MAX);
+            Some(vec![r.read(unblock_cache(), |r, m| r.entries(m.len()))])
+        });
+        std::sync::Mutex::new(std::collections::HashMap::new())
+    })
+}
+
+/// Authorized non-owner unblockers for `(root, project)`: project lead, integrator seat, and human owner names.
+/// Cached per `<global>` by `FileStamp` on `registry.json`, `settings.json`, and `registry-authored.json` so hot loops pay 0 reads.
+pub(crate) fn unblock_authority(root: Option<&Path>, project: Option<&str>) -> Vec<String> {
+    let mut allowed = vec!["owner".to_owned()];
+    let Some(root) = root else {
+        return allowed;
+    };
+    let reg_stamp = fleetd_infra::filecache::FileStamp::of_file(&root.join("registry.json"));
+    let set_stamp = fleetd_infra::filecache::FileStamp::of_file(&root.join("settings.json"));
+    let authored_stamp = fleetd_infra::filecache::FileStamp::of_file(&fleetd_seats::team::authored_path(root));
+    if reg_stamp.is_none() && set_stamp.is_none() && authored_stamp.is_none() {
+        return allowed;
     }
-    for comment in row.get("comments").and_then(Value::as_array).into_iter().flat_map(|a| a.iter()) {
-        let text = comment["text"].as_str().unwrap_or("");
-        if let Some(found) = blocked_comment(text) {
-            return Ok(Some((format!("blocked: {found}"), false)));
+    let mut guard = unblock_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fresh = guard
+        .get(root)
+        .is_some_and(|e| e.reg_stamp == reg_stamp && e.set_stamp == set_stamp && e.authored_stamp == authored_stamp);
+    if !fresh {
+        if guard.len() >= UNBLOCK_CACHE_MAX && !guard.contains_key(root) {
+            guard.clear();
+        }
+        let mut base = fleetd_seats::wake::rest::owner_names(root);
+        if let Ok(st) = crate::settings::Settings::load(root) {
+            if !st.integrator_seat.trim().is_empty() {
+                base.push(st.integrator_seat.trim().to_owned());
+            }
+        }
+        guard.insert(
+            root.to_path_buf(),
+            UnblockCacheEntry {
+                reg_stamp,
+                set_stamp,
+                authored_stamp,
+                base_allowed: base,
+                project_leads: std::collections::HashMap::new(),
+            },
+        );
+    }
+    let entry = guard.get_mut(root).expect("just inserted");
+    allowed.extend(entry.base_allowed.iter().cloned());
+    if let Some(proj) = project {
+        let lead = entry.project_leads.entry(proj.to_owned()).or_insert_with(|| {
+            let st = crate::settings::Settings::load(root).ok()?;
+            let pop = crate::lanes::projects(root).ok()?;
+            crate::lanes::lead_of(root, proj, &pop, &st.lanes).ok()
+        });
+        if let Some(lead) = lead.as_ref() {
+            allowed.push(lead.clone());
         }
     }
-    Ok(None)
+    allowed
 }
 
-fn blocked_comment(text: &str) -> Option<String> {
-    text.lines().find_map(blocked_line)
+/// Whether `by` is an authorized lead/integrator/human-owner unblocker for `project` under `root`.
+pub(crate) fn is_lead_unblocker(root: &Path, project: Option<&str>, by: &str) -> bool {
+    let actor = by.trim();
+    !actor.is_empty() && unblock_authority(Some(root), project).iter().any(|a| a.eq_ignore_ascii_case(actor))
 }
 
-fn blocked_line(line: &str) -> Option<String> {
-    let t = line.trim_start_matches([' ', '\t']);
-    let rest = t.strip_prefix("BLOCKED")?.trim_start_matches([' ', '\t']);
-    let rest = rest.strip_prefix("(proven)").map_or(rest, |r| r.trim_start_matches([' ', '\t']));
-    let captured = rest.strip_prefix(':')?.trim_start_matches([' ', '\t']);
-    captured.chars().next().filter(|c| !c.is_whitespace())?;
-    Some(captured.trim().chars().take(200).collect())
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowHold {
+    /// `"hold"` or `"drop"`.
+    pub kind: &'static str,
+    pub by: String,
+    pub at: Option<f64>,
+    pub why: String,
+    /// What takes this mark off, by the place the row carries it in: one sentence with its command, for a refusal to print.
+    pub lift: String,
+}
+
+/// What a row nothing takes a mark off leaves to who still wants its work.
+pub const NEW_ROW: &str = "work that is still wanted is a new row: `fab task add TITLE --act TEXT --due WHEN`.";
+
+fn strip_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let b = s.as_bytes();
+    let p = prefix.as_bytes();
+    (b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p)).then(|| &s[p.len()..])
+}
+
+fn trim_directive_lead(line: &str) -> &str {
+    let mut s = line.trim_start_matches([' ', '\t']);
+    for bullet in ["- ", "* ", "> "] {
+        if let Some(rest) = s.strip_prefix(bullet) {
+            s = rest.trim_start_matches([' ', '\t']);
+        }
+    }
+    s.trim_start_matches(['*', '_']).trim_start_matches([' ', '\t'])
+}
+
+/// Whether `line` opens with a `HOLD` / `ON HOLD` / `DROP` / `DROPPED` directive (not ordinary prose mentioning hold/drop).
+fn hold_or_drop_line(line: &str) -> Option<(&'static str, String)> {
+    let s = trim_directive_lead(line);
+    let (kind, after) = [("ON HOLD", "hold"), ("HOLD", "hold"), ("DROPPED", "drop"), ("DROP", "drop")]
+        .into_iter()
+        .find_map(|(kw, kind)| strip_ascii_ci(s, kw).map(|r| (kind, r)))?;
+    let rest = after.trim_start_matches(['*', '_']);
+    // Bare directive on its own line (`HOLD`, `DROP`, `HOLD!`, `**HOLD**`).
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| matches!(c, '!' | '.' | '*' | '_')) {
+        return Some((kind, format!("marked {kind}")));
+    }
+    // Optional `(qualifier)` followed by `:` (e.g. `HOLD (lead): reason`).
+    let mut body = rest.trim_start_matches([' ', '\t']);
+    if let Some(after_open) = body.strip_prefix('(') {
+        let close = after_open.find(')')?;
+        body = after_open[close + 1..].trim_start_matches([' ', '\t', '*', '_']);
+    }
+    let reason = if let Some(r) = body.strip_prefix(':') {
+        r.trim_start_matches([' ', '\t', '*', '_'])
+    } else if let Some(r) = body.strip_prefix('—').or_else(|| body.strip_prefix('–')).or_else(|| body.strip_prefix("--")) {
+        r.trim_start_matches([' ', '\t'])
+    } else if rest.starts_with(" - ") || rest.starts_with("\t- ") {
+        body.strip_prefix('-')?.trim_start_matches([' ', '\t'])
+    } else {
+        return None;
+    };
+    let clean: String = reason.trim().chars().take(200).collect();
+    Some((kind, if clean.is_empty() { format!("marked {kind}") } else { clean }))
+}
+
+/// Whether `line` opens with a directive that lifts a prior comment HOLD (`UNHOLD`, `HOLD LIFTED`, `CLEAR HOLD`, `RESUME:`).
+fn unhold_line(line: &str) -> bool {
+    let s = trim_directive_lead(line);
+    let Some(after) = ["UNHOLD", "HOLD LIFTED", "CLEAR HOLD", "RESUME"]
+        .into_iter()
+        .find_map(|k| strip_ascii_ci(s, k))
+    else {
+        return false;
+    };
+    let rest = after.trim_start_matches(['*', '_']);
+    let trimmed = rest.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with(':')
+        || trimmed.starts_with('—')
+        || trimmed.starts_with('–')
+        || trimmed.starts_with("--")
+        || rest.starts_with(" - ")
+        || trimmed.chars().all(|c| matches!(c, '!' | '.' | '*' | '_'))
+}
+
+pub fn row_hold_or_drop(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> Option<RowHold> {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let id = row.get("id").and_then(Value::as_str).unwrap_or("ID");
+    if let Some(placed) = row.get("placed").and_then(Value::as_object) {
+        if placed.get("state").and_then(Value::as_str) == Some("held") {
+            return Some(RowHold {
+                kind: "hold",
+                by: text(placed.get("by")).unwrap_or_else(|| "door".to_owned()),
+                at: placed.get("at").and_then(Value::as_f64),
+                why: text(placed.get("why")).unwrap_or_else(|| "held by door".to_owned()),
+                lift: format!("Once the hold is over, its holder ends it: `fab task place {id} --release WHY`."),
+            });
+        }
+    }
+    if let Some((why, _)) = standdown_hold_map(row, now, lift_max_s) {
+        let sd = row.get("standdown").and_then(Value::as_object);
+        return Some(RowHold {
+            kind: "hold",
+            by: sd.and_then(|s| text(s.get("by"))).unwrap_or_else(|| "unknown".to_owned()),
+            at: sd.and_then(|s| s.get("ts").and_then(Value::as_f64)),
+            why,
+            lift: format!("Once the hold is over, the row's owner or its project's lead ends it: `fab task standdown {id} --end WHY`."),
+        });
+    }
+    for field in ["labels", "refs"] {
+        for tag in row.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            let t = tag.trim();
+            let lift = match field {
+                "labels" => format!("Once that is over, the row's owner takes the label off: `fab task update {id} --remove-label {t}`."),
+                _ => format!("Nothing takes a ref off; {NEW_ROW}"),
+            };
+            if ["hold", "held", "on-hold"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
+                return Some(RowHold {
+                    kind: "hold",
+                    by: text(row.get("by")).unwrap_or_else(|| "unknown".to_owned()),
+                    at: row.get("at").and_then(Value::as_f64),
+                    why: format!("{field} marks {t}"),
+                    lift,
+                });
+            }
+            if ["drop", "dropped"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
+                return Some(RowHold {
+                    kind: "drop",
+                    by: text(row.get("by")).unwrap_or_else(|| "unknown".to_owned()),
+                    at: row.get("at").and_then(Value::as_f64),
+                    why: format!("{field} marks {t}"),
+                    lift,
+                });
+            }
+        }
+    }
+    if let Some(first) = row.get("next").and_then(Value::as_str).and_then(|n| n.lines().next()) {
+        if let Some((kind, why)) = hold_or_drop_line(first) {
+            return Some(RowHold {
+                kind,
+                by: text(row.get("by")).unwrap_or_else(|| "unknown".to_owned()),
+                at: row.get("at").and_then(Value::as_f64),
+                why,
+                lift: format!("Its next step opens with that word; once that is over, the row's owner writes the step anew: `fleet step {id} --act TEXT --due WHEN`."),
+            });
+        }
+    }
+    let mut active: Option<RowHold> = None;
+    for comment in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        let Some(body) = comment.get("text").and_then(Value::as_str) else { continue };
+        for line in body.lines() {
+            if let Some((kind, why)) = hold_or_drop_line(line) {
+                let by = text(comment.get("by")).unwrap_or_else(|| "unknown".to_owned());
+                let lift = match kind {
+                    "hold" => format!("Once the hold is over, {by} or the row's owner lifts it: `fab task comment {id} \"HOLD LIFTED: WHY\"`."),
+                    _ => format!("Nothing lifts a drop; {NEW_ROW}"),
+                };
+                active = Some(RowHold {
+                    kind,
+                    by,
+                    at: comment.get("at").or_else(|| comment.get("ts")).and_then(Value::as_f64),
+                    why,
+                    lift,
+                });
+            } else if unhold_line(line) && active.as_ref().is_some_and(|h| h.kind == "hold") {
+                active = None;
+            }
+        }
+    }
+    active
 }
 
 pub fn standdown_hold(row: &Value, now: f64, lift_max_s: f64) -> Option<(String, bool)> {
@@ -2647,5 +2911,268 @@ mod work_status_tests {
         let ledger = json!({"id": "task/2", "project": "proj", "owner": "seat-zed", "status": "in_progress", "refs": []});
         assert_eq!(refused_why(&ledger).as_deref(), Some("row is not open"));
         assert_eq!(refused_why(&json!({"id": "task/3", "owner": "seat-zed"})).as_deref(), Some("row state unread"));
+    }
+
+    #[test]
+    fn own_helper_cap_blocked_comment_holds_nothing_while_real_blocks_hold() {
+        let dir = std::env::temp_dir().join(format!("g5-cap-block-{}", std::process::id()));
+        let read = |row: &Value| row_block_in(row, || Some(dir.clone())).unwrap();
+        let make = |reason: &str| json!({
+            "id": "task/9001", "status": "open", "owner": "seat-a",
+            "comments": [{"by": "seat-a", "at": 1000.0, "text": format!("BLOCKED: {reason}")}]
+        });
+        for own_cap in [
+            "subagent cap (spawn) — seat seat-a at 18 live subagents, cap 17.",
+            "seat is at 29 live subagents against a cap of 27, so the spawn door refuses a new helper.",
+            "CAPACITY IS AT ITS LIMIT — fleet capacity answered 13 running against a limit of 13.",
+            "CAPACITY IS FULL AND THE RAISE IS REFUSED FOR MY FAMILY. THE CAP ANSWERED \"subagent cap (spawn): seat seat-a has 13 live subagents\"",
+            "helper cap 5/5 full this turn — build helper queued for the next free slot",
+            "seat is at 26 live subagents against a cap of 27 and every free place is spoken for.",
+            "full house — all helper slots busy",
+        ] {
+            assert_eq!(read(&make(own_cap)), None, "own-cap reason must hold nothing: {own_cap}");
+        }
+        for real_block in [
+            "no key configured on host",
+            "build only after numbered v0.1.2 publication",
+            "The carry assumes Current inherits an uncapped Prior train.",
+            "criterion 2 is a readback due 2026-12-21T04:00Z; Owner capacity nudges since 12-19",
+            "waits on qwen2-13984-* lanes in flight (console umbrella, criterion unmet); seat holds no running helper for it",
+            "the card is booked until the reset",
+            "no quota left on account",
+        ] {
+            assert!(read(&make(real_block)).is_some(), "real block must still hold: {real_block}");
+        }
+    }
+
+    #[test]
+    fn unblocked_comment_by_owner_or_lead_lifts_block_and_reblock_holds_again() {
+        let dir = std::env::temp_dir().join(format!("g5-unblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let read = |row: &Value| row_block_in(row, || Some(dir.clone())).unwrap();
+
+        // Owner UNBLOCKED: lifts the block.
+        let by_owner = json!({
+            "id": "task/9002", "status": "open", "owner": "seat-a", "lead": "lead-a",
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: waiting on release"},
+                {"by": "seat-a", "at": 200.0, "text": "UNBLOCKED: release is live"}
+            ]
+        });
+        assert_eq!(read(&by_owner), None, "owner UNBLOCKED: must lift block");
+
+        // Project lead UNBLOCKED: lifts the block.
+        let by_lead = json!({
+            "id": "task/9003", "status": "open", "owner": "seat-a", "lead": "lead-a",
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: waiting on release"},
+                {"by": "lead-a", "at": 200.0, "text": "UNBLOCKED: lead verified release"}
+            ]
+        });
+        assert_eq!(read(&by_lead), None, "lead UNBLOCKED: must lift block");
+
+        // Unrelated bystander UNBLOCKED: does NOT lift the block.
+        let by_stranger = json!({
+            "id": "task/9004", "status": "open", "owner": "seat-a", "lead": "lead-a",
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: waiting on release"},
+                {"by": "random-peer", "at": 200.0, "text": "UNBLOCKED: try again"}
+            ]
+        });
+        assert_eq!(
+            read(&by_stranger),
+            Some(("blocked: waiting on release".into(), false)),
+            "non-owner non-lead UNBLOCKED: must not lift block"
+        );
+
+        // Re-blocked after UNBLOCKED: holds again.
+        let reblocked = json!({
+            "id": "task/9005", "status": "open", "owner": "seat-a", "lead": "lead-a",
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: waiting on release"},
+                {"by": "lead-a", "at": 200.0, "text": "UNBLOCKED: release is live"},
+                {"by": "seat-a", "at": 300.0, "text": "BLOCKED: second fault found"}
+            ]
+        });
+        assert_eq!(
+            read(&reblocked),
+            Some(("blocked: second fault found".into(), false)),
+            "re-block after UNBLOCKED: must hold again"
+        );
+
+        // Archived BLOCKED: is lifted by an inline UNBLOCKED: from owner.
+        let mut archived = json!({
+            "id": "task/9006", "status": "open", "owner": "seat-a",
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: old archived wait"},
+                {"by": "seat-a", "at": 150.0, "text": "x".repeat(300)},
+                {"by": "seat-a", "at": 200.0, "text": "UNBLOCKED: old wait cleared"}
+            ]
+        });
+        crate::archive::Archive { dir: Some(dir.clone()), trigger: 260, cap: 4096 }
+            .fit(archived.as_object_mut().unwrap())
+            .unwrap();
+        assert!(!archived["comment_archives"].as_array().unwrap().is_empty());
+        assert_eq!(read(&archived), None, "inline UNBLOCKED: must lift archived BLOCKED:");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_after_blocked_comment_lifts_block_while_sweep_return_does_not() {
+        let dir = std::env::temp_dir().join(format!("g5-handoff-unblock-{}", std::process::id()));
+        let read = |row: &Value| row_block_in(row, || Some(dir.clone())).unwrap();
+
+        // Native handoff to a new owner after BLOCKED: lifts the block.
+        let handed = json!({
+            "id": "task/9010", "status": "open", "owner": "seat-b",
+            "ev": "handoff", "by": "lead-a", "at": 200.0, "custody_updated": 200.0,
+            "comments": [{"by": "seat-a", "at": 100.0, "text": "BLOCKED: needs seat-b context"}]
+        });
+        assert_eq!(read(&handed), None, "handoff after BLOCKED: must lift block");
+
+        // Later comment by seat-b does NOT resurrect seat-a's pre-handoff BLOCKED:.
+        let commented_after_handoff = json!({
+            "id": "task/9011", "status": "open", "owner": "seat-b",
+            "ev": "comment", "by": "seat-b", "at": 300.0, "custody_updated": 200.0,
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: needs seat-b context"},
+                {"by": "seat-b", "at": 300.0, "text": "starting work on this now"}
+            ]
+        });
+        assert_eq!(read(&commented_after_handoff), None, "later comment must not revive pre-handoff BLOCKED:");
+
+        // Legacy handoff comment after BLOCKED: lifts the block.
+        let legacy_handed = json!({
+            "id": "task/9012", "status": "open", "owner": "seat-b",
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: needs seat-b"},
+                {"by": "lead-a", "at": 200.0, "text": "handed from seat-a to seat-b: moving to new owner"}
+            ]
+        });
+        assert_eq!(read(&legacy_handed), None, "legacy handoff comment after BLOCKED: must lift block");
+
+        // Re-blocked after handoff holds again.
+        let reblocked_after_handoff = json!({
+            "id": "task/9013", "status": "open", "owner": "seat-b",
+            "ev": "comment", "by": "seat-b", "at": 300.0, "custody_updated": 200.0,
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: old block"},
+                {"by": "seat-b", "at": 300.0, "text": "BLOCKED: new block after handoff"}
+            ]
+        });
+        assert_eq!(
+            read(&reblocked_after_handoff),
+            Some(("blocked: new block after handoff".into(), false)),
+            "BLOCKED: written after handoff must hold again"
+        );
+
+        // Machine ordered-rest bounce (fleetd sweep returning row to the SAME seat) does NOT lift a real block.
+        let sweep_return = json!({
+            "id": "task/9014", "status": "open", "owner": "seat-a",
+            "ev": "handoff", "by": "fleetd", "at": 200.0, "custody_updated": 200.0,
+            "comments": [{"by": "seat-a", "at": 100.0, "text": "BLOCKED: waits on owner approval"}]
+        });
+        assert_eq!(
+            read(&sweep_return),
+            Some(("blocked: waits on owner approval".into(), false)),
+            "fleetd ordered-rest return to same owner must not lift real block"
+        );
+    }
+
+    #[test]
+    fn unblock_authority_reads_fleet_global_not_fab_archives_parent() {
+        let base = std::env::temp_dir().join(format!("g5-fleet-global-unblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fleet_global = base.join("fleet/_global");
+        let repo = base.join("repo-alpha");
+        let fab_global = base.join("fab/_global");
+        std::fs::create_dir_all(&fleet_global).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(fab_global.join("dispatch-briefs")).unwrap();
+
+        std::fs::write(
+            fleet_global.join("registry.json"),
+            json!({"version": 1, "projects": {"alpha": {"name": "alpha", "path": repo.to_string_lossy()}}}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            fleet_global.join("registry-authored.json"),
+            json!({"projects": {"alpha": {"path": repo.to_string_lossy(), "team": {"v": 1, "members": [{"seat": "alpha-lead", "family": "claude", "role": "lead"}], "shares": {"claude": 100}}}}}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            fleet_global.join("settings.json"),
+            json!({"seats.integrator_seat": "integrator-a", "chat.owner_names": ["Boss"]}).to_string(),
+        ).unwrap();
+        // Fab's own _global holds no registry.json and no fleet seats/owner settings (live hub topology).
+        std::fs::write(fab_global.join("settings.json"), json!({"land.admit.backlog_minutes": 0}).to_string()).unwrap();
+
+        let make = |unblocker: &str| json!({
+            "id": "task/9020", "status": "open", "owner": "seat-a", "project": "alpha",
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: waits on v0.1.2"},
+                {"by": unblocker, "at": 200.0, "text": "UNBLOCKED: v0.1.2 is live"}
+            ]
+        });
+        let rules = crate::resident::offer::Rules::of_root(&fleet_global);
+        let fab_archives = fab_global.join("dispatch-briefs");
+        for authorized in ["alpha-lead", "integrator-a", "Boss"] {
+            let row = make(authorized);
+            assert_eq!(
+                row_block_map_in(row.as_object().unwrap(), Some(&fleet_global), || Some(fab_archives.clone())).unwrap(),
+                None,
+                "row_block_map_in must resolve {authorized} from fleet_global even when archives live under fab_global"
+            );
+            assert_eq!(
+                row_reason_in(&row, "seat-a", Some(&fleet_global)).unwrap(),
+                None,
+                "row_reason_in must lift block on UNBLOCKED: by {authorized}"
+            );
+            assert_eq!(
+                rules.held_why(row.as_object().unwrap(), 300.0),
+                None,
+                "offer::Rules::held_why must lift block on UNBLOCKED: by {authorized}"
+            );
+            assert_eq!(
+                rules.why_not_offer(&row, 300.0),
+                None,
+                "offer::Rules::why_not_offer must lift block on UNBLOCKED: by {authorized}"
+            );
+        }
+        let stranger = make("random-peer");
+        assert!(
+            row_reason_in(&stranger, "seat-a", Some(&fleet_global)).unwrap().is_some(),
+            "unrelated bystander UNBLOCKED: must not lift row_reason_in block"
+        );
+        assert!(
+            rules.held_why(stranger.as_object().unwrap(), 300.0).is_some(),
+            "unrelated bystander UNBLOCKED: must not lift block"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn row_blocker_in_matches_divergence_outcomes() {
+        let own_cap = json!({
+            "id": "task/1", "owner": "seat-a",
+            "comments": [{"by": "seat-a", "at": 100.0, "text": "BLOCKED: subagent cap full (5/5)"}]
+        });
+        let unblocked_by_owner = json!({
+            "id": "task/2", "owner": "seat-a",
+            "comments": [
+                {"by": "seat-a", "at": 100.0, "text": "BLOCKED: waits on key"},
+                {"by": "seat-a", "at": 200.0, "text": "UNBLOCKED: key landed"}
+            ]
+        });
+        let handoff_after_block = json!({
+            "id": "task/3", "owner": "seat-b", "ev": "handoff", "by": "lead-x", "at": 200.0,
+            "comments": [{"by": "seat-a", "at": 100.0, "text": "BLOCKED: needs seat-b"}]
+        });
+        let control_real_block = json!({
+            "id": "task/4", "owner": "seat-a",
+            "comments": [{"by": "seat-a", "at": 100.0, "text": "BLOCKED: waits on owner approval"}]
+        });
+        assert!(row_blocker_in(&own_cap, None).is_none());
+        assert!(row_blocker_in(&unblocked_by_owner, None).is_none());
+        assert!(row_blocker_in(&handoff_after_block, None).is_none());
+        assert!(row_blocker_in(&control_real_block, None).is_some());
     }
 }

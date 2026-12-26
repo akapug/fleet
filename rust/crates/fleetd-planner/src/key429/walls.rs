@@ -134,7 +134,11 @@ pub(crate) struct Said {
 
 pub(crate) fn state_walls(endings: &[SeatEnding], settings: &Settings, root: &Path, now: f64) -> Vec<Said> {
     let zones = settings.words(VENDOR_ZONE_KEY);
-    let zoneinfo = std::path::PathBuf::from(settings.text("clock.zoneinfo_dir"));
+    let zoneinfo = std::path::PathBuf::from(
+        settings
+            .spec()
+            .text(&fleetd_infra::settings_spec::planner::CLOCK_ZONEINFO_DIR),
+    );
     let mut out = Vec::new();
     for e in endings {
         let zone = e.provider.as_deref().and_then(|p| fleetd_seats::health::vendor_zone(p, &zones));

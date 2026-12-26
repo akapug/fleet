@@ -174,7 +174,6 @@ pub struct Identities {
     seed: PathBuf,
     global: PathBuf,
     settings_path: PathBuf,
-    domain_id: Mutex<Option<String>>,
     seeded: Mutex<Option<Stamp>>,
     policy: Mutex<(Option<Stamp>, u64, Arc<Deny>)>,
     held: Mutex<Arc<Snapshot>>,
@@ -201,7 +200,6 @@ impl Identities {
             seed,
             global: global.to_path_buf(),
             settings_path: global.join(crate::settings::SETTINGS_FILE),
-            domain_id: Mutex::new(None),
             seeded: Mutex::new(None),
             policy: Mutex::new((None, 0, Arc::new(Deny::All))),
             held: Mutex::new(Arc::new(Snapshot::empty(None))),
@@ -368,22 +366,6 @@ impl Identities {
     /// The identity enrolled under `public_key_hex`, or None (SessionStart's key-file seat, fleetd-front sessionseam.rs).
     pub fn by_key(&self, public_key_hex: &str) -> Option<Arc<Identity>> {
         self.current().by_key.get(public_key_hex).cloned()
-    }
-
-    /// Bind the front's authoritative store-aligned domain id so duties reading `Roster::domain_id` agree with the
-    /// front's own domain.
-    pub fn set_domain_id(&self, domain_id: String) {
-        if !domain_id.is_empty() {
-            *self.domain_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(domain_id);
-        }
-    }
-
-    /// The front's bound domain id when set, else the opened identity store's own domain id.
-    pub fn domain_id(&self) -> Option<String> {
-        if let Some(id) = self.domain_id.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return Some(id.clone());
-        }
-        self.store.as_deref().map(|s| s.opening().0).filter(|id| !id.is_empty())
     }
 
     /// The one identity named `name` holding a seat, or None when none or several do.
@@ -565,18 +547,6 @@ impl fleetd_infra::duty::Roster for Identities {
             publish();
             Ok(())
         }).map_err(refused)
-    }
-
-    fn identity_by_key(&self, public_key_hex: &str) -> Result<Option<Value>, fleetd_infra::duty::Refusal> {
-        let held = self.current();
-        if !held.read {
-            return Err(fleetd_infra::duty::Refusal::with(ERR_IDENTITY_SNAPSHOT_UNCONFIRMED, native_refusal_detail(ERR_IDENTITY_SNAPSHOT_UNCONFIRMED)));
-        }
-        Ok(held.by_key.get(public_key_hex).and_then(|id| serde_json::to_value(&**id).ok()))
-    }
-
-    fn domain_id(&self) -> Option<String> {
-        Identities::domain_id(self)
     }
 }
 
@@ -763,70 +733,6 @@ mod tests {
         store.write(|_| Ok(())).unwrap();
         assert_eq!(ids.seat_label("seat-9"), None, "a store that does not read is UNKNOWN, never no seat");
         exec("ALTER TABLE grants_away RENAME TO grants");
-        drop(ids);
-        drop(store);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// TOOTH: a copy that did not read holds no key, and the land door answered a valid signer `AUTH_DENIED`, "ask its
-    /// administrator". The real store, unread, with the real duty in front of it: nothing was decided, and it says so.
-    #[test]
-    fn a_settle_over_an_unread_store_is_unknown_and_a_decided_denial_keeps_its_own_sentence() {
-        use fleetd_gates::land::duty::LandDuty;
-        use fleetd_infra::duty::{Call, Duty};
-        use fleetd_seats::identity::store::{Driver, Sql};
-        let dir = std::env::temp_dir().join(format!("g5authland{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let seed = [34u8; 32];
-        let caller = json!({
-            "public_key_hex": hex_encode(&ed25519_public_key(&seed)), "principal_id": "p-land", "project_id": "proj", "repo_id": "repo",
-            "session_id": "s-land", "seat_id": "seat-land", "incarnation_id": "inc-land", "team_id": "team", "name": "seat-l",
-            "capabilities": ["events.append"]
-        });
-        let path = dir.join("ids.json");
-        std::fs::write(&path, fleetd_infra::json::encode(&json!({"generation": 1, "keys": [caller]})).unwrap()).unwrap();
-        let store = shared::at(&dir).unwrap();
-        let ids = Identities::open(Arc::clone(&store), path, &dir);
-        ids.set_domain_id("dom".into());
-        // As a caller's proof does on the live front before any op: the seeded rows are in the store.
-        assert!(ids.by_name("seat-l").is_some());
-        let duty = LandDuty::with_homes(&dir.join("fleet"), &dir.join("fab"));
-        let mut actor = caller.clone();
-        for extra in ["team_id", "capabilities"] { actor.as_object_mut().unwrap().remove(extra); }
-        actor["domain_id"] = json!("dom");
-        let doc = json!({"v": 1, "purpose": "intent", "actor": actor, "push": {
-            "tip": "a".repeat(40), "old": "b".repeat(40), "remote": "origin", "branch": "main", "seat": "seat-l", "via": "fleet land",
-            "at": 1700000000, "identity": {"seat": "seat-l"}, "cost": {"verdict": {"exit": 0}}
-        }});
-        let bytes = [b"fleet-land-intent/1\n".as_slice(), fleetd_infra::pyjson::dumps_utf8(&fleetd_infra::pyjson::PyJson::from(&doc)).as_bytes()].concat();
-        let intent = json!({"intent": {"document": doc, "signature": hex_encode(&ed25519_sign(&seed, &bytes))}});
-        let settle = || {
-            let call = Call { op: "land.settle", request: intent.as_object().unwrap(), caller: Some(&caller), roster: &ids,
-                deadline: Instant::now() + Duration::from_secs(30) };
-            let err = duty.call(&call).unwrap_err();
-            (err.reason.to_string(), err.detail.unwrap_or_default())
-        };
-        let exec = |sql: &str| store.read(|s| s.driver.execute(sql, &[])).expect(sql);
-
-        let live = settle();
-        assert!(live.1.contains("binding absent"), "a live signer is past the identity checks: {live:?}");
-        exec("ALTER TABLE grants RENAME TO grants_away");
-        let held = settle();
-        assert_ne!(held.0, "AUTH_DENIED", "the copy still reads and the store does not: {held:?}");
-        store.write(|_| Ok(())).unwrap();
-        assert_eq!(settle().0, ERR_IDENTITY_SNAPSHOT_UNCONFIRMED, "neither reads");
-        exec("ALTER TABLE grants_away RENAME TO grants");
-        let retry = settle();
-        assert_eq!(retry, (ERR_IDENTITY_SNAPSHOT_UNCONFIRMED.into(), native_refusal_detail(ERR_IDENTITY_SNAPSHOT_UNCONFIRMED).into()),
-            "the store reads again and the copy is not reread yet");
-        age_held(&ids, UNREAD_RETRY + Duration::from_millis(200));
-        assert_eq!(settle(), live, "the same intent goes on once the copy reads");
-
-        store.write(|s| s.driver.execute("UPDATE sessions SET state='REVOKED' WHERE session_id=?", &[Sql::Text("s-land".into())]).map(|_| ())).unwrap();
-        let (code, why) = settle();
-        assert_eq!(code, "AUTH_DENIED");
-        assert!(why.contains("the session or actor binding is not active"), "the store's own sentence: {why}");
         drop(ids);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();

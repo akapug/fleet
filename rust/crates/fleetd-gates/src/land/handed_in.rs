@@ -16,46 +16,19 @@ use std::time::Duration;
 const GIT_BOUND: Duration = Duration::from_secs(30);
 const WHY_CAP: usize = 240;
 
-/// What the closed-task guard at `fleet land enter` read for one task row named in a lane.
+/// What the closed/held-task guard at `fleet land enter` read for one task row named in a lane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskRowState {
     Open,
+    Held { kind: String, time: String, by: String, why: String },
     Closed { abandoned: bool, time: String, by: String, why: String },
     Absent,
 }
 
-/// Every `task-N` (or `task/N`) cited by a lane's branch name, word-bounded before `task` and after the digits,
-/// in appearance order without duplicates. Avoids false matches like `task-foo`, `multitask-12`, or `task-12abc`.
+/// Every task row id (`task/N`) cited by a lane's branch name (explicit `task-N`/`task/N`/`task_N`/`taskN`,
+/// short `tNNNNN`/`t-NNNNN`, or bare 5-6 digit task number), in appearance order without duplicates.
 pub fn task_ids_from_lane(branch: &str) -> Vec<String> {
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let lower = branch.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut ids = Vec::new();
-    let mut pos = 0;
-    while let Some(rel) = lower[pos..].find("task") {
-        let at = pos + rel;
-        pos = at + 4;
-        if lower[..at].chars().next_back().is_some_and(word) {
-            continue;
-        }
-        if !matches!(bytes.get(at + 4), Some(b'-' | b'/')) {
-            continue;
-        }
-        let rest = &lower[at + 5..];
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || digits > 9 || rest[digits..].chars().next().is_some_and(word) {
-            continue;
-        }
-        let Ok(n) = rest[..digits].parse::<u64>() else { continue };
-        if n == 0 {
-            continue;
-        }
-        let id = format!("task/{n}");
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    ids
+    fleetd_tasks::custody::lane_task_ids(branch)
 }
 
 fn closed_time(row: &Map<String, Value>) -> String {
@@ -74,10 +47,24 @@ fn closed_time(row: &Map<String, Value>) -> String {
         .unwrap_or_else(|| "unknown time".to_owned())
 }
 
-/// Classify a task row (native or routed) for the closed-task guard at `fleet land enter`.
+/// Classify a task row (native or routed) for the closed/held-task guard at `fleet land enter`.
 pub fn classify_task_row(row: Option<&Map<String, Value>>) -> TaskRowState {
     let Some(row) = row else { return TaskRowState::Absent };
     if !fleetd_tasks::record::closed(row) {
+        let now = fleetd_tasks::clock::now();
+        if let Some(hold) = fleetd_tasks::actuator::row_hold_or_drop(row, now, 72.0 * 3600.0) {
+            let time = hold
+                .at
+                .and_then(|secs| UtcTimestamp::from_unix_parts(secs.floor() as i64, 0).map(UtcTimestamp::format_utc_seconds))
+                .unwrap_or_else(|| closed_time(row));
+            let flat = never_ship::one_line(&hold.why);
+            let why = if flat.chars().count() > WHY_CAP {
+                format!("{}...", flat.chars().take(WHY_CAP).collect::<String>())
+            } else {
+                flat
+            };
+            return TaskRowState::Held { kind: hold.kind.to_owned(), time, by: hold.by, why };
+        }
         return TaskRowState::Open;
     }
     let state = fleetd_tasks::record::s(row, "state");
@@ -114,8 +101,9 @@ pub(super) fn ask(
     tasks: Option<&dyn super::ports::TaskDoor>,
 ) -> Result<Vec<String>, Fault> {
     let mut notes = authorship(global, entry, place)?;
-    notes.extend(closed_task_rows(global, branch, because, tasks)?);
+    notes.extend(closed_task_rows(global, Some(&entry.lane), branch, because, tasks)?);
     notes.extend(work_rows(global, entry, branch, place, tasks)?);
+    draft_only_tests(entry, place)?;
     notes.extend(hooks(entry, project, place)?);
     Ok(notes)
 }
@@ -124,7 +112,7 @@ pub(super) fn ask(
 /// ships. Whom its commits name is the project's own look's ([fleetd_land::kinds::Requests::look]), its hooks are asked before
 /// the forge is.
 pub(super) fn ask_request(global: &Path, entry: &Entry, branch: &str, because: Option<&str>, tasks: Option<&dyn super::ports::TaskDoor>) -> Result<Vec<String>, Fault> {
-    let mut notes = closed_task_rows(global, branch, because, tasks)?;
+    let mut notes = closed_task_rows(global, Some(&entry.lane), branch, because, tasks)?;
     for row in lanetask::lane_task(&entry.lane, branch).rows() {
         let read = never_ship::row_in_with(global, &row, tasks).map_err(|e| Fault(format!("never-ship: {}", never_ship::one_line(&e))))?;
         notes.extend(read.absent);
@@ -135,15 +123,21 @@ pub(super) fn ask_request(global: &Path, entry: &Entry, branch: &str, because: O
     Ok(notes)
 }
 
-/// Refuses a lane whose name holds `task-N` when that row is closed or abandoned, unless the caller supplies a
-/// reason in words (`--because TEXT`). An unreadable or absent row lets the lane through and says so aloud.
 fn closed_task_rows(
     global: &Path,
+    lane_dir: Option<&Path>,
     branch: &str,
     because: Option<&str>,
     tasks: Option<&dyn super::ports::TaskDoor>,
 ) -> Result<Vec<String>, Fault> {
-    let ids = task_ids_from_lane(branch);
+    let mut ids = task_ids_from_lane(branch);
+    if let Some(dir) = lane_dir {
+        if let Some(recorded) = lanetask::lane_task(dir, branch).recorded {
+            if !ids.contains(&recorded) {
+                ids.push(recorded);
+            }
+        }
+    }
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -159,6 +153,21 @@ fn closed_task_rows(
         };
         match reading {
             Ok(TaskRowState::Open) => {}
+            Ok(TaskRowState::Held { kind, time, by, why }) => {
+                match because {
+                    None => {
+                        return Err(Fault(format!(
+                            "{id} is marked {kind} at {time} by {by}: {why}; enter again with --because 'REASON' (the hold lifted or a row that asks for it)"
+                        )));
+                    }
+                    Some(reason) => {
+                        notes.push(format!(
+                            "{id} is marked {kind} at {time} by {by}; entering with reason: {}",
+                            never_ship::one_line(reason.trim())
+                        ));
+                    }
+                }
+            }
             Ok(TaskRowState::Closed { abandoned, time, by, why }) => {
                 let verb = if abandoned { "closed (abandoned)" } else { "closed" };
                 match because {
@@ -235,6 +244,23 @@ fn authorship(global: &Path, entry: &Entry, place: &Place) -> Result<Vec<String>
         1 => Err(Fault(out.trim_end().split_once('\t').map_or(out.trim_end(), |(_, words)| words).to_owned())),
         _ => Err(Fault(err.trim_end().to_owned())),
     }
+}
+
+fn draft_only_tests(entry: &Entry, place: &Place) -> Result<(), Fault> {
+    let diff = ["diff", "-U0", "--no-renames", place.parent.as_str(), place.commit.as_str()];
+    let ran = git::run(&entry.lane, &diff, GIT_BOUND, &[]);
+    if !ran.ok() {
+        return Err(Fault(format!("draft-only test check did not read diff: {}", ran.said(200))));
+    }
+    let hits = fleetd_tasks::brief::draft_only_diff_hits(&ran.out);
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let files: Vec<&str> = hits.iter().map(|(f, _)| f.as_str()).collect();
+    Err(Fault(format!(
+        "draft test marked DRAFT ONLY does not enter the suite by itself ({}): keep it (removing DRAFT ONLY) only if it guards a fault that would hurt, else leave it out before landing",
+        files.join(", ")
+    )))
 }
 
 fn work_rows(

@@ -1,6 +1,6 @@
 //! What a seat's role DOES, read from one keyed setting ([`KEY`]) by one resolver ([`Traits`]): whether its boot brief arms
 //! the goal loop and how often, whether the review reroute may pick it, which posture lines its brief carries, whether the
-//! lead's tick offers it a waiting row. A new kind
+//! lead's tick offers it a waiting row, whether the board may propose moving its held rows to its peers. A new kind
 //! of seat is a row of that setting, never a branch here or a list of seat names.
 //!
 //! BEHAVIOUR ONLY. What a role may do (seats.role_grants, a team's lead, the `lead` marker a start stamps) is read from the
@@ -28,6 +28,7 @@ pub const REVIEWS: &str = "reviews";
 pub const BRIEF: &str = "brief";
 pub const OFFERS: &str = "offers";
 pub const EFFORT: &str = "effort";
+pub const HAND_OFF: &str = "hand_off";
 
 /// Valid Claude Code `--effort` levels (`claude --help`).
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -38,13 +39,14 @@ pub fn valid_effort(level: &str) -> bool {
 }
 
 /// Every trait, the values it takes (none listed: a period, `90m`) and its default.
-pub const TRAITS: [(&str, &[&str], &str); 6] = [
+pub const TRAITS: [(&str, &[&str], &str); 7] = [
     (GOAL_LOOP, &["on", "off"], "off"),
     (GOAL_PERIOD, &[], "2h"),
     (REVIEWS, &["on", "off"], "on"),
     (BRIEF, &["pm", "worker"], "pm"),
     (OFFERS, &["on", "off"], "on"),
     (EFFORT, &EFFORT_LEVELS, "high"),
+    (HAND_OFF, &["on", "off"], "on"),
 ];
 
 /// The settings these rows replaced. A settings file that still holds one is read through [`carried`].

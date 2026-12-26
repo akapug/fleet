@@ -178,20 +178,26 @@ fn kept_client_source() -> Result<PathBuf, String> {
 }
 
 pub fn prior_fabc() -> PathBuf {
-    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     if let Some(named) = std::env::var_os("FABC_BIN").filter(|v| !v.is_empty()) {
         return PathBuf::from(named);
     }
+    unpatched_fabc()
+}
+
+/// The older unpatched `./cmd/fabc` built straight from sealed `go/client` (ignoring `FABC_BIN`), so wire-compat
+/// tests can exercise an installed older client even when `scripts/test-workspace` sets `FABC_BIN` to the patched one.
+pub fn unpatched_fabc() -> PathBuf {
+    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
             let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
             fs::create_dir_all(tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-            let out = tmp.join(format!("fabc-prior-{}", std::process::id()));
+            let out = tmp.join(format!("fabc-unpatched-{}", std::process::id()));
             go_build(&kept_client_source()?, "./cmd/fabc", &out)?;
             Ok(out)
         })
         .clone()
-        .unwrap_or_else(|why| panic!("prior's fabc client: {why}"))
+        .unwrap_or_else(|why| panic!("unpatched fabc client: {why}"))
 }
 
 /// This tree's own fab client (go/cmd/fabclient) under the name a release gives it, built once per test binary.

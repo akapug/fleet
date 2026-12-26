@@ -6,6 +6,9 @@
 #[cfg(test)]
 #[path = "../../../testsupport/wait.rs"]
 mod testwait;
+#[cfg(test)]
+#[path = "../../../testsupport/census_row.rs"]
+mod census_row;
 pub mod actuator;
 pub mod archive;
 pub mod argv;
@@ -13,15 +16,18 @@ pub mod automeld;
 pub mod board;
 mod boardgate;
 pub mod books;
+pub mod brief;
 pub mod burndown;
 // Keep the ledger verifier's existing import path for Duty 13.
 pub use fleetd_infra::fs::chain;
 pub mod clock;
+pub mod close_proposal;
 pub mod commitproof;
 pub mod custody;
 pub mod custodyserve;
 pub mod duetruth;
 pub mod fence;
+pub mod finished;
 pub mod verdict_due;
 pub mod git;
 pub mod gitfiles;
@@ -50,9 +56,12 @@ pub mod pause;
 pub mod paused;
 pub mod peek;
 pub mod places;
-pub use places::{row_placement, RowPlacement};
+pub use places::{row_placement_map, RowPlacement};
 pub use verbs::close::REVERT_WORDS;
+/// Whose a thing is, for the landing, which asks the seats through this crate and has no tie of its own to theirs.
+pub use fleetd_seats::realms::keeper_of;
 pub mod record;
+pub(crate) mod reopen;
 pub mod report;
 pub mod resident;
 pub mod retire;
@@ -84,7 +93,7 @@ use std::sync::{Arc, Mutex};
 pub const DUTY: &str = "tasks, custody, lanes, owner asks";
 
 /// The ops this crate answers. The front's route ledger marks exactly these `duty` (fleetd-front routes tests).
-pub const SERVED_OPS: [&str; 23] = [
+pub const SERVED_OPS: [&str; 24] = [
     "owner.run",
     "pause.cmd",
     "task.add",
@@ -97,6 +106,7 @@ pub const SERVED_OPS: [&str; 23] = [
     "task.observed",
     "task.place",
     "task.priorities",
+    "task.reopen",
     "task.report",
     "task.show",
     "task.standdown",
@@ -201,14 +211,79 @@ impl Folds {
     pub(crate) fn task_union(&self, root: &Path, st: &settings::Settings, save: bool) -> Result<TaskUnion, String> {
         let paths = union::Paths::of(st)?;
         let mut reader = self.union.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, began) = (reader.unread(), std::time::Instant::now());
         let rows = reader.read_kept(root, st, &paths, save)?;
+        let read_s = began.elapsed().as_secs_f64();
+        if first { self.warm_record(root, st); }
         let view = self.with_record(root, st.clone(), |record| {
             record.refresh()?;
+            if first && (reader.stats.stood > 0 || record.stood.is_ok()) {
+                let members = (reader.stats.stood, reader.ledgers());
+                eprintln!("{}", warmup::stood_line(members, reader.stats.whole_ms as f64 / 1e3, &record.stood, read_s + record.opened_s));
+            }
             Ok(reader.current_with_native(&rows, record))
         })?;
         *self.last_union.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((std::sync::Arc::clone(&view), std::sync::Arc::clone(&rows)));
         Ok((view, rows))
+    }
+
+    /// The record, opened before its first reader. One that was read whole is written down, let go and taken up from there,
+    /// for the reason [`union::Union`] is (its `take_up_again`). A fault is said by the reader that meets it.
+    pub(crate) fn warm_record(&self, root: &Path, st: &settings::Settings) {
+        let mut held = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() { return; }
+        let open = || record::Record::open(root, st.clone());
+        let Ok(mut record) = open() else { return };
+        if let (Err(why), Some(keep)) = (record.stood.clone(), record.kept(false)) {
+            if keep.write().is_ok() {
+                drop((record, keep));
+                fleetd_infra::alloc::trim();
+                let Ok(again) = open() else { return };
+                record = again;
+                record.stood = Err(why);
+            }
+        }
+        *held = Some(record);
+    }
+
+    /// Write the record's fold for the next start, when it is worth it (`Record::kept`): encoded under the record's lock,
+    /// written outside it.
+    pub(crate) fn keep_record(&self, at_stop: bool) {
+        let held = || self.record.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(keep) = held().as_mut().and_then(|record| record.kept(at_stop)) else { return };
+        match keep.write() {
+            Ok(_) => if let Some(record) = held().as_mut() { record.written(&keep) },
+            Err(why) => eprintln!("fleetd: task record: its fold was not kept ({why})"),
+        }
+    }
+
+    /// Read and fold whole again, beside the readers and with no lock of theirs, each ledger whose last whole read is half as
+    /// old as a start may trust (`gcloop.ledger_full_verify_s`), so no start has to. One that holds other bytes than its fold
+    /// was made of, or that this program folds to other rows, is let go with what was kept and every view of it: its next
+    /// reader takes it whole, and says what is wrong.
+    pub(crate) fn prove_aged(&self, root: &Path, st: &settings::Settings) {
+        let limit = st.ledger.stand_for / 2;
+        if limit.is_zero() { return; }
+        let routed = self.union.lock().unwrap_or_else(|e| e.into_inner()).aged(limit);
+        let native = self.record.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|r| r.aged(limit));
+        let judge = |got: Result<bool, String>, kept: Option<PathBuf>| match got {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Some(kept) = kept { let _ = std::fs::remove_file(kept); }
+                self.union.lock().unwrap_or_else(|e| e.into_inner()).let_views_go();
+                *self.last_union.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            // It moved while it was read, three times: the next round asks again, and no start trusts it past its time.
+            Err(why) => eprintln!("fleetd: a task ledger was not proved again: {why}"),
+        };
+        for proof in routed {
+            let kept = union::Paths::of(st).ok().map(|paths| union::checkpoint_path(root, &paths));
+            judge(union::Union::prove(&self.union, &proof, st.ledger), kept);
+        }
+        if let Some(proof) = native {
+            judge(record::Record::prove(&self.record, &proof, st), Some(record::checkpoint_path(root, &proof.path)));
+        }
     }
 
     /// The folds' resident memory, each allocation once: the routed union (its member folds' rows, shared by its published
@@ -391,6 +466,19 @@ impl Tasks {
         let _ = std::thread::Builder::new().name("fleetd-tasks-warm".into()).spawn(move || match settings::Settings::load(&tasks.root) {
             Ok(st) => {
                 let _ = fleetd_infra::dutyio::fold("fleetd-tasks-warm", || tasks.task_union(&st));
+                let (weak, mut every) = (std::sync::Arc::downgrade(&tasks), st.union_checkpoint_s);
+                tasks.folds.keep_record(false);
+                drop(tasks);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(every));
+                    let Some(tasks) = weak.upgrade() else { return };
+                    let Ok(st) = settings::Settings::load(&tasks.root) else { continue };
+                    every = st.union_checkpoint_s;
+                    fleetd_infra::dutyio::fold("fleetd-tasks-keep", || {
+                        tasks.folds.prove_aged(&tasks.root, &st);
+                        tasks.folds.keep_record(false);
+                    });
+                }
             }
             Err(why) => eprintln!("fleetd: task fold: not folded ({why})"),
         });
@@ -636,6 +724,33 @@ impl Tasks {
         Ok(rows)
     }
 
+    /// Visit every open row across both records (same merge as [`Self::open_rows`]) directly under the fold lock
+    /// without cloning `Value::Object` maps or annotating `time_words`.
+    pub fn visit_open_rows(&self, mut visit: impl FnMut(&Map<String, Value>)) -> Result<(), String> {
+        let union = self.union_rows(&settings::Settings::load(&self.root)?)?;
+        self.with_record(|r| {
+            r.refresh()?;
+            let r: &record::Record = r;
+            let routed: std::collections::BTreeMap<&str, &record::Row> =
+                legacy::routed(&union, r).filter(|(_, row)| !legacy::continued(row)).collect();
+            for row in r.items_where(|row| {
+                if record::closed(row) {
+                    return false;
+                }
+                let id = record::s(row, "id");
+                let superseded = routed.contains_key(union.resolve(id))
+                    && legacy::pick(Some(row), union.get(id)) == legacy::Home::Legacy;
+                !superseded
+            }) {
+                visit(row);
+            }
+            for row in routed.values().copied().filter(|row| !record::closed(row)) {
+                visit(row);
+            }
+            Ok(())
+        })
+    }
+
     /// Every open row `seat` owns, oldest first, over the native record and the routed union laid together
     /// ([`Self::task_rows`]): the rows `fab task list --owner` shows. The native record alone is half of them: a seat
     /// whose rows are all routed read as holding none. Err is UNKNOWN, never "none".
@@ -652,7 +767,14 @@ impl Tasks {
     /// One row of the merged view by its id or an alias of it, for a hook, as [`Self::open_rows_nonblocking`] reads it.
     pub fn row_nonblocking(self: &Arc<Self>, id: &str) -> Result<Option<Arc<record::Row>>, String> {
         let (view, rows) = self.view_nonblocking()?;
-        Ok(view.get(id).or_else(|| view.get(rows.resolve(id))).cloned())
+        let key = rows.resolve(id);
+        let Some(found) = view.get(id).or_else(|| view.get(key)) else { return Ok(None); };
+        if rows.rows.get(key).is_some_and(|r| Arc::ptr_eq(r, found)) && rows.cold_loc(key).is_some() {
+            if let Some(full) = rows.full(key)? {
+                return Ok(Some(Arc::new(full)));
+            }
+        }
+        Ok(Some(Arc::clone(found)))
     }
 
     fn view_nonblocking(self: &Arc<Self>) -> Result<TaskUnion, String> {
@@ -700,10 +822,19 @@ impl Tasks {
     }
 
     /// The native records `keep` passes, for the reader `why` names: the routed rows are not in this answer.
-    pub fn native_rows_where(&self, _why: NativeOnly, keep: impl Fn(&Map<String, Value>) -> bool) -> Result<Vec<Value>, String> {
+    pub fn native_rows_where(&self, why: NativeOnly, keep: impl Fn(&Map<String, Value>) -> bool) -> Result<Vec<Value>, String> {
         self.with_record(|r| {
             r.refresh()?;
-            Ok(r.items_where(keep).into_iter().map(|row| Value::Object(row.clone())).collect())
+            let matched = r.items_where(keep);
+            if matches!(why, NativeOnly::FrictionOutcome) {
+                let mut out = Vec::with_capacity(matched.len());
+                for row in matched {
+                    let full = r.full(record::s(row, "id"))?.unwrap_or_else(|| row.clone());
+                    out.push(Value::Object(full));
+                }
+                return Ok(out);
+            }
+            Ok(matched.into_iter().map(|row| Value::Object(row.clone())).collect())
         })
     }
 
@@ -736,9 +867,34 @@ impl Tasks {
         })
     }
 
+    pub fn makers(&self, ids: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
+        self.with_record(|r| {
+            r.refresh()?;
+            let mut out = std::collections::BTreeMap::new();
+            for id in ids {
+                if let Some(m) = r.maker(id) {
+                    out.insert(id.clone(), m.to_owned());
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// The row that speaks for `id` in either record, as the merged view words it (`union::task_row`).
     pub fn row(&self, id: &str) -> Result<Option<record::Row>, String> {
-        self.with_row(id, |row| if record::s(row, "state").is_empty() { row.clone() } else { union::task_row(row) })
+        let union = self.union_rows(&settings::Settings::load(&self.root)?)?;
+        self.with_record(|r| {
+            r.refresh()?;
+            let (native, routed) = held_rows(r, &union, id);
+            Ok(match legacy::pick(native, routed) {
+                legacy::Home::Legacy => union.full(id)?,
+                _ => match native {
+                    Some(n) => r.full(record::s(n, "id"))?,
+                    None => None,
+                },
+            }
+            .map(|row| if record::s(&row, "state").is_empty() { row } else { union::task_row(&row) }))
+        })
     }
 
     /// Like [`Self::row`], and fails when the native ledger holds undecodable lines (`unread > 0`) so a corrupt tail
@@ -752,10 +908,13 @@ impl Tasks {
             }
             let (native, routed) = held_rows(r, &union, id);
             Ok(match legacy::pick(native, routed) {
-                legacy::Home::Legacy => routed,
-                _ => native,
+                legacy::Home::Legacy => union.full(id)?,
+                _ => match native {
+                    Some(n) => r.full(record::s(n, "id"))?,
+                    None => None,
+                },
             }
-            .map(|row| if record::s(row, "state").is_empty() { row.clone() } else { union::task_row(row) }))
+            .map(|row| if record::s(&row, "state").is_empty() { row } else { union::task_row(&row) }))
         })
     }
 
@@ -793,7 +952,12 @@ impl Tasks {
         self.with_record(|r| {
             r.refresh()?;
             let (native, routed) = held_rows(r, &union, id);
-            let routed = routed.filter(|_| legacy::pick(native, routed) == legacy::Home::Legacy);
+            let routed_full = if legacy::pick(native, routed) == legacy::Home::Legacy {
+                union.full(id)?
+            } else {
+                None
+            };
+            let routed = routed_full.as_ref();
             if native.or(routed).is_none() { return Ok(None); }
             let writes = routed.map(legacy::writes).unwrap_or_default();
             if writes.iter().any(|(by, at)| other(by) && (since..=until).contains(at)) { return Ok(Some(true)); }
@@ -864,7 +1028,6 @@ impl Tasks {
         self: &std::sync::Arc<Self>,
         st: &settings::Settings,
     ) -> Result<Option<TaskUnion>, String> {
-        use std::sync::atomic::Ordering;
         use std::sync::TryLockError;
         let paths = union::Paths::of(st)?;
         let mut reader = match self.folds.union.try_lock() {
@@ -890,15 +1053,7 @@ impl Tasks {
             if big {
                 drop(held);
                 drop(reader);
-                if self.folds.warm_started.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    let tasks = std::sync::Arc::clone(self);
-                    let warm_st = st.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("fleetd-tasks-warm".into())
-                        .spawn(move || {
-                            let _ = fleetd_infra::dutyio::fold("fleetd-tasks-warm", || tasks.task_union(&warm_st));
-                        });
-                }
+                self.warm_start();
                 return Ok(None);
             }
         }
@@ -956,6 +1111,7 @@ impl fleetd_store::map_index::MapTasks for Tasks {
             out.push(fleetd_store::map_index::MapTaskRow {
                 rid: rid.clone(),
                 whole: Arc::clone(row),
+                cold: rows.cold_loc(rid),
             });
         }
         Ok(Some(Arc::new(fleetd_store::map_index::TaskUnion::new(out))))
@@ -1020,6 +1176,53 @@ impl Tasks {
             Err(verbs::TaskError::Refused(r)) => Err(format!("{}{}", r.reason, r.detail.map(|d| format!(" ({d})")).unwrap_or_default())),
             Err(verbs::TaskError::Unavailable(why)) => Err(format!("the native task record could not be read safely ({why})")),
         }
+    }
+
+    pub fn free_after(&self, id: &str, now: f64) -> Result<(), String> {
+        self.free_after_at(id, now, clock::now())
+    }
+
+    /// [`free_after`], with the instant the row was filed given: the hours it was given run from the freeing, not from
+    /// the filing, because the wait is not its work. The span keeps its length and moves to start at `now`; a row with
+    /// no date, or with no filing stamp to read the span from, keeps the date it has. The date typed by hand beside
+    /// `--after` stays the backstop it is — only the instant it is counted from moves.
+    pub fn free_after_at(&self, id: &str, now: f64, filed: f64) -> Result<(), String> {
+        self.with_record(|r| {
+            r.locked(|r| {
+                let Some(current) = r.get(id).cloned() else { return Err("it is not a row of the native record".to_owned()) };
+                if record::closed(&current) || current.get("after_freed").is_some_and(|v| !v.is_null()) {
+                    return Ok(());
+                }
+                let note = format!("free: {} ended", resident::after::items_of(&current).join(", "));
+                let mut row = current.clone();
+                row.insert("after_freed".into(), Value::from(now));
+                if fleetd_bones::row_block::after_wait(&current).is_some() {
+                    if let Some(due) = current.get("due").and_then(Value::as_f64).filter(|d| d.is_finite()) {
+                        if filed.is_finite() {
+                            row.insert("due".into(), Value::from(now + (due - filed).max(0.0)));
+                        }
+                    }
+                }
+                verbs::stamp(&mut row, "update", "fleetd", Value::from(note), now);
+                row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
+                r.publish(row, record::Expect::Row(&current)).map(|_| ())
+            })
+        })
+    }
+
+    pub fn begun_after(&self, id: &str, now: f64) -> Result<(), String> {
+        self.with_record(|r| {
+            r.locked(|r| {
+                let Some(current) = r.get(id).cloned() else { return Ok(()) };
+                let mut row = current.clone();
+                if !resident::after::begin(&mut row, now) {
+                    return Ok(());
+                }
+                verbs::stamp(&mut row, "update", "fleetd", Value::from("begun after it was freed"), now);
+                row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
+                r.publish(row, record::Expect::Row(&current)).map(|_| ())
+            })
+        })
     }
 
     /// One `cli.run` verb the words router handed here: `fleet note ...` or `fleet q <book> ...`. The settings are read at
@@ -1129,6 +1332,7 @@ impl Duty for Tasks {
         let Ok(st) = settings::Settings::load(&self.root) else { return };
         let Ok(paths) = union::Paths::of(&st) else { return };
         self.folds.union.lock().unwrap_or_else(|e| e.into_inner()).save_at_stop(&self.root, &st, &paths);
+        self.folds.keep_record(true);
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
@@ -1221,6 +1425,11 @@ impl Duty for Tasks {
             ));
         }
         let cwd = fields.get("cwd").and_then(Value::as_str);
+        if verb == "reopen" {
+            return reopen::reopen(self, &args, caller, cwd)
+                .map(answer)
+                .map_err(|why| Refusal::with("task_unavailable", format!("the native task record could not be read safely ({})", text::cut(&why, 300))));
+        }
         match verbs::task_call(self, verb, &args, caller, call.caller, roster, cwd) {
             Ok(say) => Ok(answer(say)),
             Err(verbs::TaskError::Refused(refusal)) => Err(refusal),
@@ -1440,5 +1649,51 @@ mod task_union_nonblocking_tests {
         }
         assert!(tasks_big.folds.last_union.lock().unwrap().is_some(), "background warmer should populate last_union");
         let _ = std::fs::remove_dir_all(&dir_big);
+    }
+
+    /// danger: lost-data: a kept fold served as the task record after its ledger, its chain or the program says otherwise.
+    /// A start goes on from a kept union only over the ledger and the chain it was proved on, and the proof that runs beside
+    /// the work finds a kept fold that is not what this program makes of the ledger: nobody is served the old view after it.
+    #[test]
+    fn a_kept_union_that_is_not_the_ledgers_fold_is_let_go_with_every_view_of_it() {
+        let dir = tmp_root("kept-union");
+        let ledger = dir.join("fab/_global/tasks.jsonl");
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"tasks.fab_home": dir.join("fab").to_string_lossy(), "tasks.fold_checkpoint_tail_bytes": 0}).to_string(),
+        )
+        .unwrap();
+        let st = settings::Settings::load(&dir).unwrap();
+        let row = json!({"id": "task/1", "status": "open", "owner": "seat-a", "title": "as written"});
+        crate::ledger::Ledger::open(ledger.clone(), st.ledger).unwrap().append(row.as_object().unwrap()).unwrap();
+        let ckpt = union::checkpoint_path(&dir, &union::Paths::of(&st).unwrap());
+        let title = |tasks: &Tasks| tasks.task_union(&st).map(|(_, rows)| record::s(rows.get("task/1").unwrap(), "title").to_owned());
+        assert_eq!(title(&Tasks::open(&dir)).unwrap(), "as written");
+
+        let kept = fleetd_infra::checkpoint::load(&ckpt).unwrap();
+        let mut doc: Value = serde_json::from_slice(&kept.payload).unwrap();
+        assert!(doc[0]["generation"]["stand"].is_object(), "{doc}");
+        doc[0]["generation"]["rows"]["task/1"]["title"] = json!("another program's");
+        fleetd_infra::checkpoint::save(&ckpt, "t", &kept.cursors, doc.to_string().as_bytes()).unwrap();
+        let tasks = Arc::new(Tasks::open(&dir));
+        assert_eq!(title(&tasks).unwrap(), "another program's", "the start went on from it");
+        let mut old = st.clone();
+        old.ledger.stand_for = Duration::from_millis(2);
+        tasks.folds.prove_aged(&dir, &old);
+        assert!(!ckpt.exists(), "it is kept still");
+        let busy = tasks.folds.union.lock().unwrap();
+        assert!(tasks.task_union_nonblocking(&st).unwrap().is_none(), "a reader beside the next whole read is served what was let go");
+        drop(busy);
+        assert_eq!(title(&tasks).unwrap(), "as written");
+        tasks.folds.prove_aged(&dir, &old);
+        assert!(tasks.folds.last_union.lock().unwrap().is_some(), "a fold that is the ledger's own stays");
+        assert_eq!(title(&Tasks::open(&dir)).unwrap(), "as written");
+        assert!(ckpt.exists(), "and is kept");
+
+        // The ledger untouched and its chain another: UNKNOWN, as a whole read says it.
+        std::fs::set_permissions(fleetd_infra::fs::chain::chain_path(&ledger), std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+        assert!(title(&Tasks::open(&dir)).is_err_and(|e| e.contains("chain")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

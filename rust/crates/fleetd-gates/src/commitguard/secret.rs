@@ -300,25 +300,29 @@ pub fn refuse(repo: &Repo, pats: &[(String, Regex)], admit_file: &str, err: &mut
             return 2;
         }
     };
-    for note in notes {
-        let _ = writeln!(err, "{TAG} WARN: {note}");
-    }
     let shown = show(admit_file.as_bytes());
+    let mut admitted_lines = Vec::new();
     let mut refused = Vec::new();
     for (rel, n, label, lid) in &hits {
         match admitted.get(lid) {
             Some((at, reason)) => {
-                let _ = writeln!(err, "{TAG} WARN: admitted, not refused: {}:{n} carries a {label}-shaped value (line id {lid}), admitted by {shown}:{at}: {}", show(rel.as_bytes()), show(reason.as_bytes()));
+                admitted_lines.push(format!("{TAG} WARN: admitted, not refused: {}:{n} carries a {label}-shaped value (line id {lid}), admitted by {shown}:{at}: {}", show(rel.as_bytes()), show(reason.as_bytes())));
             }
             None => refused.push((rel, n, label, lid)),
         }
     }
+    if refused.is_empty() {
+        for note in notes {
+            let _ = writeln!(err, "{TAG} WARN: {note}");
+        }
+        for line in admitted_lines {
+            let _ = writeln!(err, "{line}");
+        }
+        return 0;
+    }
     for (rel, n, label, lid) in &refused {
         let out = way_out(rel, label, *label == "bare seat token", lid, &shown);
         let _ = writeln!(err, "{TAG} REFUSED: {}:{n} carries a {label}-shaped value (line id {lid}). {out}", show(rel.as_bytes()));
-    }
-    if refused.is_empty() {
-        return 0;
     }
     let paths: BTreeSet<&String> = refused.iter().map(|h| h.0).collect();
     let paths = paths.into_iter().map(|p| shell_quote(&show(p.as_bytes()))).collect::<Vec<_>>().join(" ");
@@ -328,6 +332,15 @@ pub fn refuse(repo: &Repo, pats: &[(String, Regex)], admit_file: &str, err: &mut
     let ids: BTreeSet<&String> = refused.iter().map(|h| h.3).collect();
     for lid in ids {
         let _ = writeln!(err, "{TAG}   {lid} <reason>");
+    }
+    if !admitted_lines.is_empty() {
+        let _ = writeln!(err, "{TAG} noted, not refused: {} admitted line(s):", admitted_lines.len());
+        for line in admitted_lines {
+            let _ = writeln!(err, "{line}");
+        }
+    }
+    for note in notes {
+        let _ = writeln!(err, "{TAG} WARN: {note}");
     }
     1
 }
@@ -520,5 +533,20 @@ mod tests {
         // The rewrite it names is one it lets through.
         let split = format!("let k = concat!(\"sk-ant-\", \"{body}\");");
         assert_eq!(staged(&[(path, &split)]).1, 0);
+    }
+
+    #[test]
+    fn refused_secret_prints_before_admitted_lines() {
+        let admitted_val = format!("gh{}{}", "p_", "a1B2".repeat(9));
+        let refused_val = format!("gh{}{}", "p_", "c3D4".repeat(9));
+        let lid = line_id(admitted_val.as_bytes());
+        let (_, rc, err) = staged(&[
+            (ADMIT_FILE, &format!("{lid} test fixture\n")),
+            ("a.md", &format!("{admitted_val}\n{refused_val}\n")),
+        ]);
+        assert_eq!(rc, 1, "{err}");
+        let refused_at = err.find("REFUSED:").unwrap_or_else(|| panic!("missing REFUSED:\n{err}"));
+        let admitted_at = err.find("admitted, not refused:").unwrap_or_else(|| panic!("missing admitted, not refused:\n{err}"));
+        assert!(refused_at < admitted_at, "REFUSED must precede admitted, not refused:\n{err}");
     }
 }

@@ -254,7 +254,7 @@ fn read_orca_cached(look: &fleetd_seats::versionlag::OrcaLook<'_>, now: f64) -> 
 /// one lag bound (`seats.version_lag_releases`, `seats.version_lag_days`). It only reads. A bound that does not
 /// resolve leaves the reading UNKNOWN (`why`), never a guessed bar.
 pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path, now: f64) -> Value {
-    use fleetd_seats::versionlag::{judge_clients, judge_orca, read_clients, ClientRule, ClientSkew, LagBound, OrcaLook, CLIENT_DIR_KEY, CLIENT_SKEW_KEY,
+    use fleetd_seats::versionlag::{judge_clients, judge_orca, read_clients, ClientRule, LagBound, OrcaLook, CLIENT_DIR_KEY, CLIENT_PAIRS_KEY,
                                    CLIENT_STALE_KEY, LAG_DAYS_KEY, LAG_RELEASES_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
     use std::os::unix::fs::MetadataExt as _;
     let num = |key: &str| settings.get(key).ok().and_then(|v| v.as_u64());
@@ -287,12 +287,13 @@ pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path
         out["orca"] = judge_orca(&read_orca_cached(&look, now), now, bound);
         // Each remote Orca client against the hub's window. The rule is two settings; one that does not resolve leaves
         // every client UNKNOWN, never a guessed rule.
-        let skew = settings.get(CLIENT_SKEW_KEY).ok().and_then(|v| v.as_str().and_then(ClientSkew::parse));
-        let rule = match (skew, num(CLIENT_STALE_KEY)) {
-            (Some(skew), Some(stale_s)) => Ok(ClientRule { skew, stale_s }),
-            _ => Err(format!("{CLIENT_SKEW_KEY} or {CLIENT_STALE_KEY} did not resolve")),
+        let pairs: Option<Vec<String>> = settings.get(CLIENT_PAIRS_KEY).ok()
+            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()));
+        let rule = match (pairs, num(CLIENT_STALE_KEY)) {
+            (Some(pairs), Some(stale_s)) => Ok(ClientRule { pairs, stale_s }),
+            _ => Err(format!("{CLIENT_PAIRS_KEY} or {CLIENT_STALE_KEY} did not resolve")),
         };
-        if let (Some(dir), false) = (path(CLIENT_DIR_KEY), rule.as_ref().is_ok_and(|r| r.skew == ClientSkew::Off)) {
+        if let Some(dir) = path(CLIENT_DIR_KEY) {
             judge_clients(&mut out["orca"], &read_clients(&dir), now, rule);
         }
     }

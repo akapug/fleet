@@ -56,7 +56,6 @@ pub use select::{audit_of, select, Audit, Unit, CHECKS_KEY};
 
 pub const TEST_RUNG: &str = "[fab push-tests]";
 pub const REPLACED_PREFIX: &str = "PUSH-REPLACED";
-pub const HOLD_END_ENV: &str = "FAB_PUSH_HOLD_END_NS";
 pub const ZERO_RUN: &str = "push.zero_run_answer";
 const ZERO_RUN_REFUSE: &str = "refuse";
 const ZERO_RUN_KEEPER: &str = "keeper";
@@ -121,18 +120,12 @@ pub struct RungSettings {
     pub chat_name: Option<String>,
     /// Resolved per-push priority passed to `fab test --priority` (computed by `push_tests`).
     pub run_priority: Option<String>,
-    pub cancel_wait_s: u64,
-    pub hold_end_ns: Option<u64>,
     pub parts_max: usize,
     /// push.tests_exclude_hosts ([]): hosts excluded from every rung job (joined with caller & per-part avoid).
     pub exclude_hosts: Vec<String>,
     /// push.tests_replace_x (2.0): expected-finish multiplier declared as FAB_REPLACE_X beside FAB_EXPECT_S.
     pub replace_x: f64,
     pub quiet_speed_share: f64,
-    /// Units declared wide (`FAB_PUSH_WIDE`) for this push (retain `QUIET_CORES` through tail release and answers).
-    pub wide_units: BTreeSet<String>,
-    /// land.ticket.* (traintickets.rs): whether a quiet unit an earlier proof ran green stands only on a co-signed ticket.
-    pub tickets: super::traintickets::TicketSettings,
     /// push.warm_selection (true): whether a lane push warms the build of the units it selects, as a detached fab job,
     /// before the land door judges it. WARM_ENV (FAB_PUSH_WARM=0) turns it off for one push.
     pub warm_selection: bool,
@@ -150,14 +143,6 @@ pub struct RungSettings {
     pub plain_audit_floor: bool,
     /// push.tests_audits_left ("refuse"|"keeper", default "refuse"): whether a land refuses when a tree audit is left past budget.
     pub audits_left: String,
-    /// Whether this push is a `--fix` land (`FAB_PUSH_FIX=1` or set directly by caller).
-    pub fix_door: bool,
-    /// push.refusal_widen (default true): whether a receipt proof widens past `push.answer_caused_stop`.
-    pub refusal_widen: bool,
-    /// Whether this push is a receipt proof outside the station lock (`FAB_PUSH_WIDEN=1` or set directly by caller).
-    pub widen_proof: bool,
-    /// Resolved widening flag passed to the answer job (`FAB_PUSH_WIDEN`).
-    pub refusal_widen_active: bool,
     /// push.tests_itemise (default true): compare failing items on shared tip/base reds.
     pub tests_itemise: bool,
     /// push.tests_item_chars (40..=4000, default 300): max characters kept per failing item.
@@ -218,14 +203,10 @@ impl Default for RungSettings {
             fleet_home: None,
             chat_name: None,
             run_priority: None,
-            cancel_wait_s: 30,
-            hold_end_ns: None,
             parts_max: 0,
             exclude_hosts: Vec::new(),
             replace_x: 2.0,
             quiet_speed_share: 0.5,
-            wide_units: BTreeSet::new(),
-            tickets: super::traintickets::TicketSettings::default(),
             warm_selection: true,
             plain_tests: true,
             answer_max: 20,
@@ -234,10 +215,6 @@ impl Default for RungSettings {
             plain_module_max_s: 0,
             plain_audit_floor: true,
             audits_left: ZERO_RUN_REFUSE.into(),
-            fix_door: false,
-            refusal_widen: true,
-            widen_proof: false,
-            refusal_widen_active: false,
             tests_itemise: true,
             tests_item_chars: 300,
             tests_items_max: 400,
@@ -325,9 +302,6 @@ impl RungSettings {
         if let Some(on) = over(&doc, "push.lease_gate_priority", at).and_then(Value::as_bool) {
             s.lease_gate_priority = on;
         }
-        if let Some(n) = int("land.fast.fab_cancel_wait_s", 1, 600) {
-            s.cancel_wait_s = n as u64;
-        }
         if let Some(on) = over(&doc, "push.warm_selection", at).and_then(Value::as_bool) {
             s.warm_selection = on;
         }
@@ -372,9 +346,6 @@ impl RungSettings {
         if let Some(v) = choice("push.tests_audits_left", &[ZERO_RUN_REFUSE, ZERO_RUN_KEEPER]) {
             s.audits_left = v;
         }
-        if let Some(on) = over(&doc, "push.refusal_widen", at).and_then(Value::as_bool) {
-            s.refusal_widen = on;
-        }
         if let Some(on) = over(&doc, "push.tests_itemise", at).and_then(Value::as_bool) {
             s.tests_itemise = on;
         }
@@ -410,10 +381,6 @@ impl RungSettings {
         if let Some(n) = int("push.tests_reuse_lock_s", 1, 60) {
             s.tests_reuse_lock_s = n as u64;
         }
-        s.tickets = super::traintickets::TicketSettings::from_doc(fab_home, &doc, at);
-        s.hold_end_ns = std::env::var(HOLD_END_ENV).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        s.fix_door = std::env::var("FAB_PUSH_FIX").ok().is_some_and(|v| v.trim() == "1");
-        s.widen_proof = std::env::var("FAB_PUSH_WIDEN").ok().is_some_and(|v| v.trim() == "1");
         s
     }
 
@@ -777,20 +744,8 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         let tries = s.reruns;
         let wide_env = std::env::var(piecefork::WIDE_ENV).ok();
         let ans_cores = job::answer_job_cores(&asked, s, wide_env.as_deref());
-        let (eff_stop, widened) = piecefork::effective_answer_stop(
-            s.answer_caused_stop,
-            s.refusal_widen,
-            s.widen_proof,
-            push.land,
-            s.fix_door,
-        );
-        if widened {
-            said.note("REFUSAL WIDEN: receipt proof runs every red unit to name all new reds (push.refusal_widen=true)");
-        }
         let ans_settings = RungSettings {
             reruns: tries,
-            answer_caused_stop: eff_stop,
-            refusal_widen_active: widened,
             ..s.clone()
         };
         let ans_wall = Duration::from_secs(s.answer_s.max(wall));
@@ -960,8 +915,6 @@ pub fn tree_verdict_gate_id(push: &Push<'_>, s: &RungSettings, policy: &str) -> 
         s.rust_test_threads,
         &s.run_priority,
         s.tests_itemise,
-        s.fix_door,
-        s.widen_proof,
     ]);
     fleetd_infra::crypto::sha256_hex(payload.to_string().as_bytes())
 }

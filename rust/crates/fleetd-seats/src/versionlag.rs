@@ -262,6 +262,18 @@ fn gui(look: &OrcaLook, btime: Option<f64>) -> Result<Value, String> {
     Ok(part("gui", pid, version, Some(exe.to_string_lossy().into_owned()), why, start))
 }
 
+/// The running Orca GUI's release — the `gui` part of [`read_orca`] alone: the pid Orca's own runtime file names,
+/// its exe, the `app.asar` beside it. Err says why no release reads: "Orca does not run: …" when no GUI of this
+/// user answers the runtime file, else the part's own reason (its exe or asar did not read).
+pub fn gui_version(look: &OrcaLook) -> Result<String, String> {
+    let btime = crate::gather::Boot::read(look.proc_root).epoch.ok().filter(|b| *b > 0.0);
+    let part = gui(look, btime).map_err(|why| format!("Orca does not run: {why}"))?;
+    part.get("version")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| part.get("why").and_then(Value::as_str).unwrap_or("its version did not read").to_owned())
+}
+
 /// Every daemon of this user, one per socket (an AppImage daemon is two processes, its runtime and the Electron it runs).
 fn daemons(look: &OrcaLook, btime: Option<f64>) -> Result<Vec<Value>, String> {
     let entries = std::fs::read_dir(look.proc_root).map_err(|e| format!("{} did not list ({e})", look.proc_root.display()))?;
@@ -300,13 +312,21 @@ fn daemons(look: &OrcaLook, btime: Option<f64>) -> Result<Vec<Value>, String> {
         }
         if let Some(rec_path) = pid_record {
             got["pid_record"] = json!(&rec_path);
-            if let (Some(k_start_s), Some(recorded_ms)) = (proc_start, read_pid_record_started_ms(Path::new(&rec_path))) {
+            let record = read_pid_record(Path::new(&rec_path));
+            let recorded_ms = record.as_ref().and_then(|d| d.get("startedAtMs")).and_then(Value::as_f64).filter(|v| v.is_finite());
+            // Both incarnation fields decide alone; the drift judges only a record that lacks one.
+            let matched = record.as_ref().and_then(|d| same_incarnation(look.proc_root, pid, d));
+            if matched == Some(false) {
+                got["start_mismatch"] = json!(true);
+                got["start_drift_stuck"] = json!(true);
+            }
+            if let (Some(k_start_s), Some(recorded_ms)) = (proc_start, recorded_ms) {
                 let kernel_ms = k_start_s * 1000.0;
                 let drift_ms = (recorded_ms - kernel_ms).abs().round() as u64;
                 got["started_at_ms"] = json!(recorded_ms);
                 got["kernel_start_ms"] = json!(kernel_ms);
                 got["start_drift_ms"] = json!(drift_ms);
-                got["start_drift_stuck"] = json!(drift_ms > START_DRIFT_LIMIT_MS);
+                got["start_drift_stuck"] = json!(matched.map_or(drift_ms > START_DRIFT_LIMIT_MS, |same| !same));
             }
         }
         by_socket.insert(socket, got);
@@ -314,10 +334,22 @@ fn daemons(look: &OrcaLook, btime: Option<f64>) -> Result<Vec<Value>, String> {
     Ok(by_socket.into_values().collect())
 }
 
-fn read_pid_record_started_ms(path: &Path) -> Option<f64> {
-    let raw = small_cached(path, RECORD_MAX).ok()?;
-    let doc: Value = serde_json::from_str(&raw).ok()?;
-    doc.get("startedAtMs").and_then(Value::as_f64).filter(|v| v.is_finite())
+fn read_pid_record(path: &Path) -> Option<Value> {
+    serde_json::from_str(&small_cached(path, RECORD_MAX).ok()?).ok()
+}
+
+/// Orca's `matchRecordedLinuxIncarnation`: verifies `pid` if present, then when both `linuxStartTicks` and `bootId`
+/// are JS-truthy matches them strictly as strings. None when either is missing/falsy, or `/proc` does not read.
+fn same_incarnation(proc_root: &Path, pid: u32, record: &Value) -> Option<bool> {
+    if record.get("pid").is_some_and(|v| v.as_u64() != Some(u64::from(pid))) {
+        return Some(false);
+    }
+    let js_present = |v: &&Value| matches!(v, Value::Array(_) | Value::Object(_)) || fleetd_infra::json::truthy(v);
+    let ticks_val = record.get("linuxStartTicks").filter(js_present)?;
+    let boot_val = record.get("bootId").filter(js_present)?;
+    let actual_boot = small(&proc_root.join("sys/kernel/random/boot_id"), STAT_MAX).ok()?;
+    let actual_ticks = proc_start_ticks(proc_root, pid)?;
+    Some(ticks_val.as_str() == Some(actual_ticks.as_str()) && boot_val.as_str() == Some(actual_boot.trim()))
 }
 
 fn extract_scope_nonce(cgroup: &str, prefix: &str) -> Option<String> {
@@ -460,6 +492,8 @@ pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64,
     let mut rows = Vec::new();
     let mut current_seats = Vec::new();
     let mut unproven = Vec::new();
+    // Agents per terminal host, old or not: a host is never handed over, so /health says which one they run in.
+    let mut seats_on_host: BTreeMap<u32, usize> = BTreeMap::new();
     let overdue_s = overdue_days as f64 * 86_400.0;
     for (seat, seat_pid) in seats {
         if *seat_pid == 0 {
@@ -491,6 +525,9 @@ pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64,
             cg_hnonce.as_deref().is_some_and(|n| h.nonce.as_deref() == Some(n))
                 || ancestors.contains(&h.pid)
         });
+        if let Some(h) = matched_host {
+            *seats_on_host.entry(h.pid).or_default() += 1;
+        }
 
         let daemon_old = match (matched_daemon, &current_version, &newest_daemon) {
             (Some(d), Some(cv), _) if d.get("version").and_then(Value::as_str).is_some_and(|dv| semver(dv) < semver(cv)) => true,
@@ -542,11 +579,20 @@ pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64,
         }));
     }
 
+    // A host's release is in the app beside it (`<app>/resources/bin/orca-terminal-host`); unread is null, never assumed.
+    let mut used: Vec<&TerminalHostProc> = hosts.iter().filter(|h| seats_on_host.contains_key(&h.pid)).collect();
+    used.sort_by(|a, b| a.started.unwrap_or(0.0).total_cmp(&b.started.unwrap_or(0.0)));
+    let terminal_hosts: Vec<Value> = used.iter().map(|h| {
+        let app = h.exe.as_deref().and_then(|exe| Path::new(exe).ancestors().nth(3));
+        json!({"pid": h.pid, "version": app.and_then(|dir| asar_version(&dir.join(ASAR))), "started": h.started,
+               "seats": seats_on_host.get(&h.pid)})
+    }).collect();
+
     rows.sort_by(|a, b| {
         a.get("seat").and_then(Value::as_str).cmp(&b.get("seat").and_then(Value::as_str))
     });
 
-    // Daemons whose recorded `startedAtMs` (`daemon-vNN.pid`) drifts > 1,500 ms from kernel `btime + start_ticks`
+    // Daemons whose record (`daemon-vNN.pid`) does not match the process: its incarnation, or else its `startedAtMs`,
     // cannot be handed over by a newer Orca and stay stuck from their first minute.
     let mut drifted_daemons: Vec<Value> = daemon_list
         .iter()
@@ -559,6 +605,7 @@ pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64,
                 "pid_record": d.get("pid_record").and_then(Value::as_str),
                 "started_at_ms": d.get("started_at_ms").and_then(Value::as_f64),
                 "kernel_start_ms": d.get("kernel_start_ms").and_then(Value::as_f64),
+                "mismatch": d.get("start_mismatch").and_then(Value::as_bool).unwrap_or(false),
                 "drift_ms": d.get("start_drift_ms").and_then(Value::as_u64),
                 "limit_ms": START_DRIFT_LIMIT_MS,
             })
@@ -601,10 +648,14 @@ pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64,
             let ver = d.get("version").and_then(Value::as_str).unwrap_or("unknown");
             let pid = d.get("pid").and_then(Value::as_u64).unwrap_or(0);
             let drift = d.get("drift_ms").and_then(Value::as_u64).unwrap_or(0);
-            format!("daemon {ver} pid {pid} drifted {drift} ms (limit {START_DRIFT_LIMIT_MS} ms)")
+            if d.get("mismatch").and_then(Value::as_bool) == Some(true) {
+                format!("daemon {ver} pid {pid}: its start ticks or boot id do not match")
+            } else {
+                format!("daemon {ver} pid {pid} drifted {drift} ms (limit {START_DRIFT_LIMIT_MS} ms)")
+            }
         }).collect();
         let noun = if drifted_count == 1 { "daemon" } else { "daemons" };
-        format!("{seat_line}; {drifted_count} {noun} cannot hand over (startedAtMs drift > {START_DRIFT_LIMIT_MS} ms): {}", ds.join("; "))
+        format!("{seat_line}; {drifted_count} {noun} cannot hand over: {}", ds.join("; "))
     };
 
     json!({
@@ -615,6 +666,8 @@ pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64,
         "drifted_count": drifted_count,
         "current_version": current_version,
         "current_exe": current_exe,
+        "installed_version": gui_part.as_ref().and_then(|g| g.get("version")),
+        "terminal_hosts": terminal_hosts,
         "line": line,
         "seats": rows,
         "current_seats": current_seats,
@@ -882,46 +935,24 @@ pub fn judge_orca(reading: &Value, now: f64, bound: LagBound) -> Value {
 
 /// Where the client records are read (the orca-client-check job (beside orca-release-check) writes one `<host>.json` per client); empty: none.
 pub const CLIENT_DIR_KEY: &str = "seats.orca_client_version_dir";
-/// Which difference between a client's release and the hub window's reads red: `any`, `older` (the client only), `off`.
-pub const CLIENT_SKEW_KEY: &str = "seats.orca_client_skew";
+/// What is known about typing between two releases: words `CLIENT:HUB:ok` (tried) or `CLIENT:HUB:bad` (known to fail).
+pub const CLIENT_PAIRS_KEY: &str = "seats.orca_client_pairs";
 /// How old a client record may be, in seconds, before it is too old to judge.
 pub const CLIENT_STALE_KEY: &str = "seats.orca_client_stale_s";
 
-/// Which client/hub difference reads red ([`CLIENT_SKEW_KEY`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClientSkew {
-    /// Any difference, either side newer.
-    Any,
-    /// Only a client older than the hub; a newer client reads yellow (the hub lags).
-    Older,
-    /// Clients are not read.
-    Off,
-}
-
-impl ClientSkew {
-    pub fn parse(word: &str) -> Option<Self> {
-        match word.trim() {
-            "any" => Some(Self::Any),
-            "older" => Some(Self::Older),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Any => "any",
-            Self::Older => "older",
-            Self::Off => "off",
-        }
-    }
-}
-
-/// The client rule: [`CLIENT_SKEW_KEY`] and [`CLIENT_STALE_KEY`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The client rule: [`CLIENT_PAIRS_KEY`] and [`CLIENT_STALE_KEY`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientRule {
-    pub skew: ClientSkew,
+    pub pairs: Vec<String>,
     pub stale_s: u64,
+}
+
+impl ClientRule {
+    /// Whether the pairs name `client` against `hub` with `word` (`ok` or `bad`).
+    fn says(&self, client: &str, hub: &str, word: &str) -> bool {
+        let want = format!("{client}:{hub}:{word}");
+        self.pairs.iter().any(|p| p.trim() == want)
+    }
 }
 
 pub fn utc(epoch: f64) -> String {
@@ -979,12 +1010,10 @@ pub fn read_clients(dir: &Path) -> Value {
 
 /// Judge each client of `clients` ([`read_clients`]) against the hub's window in `judged` ([`judge_orca`]'s line): the
 /// parts join the line's, each with `color` and `detail`, and the line takes the worst color. Green: the client runs the
-/// window's release. Red: they differ as the rule's skew names. Yellow: the rule did not resolve, either release is
-/// unread, a newer client under `older`, or a record older than the rule's `stale_s` (a reading too old to judge).
+/// window's release, or the pair is `ok`. Red: the pair is `bad`. Yellow: another release not tried (Orca lets releases
+/// differ and tells the client itself when it refuses one), the rule did not resolve, either release is unread, or a
+/// record older than the rule's `stale_s` (a reading too old to judge).
 pub fn judge_clients(judged: &mut Value, clients: &Value, now: f64, rule: Result<ClientRule, String>) {
-    if rule.as_ref().is_ok_and(|r| r.skew == ClientSkew::Off) {
-        return;
-    }
     let parts = judged.get("parts").and_then(Value::as_array).cloned().unwrap_or_default();
     let hub = parts.iter().find(|p| p.get("role").and_then(Value::as_str) == Some("gui"));
     let hub_pid = hub.and_then(|p| p.get("pid")).and_then(Value::as_u64).unwrap_or(0);
@@ -1010,7 +1039,7 @@ pub fn judge_clients(judged: &mut Value, clients: &Value, now: f64, rule: Result
         let why = c.get("why").and_then(Value::as_str).map(|w| format!("; last try: {w}")).unwrap_or_default();
         let seen = read_at.map_or_else(|| "never read".to_owned(), |t| format!("read {}", utc(t)));
         let (color, detail) = match (&rule, &version, &hub_v) {
-            (Err(e), _, _) => ("yellow", format!("client {host}: {e}: UNKNOWN rule, never judged ({CLIENT_SKEW_KEY} any|older|off, {CLIENT_STALE_KEY})")),
+            (Err(e), _, _) => ("yellow", format!("client {host}: {e}: UNKNOWN rule, never judged ({CLIENT_PAIRS_KEY}, {CLIENT_STALE_KEY})")),
             (_, None, _) => ("yellow", format!("client {host}: UNKNOWN release, never judged ({seen}{why})")),
             (_, Some(cv), None) => ("yellow", format!("client {host} pid {pid} runs {cv} ({seen}); {hub_words}: UNKNOWN, never judged")),
             (Ok(r), Some(cv), Some(hv)) => {
@@ -1024,15 +1053,16 @@ pub fn judge_clients(judged: &mut Value, clients: &Value, now: f64, rule: Result
                             same += 1;
                             ("green", format!("client {host} pid {pid} runs {cv} ({seen}), the same as {hub_words}"))
                         }
-                        Some(ord) => {
+                        Some(_) => {
                             differ += 1;
-                            let older = ord == std::cmp::Ordering::Less;
-                            let red = r.skew == ClientSkew::Any || older;
-                            let side = if older { "the client" } else { "the hub" };
-                            (if red { "red" } else { "yellow" },
-                             format!("client {host} pid {pid} runs {cv} ({seen}); {hub_words}: they differ ({CLIENT_SKEW_KEY} {}), {side} is older: \
-                                      panes typed from {host} may not reach the hub until the owner updates {side}; an agent never relaunches Orca",
-                                     r.skew.word()))
+                            let (color, known) = if r.says(cv, hv, "bad") {
+                                ("red", "typing between these two is known to fail: bring both to one release")
+                            } else if r.says(cv, hv, "ok") {
+                                ("green", "typing between these two was tried")
+                            } else {
+                                ("yellow", "typing between these two was not tried: if a pane takes no typing, reopen or update Orca there")
+                            };
+                            (color, format!("client {host} pid {pid} runs {cv} ({seen}); {hub_words}: {known} ({CLIENT_PAIRS_KEY})"))
                         }
                         None => ("yellow", format!("client {host} pid {pid} runs {cv} ({seen}); {hub_words}: UNKNOWN comparison")),
                     }

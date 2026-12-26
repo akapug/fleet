@@ -3178,7 +3178,7 @@ pub fn pending_oneshots(hist: &[(i64, Value)]) -> Vec<PendingOneshot> {
 }
 
 /// The job id out of a scheduled-task result's text: `(?:Scheduled (?:one-shot|recurring) task|Created job)\s+([0-9A-Za-z_-]+)`.
-fn scheduled_job_id(text: &str) -> Option<String> {
+pub(crate) fn scheduled_job_id(text: &str) -> Option<String> {
     for head in ["Scheduled one-shot task", "Scheduled recurring task", "Created job"] {
         if let Some(at) = text.find(head) {
             let mut i = at + head.len();

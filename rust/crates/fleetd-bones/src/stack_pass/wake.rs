@@ -19,7 +19,7 @@ use super::layers::P50_LEG;
 use super::look::{safe_duration_secs, Held as Hub, LookSettings, LOOK};
 use super::{broken_reading, layer_index, legs_phrase, view, LayerRow, LayerState, LAYERS};
 use crate::bnw::Tell;
-use crate::holder::{choose, Asked, Away, Holders};
+use crate::holder::{Asked, Duties, Holders};
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Answer, Breach, Obligation};
 use crate::settings::file_values;
@@ -225,20 +225,19 @@ impl WakeSettings {
     }
 
     /// Who a page about `layer` asks (holder.rs); None: no seat is named, and no wake goes.
-    pub fn ask(&self, layer: &str, away: &Away) -> Option<Asked> {
-        let duty = format!("layer:{layer}");
-        let named = self.holders.named(&duty).or(self.land_owner.as_deref().filter(|_| layer == "land"));
-        choose(&duty, named, away, || self.seat().map(str::to_owned))
+    pub fn ask(&self, layer: &str, duties: &Duties) -> Option<Asked> {
+        let land_owner = self.land_owner.as_deref().filter(|_| layer == "land");
+        duties.ask_by(&self.holders, &format!("layer:{layer}"), land_owner, || self.seat().map(str::to_owned))
     }
 
     /// Who an obligation of this remedy asks as its page goes; None: the seat it was opened on (a seat's own births, a
     /// clear to the seat that was told, no seat named).
-    fn asks_now(&self, args: &Value, away: &Away) -> Option<Asked> {
-        if args.get("settings_rise").is_some() { return self.ask("work", away) }
-        if args.get("births_rise").is_some() { return self.ask("hub", away) }
-        let asked = self.ask(args["layer"].as_str()?, away)?;
+    fn asks_now(&self, args: &Value, duties: &Duties) -> Option<Asked> {
+        if args.get("settings_rise").is_some() { return self.ask("work", duties) }
+        if args.get("births_rise").is_some() { return self.ask("hub", duties) }
+        let asked = self.ask(args["layer"].as_str()?, duties)?;
         if args["layer"] != "land" { return Some(asked) }
-        let round = self.land_notices(away);
+        let round = self.land_notices(duties);
         let seat = round.get((args["notice"].as_u64()?.checked_sub(1)? as usize).checked_rem(round.len())?)?;
         Some(if *seat == asked.seat { asked } else { Asked { seat: seat.clone(), why: None } })
     }
@@ -250,8 +249,8 @@ impl WakeSettings {
 
     /// Who one round of a land breach's notices goes to, first to last: the land owner until the escalation, then the
     /// lead and the chain, each once. Empty: no seat is named.
-    fn land_notices(&self, away: &Away) -> Vec<String> {
-        let Some(Asked { seat: owner, .. }) = self.ask("land", away) else { return Vec::new() };
+    fn land_notices(&self, duties: &Duties) -> Vec<String> {
+        let Some(Asked { seat: owner, .. }) = self.ask("land", duties) else { return Vec::new() };
         let mut out = vec![owner.clone(); self.breach.escalate_after - 1];
         let mut told = std::collections::BTreeSet::from([norm_seat(&owner), String::new()]);
         out.extend(self.seat().into_iter().chain(self.breach.chain.iter().map(String::as_str)).filter(|s| told.insert(norm_seat(s))).map(norm_seat));
@@ -412,7 +411,8 @@ impl Episodes {
 struct Front {
     pid: u32,
     proc_root: PathBuf,
-    away: Away,
+    duties: Duties,
+    job_parts: crate::PassPartsRead,
 }
 
 struct Wake {
@@ -489,15 +489,15 @@ impl Body for Wake {
         let broken: Vec<(String, i64)> =
             rows.iter().filter(|r| r.state == LayerState::Broken).map(|r| (r.layer.clone(), ep.onsets[&r.layer])).collect();
         let key = (!broken.is_empty()).then(|| broken.iter().map(|(n, at)| format!("{n}@{at}")).collect::<Vec<_>>().join(" "));
-        let away = &self.front.away;
-        let work = settings.ask("work", away);
+        let duties = &self.front.duties;
+        let work = settings.ask("work", duties);
         let mut obs = ep.settings_rises(work.as_ref().map(|a| a.seat.as_str()), ctx.now);
         obs.extend(ep.land_clear_obligations(ctx.now));
         if broken.iter().any(|(name, _)| name == "land") {
             obs.extend(ep.land.iter().flat_map(|pages| self.land_notices(&settings, pages)));
         }
         for (name, at) in broken.iter().filter(|(name, _)| name != "land") {
-            if let Some(asked) = settings.ask(name, away) { self.opener.follow(&format!("stack/{name}/{at}"), &asked.seat) }
+            if let Some(asked) = settings.ask(name, duties) { self.opener.follow(&format!("stack/{name}/{at}"), &asked.seat) }
         }
         if key.is_none() || key == ep.key {
             ep.key = key;
@@ -509,7 +509,7 @@ impl Body for Wake {
         ep.threads.retain(|id, _| open.contains(id));
         for (name, at) in broken {
             if name == "land" { continue }
-            let Some(asked) = settings.ask(&name, away) else { continue };
+            let Some(asked) = settings.ask(&name, duties) else { continue };
             let id = format!("stack/{name}/{at}");
             if name == "hub" && settings.card.enabled && !ep.threads.contains_key(&id) {
                 // The first half of the card's front CPU parts, read once as the episode's obligation opens: the page
@@ -556,7 +556,7 @@ impl Wake {
     /// leg may be told yet.
     fn land_notices(&self, settings: &WakeSettings, pages: &LandPages) -> Vec<Obligation> {
         if pages.owed().next().is_none() { return Vec::new() }
-        let round = settings.land_notices(&self.front.away);
+        let round = settings.land_notices(&self.front.duties);
         let Some(seat) = (pages.sent as usize).checked_rem(round.len()).and_then(|i| round.get(i)) else { return Vec::new() };
         let n = pages.sent + 1;
         let open = |id: String, due: f64| self.page(id, seat, "land", pages.at, due, n);
@@ -597,7 +597,7 @@ impl Wake {
             hold(&self.hub).wake_error = said;
         }
         let Some(held) = storm.filter(|s| !s.paged && ep.opened != Some(s.at)) else { return Outcome::Unchanged };
-        let Some(Asked { seat, .. }) = settings.ask("hub", &self.front.away) else { return Outcome::Unchanged };
+        let Some(Asked { seat, .. }) = settings.ask("hub", &self.front.duties) else { return Outcome::Unchanged };
         ep.opened = Some(held.at);
         drop(ep);
         // What the look read at the storm's first look; a storm held over a restart has only what reads now.
@@ -623,6 +623,7 @@ impl Wake {
             python_steady: None,
             rungs: None,
             births_from: from.as_ref(),
+            clock_job_parts: None,
         };
         let card = item.map_or_else(Vec::new, |i| for_items(&[i], &facts, &settings.card));
         let at = held.at;
@@ -737,6 +738,12 @@ fn wake(
             Err(why) => undelivered(state_root, &why),
         };
     }
+    if let (Some(_), Some(text)) = (b.args["guard_fact"].as_str(), b.args["text"].as_str()) {
+        return match tell_once(tell, b.owner, text, b.id) {
+            Ok(()) => Answer::Done(format!("told @{} of a guard fact over its cap", b.owner)),
+            Err(why) => undelivered(state_root, &why),
+        };
+    }
     if b.args["land_clear"].as_bool() == Some(true) {
         let episode = b.id.split("/clear/").next().unwrap_or(b.id);
         let text = format!("@{} {episode} cleared: {}. fleet q stack", b.owner, b.why);
@@ -779,6 +786,12 @@ fn wake(
         }
     }
     let baseline = hold(episodes).threads.remove(b.id);
+    let clock_job_parts = row
+        .items
+        .iter()
+        .find(|i| i.state == LayerState::Broken && i.item == "bones clock job")
+        .and_then(|i| i.reading.split_whitespace().next())
+        .map(|job| (job.to_owned(), (front.job_parts)(job)));
     let facts = Facts {
         pid: front.pid,
         proc_root: &front.proc_root,
@@ -787,6 +800,7 @@ fn wake(
         python_steady: None,
         rungs: None,
         births_from: None,
+        clock_job_parts: clock_job_parts.as_ref(),
     };
     let index = layer_index(layer).unwrap_or(0) + 1;
     let mut text = format!(
@@ -807,7 +821,7 @@ fn wake(
         };
     }
     // The typical wait is the owner's and the lead's both: a round that names one seat a notice told the lead a day late.
-    let held_by = settings.ask("land", &front.away).map(|a| a.seat);
+    let held_by = settings.ask("land", &front.duties).map(|a| a.seat);
     let owner = held_by.as_deref();
     let typical = hold(episodes).land.as_ref().is_some_and(|p| p.owed().any(|leg| leg == P50_LEG));
     let mut told: Vec<&str> = vec![seat];
@@ -934,7 +948,11 @@ fn seat_births_page(
         let did = why.as_ref().map_or_else(|| format!(": stopped {}", stopped.len()), |why| format!(": not stopped: {why}"));
         (births::stop_text(&s, &run, &stopped, why.as_deref()), did)
     };
-    let key = format!("bones/stack/seat-births/{step}/{}/{}", run.unit, run.since as i64);
+    let key_tag = b.args["key_tag"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| (run.since as i64).to_string());
+    let key = format!("bones/stack/seat-births/{step}/{}/{key_tag}", run.unit);
     match tell(seat, &text, &key) {
         Ok(()) => Answer::Done(format!("{step} @{seat} for {}{did}", run.unit)),
         Err(e) => Answer::Done(format!("seat births {step} undelivered: {e}{did}")),
@@ -992,11 +1010,16 @@ pub fn mount_bar(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u3
         }
     }
     let episodes = Arc::new(Mutex::new(held));
-    let front = Front { pid, proc_root: proc_root.to_path_buf(), away: bones.duties().away };
+    let front = Front {
+        pid,
+        proc_root: proc_root.to_path_buf(),
+        duties: bones.duties(),
+        job_parts: bones.pass_parts_reader(),
+    };
     let (ground, eps, root, wake_front, bar, opener) =
         (Arc::clone(hub), Arc::clone(&episodes), state_root.clone(), front.clone(), bar, bones.opener());
     bones.remedy(REMEDY, true, Box::new(move |b: &Breach| {
-        let Some(asked) = WakeSettings::load(&root).asks_now(b.args, &wake_front.away) else {
+        let Some(asked) = WakeSettings::load(&root).asks_now(b.args, &wake_front.duties) else {
             return wake(&ground, &eps, &root, &wake_front, &tell, &bar, b);
         };
         if asked.seat != b.owner { opener.reown(b.id, &asked.seat) }
@@ -1071,7 +1094,7 @@ mod rise_tests {
             assert!(!restored.debt[0].observe(Some(1), 101.0));
             let ob = restored.settings_rises(Some("lead"), SystemTime::UNIX_EPOCH).pop().unwrap();
             let breach = Breach { id: &ob.id, owner: &ob.owner, args: &ob.args, why: &ob.why };
-            let front = Front { pid: 1, proc_root: dir.clone(), away: Arc::new(|_| None) };
+            let front = Front { pid: 1, proc_root: dir.clone(), duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)), job_parts: Arc::new(|_| Vec::new()) };
             let bar = SeatBar::default();
             wake(&Hub::default(), &Mutex::new(restored), &dir, &front, &tell, &bar, &breach)
         };
@@ -1172,7 +1195,8 @@ mod hardening_w2_tests {
             front: Front {
                 pid: std::process::id(),
                 proc_root: dir.join("proc"),
-                away: Arc::new(|_| None),
+                duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)),
+                job_parts: Arc::new(|_| Vec::new()),
             },
         };
         let mut ctx = Ctx::for_test(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));

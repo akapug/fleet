@@ -183,16 +183,10 @@ pub fn env_of(pid: i32, uid: u32, keep: impl Fn(&str) -> bool) -> Option<Map<Str
                     euid == uid
                 }
             };
-            if !euid_ok || hit.raw_empty {
+            if !euid_ok || hit.raw.is_empty() {
                 return None;
             }
-            let mut env = Map::new();
-            for (name, val) in hit.env.iter() {
-                if keep(name) {
-                    env.insert(name.clone(), val.clone());
-                }
-            }
-            return Some(env);
+            return Some(environ_of(&hit.raw, keep));
         }
         let status = std::fs::read_to_string(format!("{proc_dir}/status")).ok()?;
         if effective_uid(&status) != Some(uid) {
@@ -202,25 +196,76 @@ pub fn env_of(pid: i32, uid: u32, keep: impl Fn(&str) -> bool) -> Option<Map<Str
         if proc_identity(&proc_dir).ok()? != before {
             return None;
         }
-        let parsed = environ(&raw);
-        let raw_empty = raw.is_empty();
-        insert_proc_environ(proc_environ_cache(), &proc_dir, before, env_meta, Arc::new(parsed.clone()), raw_empty, Some(uid));
-        if raw_empty {
-            return None;
-        }
-        let mut env = Map::new();
-        for (name, val) in parsed {
-            if keep(&name) {
-                env.insert(name, val);
-            }
-        }
-        Some(env)
+        let env = (!raw.is_empty()).then(|| environ_of(&raw, keep));
+        insert_proc_environ(proc_environ_cache(), &proc_dir, before, env_meta, raw, Some(uid));
+        env
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (uid, keep);
         None
     }
+}
+
+/// Same-uid proof with no requested environment variables (e.g. keyless `settings.cli_read`):
+/// verifies `euid == uid` and a non-empty `/proc/<pid>/environ` by reading at most 1 byte,
+/// without reading the full ~10 KiB environ or inserting ephemeral CLI PIDs into `PROC_ENVIRON_CACHE`.
+#[cfg(not(target_os = "macos"))]
+pub fn same_uid_alive(pid: i32, uid: u32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        same_uid_alive_in(&format!("/proc/{pid}"), uid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = uid;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn same_uid_alive_in(proc_dir: &str, uid: u32) -> bool {
+    use std::io::Read as _;
+    let Ok(env_meta) = stat_environ(proc_dir) else {
+        return false;
+    };
+    let Ok(before) = proc_identity(proc_dir) else {
+        return false;
+    };
+    if let Some(hit) = lookup_proc_environ(proc_environ_cache(), proc_dir, &before, env_meta) {
+        if hit.verified_euid == Some(uid) {
+            return !hit.raw.is_empty();
+        }
+    }
+    // fail-open-allow: FAIL-CLOSED: an unread peer status fails same-uid proof (returns false)
+    let Ok(status) = std::fs::read_to_string(format!("{proc_dir}/status")) else {
+        return false;
+    };
+    if effective_uid(&status) != Some(uid) {
+        return false;
+    }
+    // fail-open-allow: FAIL-CLOSED: an unread peer environ fails same-uid proof (returns false)
+    let Ok(mut f) = fleetd_infra::fs::open_no_follow(
+        Path::new(&format!("{proc_dir}/environ")),
+        std::fs::OpenOptions::new().read(true),
+        false,
+    ) else {
+        return false;
+    };
+    let mut byte = [0u8; 1];
+    let non_empty = matches!(f.read(&mut byte), Ok(1));
+    if !non_empty {
+        return false;
+    }
+    proc_identity(proc_dir).is_ok_and(|after| after == before)
+}
+
+#[cfg(target_os = "macos")]
+pub fn same_uid_alive(pid: i32, uid: u32) -> bool {
+    env_of(pid, uid, |_: &str| false).is_some()
 }
 
 /// The names `keep` admits from the environment of the process at `pid` on macOS, verified against
@@ -250,18 +295,25 @@ fn effective_uid(status: &str) -> Option<u32> {
 
 #[cfg(any(target_os = "linux", test))]
 fn environ(raw: &[u8]) -> Map<String, Value> {
+    environ_of(raw, |_| true)
+}
+
+/// [`environ`] of the names `keep` admits.
+#[cfg(any(target_os = "linux", test))]
+fn environ_of(raw: &[u8], keep: impl Fn(&str) -> bool) -> Map<String, Value> {
     let mut env = Map::new();
     for row in raw.split(|b| *b == 0) {
         if let Some(eq) = row.iter().position(|b| *b == b'=') {
-            let name = String::from_utf8_lossy(&row[..eq]).into_owned();
-            let value = String::from_utf8_lossy(&row[eq + 1..]).into_owned();
-            env.insert(name, Value::String(value));
+            let name = String::from_utf8_lossy(&row[..eq]);
+            if keep(&name) {
+                env.insert(name.into_owned(), Value::String(String::from_utf8_lossy(&row[eq + 1..]).into_owned()));
+            }
         }
     }
     env
 }
 
-const PROC_ENVIRON_CACHE_MAX_ENTRIES: usize = 1024;
+const PROC_ENVIRON_CACHE_MAX_ENTRIES: usize = 4096;
 const PROC_ENVIRON_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const PROC_NANOS_PER_SEC: i128 = 1_000_000_000;
@@ -293,8 +345,8 @@ struct ProcEnvironEntry {
     tick: u64,
     ident: ProcIdentity,
     meta: EnvironMeta,
-    env: Arc<Map<String, Value>>,
-    raw_empty: bool,
+    /// As the kernel gave it: each reader makes its own map anyway, and a map of it is three times the bytes.
+    raw: Arc<[u8]>,
     verified_euid: Option<u32>,
     approx_bytes: usize,
 }
@@ -362,8 +414,7 @@ fn stat_environ(proc_dir: &str) -> Result<EnvironMeta, Unreadable> {
 
 #[cfg(target_os = "linux")]
 struct CachedProcEnviron {
-    env: Arc<Map<String, Value>>,
-    raw_empty: bool,
+    raw: Arc<[u8]>,
     verified_euid: Option<u32>,
 }
 
@@ -387,8 +438,7 @@ fn lookup_proc_environ(
     let entry = cache.entries.get_mut(proc_dir)?;
     entry.tick = tick;
     Some(CachedProcEnviron {
-        env: Arc::clone(&entry.env),
-        raw_empty: entry.raw_empty,
+        raw: Arc::clone(&entry.raw),
         verified_euid: entry.verified_euid,
     })
 }
@@ -409,25 +459,46 @@ fn insert_proc_environ(
     proc_dir: &str,
     ident: ProcIdentity,
     meta: EnvironMeta,
-    env: Arc<Map<String, Value>>,
-    raw_empty: bool,
+    raw: Vec<u8>,
     verified_euid: Option<u32>,
 ) {
     let approx_bytes = 128
         + proc_dir.len()
         + ident.comm.capacity()
-        + fleetd_infra::heap::HeapSize::heap_bytes(env.as_ref());
+        + raw.len();
     if approx_bytes > PROC_ENVIRON_CACHE_MAX_BYTES / 2 {
         return;
     }
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(old) = cache.entries.remove(proc_dir) {
-        cache.total_bytes = cache.total_bytes.saturating_sub(old.approx_bytes);
+    let mut cache_guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = cache_guard.entries.remove(proc_dir) {
+        cache_guard.total_bytes = cache_guard.total_bytes.saturating_sub(old.approx_bytes);
     }
-    while cache.entries.len() >= PROC_ENVIRON_CACHE_MAX_ENTRIES
-        || cache.total_bytes.saturating_add(approx_bytes) > PROC_ENVIRON_CACHE_MAX_BYTES
+    if cache_guard.entries.len() >= PROC_ENVIRON_CACHE_MAX_ENTRIES
+        || cache_guard.total_bytes.saturating_add(approx_bytes) > PROC_ENVIRON_CACHE_MAX_BYTES
     {
-        let Some(oldest) = cache
+        let candidates: Vec<(String, u64)> = cache_guard
+            .entries
+            .iter()
+            .map(|(k, e)| (k.clone(), e.tick))
+            .collect();
+        drop(cache_guard);
+        let dead: Vec<(String, u64)> = candidates
+            .into_iter()
+            .filter(|(k, _)| std::fs::symlink_metadata(k).is_err())
+            .collect();
+        cache_guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, tick) in dead {
+            if cache_guard.entries.get(&k).is_some_and(|e| e.tick == tick) {
+                if let Some(old) = cache_guard.entries.remove(&k) {
+                    cache_guard.total_bytes = cache_guard.total_bytes.saturating_sub(old.approx_bytes);
+                }
+            }
+        }
+    }
+    while cache_guard.entries.len() >= PROC_ENVIRON_CACHE_MAX_ENTRIES
+        || cache_guard.total_bytes.saturating_add(approx_bytes) > PROC_ENVIRON_CACHE_MAX_BYTES
+    {
+        let Some(oldest) = cache_guard
             .entries
             .iter()
             .min_by_key(|(_, e)| e.tick)
@@ -435,21 +506,20 @@ fn insert_proc_environ(
         else {
             break;
         };
-        if let Some(old) = cache.entries.remove(&oldest) {
-            cache.total_bytes = cache.total_bytes.saturating_sub(old.approx_bytes);
+        if let Some(old) = cache_guard.entries.remove(&oldest) {
+            cache_guard.total_bytes = cache_guard.total_bytes.saturating_sub(old.approx_bytes);
         }
     }
-    cache.tick = cache.tick.wrapping_add(1);
-    let tick = cache.tick;
-    cache.total_bytes = cache.total_bytes.saturating_add(approx_bytes);
-    cache.entries.insert(
+    cache_guard.tick = cache_guard.tick.wrapping_add(1);
+    let tick = cache_guard.tick;
+    cache_guard.total_bytes = cache_guard.total_bytes.saturating_add(approx_bytes);
+    cache_guard.entries.insert(
         proc_dir.to_owned(),
         ProcEnvironEntry {
             tick,
             ident,
             meta,
-            env,
-            raw_empty,
+            raw: raw.into(),
             verified_euid,
             approx_bytes,
         },
@@ -471,7 +541,7 @@ fn read_proc_dir_through(cache: &Mutex<ProcEnvironCache>, proc_dir: &str) -> Res
     let before = proc_identity(proc_dir).map_err(|e| named(&e))?;
     if let Some(hit) = lookup_proc_environ(cache, proc_dir, &before, env_meta) {
         return Ok(Caller {
-            env: hit.env.as_ref().clone(),
+            env: environ(&hit.raw),
             cwd: cwd.to_string_lossy().into_owned(),
         });
     }
@@ -482,15 +552,7 @@ fn read_proc_dir_through(cache: &Mutex<ProcEnvironCache>, proc_dir: &str) -> Res
         return Err(Unreadable("ProcessLookupError"));
     }
     let env_map = environ(&raw);
-    insert_proc_environ(
-        cache,
-        proc_dir,
-        before,
-        env_meta,
-        Arc::new(env_map.clone()),
-        raw.is_empty(),
-        None,
-    );
+    insert_proc_environ(cache, proc_dir, before, env_meta, raw, None);
     Ok(Caller {
         env: env_map,
         cwd: cwd_fresh.to_string_lossy().into_owned(),
@@ -835,18 +897,7 @@ mod tests {
         }
         let mut dirs = Vec::with_capacity(700);
         for idx in 0..700u64 {
-            let pdir = base.join(format!("proc_{idx}"));
-            std::fs::create_dir_all(&pdir).unwrap();
-            let stat = format!(
-                "{} (agent) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 {} 100 200 300 400 500 {} 0\n",
-                50_000 + idx,
-                90_000 + idx,
-                0x7fff_0000u64 + idx * 16
-            );
-            std::fs::write(pdir.join("stat"), stat).unwrap();
-            std::fs::write(pdir.join("environ"), &env_bytes).unwrap();
-            std::os::unix::fs::symlink(&cwd, pdir.join("cwd")).unwrap();
-            dirs.push(pdir.to_string_lossy().into_owned());
+            dirs.push(write_synthetic_proc_dir(&base, &format!("proc_{idx}"), 50_000 + idx, &cwd, &env_bytes));
         }
 
         let cache = Mutex::new(ProcEnvironCache::default());
@@ -868,6 +919,91 @@ mod tests {
             warm_rchar < 512 * 1024,
             "700 warm read_proc_dir calls read {warm_rchar} B (expected < 512 KiB; byte-cap thrash re-reads ~16+ KiB environ per evicted caller)"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_synthetic_proc_dir(base: &Path, name: &str, pid: u64, cwd: &Path, env_bytes: &[u8]) -> String {
+        let pdir = base.join(name);
+        std::fs::create_dir_all(&pdir).unwrap();
+        let stat = format!(
+            "{pid} (agent) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 {} 100 200 300 400 500 {} 0\n",
+            10_000 + pid,
+            0x7fff_0000u64 + pid * 16
+        );
+        std::fs::write(pdir.join("stat"), stat).unwrap();
+        std::fs::write(pdir.join("environ"), env_bytes).unwrap();
+        std::os::unix::fs::symlink(cwd, pdir.join("cwd")).unwrap();
+        pdir.to_string_lossy().into_owned()
+    }
+
+    // danger: stuck: dead ephemeral hook PIDs fill front.caller.proc_environ to 32 MiB/32 MiB and evict active long-lived callers
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_proc_entries_are_reaped_before_evicting_live_callers() {
+        let base = std::env::temp_dir().join(format!(
+            "fleetd-front-caller-reap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cwd = base.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut big_env = b"FLEET_CHAT_NAME=live-seat\0HOME=/mock/live\0".to_vec();
+        big_env.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        let live_dir = write_synthetic_proc_dir(&base, "live_0", 1000, &cwd, &big_env);
+
+        let cache = Mutex::new(ProcEnvironCache::default());
+        // Insert live caller first (oldest tick = 1).
+        let _ = read_proc_dir_through(&cache, &live_dir).expect("cold live");
+
+        // Fill cache past its 32 MiB byte cap with 600 ephemeral callers (~64 KiB each = ~38 MiB) that then exit (dir removed).
+        for idx in 1..=600u64 {
+            let d = write_synthetic_proc_dir(&base, &format!("dead_{idx}"), 1000 + idx, &cwd, &big_env);
+            let _ = read_proc_dir_through(&cache, &d).expect("cold dead");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        // The live caller MUST still be warm in cache (dead entries reaped before evicting live_0), reading only ~stat (< 4 KiB), not 64 KiB environ.
+        let r0 = thread_rchar();
+        let c = read_proc_dir_through(&cache, &live_dir).expect("warm live");
+        let warm_rchar = thread_rchar().saturating_sub(r0);
+        assert_eq!(c.env.get("FLEET_CHAT_NAME").and_then(Value::as_str), Some("live-seat"));
+        assert!(
+            warm_rchar < 4096,
+            "live caller was evicted by dead ephemeral PIDs and re-read {warm_rchar} B (expected < 4 KiB)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // danger: stuck: keyless settings.cli_read previously read the full ~10 KiB /proc/<pid>/environ and polluted PROC_ENVIRON_CACHE just to prove same-uid
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_uid_alive_proves_peer_with_one_environ_byte_and_zero_cache_pollution() {
+        let base = std::env::temp_dir().join(format!(
+            "fleetd-front-caller-uid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cwd = base.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut big_env = b"A=1\0".to_vec();
+        big_env.extend(std::iter::repeat_n(b'z', 64 * 1024));
+        let pdir = write_synthetic_proc_dir(&base, "peer_1", 2001, &cwd, &big_env);
+        std::fs::write(Path::new(&pdir).join("status"), "Name:\tpeer\nUid:\t1000\t1000\t1000\t1000\n").unwrap();
+
+        let r0 = thread_rchar();
+        assert!(same_uid_alive_in(&pdir, 1000), "matching euid with non-empty environ must pass");
+        let rchar = thread_rchar().saturating_sub(r0);
+        assert!(rchar < 4096, "same_uid_alive_in must not read full 64 KiB environ, read {rchar} B");
+        assert!(!same_uid_alive_in(&pdir, 1001), "mismatched euid must fail closed");
+
+        // Empty environ (exec window) fails closed just like env_of.
+        std::fs::write(Path::new(&pdir).join("environ"), b"").unwrap();
+        assert!(!same_uid_alive_in(&pdir, 1000), "empty environ must fail closed");
 
         let _ = std::fs::remove_dir_all(&base);
     }

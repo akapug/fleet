@@ -2,12 +2,14 @@ package fabclient
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -115,19 +117,126 @@ func checkJobIdentity(op, asked string, job map[string]any) error {
 		" to this client, and `fab job wait %s` follows it again", op, asked, got, asked, asked)}
 }
 
+func silentJobEvery(b *Binding) time.Duration {
+	var gw *Door
+	if b != nil {
+		gw = b.Gateway
+	}
+	if n := doorSetting(gw, "job_silent_min"); n > 0 {
+		return time.Duration(n) * time.Minute
+	}
+	return 0
+}
+
+// numFloat reads a maybe-float reply field: job.wait's busy.cores is a json.Number on the wire and a float64 in
+// tests that build docs by hand.
+func numFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	}
+	return 0, false
+}
+
+// busyCores is the job doc's busy.cores: what a live job uses now, over its busy window (server.rs's
+// job_doc_with_snapshot). Absent before two readings — never a zero nobody measured.
+func busyCores(job map[string]any) (float64, bool) {
+	busy, ok := job["busy"].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	return numFloat(busy["cores"])
+}
+
+// silentSays is a follow's "no news" voice: once per every it says one line with the core-seconds the job's
+// busy readings counted since the last word (a state line, a note, or the silent line itself), so a job that is
+// slow and one that is stuck differ while neither says anything.
+type silentSays struct {
+	every  time.Duration
+	newsAt time.Time
+	coreS  float64 // core-seconds counted over every doc the follow read
+	atWord float64 // coreS the last time a word was said
+	read   bool    // a busy reading was counted since the last word
+	prevAt time.Time
+	seen   bool
+}
+
+func newSilentSays(every time.Duration) *silentSays {
+	return &silentSays{every: every, newsAt: time.Now()}
+}
+
+// observe counts this doc's busy reading over the interval since the previous doc and marks news: a changed
+// state line or a printed note means the job is not silent.
+func (s *silentSays) observe(job map[string]any, now time.Time, news bool) {
+	if s.seen {
+		if cores, ok := busyCores(job); ok {
+			s.coreS += cores * now.Sub(s.prevAt).Seconds()
+			s.read = true
+		}
+	}
+	s.prevAt, s.seen = now, true
+	if news {
+		s.newsAt, s.atWord, s.read = now, s.coreS, false
+	}
+}
+
+// due reports whether the job has had no news for every.
+func (s *silentSays) due(now time.Time) bool {
+	return s.every > 0 && now.Sub(s.newsAt) >= s.every
+}
+
+// word says the silent line once and re-arms: the next one comes another every later. It speaks of fab's state
+// lines, not of the job's log, which it never reads, and with no reading its CPU is not known, never 0.
+func (s *silentSays) word(jobID string, now time.Time) {
+	used := "its CPU use is not known"
+	if s.read {
+		used = fmt.Sprintf("%.1f core-s used since the last word", s.coreS-s.atWord)
+	}
+	errLine("job %s: still running, no change of state for %s; %s", jobID, s.every, used)
+	s.newsAt, s.atWord, s.read = now, s.coreS, false
+}
+
 // FollowSeeingVia follows with a caller-supplied wait transport.
 func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, Request) (map[string]any, error)) (map[string]any, error) {
+	return followVia(b, project, jobID, quiet, see, wait, time.Time{})
+}
+
+// ErrWaitDeadline ends a [FollowUntil] whose job still runs.
+var ErrWaitDeadline = errors.New("fab: the wait ended on its timeout with the job still running")
+
+// FollowUntil is Follow that ends at deadline with ErrWaitDeadline while the job still runs; a zero deadline never ends it.
+func FollowUntil(b *Binding, project, jobID string, quiet bool, deadline time.Time) (map[string]any, error) {
+	return followVia(b, project, jobID, quiet, nil, CallFollowing, deadline)
+}
+
+func followVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, Request) (map[string]any, error), deadline time.Time) (map[string]any, error) {
+	return followViaEvery(b, project, jobID, quiet, see, wait, deadline, silentJobEvery(b))
+}
+
+func followViaEvery(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, Request) (map[string]any, error), deadline time.Time, every time.Duration) (map[string]any, error) {
 	b, end := FollowScope(b, project)
 	defer end()
 	if b != nil {
 		own := *b // a copy: the lead mark is this follow's, never its caller's binding
 		b = &own
 	}
+	silent := newSilentSays(every)
 	var seen any
 	var lastLine, saidNote, saidOverrun string
 	for {
+		waitMS := int64(waitTimeoutMS)
+		if !deadline.IsZero() {
+			waitMS = max(1, min(waitMS, time.Until(deadline).Milliseconds()))
+		}
 		reply, err := wait(b, Request{Op: "job.wait", Fields: map[string]any{
-			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
+			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitMS,
 		}})
 		if err != nil {
 			return nil, err
@@ -166,17 +275,21 @@ func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map
 		if Str(state) == "ACCEPTED" {
 			line = PyStr(state) + " " + nodeText + " (" + QueueSummary(job) + ")"
 		}
+		noteNews := false
 		if note := Str(job["overrun_note"]); note != "" && note != saidOverrun {
 			errLine("job %s: %s", jobID, note)
 			saidOverrun = note
+			noteNews = true
 		}
 		if note := Str(job["placement_note"]); note != "" && note != saidNote {
 			errLine("job %s: %s", jobID, note)
 			saidNote = note
+			noteNews = true
 		}
-		if !quiet && line != lastLine {
+		changed := line != lastLine
+		lastLine = line
+		if !quiet && changed {
 			errLine("job %s: %s", jobID, line)
-			lastLine = line
 		}
 		if see != nil {
 			see(job)
@@ -188,6 +301,14 @@ func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map
 			errLine("job %s is UNKNOWN: %s. It is not repeated automatically. Next: read the node, then"+
 				" `fab job reconcile %s not-started|failed`", jobID, PyStr(job["reason"]), jobID)
 			return job, nil
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return job, ErrWaitDeadline
+		}
+		now := time.Now()
+		silent.observe(job, now, changed || noteNews)
+		if silent.due(now) {
+			silent.word(jobID, now)
 		}
 	}
 }
@@ -303,8 +424,12 @@ func ExitFor(job map[string]any) int {
 	case "SUCCEEDED":
 		return 0
 	case "FAILED":
-		if code, ok := NumIntOK(job["exit_code"]); ok && code >= 1 && code <= 255 {
+		code, ok := NumIntOK(job["exit_code"])
+		if ok && code >= 1 && code <= 255 {
 			return int(code)
+		}
+		if !ok && Str(job["failure_class"]) == "infra" {
+			return UnknownExit() // the infrastructure failed it before its command had an exit: no verdict
 		}
 		return 1
 	case "CANCELLED":

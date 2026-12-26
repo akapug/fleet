@@ -335,7 +335,7 @@ impl Meter {
         let hook = rows.get("hook");
         let duty_io: Map<String, Value> = fleetd_infra::dutyio::snapshot()
             .into_iter()
-            .map(|(name, runs, rchar, cpu_us)| (name, json!({"runs": runs, "rchar": rchar, "cpu_us": cpu_us})))
+            .map(|(name, runs, rchar, cpu_us, wchar)| (name, json!({"runs": runs, "rchar": rchar, "cpu_us": cpu_us, "wchar": wchar})))
             .collect();
         json!({
             "pid": std::process::id(), "uptime_s": self.started.elapsed().as_secs(),
@@ -466,6 +466,18 @@ impl FrontHealth for Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duty_io_surfaces_the_bytes_a_duty_fold_writes() {
+        let path = std::env::temp_dir().join(format!("meter-duty-w-{}", std::process::id()));
+        fleetd_infra::dutyio::fold("meter-duty-wchar-test", || std::fs::write(&path, vec![b'z'; 16384]).unwrap());
+        let _ = std::fs::remove_file(&path);
+        let row = &Meter::default().report()["duty_io"]["meter-duty-wchar-test"];
+        assert_eq!(row["runs"], 1);
+        assert!(row["rchar"].is_u64() && row["cpu_us"].is_u64(), "existing keys stay: {row}");
+        let wchar = row["wchar"].as_u64().expect("duty_io carries wchar");
+        assert!(wchar >= 16384, "wchar {wchar} under the file's 16384");
+    }
 
     #[test]
     fn body_io_distinguishes_missing_from_zero_without_counting_answers() {

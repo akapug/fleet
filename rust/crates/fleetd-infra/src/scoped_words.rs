@@ -90,7 +90,7 @@ pub enum Takes {
 /// compaction. The `gate.` names are those of the gate a local model's seat stands behind (its program reads them
 /// from `fleet settings explain compaction.profiles --seat S`): no fleet code reads one, and only a seat behind
 /// that gate has them.
-pub const PROFILE_KEYS: [(&str, Takes); 17] = [
+pub const PROFILE_KEYS: [(&str, Takes); 19] = [
     (WINDOWS, Takes::Whole(100_000, 2_000_000)),
     (ARMS, Takes::Fraction),
     ("compaction.carry_max_pct", Takes::Whole(1, 80)),
@@ -99,6 +99,8 @@ pub const PROFILE_KEYS: [(&str, Takes); 17] = [
     ("compaction.powercompact_tail_tokens", Takes::Whole(0, 2_048)),
     ("compaction.rules_chars", Takes::Whole(0, 8_000)),
     ("compaction.practices_chars", Takes::Whole(0, 4_000)),
+    ("compaction.helper_lead_chars", Takes::Whole(500, 60_000)),
+    ("compaction.helper_brief_chars", Takes::Whole(500, 60_000)),
     (SUMMARY, Takes::Text(TEXT_CHARS)),
     (RUNNER_ARM, Takes::Fraction),
     ("gate.compact_main_tokens", Takes::Whole(3_000, 32_000)),

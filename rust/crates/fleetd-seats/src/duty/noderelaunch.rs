@@ -78,7 +78,7 @@ pub(super) fn hub(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<St
     // The drain is the node's: its relaunch owner reads the turn end its own hooks wrote. The hub forwards --now and
     // --no-drain to that drain, the reason and first turn as asked, and `--expect-pid` to be held there: the process it
     // names is the node's, whose census alone can prove it.
-    let mut extra: Vec<String> = ["--now", "--no-drain", "--no-first-turn", "--fresh"].iter().filter(|f| bools.contains(**f)).map(|f| (*f).to_owned()).collect();
+    let mut extra: Vec<String> = ["--now", "--no-drain", "--force", "--no-first-turn", "--fresh"].iter().filter(|f| bools.contains(**f)).map(|f| (*f).to_owned()).collect();
     let why = flags.get("--why").copied().or_else(|| words.get(1).copied());
     for (flag, value) in [("--why", why), ("--first-turn", flags.get("--first-turn").copied()), ("--expect-pid", flags.get("--expect-pid").copied())] {
         if let Some(value) = value { extra.extend([flag.to_owned(), value.to_owned()]); }
@@ -149,7 +149,11 @@ impl Forward {
         let mut words: Vec<String> = [cli.as_str(), "seat", "relaunch", &self.seat, "--node-local", "--node", &self.node, "--node-session", &self.session, "--node-cwd", &self.cwd]
             .iter().map(|w| (*w).to_owned()).collect();
         words.extend(self.extra.iter().cloned());
-        let timeout: f64 = TIMEOUT_KEYS.iter().map(|key| hs.number(key).unwrap_or_else(|_| super::settings::shipped_num(key))).sum();
+        let mut timeout: f64 = TIMEOUT_KEYS.iter().map(|key| hs.number(key).unwrap_or_else(|_| super::settings::shipped_num(key))).sum();
+        if !self.extra.iter().any(|f| matches!(f.as_str(), "--now" | "--no-drain" | "--force")) {
+            let knobs = crate::helperdoor::Knobs::read(&hs);
+            timeout += knobs.wait_s + knobs.cut_s;
+        }
         let limit = hs.count("seats.node_census_bytes_max").map(|n| n.max(0) as usize).unwrap_or_else(|_| super::settings::shipped_num("seats.node_census_bytes_max") as usize);
         let argv = alias_argv(&ssh, &self.node, &words, false).map_err(|e| NodeErr::Failed(match e { AliasRefused::Unavailable(_) => "FileNotFoundError", AliasRefused::Invalid(_) => "ValueError" }))?;
         let (code, out) = alias_command(&argv, timeout, limit).map_err(|e| NodeErr::Failed(match e { AliasRun::TimedOut => "ConnectionError", AliasRun::Os(_) => "OSError", AliasRun::Oversize => "ValueError" }))?;
@@ -240,15 +244,60 @@ fn drained(duty: &SeatsDuty, seat: &str) -> bool {
     let poll = fleetd_infra::time::safe_duration_secs(hs.number("seats.node_drain_poll_s").unwrap_or_else(|_| super::settings::shipped_num("seats.node_drain_poll_s")).clamp(0.05, 10.0));
     let until = std::time::Instant::now() + cap;
     loop {
-        let turn = duty.verdict(seat).ok().and_then(|(_, facts)| facts.turn.as_word().map(str::to_owned));
+        let census = duty.walk_census();
+        let turn = duty.verdict_with(seat, &census, &duty.proc_root).ok().and_then(|(_, facts)| facts.turn.as_word().map(str::to_owned));
         match turn.as_deref() {
             None => return false,
-            Some(crate::state::TURN_MID) => {}
+            Some(crate::state::TURN_MID) => {
+                let now = record::now_epoch();
+                if duty.register().get_map(seat).ok().flatten().is_some_and(|rec| super::relaunch::own_turn_over_for(duty, seat, &rec, &census, now)) {
+                    return true;
+                }
+            }
             Some(word) => return matches!(word, crate::state::TURN_BETWEEN | crate::state::TURN_ERRORED),
         }
         let left = until.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() { return false; }
         std::thread::sleep(poll.min(left));
+    }
+}
+
+fn wait_helpers(duty: &SeatsDuty, seat: &str, session: &str, by: &str) -> Result<Option<Option<crate::helperdoor::Door>>, String> {
+    use crate::host::Settings;
+    let Ok(Some(record)) = duty.register().get_map(seat) else { return Ok(None); };
+    let Some(at) = super::relaunch::door_of(duty, &record, Some(session)) else { return Ok(None); };
+    if at.reading_summary().idle() { return Ok(None); }
+    let was = crate::helperdoor::read(&at.records_dir, seat);
+    let ask = crate::helperdoor::Ask { by, work: None, at_once: false, drain: true };
+    at.open(seat, ask).map_err(|why| format!("{seat}: its restart door did not open ({why})"))?;
+    let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
+    let poll = fleetd_infra::time::safe_duration_secs(
+        hs.number("seats.node_drain_poll_s")
+            .unwrap_or_else(|_| super::settings::shipped_num("seats.node_drain_poll_s"))
+            .clamp(0.05, 10.0),
+    );
+    loop {
+        let Some(at) = super::relaunch::door_of(duty, &record, Some(session)) else {
+            super::relaunch::door_kept(duty, seat, was);
+            return Ok(None);
+        };
+        match super::relaunch::step_door(duty, seat, &at, false, at.knobs) {
+            Ok(crate::helperdoor::Step::Due) => return Ok(Some(was)),
+            Ok(crate::helperdoor::Step::Waits(_)) => {}
+            Ok(crate::helperdoor::Step::Unread(why)) => {
+                super::relaunch::door_kept(duty, seat, was);
+                return Err(format!("{seat}: {why}; ending its process could cut a helper nobody listed, so nothing was typed, stopped or started. `fleet seat relaunch {seat}` waits for a reading; only `--now` from the owner or the seat's lead goes past it"));
+            }
+            Err(why) => {
+                super::relaunch::door_kept(duty, seat, was);
+                return Err(format!("{seat}: its restart door did not read ({why})"));
+            }
+        }
+        let left = crate::helperdoor::read(&at.records_dir, seat)
+            .filter(|d| d.coming())
+            .map(|d| fleetd_infra::time::safe_duration_secs((d.until - at.now).max(0.0)))
+            .unwrap_or(poll);
+        std::thread::sleep(poll.min(left.max(std::time::Duration::from_millis(10))));
     }
 }
 
@@ -262,27 +311,49 @@ fn received(duty: &SeatsDuty, call: &Call<'_>, seat: &str, words: &[&str], flags
         return refused("destination cwd conflicts with binding");
     }
     let mut args: Vec<String> = vec![seat.to_owned()];
-    args.extend(["--now", "--no-drain", "--no-first-turn", "--fresh"].iter().filter(|f| bools.contains(**f)).map(|f| (*f).to_owned()));
+    args.extend(["--now", "--no-drain", "--force", "--no-first-turn", "--fresh"].iter().filter(|f| bools.contains(**f)).map(|f| (*f).to_owned()));
     let why = flags.get("--why").copied().or_else(|| words.get(1).copied());
     for (flag, value) in [("--why", why), ("--cwd", flags.get("--cwd").copied()), ("--first-turn", flags.get("--first-turn").copied()), ("--expect-pid", flags.get("--expect-pid").copied())] {
         if let Some(value) = value { args.extend([flag.to_owned(), value.to_owned()]); }
     }
-    let Ok(_held) = duty.hold_relaunch(seat, call.caller_text("name").unwrap_or("caller")) else { return refused("destination lifecycle lock refused") };
+    let Ok(_held) = duty.hold_start(seat, call.caller_text("name").unwrap_or("caller")) else { return refused("destination lifecycle lock refused") };
     let before = match local(duty, seat, &bound) { Ok(b) => b, Err(why) => return refused(&why) };
     // The process an ask names, held before a turn end is waited on and again by the relaunch itself.
     if let Some(pid) = flags.get("--expect-pid").and_then(|word| word.trim().parse::<i32>().ok()).filter(|pid| before.map(|b| b.0) != Some(*pid)) {
         return refused(&format!("{seat} runs as {} now, not the process {pid} that was asked about; nothing was typed, queued, stopped or started", before.map_or("nothing".to_owned(), |b| format!("pid {}", b.0))));
     }
+    let mut waited_door: Option<Option<crate::helperdoor::Door>> = None;
     if before.is_none() {
         // No process: no turn to drain and no pane to interrupt, so it starts fresh on its recorded session.
         args.retain(|w| w != "--now");
         if !args.iter().any(|w| w == "--no-drain") { args.insert(1, "--no-drain".to_owned()); }
     } else if !bools.contains("--now") && !bools.contains("--no-drain") {
         if !drained(duty, seat) { return refused("destination turn boundary UNKNOWN; nothing started"); }
+        let by = call.caller_text("name").unwrap_or("caller");
+        let skip_helpers = bools.contains("--force")
+            || by == crate::helperdoor::WALL_SWITCH
+            || super::lifecycle::by_the_owner(duty, call);
+        if !skip_helpers {
+            match wait_helpers(duty, seat, session, by) {
+                Ok(waited) => waited_door = waited,
+                Err(why) => return refused(&why),
+            }
+        }
         args.insert(1, "--no-drain".to_owned());
     }
-    let answer = super::relaunch::relaunch_with(duty, call, &args, RelaunchAnswer::AtEnd, super::relaunch::Asked::Held);
-    if answer.rc != 0 { return answer; }
+    let answer = super::relaunch::relaunch_with(
+        duty,
+        call,
+        &args,
+        RelaunchAnswer::AtEnd,
+        super::relaunch::Asked::Held { cut_due: waited_door.is_some() },
+    );
+    if answer.rc != 0 {
+        if let Some(was) = waited_door {
+            super::relaunch::door_kept(duty, seat, was);
+        }
+        return answer;
+    }
     // A fresh start is proven on the new session its start published to this record, in the same cwd, never the one left.
     let bound = if !bools.contains("--fresh") { bound } else {
         match duty.register().get_map(seat).ok().flatten().and_then(|r| binding(&r).ok()).filter(|b| b.1 == bound.1 && b.0 != bound.0) {

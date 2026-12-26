@@ -25,3 +25,4 @@
 /* A wide window holds two records a row. */
 @media (min-width:2000px){.feed{grid-template-columns:repeat(2,max-content minmax(0,1fr) auto);max-width:none}.feed li{grid-column:span 3}}
 @media (max-width:760px){.headline{font-size:var(--t-md)}.feed{display:block}.feed li{grid-template-columns:minmax(0,1fr) auto;font-size:var(--t-sm)}.feed li>:nth-child(2){grid-row:2;grid-column:1/-1}.opens .line{gap:0 8px;font-size:var(--t-xs)}}
+@media (max-width:760px){.sheet .scroll>table.chain td[data-l]{display:block;width:100%;max-width:none}}

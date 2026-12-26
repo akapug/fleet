@@ -266,6 +266,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
             }
         }
     }
+    hold_seat_homes(&mut rooms, state_root);
     hold_occupied(&mut rooms, panes);
     if rooms.iter().any(|r| r.verdict.eligible()) {
         // Share a preview across the step. Refresh after each repository's potentially long
@@ -309,6 +310,11 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
             forecast.sources.push(r.move_source()?.to_path_buf());
         } else {
             let branch = room_admin(&r.path).or_else(|| r.admin.clone()).and_then(|a| admin_branch(&a, settings));
+            // Read before the room goes: its record goes with it.
+            let lease = resolve_room_gitdirs(&r.path, &gc).filter(|_| r.verdict != Verdict::Record).and_then(|(admin, room_common, _)| {
+                let grants = Book::open(state_root, settings).read().ok();
+                ended_by_landing(&r.path, &admin, &room_common, repo, trunk.as_deref(), grants.as_ref(), &gc, settings, now_s)
+            });
             let recheck = || {
                 let grants = Book::open(state_root, settings).read().ok();
                 let (verdict, why) = if r.verdict == Verdict::Record {
@@ -338,21 +344,30 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                 occupants_keep(&r.path)
             };
             // A room the land record names landed is removed with its pins or kept: never the trash, whatever look fails.
-            let owed = Cell::new(pins(r) || (finished(r) && recorded_lane(&r.path, settings)));
+            let owed = Cell::new(pins(r) || (finished(r) && recorded_lane(&r.path, repo, trunk.as_deref(), common.as_deref(), &gc, settings)));
             let removed = if finished(r) {
                 remove_landed(r, repo, state_root, settings, &gc, trunk.as_deref(), &recheck, panes, &owed)
             } else {
                 Err(crate::retire::Keep::Unknown(String::new()))
             };
             let removed = match removed {
-                // A program or git lock at work in the room keeps it in place: the trash would take the folder from under it.
-                Err(keep) if keep.code() == "git-lock" || (standing(&keep) && (owed.get() || keep.code() == "live-work")) => {
+                // A program, git lock, or foreign file/ref in the room's admin keeps it in place:
+                // the trash would take the folder from under it or prune its admin.
+                Err(keep) if keep.code() == "git-lock" || (standing(&keep) && (owed.get() || matches!(keep.code(), "live-work" | "admin-material"))) => {
                     lines.push(format!("  KEEP    {}  finished, and stays: {}", r.path.display(), keep.why()));
                     stays.insert(r.path.clone(), keep.why().to_owned());
                     continue;
                 }
                 Err(keep) if owed.get() => Err(format!("kept where it is, never the trash (its reflog's own commits would go with a pruned admin): {}", keep.why())),
-                Err(keep) => collect(r, repo, &trash, settings, &mount_table, now_s, keep.why(), recheck, occupants_keep),
+                Err(keep) => {
+                    // Retirement checks seat records itself. The trash path needs the same fresh look before
+                    // each move, including a fallback from retirement or a long copy across mounts.
+                    let before_move = || {
+                        recheck()?;
+                        crate::retire::not_a_home(state_root, &r.path).map_err(|k| format!("fresh safety check says KEEP: {}", k.why()))
+                    };
+                    collect(r, repo, &trash, settings, &mount_table, now_s, keep.why(), before_move, occupants_keep)
+                }
                 Ok(line) => Ok(line),
             };
             match removed {
@@ -360,8 +375,18 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                     cache::evict_dirty(&r.path);
                     cache::evict_clean(&r.path);
                     lines.push(format!("  {line}"));
+                    if let Some(ended) = &lease {
+                        let holder = ended.1.get("holder").and_then(Value::as_str).unwrap_or("nobody named");
+                        lines.push(match drop_ended(state_root, settings, &r.path, ended) {
+                            Ok(()) => format!("  LEASE   {} of {holder} ended with its landing", ended.0),
+                            Err(why) => format!("  FAILED the lease {} of {holder} stays in the book: {why}", ended.0),
+                        });
+                    }
                     collected.push(r.path.display().to_string());
                     ended.extend(branch.filter(|b| b.starts_with("lane/")));
+                    if let Some(why) = ledger_row(&moves_ledger_path(state_root), &r.path, &line, now_s) {
+                        lines.push(format!("  FAILED the moves ledger: {why}"));
+                    }
                 }
                 Err(e) => {
                     lines.push(format!("  FAILED {}: {e}; the room is where it was or in the trash, never deleted", r.path.display()));
@@ -434,14 +459,53 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     Ok(got)
 }
 
+const MOVES_LEDGER: &str = "gc-moves.jsonl";
+
+/// The moves ledger's path: `gc.moves_ledger` when it names a non-empty path (expanded against the user's home),
+/// else `<state root>/.state/gc-moves.jsonl` (matching `gc_disk::moves_ledger` and `shipped_fleet.json`).
+fn moves_ledger_path(state_root: &Path) -> PathBuf {
+    let values = crate::resident::values_arc(state_root);
+    values.get("gc.moves_ledger").and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| fleetd_infra::fs::configwrite::expand_path(raw, None))
+        .unwrap_or_else(|| state_root.join(".state").join(MOVES_LEDGER))
+}
+
+/// Append this pass's removal of `path` to the moves ledger. The row carries the occupancy answer at
+/// removal (`clean`: the fresh look read the room before the move, and a held or unread room is kept
+/// instead), the pass's own COLLECT line, and the room's verdict reason. A ledger that will not open is
+/// answered as a line of its own: a removal the record cannot prove is a removal nobody can count.
+/// Returns the failure's words, or None when the row is written.
+// writes: fleet's own
+fn ledger_row(ledger: &Path, path: &Path, line: &str, now_s: i64) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let row = json!({"v": 1, "at": now_s, "owner": "fleet", "mover": "gc:work", "path": path.display().to_string(),
+        "why": line, "occupancy": "clean (the fresh occupancy look read the room before the move)"});
+    let mut line_text = row.to_string();
+    line_text.push('\n');
+    let opened = (|| -> io::Result<()> {
+        if let Some(dir) = ledger.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
+        let mut options = OpenOptions::new();
+        options.append(true).create(true).mode(0o600);
+        // A link in the ledger's place is refused, never written through (the disk mover's own rule).
+        let mut file = fleetd_infra::fs::open_no_follow(ledger, &mut options, false)?;
+        file.write_all(line_text.as_bytes())?;
+        file.sync_all()
+    })();
+    opened.map_err(|e| format!("the moves ledger {} will not take the row for {} ({})", ledger.display(), path.display(), e)).err()
+}
+
 /// The occupancy half of the fresh safety check, answered at whatever path the room currently
 /// answers to: the original path while the source sits there, the `.gc-aside-` path after the
 /// rename — a seat's cwd moves with the rename, so only the aside path still names it
 /// (task/0b53f757).
 fn occupants_keep(path: &Path) -> Result<(), String> {
     match crate::retire::occupants(path) {
-        Ok(pids) if pids.is_empty() => Ok(()),
-        Ok(pids) => Err(format!("fresh safety check says KEEP: occupied: in use by pid {}", pids.join(","))),
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(format!("fresh safety check says KEEP: {why}")),
         Err(_) => Err("fresh safety check says KEEP: occupancy UNKNOWN (the process census did not read)".to_owned()),
     }
 }
@@ -555,14 +619,24 @@ fn held_words(pinned: bool, trunk: &str) -> String {
 
 fn finished(room: &Room) -> bool { room.verdict == Verdict::Collect && (room.why.starts_with(HELD) || pins(room)) }
 
-fn recorded_lane(path: &Path, settings: &Settings) -> bool {
-    room_admin(path).and_then(|a| admin_branch(&a, settings)).is_some_and(|b| {
-        if !b.starts_with("lane/") {
-            return false;
-        }
-        let doc = land_doc(settings);
-        doc.unreadable || doc.lanes.contains_key(&b)
-    })
+fn recorded_lane(path: &Path, root: &Path, trunk: Option<&str>, common: Option<&Path>, gc: &GcGit, settings: &Settings) -> bool {
+    let Some(admin) = room_admin(path) else { return false };
+    let Some(b) = admin_branch(&admin, settings) else { return false };
+    if !b.starts_with("lane/") {
+        return false;
+    }
+    let doc = land_doc(settings);
+    if doc.unreadable {
+        return true;
+    }
+    if !doc.lanes.contains_key(&b) {
+        return false;
+    }
+    let Some(trunk) = trunk else { return true };
+    let room_common = common.map(Path::to_path_buf).or_else(|| crate::vcs::common_of(path).map(|(_, c)| c));
+    let Some(room_common) = room_common else { return true };
+    let Some(tip) = resolve_head_oid(path, &admin, &room_common, gc) else { return true };
+    on_trunk(gc, root, trunk, &tip) != Some(false)
 }
 
 /// A landed room whose reflog's own commits go to pins. It never goes to the trash: a trashed room's admin is pruned with
@@ -682,23 +756,68 @@ fn landed_with_private_reflog(head_held: bool, reflog_held: bool, own: Option<bo
 /// Whether the room's HEAD reflog says `tip` was made in it: a commit, an amend, a true merge, a picked or rebased commit,
 /// and not a later reset/checkout back to an earlier commit after making unpushed work. No reflog, no proof.
 pub(super) fn made_here(admin: &Path, tip: &str, settings: &Settings) -> bool {
-    let Ok(bytes) = crate::retire::read_small(&admin.join("logs/HEAD"), settings.retire.output_bytes, true) else { return false };
+    crate::retire::read_small(&admin.join("logs/HEAD"), settings.retire.output_bytes, true)
+        .is_ok_and(|log| made_at(&log, tip).is_some())
+}
+
+/// When the room of this HEAD reflog last came to stand on `tip` by making it; None when it only reached it, or never did.
+fn made_at(log: &[u8], tip: &str) -> Option<i64> {
     // Check the most recent transition INTO `tip` (skipping trailing no-op lines like `rebase (finish)` where old == new).
-    let text = String::from_utf8_lossy(&bytes);
-    let Some(line) = text.lines().rev().find(|line| {
+    let text = String::from_utf8_lossy(log);
+    let line = text.lines().rev().find(|line| {
         let Some((head, _)) = line.split_once('\t') else { return false };
         let mut parts = head.split(' ');
         let (old, new) = (parts.next(), parts.next());
         new == Some(tip) && old != Some(tip)
-    }) else {
-        return false;
-    };
-    let Some((_, said)) = line.split_once('\t') else { return false };
+    })?;
+    let (head, said) = line.split_once('\t')?;
     let said = said.to_ascii_lowercase();
-    !said.contains("fast-forward")
+    let made = !said.contains("fast-forward")
         && (["commit:", "commit (", "cherry-pick:", "revert:"].iter().any(|w| said.starts_with(w))
             || (said.starts_with("merge ") && said.contains("merge made by"))
-            || ["rebase (pick)", "rebase (reword)", "rebase (squash)", "rebase (fixup)", "rebase (continue)"].iter().any(|w| said.starts_with(w)))
+            || ["rebase (pick)", "rebase (reword)", "rebase (squash)", "rebase (fixup)", "rebase (continue)"].iter().any(|w| said.starts_with(w)));
+    if made { reflog_time(head) } else { None }
+}
+
+/// The unix time of a reflog line, read from its part before the tab.
+fn reflog_time(head: &str) -> Option<i64> { head.rsplit(' ').nth(1)?.parse().ok() }
+
+/// The lease a landing ended: its resource and its row in the book.
+type Ended = (String, crate::custody::Grant);
+
+/// The one live lease over a lane room when its work is over: the room stands on the leased lane, its HEAD is a commit made in it under this lease, main holds that commit and nobody took the landing out again, and it stood still for `work.gc_landed_idle_s`.
+#[allow(clippy::too_many_arguments)] // the room's readings, each one gate
+fn ended_by_landing(room: &Path, admin: &Path, common: &Path, root: &Path, trunk: Option<&str>, grants: Option<&Grants>, gc: &GcGit, settings: &Settings, now_s: i64) -> Option<Ended> {
+    let (branch, trunk) = (admin_branch(admin, settings)?, trunk?);
+    let lane = branch.strip_prefix("lane/")?;
+    let token = root.file_name()?.to_string_lossy().into_owned();
+    let res = format!("worktree:{token}:{lane}");
+    let folder = format!("worktree:{token}:{}", room.file_name()?.to_string_lossy());
+    let grants = grants?;
+    let grant = grants.live(&res)?;
+    if folder != res && grants.live(&folder).is_some() {
+        return None;
+    }
+    let since = grant.get("ts").and_then(Value::as_str).and_then(crate::clock::parse_stamp)?;
+    let log = crate::retire::read_small(&admin.join("logs/HEAD"), settings.retire.output_bytes, true).ok()?;
+    let text = String::from_utf8_lossy(&log);
+    let last = reflog_time(text.lines().last()?.split('\t').next()?)?;
+    let tip = resolve_head_oid(room, admin, common, gc)?;
+    if (made_at(&log, &tip)? as f64) < since || now_s.saturating_sub(last) < settings.gc_landed_idle_s {
+        return None;
+    }
+    let logs = land_doc(settings);
+    (!logs.unreadable && !logs.out.contains(&tip) && on_trunk(gc, root, trunk, &tip) == Some(true)).then(|| (res, grant.clone()))
+}
+
+/// Take from the book the lease a landing ended, now that its room is gone. A row that changed since, or a room somebody
+/// opened again, keeps its lease.
+fn drop_ended(state_root: &Path, settings: &Settings, room: &Path, (res, grant): &Ended) -> Result<(), String> {
+    Book::open(state_root, settings).change(|g: &mut Grants| {
+        let same = !room.exists() && g.live(res) == Some(grant);
+        if same { g.rows.remove(res); }
+        Ok::<((), bool), String>(((), same))
+    })
 }
 
 /// How long a clean room waits before the pass takes it, the setting that chose it, and an optional
@@ -773,9 +892,8 @@ fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Setting
     let cx = retire::Cx::new(settings, state_root);
     let want = Want { kind: retire::kind(root, path).unwrap_or(retire::ELSEWHERE), phantom: false, lease_lock: lock.as_deref() };
     let custody = || -> Result<(), Keep> {
-        let pids = retire::occupants(path)?;
-        if !pids.is_empty() {
-            return Err(Keep::Refused("live-work", format!("occupied: in use by pid {}", pids.join(","))));
+        if let Some(why) = retire::occupants(path)? {
+            return Err(Keep::Refused("live-work", why));
         }
         match panes().map_err(|why| Keep::Unknown(format!("pane binding UNKNOWN ({why})")))?.at(path) {
             bound if bound.is_empty() => Ok(()),
@@ -820,7 +938,7 @@ fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Setting
 /// A standing reason a finished room stays, which no later pass changes by itself: work or files only the room
 /// holds, content git does not carry, or a program at work in it.
 fn standing(keep: &crate::retire::Keep) -> bool {
-    matches!(keep.code(), "nested-material" | "ignored-keepsake" | "dirty" | "live-work")
+    matches!(keep.code(), "nested-material" | "ignored-keepsake" | "dirty" | "live-work" | "admin-material")
 }
 
 /// The copy path (task/d70764d5fae0, reordered task/0b53f757): a copy takes seconds to minutes,
@@ -1417,6 +1535,57 @@ fn uncommitted(gc: &GcGit, room: &Path, status: &str, trunk: impl FnOnce() -> Ve
     !ran.ok() || !ran.err.is_empty() || !ran.out.is_empty()
 }
 
+/// Whether the checkout of this room broke off before git wrote its index: there is none, and git's lock for it is
+/// empty and has been for a day. Its files are part of its HEAD and no work; without an index git reads each as
+/// deleted, so the pass called such a room uncommitted work for good.
+fn broke_off(admin: &Path, now_s: i64) -> bool {
+    let lock = admin.join("index.lock");
+    fs::symlink_metadata(admin.join("index")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        && fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file() && m.len() == 0)
+        && mtime_secs(&lock).is_some_and(|at| now_s.saturating_sub(at) > STANDING_S)
+}
+
+/// Finish the checkout of a room that [`broke_off`], so that a later pass judges it as any other. First only its index is
+/// written, which touches no file. Then every file on the disk must be its HEAD's, whole or cut short, before git writes
+/// the rest. Any other file is somebody's: the room stays as it is, and its status now names that file alone.
+// writes: fleet's own
+fn finish_checkout(gc: &GcGit, room: &Path, admin: &Path) -> String {
+    const CUT_SHORT_MAX: usize = 8;
+    match crate::retire::occupants(room) {
+        Ok(None) => {}
+        Ok(Some(why)) => return format!("its checkout broke off, and it is occupied ({why})"),
+        Err(why) => return format!("its checkout broke off, and who works in it is UNKNOWN ({})", why.why()),
+    }
+    if let Err(e) = fs::remove_file(admin.join("index.lock")) {
+        return format!("its checkout broke off, and git's dead lock did not go ({e})");
+    }
+    let failed = |ran: &Ran| format!("its checkout broke off, and git did not finish it: {}", ran.err.trim());
+    let made = gc.call(room, &["reset", "-q"], None);
+    if !admin.join("index").is_file() { return failed(&made); }
+    let status = gc.call(room, &["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored"], None);
+    if !status.ok() { return failed(&status); }
+    let mut cut_short = 0;
+    for line in status.out.split('\0').filter(|l| !l.is_empty()) {
+        let (state, name) = line.split_at(line.len().min(3));
+        let of_head = match state {
+            " D " => true,
+            " M " if cut_short < CUT_SHORT_MAX => {
+                cut_short += 1;
+                let whole = gc.call(room, &["cat-file", "blob", &format!("HEAD:{name}")], None);
+                match fleetd_infra::fs::read_regular(&room.join(name)) {
+                    Ok(have) => whole.ok() && whole.out.as_bytes().starts_with(&have),
+                    Err(e) => return format!("its checkout broke off, and {name} did not read ({e})"),
+                }
+            }
+            _ => false,
+        };
+        if !of_head { return "it holds uncommitted work".to_owned(); }
+    }
+    let rest = gc.call(room, &["reset", "-q", "--hard"], None);
+    if !rest.ok() { return failed(&rest); }
+    "its checkout had broken off and is whole now; a later pass judges it".to_owned()
+}
+
 /// The trunk this repository judges laidness against, or None when it cannot be read.
 fn trunk_of_fast(root: &Path, common: Option<&Path>, gc: &GcGit) -> Option<String> {
     if let Some(c) = common {
@@ -1496,10 +1665,54 @@ fn read_lock(admin: &Path, settings: &Settings) -> Result<Option<String>, &'stat
 }
 
 fn in_flight(admin: &Path) -> Option<&'static str> {
-    // No REBASE_HEAD: git leaves it behind a finished rebase, whose own state is rebase-merge or rebase-apply. The removal
-    // pins the commit it names (`retire`).
-    const MARKERS: [&str; 6] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply"];
-    MARKERS.into_iter().find(|m| fs::symlink_metadata(admin.join(m)).is_ok())
+    // Same marker set as `board::OP_MARKERS` and `retire::snapshot` (including `sequencer`), so
+    // `plan()` never hands an in-flight room to `remove_landed()` to fail on every pass.
+    // No REBASE_HEAD: git leaves it behind a finished rebase, whose own state is rebase-merge or rebase-apply.
+    crate::board::OP_MARKERS.iter().find(|(m, _)| fs::symlink_metadata(admin.join(m)).is_ok()).map(|(m, _)| *m)
+}
+
+/// A claim-less detached room's own clock: the newest mtime among the room's top directory, the regular files directly
+/// beneath it, and the `index` beside its registry record, with the newest of the three named.
+///
+/// Gated: `work.reap.touch_idle_s` 0 reads no touch clock, and the caller asks only for a `Scope::Kind` room whose HEAD
+/// is a bare OID ([`admin_branch`] answers `detached`) and no other room lifecycle owns it. A lane room's bound and the
+/// lane-push age gate ([`crate::workgc_names`]) are untouched by this arm.
+fn touch_keep(room: &Path, admin: &Path, settings: &Settings, now_s: i64) -> Option<String> {
+    let bound = settings.gc_touch_idle_s;
+    if bound <= 0 {
+        return None;
+    }
+    const TOUCH_KEY: &str = "work.reap.touch_idle_s";
+    // The room's own top directory: writing a file into it re-stamps it.
+    let mut newest = mtime_secs(room).map(|t| (t, room.to_path_buf()));
+    // The regular files directly beneath it, without following a link and without opening one (fs::regular_files).
+    if let Ok(files) = fleetd_infra::fs::regular_files(room) {
+        for f in files {
+            if let Some(t) = mtime_secs(&f) {
+                newest = Some(newest.map_or((t, f.clone()), |(n, _)| if t > n { (t, f.clone()) } else { (n, f) }));
+            }
+        }
+    }
+    // The index beside the registry record: git's own last write to this worktree's staging.
+    if let Some(t) = mtime_secs(&admin.join("index")) {
+        newest = Some(newest.map_or((t, PathBuf::from("index")), |(n, w)| if t > n { (t, PathBuf::from("index")) } else { (n, w) }));
+    }
+    let (moved_at, what) = newest?;
+    let moved_s = now_s.saturating_sub(moved_at);
+    if moved_s < bound {
+        let name = what.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| what.to_string_lossy().into_owned());
+        // What else moved, so a reader knows which clock held: the room's own directory and the index when neither is the
+        // newest. `name` is the newest; these are the rest.
+        let dir = mtime_secs(room).filter(|t| *t != moved_at).map(|_| "the room's directory");
+        let index = mtime_secs(&admin.join("index")).filter(|t| *t != moved_at).map(|_| "index");
+        let also = [dir, index].into_iter().flatten().collect::<Vec<_>>().join(" and ");
+        let also = if also.is_empty() { String::new() } else { format!(", and {also} too") };
+        return Some(format!(
+            "touched {name} {moved_s}s ago{also}, inside {} ({}s): a claim-less detached room somebody worked in stays",
+            TOUCH_KEY, bound
+        ));
+    }
+    None
 }
 
 fn reason_of(why: &str) -> String {
@@ -1515,6 +1728,7 @@ fn reason_of(why: &str) -> String {
         else if has("in flight") { "in-flight" }
         else if has("status reads this pass") { "deferred" }
         else if has("moved ") && has(" ago, inside ") { "young" }
+        else if has("touched ") && has(" ago, inside ") { "touched" }
         else if has("occup") || has("running fleet") || why.starts_with("a pane is bound") || why.starts_with("pane binding UNKNOWN") { "in-use" }
         else if has("uncommitted") { "dirty" }
         else { "unreadable" };
@@ -1892,7 +2106,8 @@ fn plan(
             rooms.push(keep(path, "its status did not read, and an unread answer is not proof of safety".to_owned(), scope));
             continue;
         };
-        if let Some(why) = lease_keep(&path, admin_branch(&admin_dir, settings).as_deref(), root, grants) {
+        if let Some(why) = lease_keep(&path, admin_branch(&admin_dir, settings).as_deref(), root, grants)
+            .filter(|_| ended_by_landing(&path, &admin_dir, &room_common, root, trunk, grants, gc, settings, now_s).is_none()) {
             rooms.push(keep(path, why.to_owned(), scope));
             continue;
         }
@@ -1910,6 +2125,28 @@ fn plan(
         if let Some(m) = in_flight(&admin_dir) {
             rooms.push(keep(path, format!("an operation in flight ({m})"), scope));
             continue;
+        }
+        // BOTH scopes: `meta-017-checks` lay under `<repo>-wt`, so it was Scope::Lane (workgc.rs:1962) and an arm gated on
+        // Scope::Kind never reached it. Its bound there was `lane_bound`'s hour of landed idle (`work.gc_landed_idle_s`),
+        // read by `admin_idle_seconds`, which never reads `index` nor a working-tree file (workgc.rs:3276).
+        //
+        // The seat-home gate comes FIRST, as `kind_admits` runs it: a room a seat record names is kept by that record, and
+        // a touch clock must never answer for a room another lifecycle owns. A lane room is already past that gate -- the
+        // lane scan drops a seat's home before it is judged here (workgc.rs:1958) -- so this reads the same answer for
+        // either scope.
+        //
+        // `retire::owner` gates ONLY `Scope::Kind`, where `kind_admits` already ran it at the scan (:2788) and this re-reads
+        // the same answer. It must NOT gate a lane room: `retire::kind` answers `lane` for every room whose parent is
+        // `<root>-wt` (retire.rs:244), so an `owner().is_none()` conjunct would keep the arm from ever firing for the very
+        // room this row is about -- `meta-017-checks` lay under `<repo>-wt` and is Scope::Lane.
+        if admin_branch(&admin_dir, settings).as_deref() == Some("detached")
+            && seat_home(admin_branch(&admin_dir, settings).as_deref().unwrap_or("detached"), settings).is_none()
+            && (scope != Scope::Kind || crate::retire::owner(root, &path, &owners).is_none())
+        {
+            if let Some(why) = touch_keep(&path, &admin_dir, settings, now_s) {
+                rooms.push(keep(path, why, scope));
+                continue;
+            }
         }
         let Some(tip) = resolve_head_oid(&path, &admin_dir, &room_common, gc) else {
             rooms.push(keep(path, "it has no readable HEAD commit".to_owned(), scope));
@@ -2457,7 +2694,10 @@ fn plan(
             at => format!("{}:{}", at.as_deref().unwrap_or_default(), ignores.0),
         };
         for c in status_candidates {
-            if cache::is_dirty_cached(&c.path, &c.admin_dir, &c.room_common, &judged_under, kept_bytes) {
+            if broke_off(&c.admin_dir, now_s) {
+                let why = if advance { finish_checkout(gc, &c.path, &c.admin_dir) } else { "its checkout broke off; --apply finishes it".to_owned() };
+                rooms.push(keep(c.path, why, c.scope));
+            } else if cache::is_dirty_cached(&c.path, &c.admin_dir, &c.room_common, &judged_under, kept_bytes) {
                 rooms.push(keep(c.path, "it holds uncommitted work".to_owned(), c.scope));
             } else {
                 live_check.push(c);
@@ -2582,10 +2822,28 @@ fn seat_home(branch: &str, settings: &Settings) -> Option<String> {
 }
 
 fn held_by(census: &crate::board::Census, room: &Path) -> Option<String> {
-    let path = room.to_string_lossy();
-    let why = census.why(&path)?;
-    let units = crate::board::units_of(&census.pids(&path), Path::new("/proc"));
-    Some(if units.is_empty() { why } else { format!("{why} (unit {})", units.into_iter().collect::<Vec<_>>().join(", ")) })
+    census.held(room, Path::new(crate::board::PROC))
+}
+
+/// A room a seat record names stays, whatever its branch or age and with no process in it ([`crate::retire::recorded_homes`]);
+/// records that did not read keep them all.
+fn hold_seat_homes(rooms: &mut [Room], global: &Path) {
+    let moving = |r: &Room| matches!(r.verdict, Verdict::Collect | Verdict::Report | Verdict::Record);
+    if !rooms.iter().any(moving) {
+        return;
+    }
+    let homes = crate::retire::recorded_homes(global);
+    for r in rooms.iter_mut().filter(|r| moving(r)) {
+        let why = match &homes {
+            Err(why) => why.clone(),
+            Ok(homes) => match crate::retire::home_of_a_seat(homes, &r.path) {
+                Some(why) => why,
+                None => continue,
+            },
+        };
+        r.verdict = Verdict::Keep;
+        r.why = why;
+    }
 }
 
 fn hold_occupied(rooms: &mut [Room], panes: crate::retire::Panes) {
@@ -2802,6 +3060,15 @@ fn gone_record_idle_s(admin: &Path, now_s: i64, settings: &Settings) -> Option<i
 #[allow(clippy::too_many_arguments)]
 fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Option<&str>, common: Option<&Path>, settings: &Settings, grants: Option<&Grants>, scope: Scope) -> (Verdict, String, Option<PathBuf>) {
     let keep = |why: String| (Verdict::Keep, why, None);
+    if let Some((admin_dir, _, _)) = resolve_room_gitdirs(room, gc) {
+        if admin_branch(&admin_dir, settings).as_deref() == Some("detached")
+            && seat_home(admin_branch(&admin_dir, settings).as_deref().unwrap_or("detached"), settings).is_none()
+        {
+            if let Some(why) = touch_keep(room, &admin_dir, settings, now_s) {
+                return keep(why);
+            }
+        }
+    }
     let status = gc.call(room, &["status", "--porcelain"], None);
     if !status.ok() || !status.err.is_empty() {
         cache::evict_clean(room);
@@ -2814,7 +3081,10 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
     let Some((admin_dir, room_common, own)) = resolve_room_gitdirs(room, gc) else {
         return keep("its last move could not be read: its HEAD reflog path did not read".to_owned());
     };
-    if let Some(why) = lease_keep(room, admin_branch(&admin_dir, settings).as_deref(), root, grants) { return keep(why.to_owned()); }
+    if let Some(why) = lease_keep(room, admin_branch(&admin_dir, settings).as_deref(), root, grants)
+        .filter(|_| ended_by_landing(room, &admin_dir, &room_common, root, trunk, grants, gc, settings, now_s).is_none()) {
+        return keep(why.to_owned());
+    }
     let Some(tip) = resolve_head_oid(room, &admin_dir, &room_common, gc) else {
         return keep("it has no readable HEAD commit".to_owned());
     };
@@ -4123,6 +4393,182 @@ mod hardening_w3_tests {
         assert!(why.contains("inside work.gc_idle_s"), "{why}");
         assert!(why.contains("the landing record does not read"), "{why}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: a claim-less detached checkout somebody worked in within the day is removed with its uncommitted work
+    #[test]
+    fn a_claim_less_detached_room_touched_within_the_named_setting_is_kept_and_named() {
+        use std::fs::{File, FileTimes};
+        let _guard = cache::lock_cache_for_test();
+        let dir = tmp("touch-clock").canonicalize().unwrap();
+        let (repo, state_root, trash) = (dir.join("repo"), dir.join("state"), dir.join("trash"));
+        for d in [&repo, &state_root, &trash, &dir.join("repo-wt")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("a"), b"1").unwrap();
+        git(&repo, &["add", "a"]);
+        git(&repo, &["commit", "-qm", "trunk"]);
+
+        let now = now_unix();
+        let aged = now - 3 * 86_400;
+        let times = FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(aged as u64));
+        let touch_clocks = |room: &Path| {
+            let admin = PathBuf::from(git(room, &["rev-parse", "--absolute-git-dir"]));
+            let log = admin.join("logs/HEAD");
+            let rewritten = fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let (head, said) = line.split_once('\t').unwrap_or((line, ""));
+                    let words: Vec<&str> = head.rsplitn(3, ' ').collect();
+                    format!("{} {aged} {}\t{said}\n", words[2], words[0])
+                })
+                .collect::<String>();
+            fs::write(&log, rewritten).unwrap();
+            let touch = |p: &Path| {
+                if p.exists() {
+                    File::open(p).unwrap().set_times(times).unwrap();
+                }
+            };
+            for n in ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "locked", "index", "logs/HEAD"] {
+                touch(&admin.join(n));
+            }
+        };
+
+        // A detached checkout, clean at the trunk, with one file nobody committed: the shape an ad hoc checkout in use has,
+        // and the one `work.reap.kinds`'s `detached` arm admits. Its git clocks go back; its own top directory and
+        // `notes.txt` do NOT, because writing a file into a directory re-stamps it, and that is the evidence somebody
+        // worked in it -- what `work.reap.touch_idle_s` reads.
+        let worked = dir.join("scratch").join("meta-017-checks");
+        fs::create_dir_all(&worked).unwrap();
+        git(&repo, &["worktree", "add", "-q", "--detach", worked.to_str().unwrap(), "main"]);
+        fs::write(worked.join("notes.txt"), b"somebody was here\n").unwrap();
+        touch_clocks(&worked);
+
+        // The control: the same room aged the same way and untouched since, files in its top directory included.
+        let idle = dir.join("scratch").join("idle-checkout");
+        git(&repo, &["worktree", "add", "-q", "--detach", idle.to_str().unwrap(), "main"]);
+        touch_clocks(&idle);
+        File::open(&idle).unwrap().set_times(times).unwrap();
+        for f in fleetd_infra::fs::regular_files(&idle).unwrap() {
+            File::open(&f).unwrap().set_times(times).unwrap();
+        }
+
+        let settings_of = |touch_idle_s: i64| {
+            fs::write(
+                state_root.join("settings.json"),
+                json!({
+                    "work.gc_trash_dir": trash.to_string_lossy(),
+                    "work.gc_per_pass": 32,
+                    "work.gc_landed_idle_s": 3_600,
+                    "work.gc_idle_s": 3 * 86_400,
+                    "work.reap.abandon_days": 0,
+                    "work.reap.touch_idle_s": touch_idle_s,
+                    "trash.mount_dir": "",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            Settings::load(&state_root).unwrap()
+        };
+        let line_for = |got: &Value, room: &Path| -> String {
+            let key = format!(" {} ", room.display());
+            got["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|l| l.as_str())
+                .find(|l| format!("{l} ").contains(&key))
+                .unwrap_or_else(|| panic!("no verdict line for {}: {}", room.display(), got["lines"]))
+                .to_owned()
+        };
+
+        // 1. A day is the setting: the checkout somebody worked in stays, and the line NAMES what moved.
+        let settings = settings_of(86_400);
+        cache::evict_root_for_test(&dir);
+        let dry = pass_at(&state_root, &repo, &settings, false, now).unwrap();
+        let kept = line_for(&dry, &worked);
+        assert!(kept.starts_with("  KEEP"), "a checkout touched within work.reap.touch_idle_s must stay: {kept}");
+        assert!(kept.contains("work.reap.touch_idle_s"), "the line must name the setting that kept it: {kept}");
+        assert!(kept.contains("notes.txt") && kept.contains("index"), "the line must name what moved: {kept}");
+        assert_eq!(dry["collected"].as_array().map(|a| a.len()), Some(0), "nothing may move: {}", dry["lines"]);
+        assert!(worked.is_dir(), "the room stays where it was");
+
+        // 2. An aged one still goes: the control, aged past the same window, is the room the pass takes. A cure that kept
+        // every detached room would pass step 1 and fail here.
+        let applied = pass_at(&state_root, &repo, &settings, true, now).unwrap();
+        assert!(
+            applied["collected"].as_array().map(|a| a.len()) == Some(1)
+                && applied["collected"][0].as_str() == Some(idle.to_str().unwrap()),
+            "an aged claim-less detached checkout must still be collected: {}",
+            applied["lines"]
+        );
+        assert!(!idle.exists(), "the aged room left the disk");
+        assert!(worked.is_dir(), "and the touched one did not move with it");
+
+        // 3. 0 reads no touch clock at all, so the room is judged only by its bounds.
+        cache::evict_root_for_test(&dir);
+        let dry_off = pass_at(&state_root, &repo, &settings_of(0), false, now).unwrap();
+        let kept_off = line_for(&dry_off, &worked);
+        assert!(
+            kept_off.starts_with("  KEEP") && !kept_off.contains("work.reap.touch_idle_s"),
+            "work.reap.touch_idle_s=0 turns the clock off: {kept_off}"
+        );
+
+        cache::evict_root_for_test(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: the checkout a session works in is removed under it
+    #[test]
+    fn a_detached_checkout_somebody_looked_at_within_the_day_is_left_and_an_old_one_goes() {
+        let _guard = cache::lock_cache_for_test();
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("workgc-detached-day-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (repo, room, state) = (dir.join("repo"), dir.join("repo-wt/meta-017-checks"), dir.join("state"));
+        for d in [&repo, &state, &dir.join("repo-wt")] { fs::create_dir_all(d).unwrap(); }
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "trunk"]);
+        git(&["worktree", "add", "-q", "--detach", room.to_str().unwrap(), "main"]);
+        fs::write(state.join("settings.json"), json!({"work.gc_trash_dir": dir.join("trash"), "trash.mount_dir": ""}).to_string()).unwrap();
+        let settings = Settings::load(&state).unwrap();
+        let made = now_unix();
+        // -> whether a dry pass that long after the checkout was made would take it, and what it says.
+        let goes = |hours: i64| {
+            let got = pass_at(&state, &repo, &settings, false, made + hours * 3_600).unwrap();
+            (got["would"].as_array().unwrap().len() == 1, got["lines"].to_string())
+        };
+        let (gone, said) = goes(2);
+        assert!(!gone && said.contains("meta-017-checks"), "used two hours ago, no lane and no claim: {said}");
+        let looked = std::time::UNIX_EPOCH + Duration::from_secs((made + 48 * 3_600) as u64);
+        let (admin, _) = fleetd_infra::revlist_cache::gitdirs_no_spawn(&room).unwrap();
+        fs::File::open(admin.join("index")).unwrap().set_modified(looked).unwrap();
+        let (gone, said) = goes(50);
+        assert!(!gone, "a git status in it two hours ago moved only its index: {said}");
+        let (gone, said) = goes(48 + 30);
+        assert!(gone, "nobody for thirty hours: {said}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

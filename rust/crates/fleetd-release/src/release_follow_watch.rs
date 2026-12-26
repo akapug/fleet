@@ -3,6 +3,8 @@
 //! - the front stopped answering: `ops.stats` on the hook socket unanswered on `watch_unanswered_ticks` ticks in a row;
 //! - the front as a whole over its core limit: past its own start-up (`watch_warm_s`), over the newest span of samples at
 //!   least `watch_sustain_s` long, more cores than `watch_cores_ceiling`, whatever its calls;
+//! - its look loop stands: past its start-up, the board that loop writes every 30 s is older than `watch_board_age_s` on two
+//!   readings in a row ([`board`]). Such a front answers every call and does none of the work its clock starts;
 //! - its hooks unanswered, its latency, its refusals, and its units' crashes and cores (the judges below).
 //!
 //! What a call costs takes no release back. A cost is compared with the version before, kind by kind, and the kind
@@ -36,6 +38,15 @@ pub struct WatchSettings {
     pub baseline_s: u64,
     /// Consecutive watch ticks with ops.stats unanswered that breach; 0 never.
     pub unanswered_ticks: u32,
+    /// The board the front's look loop writes (`<global>/.state/sensor-board.json`); None reads none: the estate looks at nothing.
+    #[serde(default)]
+    pub look_board: Option<PathBuf>,
+    /// The age (s) past which that board says the loop stands (`release.follow.watch_board_age_s`); 0 judges none.
+    #[serde(default)]
+    pub board_age_s: u64,
+    /// Its age (s) at which the land lead is told, with a watch open or not (`release.follow.board_page_s`); 0 tells nobody.
+    #[serde(default)]
+    pub board_page_s: u64,
     #[serde(default)]
     pub unit_cores_max: f64,
     /// The least span (s) of one release unit's samples its cores are read over; a shorter over-limit span keeps the watch open.
@@ -130,7 +141,7 @@ impl WatchSettings {
     /// No watch: the shape a test or a channel that arms none builds.
     pub fn off() -> Self {
         Self { window_s: 0, whole_every_s: 0, revert: false, cores_max: 0.0, sustain_s: 300, warm_s: 420, cost: CostBars::default(), baseline_s: 60, unanswered_ticks: 0,
-            unit_cores_max: 0.0, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 0, answer_samples: 0, answer_sample_s: 60, answer_min_calls: 100,
+            look_board: None, board_age_s: 0, board_page_s: 0, unit_cores_max: 0.0, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 0, answer_samples: 0, answer_sample_s: 60, answer_min_calls: 100,
             answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, health: HealthBars::off(), notice_room: "release".to_owned(),
             own_unit: None, unit_map: None }
     }
@@ -155,6 +166,9 @@ pub struct Sample {
     /// Its calls by kind since its start ([`kinds_fields`]); empty when unread.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kinds: Kinds,
+    /// When its look loop last wrote the board ([`board_at`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_at: Option<u64>,
 }
 
 /// The front's calls since its start: each op's answered-or-left and refused counts, and how long its hooks took to answer
@@ -403,6 +417,9 @@ pub struct Watch {
     /// What this tick read over its limit on a span too short to breach, or could not read: the next version waits ([`holds`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub over: Option<String>,
+    /// When a reading first found the front's look board too old; None once it is fresh ([`board`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_since: Option<u64>,
 }
 
 /// The latency and error judge's memory between ticks: one track for the hooks' answer times and one for each op.
@@ -630,11 +647,47 @@ pub fn judge(w: &mut Watch, read: Result<Sample, NoSample>, now: u64, s: &WatchS
         return end(said.join("; "), closes);
     };
     w.unanswered = 0;
+    let looked = board(w, &r, up_s, now, s);
+    if let Err(why) = looked { return Verdict::Breach(why); }
     match cores(w, &r, up_s, s) {
         Cores::Breach(why) => return Verdict::Breach(why),
         Cores::Line(line) => said.push(line),
     }
-    end(said.join("; "), closes)
+    said.extend(looked.ok().flatten());
+    // One old reading at the window's end is asked again before the window closes.
+    end(said.join("; "), closes && w.board_since.is_none())
+}
+
+/// The least time (s) between two readings of an old board that take a release back, and how soon the second one is due.
+pub const BOARD_AGAIN_S: u64 = 60;
+
+/// When the front's look loop last wrote its board (the document's own `at`); None when it did not read.
+pub fn board_at(path: &Path) -> Option<u64> {
+    let raw = fleetd_infra::fs::read_regular(path).ok()?;
+    let at = serde_json::from_slice::<serde_json::Value>(&raw).ok()?.get("at")?.as_f64()?;
+    (at > 0.0).then_some(at as u64)
+}
+
+/// The front's look loop, by the age of the board it writes. A front inside its start-up is not judged, and a board
+/// that did not read is UNKNOWN: it breaches nothing and the count starts again. -> a note, or the breach.
+fn board(w: &mut Watch, r: &Sample, up_s: u64, now: u64, s: &WatchSettings) -> Result<Option<String>, String> {
+    let since = w.board_since.take();
+    if s.board_age_s == 0 || s.look_board.is_none() || up_s < s.warm_s { return Ok(None); }
+    let Some(at) = r.board_at else { return Ok(Some("its look board did not read, UNKNOWN".to_owned())) };
+    let age = now.saturating_sub(at);
+    if age <= s.board_age_s { return Ok(None); }
+    let first = since.unwrap_or(now);
+    w.board_since = Some(first);
+    let said = format!("the front's look loop stands: its board is {age} s old at uptime {up_s} s (release.follow.watch_board_age_s {})", s.board_age_s);
+    if now.saturating_sub(first) >= BOARD_AGAIN_S { Err(format!("{said}, and was too old {} s before", now - first)) } else { Ok(Some(format!("{said}, asked once more"))) }
+}
+
+/// What the trial asks before the live link moves. It ends inside the start-up the watch allows, so it asks less: has this front
+/// written its board at all? The longest start pass of 189 starts took 166 s. -> why it has not; None also when unread.
+pub fn board_never_written(r: &Sample, now: u64, s: &WatchSettings) -> Option<String> {
+    let (up_s, at) = (r.up_s?, r.board_at?);
+    (s.board_age_s > 0 && up_s > s.board_age_s && at.saturating_add(up_s) < now)
+        .then(|| format!("the front's look loop has not written its board once in the {up_s} s since its start (release.follow.watch_board_age_s {})", s.board_age_s))
 }
 
 enum Cores { Breach(String), Line(String) }
@@ -1097,6 +1150,7 @@ pub fn holds(w: &Watch, s: &WatchSettings, least_s: u64, now: u64) -> Option<Str
     if bars.samples == 0 || (bars.p95_ms <= 0.0 && bars.error_rate <= 0.0) { return Some("no latency or error bar is on".to_owned()); }
     if let Some(never) = health_never_judged(w, s) { return Some(never); }
     if w.unanswered > 0 { return Some("its ops.stats is unanswered".to_owned()); }
+    if w.board_since.is_some() { return Some("its look loop stood at the last reading".to_owned()); }
     if w.answer_streak > 0 { return Some("its last sample of hook answers broke the limit".to_owned()); }
     if w.health.latency.over || w.health.ops.values().any(|t| t.over) { return Some("its last latency or error sample was over the limit".to_owned()); }
     w.over.clone()
@@ -1175,10 +1229,10 @@ pub fn unit_enrolment(map: &Path, unit: &str) -> Result<(), String> {
 
 /// What a refused notice adds to the tick's line: the unit the post ran as and, when the map enrols no key for it, the
 /// enrol command an operator runs. A tick in no service unit (run by hand) names the unit its timer runs, the one the
-/// follower writes from UNIT_BASE, said as its timer's unit so it is never read as the caller's. An enrolled unit is named
+/// follower writes, said as its timer's unit so it is never read as the caller's. An enrolled unit is named
 /// too, and only that: the map cannot prove the key loads or the client's identity matches, so the refusal stands as said.
-pub fn refusal_note(s: &WatchSettings) -> String {
-    let timer_unit = format!("{}.service", crate::release_follower::UNIT_BASE);
+pub fn refusal_note(s: &WatchSettings, channel: &str) -> String {
+    let timer_unit = format!("{}.service", crate::release_follower::unit_base(channel));
     let (unit, lead) = match s.own_unit.as_deref() {
         Some(unit) => (unit, String::new()),
         None => (timer_unit.as_str(), "; this tick runs in no service unit, so no unit key signs its notice; its timer's unit".to_owned()),
@@ -1207,7 +1261,7 @@ mod tests {
     const PREV: &str = "d5752c5c2b659da335b4b5f6057157f20511d42e";
 
     fn on() -> WatchSettings {
-        WatchSettings { window_s: 1200, whole_every_s: 0, revert: true, cores_max: 0.8, sustain_s: 300, warm_s: 420, cost: CostBars { ceiling: 4.0, x: 1.5, min_calls: 100, min_cores: 0.05 }, baseline_s: 60, unanswered_ticks: 2, unit_cores_max: 0.8, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 1, answer_samples: 3, answer_sample_s: 60, answer_min_calls: 100, answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, health: HealthBars::default(), notice_room: "release".to_owned(), own_unit: None, unit_map: None }
+        WatchSettings { window_s: 1200, whole_every_s: 0, revert: true, cores_max: 0.8, sustain_s: 300, warm_s: 420, cost: CostBars { ceiling: 4.0, x: 1.5, min_calls: 100, min_cores: 0.05 }, baseline_s: 60, unanswered_ticks: 2, look_board: Some(PathBuf::from("/board")), board_age_s: 180, board_page_s: 300, unit_cores_max: 0.8, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 1, answer_samples: 3, answer_sample_s: 60, answer_min_calls: 100, answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, health: HealthBars::default(), notice_room: "release".to_owned(), own_unit: None, unit_map: None }
     }
 
     #[test]
@@ -1220,7 +1274,7 @@ mod tests {
     }
 
     fn armed(baseline: Option<Baseline>) -> Watch {
-        Watch { sha: SHA.to_owned(), previous: PREV.to_owned(), armed_at: 10_000, pid: 7, restarts: 0, baseline, points: vec![], unanswered: 0, units: vec![], unit_floor: BTreeMap::new(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: HealthWatch::default(), over: None }
+        Watch { sha: SHA.to_owned(), previous: PREV.to_owned(), armed_at: 10_000, pid: 7, restarts: 0, baseline, points: vec![], unanswered: 0, units: vec![], unit_floor: BTreeMap::new(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: HealthWatch::default(), over: None, board_since: None }
     }
 
     /// The front at uptime `up` having burned `cores` since 0 and answered `rate` calls/s.
@@ -1236,6 +1290,40 @@ mod tests {
             "hook": {"calls": up * 10}, "hook.policy": {"calls": 0, "body_cpu_us": up * 60_000}, "chat.wait": {"calls": up, "body_cpu_us": (up as f64 * wait * 1e6) as u64}}});
         let cpu_ns = Some((up as f64 * (0.3 + wait) * 1e9) as u64);
         Sample { pid: 7, cpu_ns, up_s: Some(up), calls: Some(up * 11), kinds: kinds_fields(&data, 7, cpu_ns).expect("kinds"), ..Sample::default() }
+    }
+
+    /// danger: revert: a front that does none of its work stays live, or a sound one is taken back.
+    #[test]
+    fn a_front_whose_look_loop_stands_goes_back_and_a_sound_starting_or_unread_one_does_not() {
+        let s = on();
+        // The front started at 9_600 and writes its board at `wrote`; the reading is taken at `now`.
+        let read = |w: &mut Watch, now: u64, wrote: Option<u64>| {
+            let mut r = at(now - 9_600, 0.4, 11.0).expect("a reading");
+            r.board_at = wrote;
+            judge(w, Ok(r), now, &s)
+        };
+        // The front of that morning, 209 s old at its last write, read at the ticks its watch had: it goes back at the second one.
+        let mut w = armed(base(0.4, 11.0));
+        assert!(matches!(read(&mut w, 10_010, Some(9_809)), Verdict::Open(_)) && w.board_since.is_none(), "201 s old, inside its start-up");
+        assert!(matches!(read(&mut w, 10_040, Some(9_809)), Verdict::Open(l) if l.contains("asked once more")));
+        assert!(holds(&w, &WatchSettings { health: HealthBars::off(), ..s.clone() }, 0, 10_040).is_some());
+        assert!(matches!(read(&mut w, 10_050, Some(9_809)), Verdict::Open(_)), "ten seconds later is the same look");
+        assert!(matches!(read(&mut w, 10_101, Some(9_809)), Verdict::Breach(l) if l.contains("look loop stands") && l.contains("292 s old")));
+        // A sound front, at the longest pause a sound one was seen to make; two old boards with a fresh one between are no row.
+        let mut w = armed(base(0.4, 11.0));
+        for (now, wrote) in [(10_100, 10_070), (10_400, 10_220), (10_500, 10_300), (10_600, 10_590), (10_900, 10_700)] {
+            assert!(matches!(read(&mut w, now, Some(wrote)), Verdict::Open(_)), "{now}");
+        }
+        // Unread between two old ones: UNKNOWN is no evidence, and the count starts again.
+        assert!(matches!(read(&mut w, 10_960, None), Verdict::Open(l) if l.contains("UNKNOWN")));
+        assert!(matches!(read(&mut w, 11_020, Some(10_700)), Verdict::Open(_)));
+        // One old board as the window ends is asked again before it closes.
+        let mut w = armed(base(0.4, 11.0));
+        assert!(matches!(read(&mut w, 11_250, Some(11_000)), Verdict::Open(_)));
+        assert!(matches!(read(&mut w, 11_311, Some(11_300)), Verdict::Passed(_)));
+        // The trial, 300 s after the start: written once is enough, never is not, unread says nothing.
+        let trial = |wrote| board_never_written(&Sample { up_s: Some(300), board_at: wrote, ..Sample::default() }, 9_900, &s);
+        assert!(trial(Some(9_770)).is_none() && trial(None).is_none() && trial(Some(9_590)).is_some());
     }
 
     /// The class: six of 156 releases went back, every one for CPU cost. A dearer kind of call is named once, against the

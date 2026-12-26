@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The handoff door: (the row as read, the seat that takes it, why).
 pub type Hand = Arc<dyn Fn(&Value, &str, &str) -> Result<(), String> + Send + Sync>;
@@ -23,6 +24,95 @@ const REFUSALS_MAX: usize = 5;
 /// How many times this tick may auto-move a single row while it stays open.
 const MAX_MOVES_PER_ROW: usize = 2;
 
+/// The word of `runnext.move_seats` that names every worker seat with room by the measured value.
+pub const MEASURED_WORD: &str = "measured";
+
+/// The free places Door B's MEASURED decider reads for a seat of the published row `fact` (seat-facts.json: the input that
+/// decider reads at a launch too); None where its pool is walled, sipping or unread, or no plan was measured.
+pub fn measured_free(fact: &Value, s: &Settings, now: f64) -> Option<u64> {
+    let source = fact["ceiling_source"].as_str().unwrap_or_default();
+    let mode = source.strip_prefix("mode ").and_then(|rest| rest.split_whitespace().nth(1)).unwrap_or_default().trim_end_matches(':');
+    if fact["pool_unread"] == true || fact["family"] == "offboarded" || fact["lanes_ceiling"].as_u64().is_none()
+        || ["WALLED", "EMPTY", "RESERVED", "SIP", "UNKNOWN"].contains(&mode)
+    {
+        return None;
+    }
+    let taken = fact["lanes_used"].as_i64()?;
+    let input = crate::doorb::DoorInput {
+        seat: "", family: "", model: None, hand_word: None,
+        measured_plan: fact["lanes_ceiling"].as_u64(),
+        last_published_plan: None,
+        measured_without_word: fact["planner_would_give"].as_u64(),
+        measured_why: None,
+        parked_on_admitting_pool: fact["ceiling_parked"] == true,
+        family_word: None, taken, prior_size: None, wall_hits: 0, reading_uncertain_at_running: None, card_room: None, walls: None, now,
+    };
+    match crate::doorb::evaluate_measured(&input, s) {
+        crate::doorb::DoorVerdict::Admit { effective: Some(lanes), .. } => lanes.checked_sub(taken.max(0) as u64).filter(|n| *n > 0),
+        _ => None,
+    }
+}
+
+/// What one taking seat never takes, read off its record.
+struct Walls {
+    /// The one project its account is homed to.
+    homed: Option<String>,
+    /// Its chats go to model training.
+    trains: bool,
+    /// The area of its record; None: it names none.
+    area: Option<fleetd_seats::realms::Claim>,
+    /// Its role is expert: it takes its area's rows alone.
+    expert: bool,
+    /// The projects the owner named private (`capacity.private_projects`), for
+    /// [`crate::doorb::row_is_private`] — the one privacy decision the door shares.
+    private_projects: Vec<String>,
+}
+
+impl Walls {
+    /// Err: the account of a homed family did not read, so the seat takes nothing.
+    fn of(name: &str, family: Option<&str>, record: Option<&Value>, s: &Settings) -> Result<Walls, String> {
+        let private_projects = s.words("capacity.private_projects");
+        let Some(rec) = record else {
+            return Ok(Walls { homed: None, trains: false, area: None, expert: false, private_projects })
+        };
+        let homed = match family {
+            Some(family) => crate::doorb::homed_project_for_seat(family, rec, s)?,
+            None => None,
+        };
+        Ok(Walls {
+            homed,
+            trains: fleetd_seats::record::chats_to_training_why(rec).is_some(),
+            area: rec.as_object().and_then(fleetd_seats::keycheck::area_word).map(|area| fleetd_seats::realms::Claim::of(name, area)),
+            expert: rec["role"] == "expert",
+            private_projects,
+        })
+    }
+
+    fn keep_out(&self, row: &Value) -> bool {
+        (self.trains && crate::doorb::row_is_private(row, &self.private_projects))
+            || (self.expert && !self.own(row))
+    }
+
+    /// Whether the row's paths all lie in its area.
+    fn own(&self, row: &Value) -> bool {
+        self.area.as_ref().is_some_and(|area| fleetd_tasks::handoff::lies_in(row, area))
+    }
+}
+
+/// The row's own words, as `runnext.move_never_words` reads them.
+fn row_words(row: &Value) -> String {
+    let mut words = String::new();
+    for field in ["title", "next", "criteria", "check", "criteria_goal", "note", "labels"] {
+        let mut texts = Vec::new();
+        crate::planlead::strings_of(&row[field], &mut texts, 0);
+        for text in texts {
+            words.push_str(&said(text));
+            words.push(' ');
+        }
+    }
+    words
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waited {
     pub id: String,
@@ -35,6 +125,17 @@ pub struct Waited {
 pub struct Look {
     pub moved: Vec<String>,
     pub waited: Vec<Waited>,
+    /// Rows a seat with a spare place was judged for and not given, each with the class of reason. A row its holder
+    /// will start itself is not one.
+    pub refused: BTreeMap<String, String>,
+}
+
+/// A refusal's reason without what differs from row to row, so that equal reasons count as one.
+fn class_of(why: &str) -> String {
+    if why.starts_with("live lane") {
+        return "a live lane of its number".to_owned();
+    }
+    why.split([':', '(']).next().unwrap_or(why).trim().to_owned()
 }
 
 pub(crate) fn read_waited(doc: &Value) -> Vec<Waited> {
@@ -101,6 +202,10 @@ pub struct Clear {
     keep_free_s: f64,
     /// Whether an old "began" mark ages out: only for the move, never for what the lead's row proposes.
     aging: bool,
+    root: std::path::PathBuf,
+    tier_briefs: Vec<String>,
+    brief_grace_h: f64,
+    brief_cache: std::sync::Mutex<fleetd_tasks::brief::PassCache>,
 }
 
 impl Clear {
@@ -130,7 +235,63 @@ impl Clear {
             settle_s: s.number("runnext.move_settle_s").unwrap_or(SETTLE_DEFAULT_S).max(0.0),
             keep_free_s: s.number("runnext.keep_free_h").unwrap_or(KEEP_FREE_DEFAULT_H).max(0.0) * 3600.0,
             aging: false,
+            root: root.to_path_buf(),
+            tier_briefs: s.words(fleetd_tasks::brief::TIER_BRIEFS_KEY),
+            brief_grace_h: s.number(fleetd_tasks::brief::GRACE_H_KEY).unwrap_or(fleetd_tasks::brief::DEFAULT_GRACE_H),
+            brief_cache: std::sync::Mutex::new(fleetd_tasks::brief::PassCache::default()),
         })
+    }
+
+    pub(crate) fn tier_brief_stop_move(&self, row: &Value, family: Option<&str>) -> Option<String> {
+        if fleetd_tasks::brief::policy_for_family(family, &self.tier_briefs) != fleetd_tasks::brief::Policy::Brief {
+            return None;
+        }
+        let map = row.as_object()?;
+        if map.get("kind").and_then(Value::as_str).is_some_and(|k| !k.is_empty() && k != "task") {
+            return None;
+        }
+        let mut cache = self.brief_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let check = fleetd_tasks::brief::inspect_cached(&self.root, map, family, &self.tier_briefs, &mut cache);
+        let missing = check.missing();
+        (!missing.is_empty()).then(|| format!("needs a brief ({}){}", missing.join(", "), check.self_brief_note()))
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Why a tier 2/3 seat's own row cannot start now (enforced brief gate; respects 48h grace for older rows).
+    pub(crate) fn tier_brief_stop_own(
+        &self,
+        row: &Value,
+        family: Option<&str>,
+        now: f64,
+        finished: &fleetd_tasks::finished::Finished,
+    ) -> Option<String> {
+        if fleetd_tasks::brief::policy_for_family(family, &self.tier_briefs) != fleetd_tasks::brief::Policy::Brief {
+            return None;
+        }
+        let map = row.as_object()?;
+        if map.get("kind").and_then(Value::as_str).is_some_and(|k| !k.is_empty() && k != "task") {
+            return None;
+        }
+        let mut cache = self.brief_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (check, verdict) = fleetd_tasks::brief::gate_row_cached(
+            &self.root,
+            map,
+            family,
+            &self.tier_briefs,
+            self.brief_grace_h,
+            now,
+            finished,
+            &mut cache,
+        );
+        match verdict {
+            fleetd_tasks::brief::GateVerdict::Stop { missing, .. } => {
+                Some(format!("needs a brief ({}){}", missing.join(", "), check.self_brief_note()))
+            }
+            _ => None,
+        }
     }
 
     /// The judge of the move itself, where a "began" mark older than `runnext.began_stale_h` no longer holds a row.
@@ -276,15 +437,7 @@ impl Clear {
         if !refs(row).any(names_work) && crate::planlead::cited_paths(row, &self.suffixes, 1).is_empty() {
             return (Some("it names no path and no ref".into()), false);
         }
-        let mut words = String::new();
-        for field in ["title", "next", "criteria", "check", "criteria_goal", "note", "labels"] {
-            let mut texts = Vec::new();
-            crate::planlead::strings_of(&row[field], &mut texts, 0);
-            for text in texts {
-                words.push_str(&said(text));
-                words.push(' ');
-            }
-        }
+        let words = row_words(row);
         if let Some(w) = self.never.iter().find(|w| contains_word(&words, w)) {
             return (Some(format!("it says {w:?} (runnext.move_never_words)")), false);
         }
@@ -399,14 +552,7 @@ fn names_work(r: &str) -> bool {
     let sha = (7..=40).contains(&r.len()) && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let path = r.rsplit_once(':').filter(|(_, at)| at.bytes().all(|b| b.is_ascii_digit() || b == b'-')).map_or(r, |(p, _)| p);
     sha || r.strip_prefix("task/").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-        || fleetd_tasks::commitproof::path_ref(path) || names_dir(r)
-}
-
-/// A directory inside a checkout: three plain segments or more, which no branch name of a lane has.
-fn names_dir(r: &str) -> bool {
-    let segs: Vec<&str> = r.trim_end_matches('/').split('/').collect();
-    segs.len() >= 3 && !matches!(segs[0], "lane" | "helper" | "origin" | "refs")
-        && segs.iter().all(|s| !matches!(*s, "" | "." | "..") && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
+        || fleetd_tasks::commitproof::path_ref(path) || fleetd_tasks::handoff::names_dir(r)
 }
 
 /// One row judged for a move: its id, the seat that holds it (empty: nobody), and why it stays there (None: it may go).
@@ -420,11 +566,10 @@ pub struct Judged<'a> {
     pub waits: bool,
 }
 
-/// Every open row of `project` held by one of `donors` (seat, free lanes) or by nobody, by rank, a rank's ownerless rows
-/// first (oldest first), then the holders' in the order lane-fill would take them, each with why it stays. Each donor keeps
-/// as many startable rows as it has free lanes, none past `runnext.keep_free_h`. `same` says whether a row's project is this one.
+/// Every open row of `project` held by one of `donors` (seat, free lanes) or by nobody, by rank, a rank's ownerless rows first (oldest first), then the holders' in the order lane-fill would take them, each with why it stays.
+#[allow(clippy::too_many_arguments)]
 pub fn judge<'a>(rows: &'a [Value], donors: &BTreeMap<String, i64>, same: &dyn Fn(&str) -> bool, clear: &Clear, ran: &dyn Fn(&str) -> Option<f64>,
-                 priorities: &[String], now: f64) -> Vec<Judged<'a>> {
+                 priorities: &[String], now: f64, finished: &fleetd_tasks::finished::Finished) -> Vec<Judged<'a>> {
     let mut mine: Vec<&Value> = rows.iter()
         // A row with no tag is its owner's project's: every donor stands in this one. With no owner either, it is nobody's.
         .filter(|r| owner(r).is_none_or(|o| donors.contains_key(o)) && row_project(r).map_or_else(|| owner(r).is_some(), same)).collect();
@@ -439,7 +584,8 @@ pub fn judge<'a>(rows: &'a [Value], donors: &BTreeMap<String, i64>, same: &dyn F
     mine.into_iter().map(|row| {
         let from = owner(row).unwrap_or_default().to_owned();
         let free = keep.entry(from.clone()).or_default();
-        let startable = *free > 0 && clear.held(row, now).is_none();
+        let startable = *free > 0 && clear.held(row, now).is_none()
+            && !row.as_object().is_some_and(|m| finished.row(m));
         let left = startable && clear.kept_too_long(row, now);
         let (why, waits) = if startable && !left {
             *free -= 1;
@@ -489,6 +635,26 @@ pub fn look_report_with(
     register: Option<&BTreeMap<String, crate::capacity::Seat>>,
     lead_of: Option<&crate::planlead::LeadOf>,
 ) -> Look {
+    look_at(d, s, seats, rows, moves, now, register, lead_of, false)
+}
+
+/// [`look_report_with`]; `every`: every taking seat is served in this one look and `measured` stands whatever the setting
+/// says, for the dry list ([`crate::planlead::dry_moves`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn look_at(
+    d: &Doors<'_>,
+    s: &Settings,
+    seats: &[SeatRoom],
+    rows: &[Value],
+    moves: &mut Moves,
+    now: f64,
+    register: Option<&BTreeMap<String, crate::capacity::Seat>>,
+    lead_of: Option<&crate::planlead::LeadOf>,
+    every: bool,
+) -> Look {
+    let mut every_moved: Vec<String> = Vec::new();
+    let mut refused_rows: BTreeMap<String, String> = BTreeMap::new();
+    let record_of = |name: &str| register.and_then(|r| r.get(name)).and_then(|x| x.record.as_ref());
     let most = s.number("runnext.move_rows").unwrap_or_default().max(0.0) as usize;
     let open: BTreeSet<&str> = rows.iter().map(row_id).collect();
     moves.retain(|id, m| now - m.at < REST_S || open.contains(id.as_str()));
@@ -500,6 +666,7 @@ pub fn look_report_with(
     let lend_rules = crate::lend::parse_rules(d.root, s);
     let mut waited = Vec::new();
     let mut waited_ids = BTreeSet::new();
+    let finished = fleetd_tasks::finished::Finished::of(d.root, rows.iter().filter_map(Value::as_object), now, Duration::from_secs(30), None);
     // Phase 1: own-project moves go first. When `runnext.lend_projects` is active, any lending seat
     // (`custody.any_project_seats`) also takes its own project's ready rows ahead of borrowing another project's.
     let mut phase1_seats = s.words("runnext.move_seats");
@@ -508,6 +675,22 @@ pub fn look_report_with(
             if !phase1_seats.iter().any(|x| x.eq_ignore_ascii_case(&lender)) {
                 phase1_seats.push(lender);
             }
+        }
+    }
+    // The places the measured value leaves each seat the word names; a seat named by name keeps the door's count alone.
+    let mut measured: BTreeMap<String, u64> = BTreeMap::new();
+    if every || phase1_seats.iter().any(|w| w == MEASURED_WORD) {
+        phase1_seats.retain(|w| w != MEASURED_WORD);
+        let facts = crate::usagefold::fresh_seat_facts(d.root, now);
+        let mut takers: Vec<(u64, String)> = seats.iter()
+            .filter(|x| x.live == Some(true) && !x.no_offers && !phase1_seats.contains(&x.name))
+            .filter(|x| record_of(&x.name).is_some_and(|r| r["role"] == "worker"))
+            .filter_map(|x| Some((measured_free(facts.get(&x.name)?, s, now)?, x.name.clone())))
+            .collect();
+        takers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (free, name) in takers {
+            measured.insert(name.clone(), free);
+            phase1_seats.push(name);
         }
     }
     for name in phase1_seats {
@@ -522,11 +705,31 @@ pub fn look_report_with(
             eprintln!("planlead: no row moves to {name}: {why}");
             continue;
         }
-        let free = sample["free"].as_i64().unwrap_or_default().min(to.room.unwrap_or_default());
+        let mut free = sample["free"].as_i64().unwrap_or_default().min(to.room.unwrap_or_default());
+        if let Some(places) = measured.get(&name) {
+            free = free.min(i64::try_from(*places).unwrap_or(i64::MAX));
+        }
         if sample["under"] != true || free <= 0 || lanefill::startable_now(d.root, &sample).is_ok() {
             continue;
         }
-        let Ok(clear) = Clear::of(d.root, s).map(Clear::aging) else { return Look { moved: Vec::new(), waited } };
+        let walls = match Walls::of(&name, to.family.as_deref(), record_of(&name), s) {
+            Ok(walls) if walls.homed.as_deref().is_none_or(|p| key(p) == project) => walls,
+            Ok(_) => continue,
+            Err(why) => {
+                eprintln!("planlead: no row moves to {name}: {why}");
+                continue;
+            }
+        };
+        let Ok(clear) = Clear::of(d.root, s).map(Clear::aging) else { return Look { moved: every_moved, waited, refused: refused_rows } };
+        let holds = rows.iter().filter(|r| owner(r) == Some(name.as_str()) && clear.held(r, now).is_none()
+            && !r.as_object().is_some_and(|m| finished.row(m))).count();
+        let spare = usize::try_from(free).unwrap_or(0).saturating_sub(holds);
+        if spare == 0 {
+            if every {
+                waited.push(Waited { id: String::new(), from: name, why: format!("holds {holds} ready rows with {free} places") });
+            }
+            continue;
+        }
         let same = |p: &str| key(p) == project;
         let donors: BTreeMap<String, i64> = seats.iter()
             .filter(|x| x.name != name && x.live == Some(true) && x.project.as_deref().is_some_and(same))
@@ -541,9 +744,11 @@ pub fn look_report_with(
                         || m.count >= MAX_MOVES_PER_ROW
                         || m.from.iter().any(|seat| seat.eq_ignore_ascii_case(&name))
                 })
+                && !walls.keep_out(j.row)
+                && clear.tier_brief_stop_move(j.row, to.family.as_deref()).is_none()
                 && j.row.as_object().is_some_and(|row| clear.rules.refusal(&name, Some(&stance), id, row).is_none())
         };
-        let judged = judge(rows, &donors, &same, &clear, &ran, &s.words("tasks.priorities"), now);
+        let judged = judge(rows, &donors, &same, &clear, &ran, &s.words("tasks.priorities"), now, &finished);
         for j in &judged {
             if j.waits {
                 if let Some(why) = &j.why {
@@ -556,8 +761,27 @@ pub fn look_report_with(
                 }
             }
         }
-        let picked: Vec<Judged<'_>> = judged.into_iter().filter(fits).collect();
-        let most_own = most.min(usize::try_from(free).unwrap_or(0));
+        let clear_rows = judged.iter().filter(|j| j.why.is_none()).count();
+        for j in &judged {
+            let why = match &j.why {
+                Some(why) if why.ends_with("has a free lane for it") => continue,
+                Some(why) => class_of(why),
+                None if fits(j) => continue,
+                None => clear
+                    .tier_brief_stop_move(j.row, to.family.as_deref())
+                    .map(|w| class_of(&w))
+                    .unwrap_or_else(|| "outside the taker's walls, or moved before".to_owned()),
+            };
+            refused_rows.insert(row_id(j.row).to_owned(), why);
+        }
+        let mut picked: Vec<Judged<'_>> = judged.into_iter().filter(fits).collect();
+        // Rows of its own area first; within each half the rank stands.
+        picked.sort_by_key(|j| !walls.own(j.row));
+        if every {
+            let why = format!("{clear_rows} rows of its project may change hands, {} inside its walls, {spare} places spare", picked.len());
+            waited.push(Waited { id: String::new(), from: name.clone(), why });
+        }
+        let most_own = most.min(spare);
         let (mut done, mut refused) = (Vec::new(), 0);
         for j in picked {
             if done.len() == most_own || refused == REFUSALS_MAX {
@@ -587,16 +811,19 @@ pub fn look_report_with(
                 }
                 Err(why) => {
                     refused += 1;
+                    refused_rows.insert(id.clone(), class_of(&why));
                     eprintln!("planlead: {id} stays with {}: {why}", holder(&j.from));
                 }
             }
         }
-        if !done.is_empty() {
-            return Look { moved: done, waited };
+        if every {
+            every_moved.append(&mut done);
+        } else if !done.is_empty() {
+            return Look { moved: done, waited, refused: refused_rows };
         }
     }
-    if lend_rules.is_empty() || most == 0 {
-        return Look { moved: Vec::new(), waited };
+    if every || lend_rules.is_empty() || most == 0 {
+        return Look { moved: every_moved, waited, refused: refused_rows };
     }
     let training_why = |seat_name: &str| -> Option<String> {
         if let Some(rec) = register.and_then(|r| r.get(seat_name)).and_then(|s| s.record.as_ref()) {
@@ -629,6 +856,13 @@ pub fn look_report_with(
         }
         let Some(seat_family) = to.family.as_deref() else { continue };
         let Some(home_project) = to.project.as_deref().map(key) else { continue };
+        let walls = match Walls::of(&seat_name, Some(seat_family), record_of(&seat_name), s) {
+            Ok(walls) => walls,
+            Err(why) => {
+                eprintln!("planlead: no cross-project row moves to {seat_name}: {why}");
+                continue;
+            }
+        };
         let sample = (d.fill)(&seat_name, now);
         if sample["startable_unread"] == true || sample["unread"].is_string() {
             let why = sample["unread"].as_str().or_else(|| sample["why"].as_str()).unwrap_or("which rows can start did not read");
@@ -645,7 +879,7 @@ pub fn look_report_with(
         if avail == 0 {
             continue;
         }
-        let Ok(clear) = Clear::of(d.root, s).map(Clear::aging) else { return Look { moved: Vec::new(), waited } };
+        let Ok(clear) = Clear::of(d.root, s).map(Clear::aging) else { return Look { moved: Vec::new(), waited, refused: refused_rows } };
         let ran = |id: &str| clear.ran(seats, id);
         let stance = offer::Stance { family: to.family.clone(), pool: None, mode: Some(offer::UNREAD.to_owned()) };
         let mut done = Vec::new();
@@ -654,7 +888,7 @@ pub fn look_report_with(
             if done.len() >= most || avail == 0 || refused >= REFUSALS_MAX {
                 break;
             }
-            if rule.project == home_project {
+            if rule.project == home_project || walls.homed.as_deref().is_some_and(|p| key(p) != rule.project) {
                 continue;
             }
             if !crate::lend::project_in_scope(d.root, &rule.project, s) {
@@ -699,9 +933,11 @@ pub fn look_report_with(
                             || m.count >= MAX_MOVES_PER_ROW
                             || m.from.iter().any(|seat| seat.eq_ignore_ascii_case(&seat_name))
                     })
+                    && !walls.keep_out(j.row)
+                    && clear.tier_brief_stop_move(j.row, to.family.as_deref()).is_none()
                     && j.row.as_object().is_some_and(|row| clear.rules.refusal(&seat_name, Some(&stance), id, row).is_none())
             };
-            let judged = judge(rows, &donors, &same_target, &clear, &ran, &s.words("tasks.priorities"), now);
+            let judged = judge(rows, &donors, &same_target, &clear, &ran, &s.words("tasks.priorities"), now, &finished);
             for j in &judged {
                 if j.waits {
                     if let Some(why) = &j.why {
@@ -750,8 +986,8 @@ pub fn look_report_with(
             }
         }
         if !done.is_empty() {
-            return Look { moved: done, waited };
+            return Look { moved: done, waited, refused: refused_rows };
         }
     }
-    Look { moved: Vec::new(), waited }
+    Look { moved: Vec::new(), waited, refused: refused_rows }
 }

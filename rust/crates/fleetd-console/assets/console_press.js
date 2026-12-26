@@ -35,11 +35,11 @@ export function say(id, text, bad, {seat, more, still} = {}) {
     out = document.createElement("div");
     out.className = "press-said";
     out.setAttribute("role", "status");
-    const at = seat && document.querySelector('main :is(.nr,.pane,details)[data-seat="' + CSS.escape(seat) + '"]');
+    const at = seat && document.querySelector('main :is(.pane,details)[data-seat="' + CSS.escape(seat) + '"]');
     if (at) {
       out.classList.add("here");
       if (at.localName === "details") at.open = true;
-      (at.matches(".nr") ? at : at.querySelector(".ph,p.ag-act") || at).after(out);
+      (at.querySelector(".ph,p.ag-act") || at).after(out);
     } else document.querySelector("main .sheet,main .panel,main").prepend(out);
   }
   // A time in an answer is drawn as every other time of the page is (console.js settle).

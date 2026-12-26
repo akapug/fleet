@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -55,6 +56,10 @@ func TestFabTestReadsOrRefusesEveryOptionPair(t *testing.T) {
 				t.Errorf("%v: exit=%d, want a refusal naming %s:\n%s", pair.words, code, pair.refused, out)
 			}
 			continue
+		}
+		said := strings.Contains(out, "fab job log job_pair --offset 0 --follow")
+		if quiet, detached := slices.Contains(pair.words, "--quiet"), slices.Contains(pair.words, "--detach"); said == (quiet || detached) {
+			t.Errorf("%v: names the streaming read=%v:\n%s", pair.words, said, out)
 		}
 		lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
 		var doc map[string]any

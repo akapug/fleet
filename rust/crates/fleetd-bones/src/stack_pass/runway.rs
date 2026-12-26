@@ -41,7 +41,7 @@ pub fn hours_left(samples: &[(f64, u64)]) -> Result<Option<f64>, String> {
 /// Every watched disk the history at `global` knows, read now; None where no trash pass has kept one yet.
 pub fn read(global: &Path, paths: &[String], now: f64) -> Option<Result<Vec<Runway>, String>> {
     let file = global.join(HISTORY);
-    let raw = match fleetd_infra::fs::read_regular(&file) {
+    let raw = match fleetd_infra::filecache::read_bounded(&file, 4 << 20) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(format!("{}: {:?}", file.display(), e.kind()))),

@@ -32,8 +32,7 @@ const landUsageText = "usage: %s enter [--request N] [--because REASON]\n" +
 	"Puts committed work on main (`enter`), takes a landing out (`undo`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or runs the land pass (`meter`). `fleet q lands` counts landings."
 
 // landFabUsage is `fab land`'s own page.
-const landFabUsage = "usage: fab land --tip SHA | --ref REF [...] | fab land status|resume OP | fab land log [--limit N]   (fabd's land)\n" +
-	"This checkout's own lane lands with `fleet land enter`, and `fleet land undo NAME WHY` takes it out again."
+const landFabUsage = "fab land --tip is gone: use `fleet land enter`, and `fleet land undo NAME WHY` takes a landing out again."
 
 // serveLand answers a help ask, and refuses every other word by name (landNotServed).
 func serveLand(args []string, call routeCall) routeOutcome {

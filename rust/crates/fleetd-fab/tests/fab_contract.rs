@@ -685,6 +685,10 @@ fn prior_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
                 }
             }
 
+            if dropped.contains(op) {
+                assert!(!ok, "{name}[{idx}] ({op}): dropped op must be refused: {resp}");
+                continue;
+            }
             let prior_ok = exp_step["ok"].as_bool().unwrap_or(false);
             if prior_ok && ok {
                 let missing: Vec<&str> = exp_step["keys"].as_array().into_iter().flatten().filter_map(Value::as_str)

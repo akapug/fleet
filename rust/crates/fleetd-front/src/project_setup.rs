@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 const GATE: &str = "land.gate_cmd";
 const QUICK: &str = "land.quick_cmd";
 const RISKY: &str = "land.risky_paths";
+const RISKY_PROMPT: &str = "Which files should land flagged for your veto and a second reader?";
 const OUTWARD: &str = "judge.outward_allowed";
 const REF: &str = "fab.trunkRef";
 const REMOTE: &str = "fab.trunkRemote";
@@ -607,7 +608,7 @@ impl Setup {
             Some(said) => said.to_owned(),
             None if ask => {
                 let words = if all.is_empty() { "By their names I found none.".into() } else { format!("By their names I found {named}. I may have missed some.") };
-                asked(&format!("Which files should somebody look at before a change goes in? {words}"), if all.is_empty() { "none" } else { "these" })?
+                asked(&format!("{RISKY_PROMPT} {words}"), if all.is_empty() { "none" } else { "these" })?
             }
             None => "found".into(),
         };
@@ -636,7 +637,7 @@ impl Setup {
         say(&format!("  Main:         {} at {}", main.branch, main.remote));
         say(&format!("  Test:         {}", shown(&test, "none, so no tests will run")));
         say(&format!("  Quick check:  {}", shown(&fast, "none")));
-        say(&format!("  Look first:   {}", if risky.is_empty() { "none".into() } else if self.flag("--risky").is_some() || ask { risky.join(", ").chars().take(400).collect() } else { format!("{named}; found by their names, some may be missing") }));
+        say(&format!("  Flagged:      {}", if risky.is_empty() { "none".into() } else if self.flag("--risky").is_some() || ask { risky.join(", ").chars().take(400).collect() } else { format!("{named}; found by their names, some may be missing") }));
         if !risky.is_empty() {
             say("                by default (flag) a change of these lands, stands in your Work veto list (one press takes it out), and asks another model family to read it; to wait for a reader first, set land.dangers_mode to read_first");
         }
@@ -695,6 +696,9 @@ impl Setup {
         if let Some((key, want, flag, held)) = other.iter().find(|(_, _, flag, _)| !ask && self.flag(flag).is_none()) {
             return Err(format!("{key} says {held} here, and I found {want}. Nothing was written. Next: the same with {flag} {want}, or {flag} {held}"));
         }
+        // The book of what was written goes down before the first write: a failure after it still lets
+        // `fleet projects forget` take back the git config this is about to change.
+        self.write_book(&book)?;
         for (key, want, _, held) in &other {
             self.set_git(key, Some(want))?;
             say(&format!("  {key} was {held} and is {want} now"));
@@ -703,7 +707,6 @@ impl Setup {
         let listed = self.call("fleet", &["projects", "add", &root, "--name", &self.name, "--reason", reason, "--remote", &main.remote, "--trunk", &reference, "--list-only", "--apply"]);
         let listed = listed.map_err(|why| format!("it is not on the list of projects: {why}"))?;
         listed.lines().filter(|l| l.contains("team: ")).for_each(|l| say(&format!("  {}", l.trim())));
-        self.write_book(&book)?;
         let because = format!("fleet projects add: tried on main {}", &main.sha[..main.sha.len().min(9)]);
         let set = |program: &str, key: &str, words: &[&str], book: &mut Value| -> Result<(), String> {
             let mut args = vec!["settings", "set", key];

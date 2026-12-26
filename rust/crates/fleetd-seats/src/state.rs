@@ -20,6 +20,10 @@ pub const ARCHIVED: &str = "Archived";
 pub const UNATTENDED: &str = "Unattended";
 /// A guest seat: it runs on another person's machine (`seats.guest_sessions`), so no process of it here is not a fault.
 pub const ELSEWHERE: &str = "On another computer";
+/// Fleet ended its process for a restart that is still under way ([`Facts::restart`]).
+pub const RESTARTING: &str = "Restarting";
+/// [`Facts::restart`]'s word while that restart is inside its time; any other word says it did not come back.
+pub const RESTART_UNDER_WAY: &str = "under way";
 
 pub fn proven_stopped(state: &str) -> bool {
     [GONE, ASLEEP, SAVED_ONLY, CRASHED].iter().any(|word| word.eq_ignore_ascii_case(state.trim()))
@@ -166,6 +170,9 @@ pub struct Facts {
     pub coordinator: Fact,
     /// It runs on another computer (crate::duty::elsewhere), so this box's census says nothing about it.
     pub elsewhere: Fact,
+    /// The restart fleet ended this seat's process for, else `false`. Only the surfaces a person reads fill it
+    /// (crate::duty): whatever starts or watches seats reads the process alone.
+    pub restart: Fact,
     /// One line per fact whose reason a verdict may carry.
     pub details: BTreeMap<String, String>,
 }
@@ -192,6 +199,7 @@ impl Default for Facts {
             archived: Fact::Bool(false),
             coordinator: Fact::Bool(false),
             elsewhere: Fact::Bool(false),
+            restart: Fact::Bool(false),
             details: BTreeMap::new(),
         }
     }
@@ -327,6 +335,12 @@ impl Facts {
             return unresolved!("program");
         }
         if is_word(&self.program, NOT_RUNNING) {
+            // A process fleet ended to start it again is that restart, not a crash or a sleep.
+            if let Fact::Word(word) = &self.restart {
+                let state = if word == RESTART_UNDER_WAY { RESTARTING } else { CRASHED };
+                take(&mut seen, "restart", &self.restart);
+                return at!(state, det.get("restart").cloned().unwrap_or_default());
+            }
             if unread(take(&mut seen, "expected", &self.expected)) {
                 return unresolved!("expected");
             }

@@ -8,7 +8,7 @@ use crate::settings::Settings;
 use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -26,6 +26,12 @@ pub fn search_since_secs(spec: &str, now: i64) -> Option<i64> {
         }
     }
     parse_ts_epoch(s).map(|stamp| now - stamp)
+}
+
+/// The instant `--until` stops at, read from the same words `--since` takes: a duration back from `now` (`3d`) names the
+/// instant that far back, and an ISO-8601 UTC instant names itself. A row at or after it is out.
+pub fn search_until_epoch(spec: &str, now: i64) -> Option<i64> {
+    search_since_secs(spec, now).map(|ago| now - ago)
 }
 
 pub fn search_rooms(store: &ChatStore, room: Option<&str>) -> Vec<String> {
@@ -46,6 +52,46 @@ fn clean_text(m: &Row) -> String {
 fn stamp(m: &Row, settings: &Settings) -> String {
     let ts = field(m, "ts", "");
     OwnerClock::of(settings).stamp(&ts).unwrap_or_else(|| day_stamp(&ts))
+}
+
+/// A counted search's sums: how many matching rows each seat wrote on each day of the owner's clock. A `BTreeMap` keys
+/// it in the order it prints, by seat then day, over every match met, whatever `chat.search_max_hits` allows keeping.
+#[derive(Default)]
+struct SeatDay(BTreeMap<(String, String), u64>);
+
+impl SeatDay {
+    fn offer(&mut self, m: &Row, ts: i64, clock: &OwnerClock) {
+        let seat = field(m, "from", "?").to_string();
+        *self.0.entry((seat, clock.day(ts))).or_default() += 1;
+    }
+
+    fn lines(&self, at_least: bool) -> Vec<String> {
+        let mut lines = self.0.iter().map(|((seat, day), n)| format!("{seat} {day} {n}")).collect::<Vec<_>>();
+        let total = self.0.values().sum::<u64>();
+        let word = if at_least { "at least total" } else { "total" };
+        lines.push(format!("{word} {total}"));
+        lines
+    }
+}
+
+/// What one streamed room does with each match it meets: keeps the newest rows for [`newest_lines`], or sums them by
+/// seat and day for [`SeatDay`]. A counted search never keeps a row, so its sums cost one counter and no page budget.
+enum Sink<'a> {
+    Hits(&'a mut NewestHits),
+    Count(&'a mut SeatDay, &'a OwnerClock),
+}
+
+impl Sink<'_> {
+    fn offer(&mut self, ts: Option<i64>, at: u64, row: Row) {
+        match self {
+            Sink::Hits(hits) => hits.offer(ts, at, row),
+            Sink::Count(counts, clock) => {
+                if let Some(t) = ts {
+                    counts.offer(&row, t, clock);
+                }
+            }
+        }
+    }
 }
 
 pub fn search_line(room: &str, m: &Row, full: bool, settings: &Settings) -> String {
@@ -141,7 +187,7 @@ fn newest_lines(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_room_uncached(file: &File, name: &str, lowered: &str, ascii_hint: bool, seat: Option<&str>, cutoff: Option<i64>, line_cap: u64, deadline: Instant, hits: &mut NewestHits, faults: &mut Vec<String>) -> bool {
+fn stream_room_uncached(file: &File, name: &str, lowered: &str, ascii_hint: bool, seat: Option<&str>, cutoff: Option<i64>, stop: Option<i64>, line_cap: u64, deadline: Instant, sink: &mut Sink<'_>, faults: &mut Vec<String>) -> bool {
     let mut reader = BufReader::new(file);
     if reader.seek(SeekFrom::Start(0)).is_err() { faults.push(format!("{name} (unreadable)")); return false; }
     let (mut buf, mut undecodable, mut torn, mut room_stopped, mut line_no) = (Vec::new(), 0usize, 0usize, false, 0usize);
@@ -159,21 +205,24 @@ fn stream_room_uncached(file: &File, name: &str, lowered: &str, ascii_hint: bool
         let Ok(text_line) = std::str::from_utf8(&buf) else { undecodable += 1; continue; };
         if ascii_hint && text_line.is_ascii() && !text_line.contains('\\') && !text_line.to_ascii_lowercase().contains(lowered) { continue; }
         let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text_line) else { torn += 1; continue; };
+        let ts = parse_ts_epoch(&field(&m, "ts", ""));
         if seat.is_some_and(|s| field(&m, "from", "") != s)
             || !field(&m, "text", "").to_lowercase().contains(lowered)
-            || cutoff.is_some_and(|cut| parse_ts_epoch(&field(&m, "ts", "")).is_none_or(|ep| ep < cut))
+            || cutoff.is_some_and(|cut| ts.is_none_or(|ep| ep < cut))
+            || stop.is_some_and(|up| ts.is_none_or(|ep| ep >= up))
         {
             continue;
         }
-        hits.offer(parse_ts_epoch(&field(&m, "ts", "")), line_no as u64, m);
+        sink.offer(ts, line_no as u64, m);
     }
     if undecodable > 0 { faults.push(format!("{name} (undecodable)")); } else if torn > 0 { faults.push(format!("{name} (torn-rows)")); }
     room_stopped
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room: Option<&str>, pinned_rooms: Option<&[(String, PathBuf)]>, seat: Option<&str>, since_spec: Option<&str>, full: bool, literal: bool, caller_deadline: Option<Instant>) -> (Vec<String>, Vec<String>, i64) {
-    if pattern.is_empty() { return (Vec::new(), vec!["usage: fleet chat search <pattern> [--room R] [--seat S] [--since DUR|ISO] [--full]".into()], 2); }
+pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room: Option<&str>, pinned_rooms: Option<&[(String, PathBuf)]>, seat: Option<&str>, since_spec: Option<&str>, until_spec: Option<&str>, full: bool, literal: bool, caller_deadline: Option<Instant>, count_spec: Option<&str>) -> (Vec<String>, Vec<String>, i64) {
+    let usage = "usage: fleet chat search <pattern> [--room R] [--seat S] [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--full]";
+    if pattern.is_empty() { return (Vec::new(), vec![usage.into()], 2); }
     if pattern.starts_with('-') && !literal { return (Vec::new(), vec!["fleet chat search: the pattern is positional and cannot start with '-'; put `--` before it if it must: usage: fleet chat search <pattern> [--room R] [--seat S] [--since DUR|ISO] [--full]".into()], 2); }
     let now = now_epoch();
     let since = match since_spec {
@@ -182,6 +231,19 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
             Some(secs) => Some(secs),
             None => return (Vec::new(), vec![format!("fleet chat search: --since wants a duration (30m, 2h, 7d) or an ISO-8601 UTC time (2026-10-22T15:58Z) \u{2014} got {}. `fleet chat read --since N` is a row OFFSET, which is why a bare number is refused here rather than read as one.", py_repr(&Value::String(spec.to_string())))], 2),
         },
+    };
+    let stop = match until_spec {
+        None => None,
+        Some(spec) => match search_until_epoch(spec, now) {
+            Some(epoch) => Some(epoch),
+            None => return (Vec::new(), vec![format!("fleet chat search: --until wants a duration (30m, 2h, 7d, a time back from now) or an ISO-8601 UTC time (2026-10-22T15:58Z) — — got {}. A row at or after it is out.", py_repr(&Value::String(spec.to_string())))], 2),
+        },
+    };
+    // One counted search knows one grouping: every match summed by seat and the owner's day, over all of them.
+    let counted = match count_spec {
+        None => false,
+        Some("seat,day") => true,
+        Some(other) => return (Vec::new(), vec![format!("fleet chat search: --count knows only `seat,day` — got {}. It prints one line per seat and day, and a `total` over every matching row, past the read budget.", py_repr(&Value::String(other.to_string())))], 2),
     };
     let deadline_ms = settings.usize("chat.search_deadline_ms");
     let setting_deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(deadline_ms as f64 / 1000.0);
@@ -199,6 +261,8 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
     let (ascii_hint, total_rooms) = (lowered.bytes().all(|b| (0x20..0x7f).contains(&b) && !matches!(b, b'\\' | b'"' | b'k')), targets.len());
     let spill_dir = store.state_family_dir("search-spill");
     let mut hits = NewestHits::new(settings.usize("chat.search_max_hits"));
+    let mut counts = SeatDay::default();
+    let clock = OwnerClock::of(settings);
     let mut opened: HashMap<usize, File> = HashMap::new();
     let (mut searched, mut faults, mut stopped) = (Vec::new(), Vec::new(), None);
 
@@ -214,24 +278,30 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
         };
         let Ok(meta) = file.metadata() else { evict(path); searched.push(name.clone()); faults.push(format!("{name} (unreadable)")); continue; };
         if !meta.is_file() { evict(path); searched.push(name.clone()); faults.push(format!("{name} (unreadable)")); continue; }
-        let room_stopped = match search_room_cached(&file, path, &meta, name, &lowered, seat, cutoff, line_cap, Some(&spill_dir), deadline, &mut hits, &mut faults) {
-            CacheSearchOutcome::Done { room_stopped } => {
-                if hits.kept.keys().any(|&(_, r, _)| r == at) {
-                    opened.insert(at, file);
-                    if opened.len() > 32 {
-                        let live_rooms: HashSet<usize> = hits.kept.keys().map(|&(_, r, _)| r).collect();
-                        opened.retain(|r, _| live_rooms.contains(r));
+        // A counted search reads each room whole through the stream, summing as it goes: the cache keeps the newest
+        // `chat.search_max_hits` rows only, so a count taken from it would stop at that cap.
+        let room_stopped = if counted {
+            stream_room_uncached(&file, name, &lowered, ascii_hint, seat, cutoff, stop, line_cap, deadline, &mut Sink::Count(&mut counts, &clock), &mut faults)
+        } else {
+            match search_room_cached(&file, path, &meta, name, &lowered, seat, cutoff, stop, line_cap, Some(&spill_dir), deadline, &mut hits, &mut faults) {
+                CacheSearchOutcome::Done { room_stopped } => {
+                    if hits.kept.keys().any(|&(_, r, _)| r == at) {
+                        opened.insert(at, file);
+                        if opened.len() > 32 {
+                            let live_rooms: HashSet<usize> = hits.kept.keys().map(|&(_, r, _)| r).collect();
+                            opened.retain(|r, _| live_rooms.contains(r));
+                        }
                     }
+                    room_stopped
                 }
-                room_stopped
+                CacheSearchOutcome::FallbackStream => stream_room_uncached(&file, name, &lowered, ascii_hint, seat, cutoff, stop, line_cap, deadline, &mut Sink::Hits(&mut hits), &mut faults),
             }
-            CacheSearchOutcome::FallbackStream => stream_room_uncached(&file, name, &lowered, ascii_hint, seat, cutoff, line_cap, deadline, &mut hits, &mut faults),
         };
         if room_stopped { stopped = Some(name.clone()); break; }
         searched.push(name.clone());
     }
 
-    let lines = newest_lines(&hits, &opened, targets, stopped.is_none(), &mut faults, full, settings);
+    let lines = if counted { counts.lines(stopped.is_some()) } else { newest_lines(&hits, &opened, targets, stopped.is_none(), &mut faults, full, settings) };
     let had_printed = !lines.is_empty();
     let mut notes = Vec::new();
     if let Some(ref sroom) = stopped {
@@ -281,7 +351,7 @@ mod failopen_hardening_tests {
         let store = scratch.store();
         let settings = store.settings();
         let pinned = [("devnull".to_string(), PathBuf::from("/dev/null"))];
-        let (_lines, notes, code) = search_answer(&store, &settings, "needle", None, Some(pinned.as_slice()), None, None, false, false, None);
+        let (_lines, notes, code) = search_answer(&store, &settings, "needle", None, Some(pinned.as_slice()), None, None, None, false, false, None, None);
         assert_eq!(code, 0);
         assert!(notes.iter().any(|n| n.contains("devnull (unreadable)")), "search_answer must report non-regular /dev/null as unreadable fault, got notes={notes:?}");
     }
@@ -312,7 +382,7 @@ mod failopen_hardening_tests {
 
         // Cold search warms search_cache.
         let (cold_lines, cold_notes, cold_rc) =
-            search_answer(&store, &settings, "land", None, Some(pinned.as_slice()), None, None, false, false, None);
+            search_answer(&store, &settings, "land", None, Some(pinned.as_slice()), None, None, None, false, false, None, None);
         assert_eq!(cold_rc, 0, "notes={cold_notes:?}");
         assert!(cold_lines.len() >= 5, "expected printed hits + summary");
         assert!(cold_lines[0].contains("older matching rows not printed"), "header={}", cold_lines[0]);
@@ -322,7 +392,7 @@ mod failopen_hardening_tests {
         // not all chat.search_max_hits (1000) rows from disk.
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let (warm_lines, warm_notes, warm_rc) =
-            search_answer(&store, &settings, "land", None, Some(pinned.as_slice()), None, None, false, false, None);
+            search_answer(&store, &settings, "land", None, Some(pinned.as_slice()), None, None, None, false, false, None, None);
         let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert_eq!(warm_rc, 0);
         assert_eq!(warm_lines, cold_lines, "warm output must match cold output verbatim");
@@ -351,16 +421,16 @@ mod failopen_hardening_tests {
             pinned.push((name, p));
         }
         let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
-        let (cold, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, false, false, None);
+        let (cold, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, None, false, false, None, None);
         assert_eq!((rc, cold.len()), (0, 0));
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let (warm, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, false, false, None);
+        let (warm, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, None, false, false, None, None);
         let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert_eq!((rc, warm.len()), (0, 0));
         assert!(warm_rchar < 512, "warm search over 64 settled unchanged rooms read {warm_rchar} B (expected < 512 B)");
         let mut f = fs::OpenOptions::new().append(true).open(&pinned[0].1).unwrap();
         writeln!(f, "{}", serde_json::json!({"id": "s9999", "ts": "2026-12-23T02:00:00Z", "from": "a", "room": "settled-room-00", "text": "absent-needle-47 arrived"})).unwrap();
-        let (found, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, false, false, None);
+        let (found, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, None, false, false, None, None);
         assert_eq!((rc, found.len()), (0, 1));
         for (_, p) in &pinned { evict(p); }
     }

@@ -1,8 +1,11 @@
 //! The doors to [`crate::desk`]: every start, a seat's own `fleet seat refresh`, the release follow's pass over the
-//! seats that run, and the seat waker's look at those the pass met in the middle of something.
+//! seats that run, and the seat waker's look at those the pass met in the middle of something and at a clean home that
+//! fell past the limit since.
 
 use super::*;
 use crate::desk::{self, Ask, Said, State, When};
+use fleetd_infra::filecache::FileStamp;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Seconds one home's read for the daily telling may take, the same bound one git call takes elsewhere ([`crate::seattree`]).
@@ -12,6 +15,14 @@ const WAIT_TELL_KEY: &str = "seats.desk_wait_tell_s";
 /// The shipped catalog's default of [`WAIT_TELL_KEY`]: a day.
 const WAIT_TELL_DEFAULT: i64 = 86_400;
 const LOOK_AT_ONCE: usize = 2;
+/// How long a home with no changed file is left before the waker looks at it again, so one that falls behind between two
+/// releases is moved then too; a shorter [`WAIT_TELL_KEY`] wins.
+const CLEAN_RECHECK_S: f64 = 900.0;
+const LOOKS_CACHE_CAP: usize = 32;
+const GONE_CACHE_CAP: usize = 512;
+/// Cooldown before re-walking `/proc` for a seat already proven gone with an unchanged record (30 min vs 24 h daily tell).
+/// A record edit (`pid`/`session`/`worktree`) or live recorded `pid` invalidates immediately.
+const GONE_RECHECK_S: f64 = 1_800.0;
 
 /// One span as a person reads it, for the daily telling's line.
 fn age_word(secs: f64) -> String {
@@ -29,7 +40,8 @@ const PASS_RESERVE: Duration = Duration::from_secs(60);
 
 /// Refreshes `record`'s home at `path`. A seat on another node has its home there, and is not read here.
 fn ask(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, path: &Path, when: When, dry: bool, until: Option<Instant>) -> Option<Said> {
-    if super::observations::is_remote_node(record) { return None; }
+    // An expert's folder is where its conversation is kept, often a checkout others use: never moved under it.
+    if super::observations::is_remote_node(record) || record.contains_key(super::expertwake::MARK) { return None; }
     let settings = match read_settings_map(&duty.global_dir) {
         Ok(settings) => settings,
         Err(why) => {
@@ -77,9 +89,105 @@ const LOOKS: &str = ".state/desk-looks.json";
 /// How long a home that a process holds is left before it is looked at again.
 pub(super) const HELD_S: f64 = 300.0;
 
-fn looks(global_dir: &Path) -> Map<String, Value> {
+type LooksEntry = (PathBuf, FileStamp, Arc<Map<String, Value>>);
+
+static LOOKS_CACHE: OnceLock<Mutex<Vec<LooksEntry>>> = OnceLock::new();
+
+fn looks_cache() -> &'static Mutex<Vec<LooksEntry>> {
+    LOOKS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let held = LOOKS_CACHE.get()?.lock().ok()?;
+            let bytes: u64 = held
+                .iter()
+                .map(|(p, _, m)| (p.as_os_str().len() + m.len() * 64 + 128) as u64)
+                .sum();
+            Some(vec![fleetd_infra::heap::Reading::new(
+                "seats.desk.looks",
+                "fleetd-seats/src/duty/desk.rs:LOOKS_CACHE",
+                "stat-keyed .state/desk-looks.json cache",
+            )
+            .bound(LOOKS_CACHE_CAP)
+            .entries(held.len())
+            .bytes(bytes)])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn evict_looks(path: &Path) {
+    if let Some(cache) = LOOKS_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+    }
+}
+
+fn read_looks_uncached(path: &Path) -> Map<String, Value> {
     // fail-open-allow: a list that does not read owes nothing: the next flip writes it whole, and every start looks itself
-    fleetd_infra::fs::read_regular(&global_dir.join(LOOKS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fleetd_infra::fs::read_regular(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn looks(global_dir: &Path) -> Arc<Map<String, Value>> {
+    let path = global_dir.join(LOOKS);
+    let Some(stamp) = FileStamp::of_file(&path) else {
+        evict_looks(&path);
+        return Arc::new(Map::new());
+    };
+    let cache = looks_cache();
+    if stamp.settled() {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
+            fleetd_infra::filecache::touch(&mut held, pos);
+            return Arc::clone(&held.last().expect("non-empty").2);
+        }
+    }
+    let doc = Arc::new(read_looks_uncached(&path));
+    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+    fleetd_infra::filecache::hold_newest(&mut held, LOOKS_CACHE_CAP, (path, stamp, Arc::clone(&doc)), |a, b| a.0 == b.0);
+    doc
+}
+
+struct DeskGoneEntry {
+    global: PathBuf,
+    proc_root: PathBuf,
+    seat: String,
+    pid: Option<i64>,
+    session: String,
+    worktree: String,
+    checked_at: f64,
+}
+
+static GONE_CACHE: OnceLock<Mutex<Vec<DeskGoneEntry>>> = OnceLock::new();
+
+fn gone_cache() -> &'static Mutex<Vec<DeskGoneEntry>> {
+    GONE_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let held = GONE_CACHE.get()?.lock().ok()?;
+            let bytes: u64 = held
+                .iter()
+                .map(|e| (e.global.as_os_str().len() + e.proc_root.as_os_str().len() + e.seat.len() + e.session.len() + e.worktree.len() + 96) as u64)
+                .sum();
+            Some(vec![fleetd_infra::heap::Reading::new(
+                "seats.desk.gone",
+                "fleetd-seats/src/duty/desk.rs:GONE_CACHE",
+                "bounded cooldown cache for seats proven not running in desk_waits_at",
+            )
+            .bound(GONE_CACHE_CAP)
+            .entries(held.len())
+            .bytes(bytes)])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn is_truthy_mark(v: &Value) -> bool {
+    !v.is_null() && v != &Value::Bool(false)
+}
+
+fn seat_sig<'a>(record: &'a Map<String, Value>, home: &'a str) -> (Option<i64>, &'a str, &'a str) {
+    (
+        record.get("pid").and_then(Value::as_i64),
+        record.get("session").and_then(Value::as_str).unwrap_or(""),
+        home,
+    )
 }
 
 /// One change of [`LOOKS`] under its lock, and what `change` answered; None when it was not written.
@@ -87,10 +195,22 @@ fn change_looks<T>(global_dir: &Path, change: impl FnOnce(&mut Map<String, Value
     let path = global_dir.join(LOOKS);
     std::fs::create_dir_all(path.parent()?).ok()?;
     let _one = fleetd_infra::fs::LockGuard::exclusive_until(&path.with_extension("lock"), Instant::now() + Duration::from_secs(5), Duration::from_millis(20)).ok()?;
-    let mut doc = looks(global_dir);
+    let mut doc = read_looks_uncached(&path);
     let answer = change(&mut doc);
     fleetd_infra::fs::replace_atomic(&path, Value::Object(doc).to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).ok()?;
+    evict_looks(&path);
     Some(answer)
+}
+
+/// Puts a clean home that stands past the limit where [`SeatsDuty::desks_again`] finds it: moved there by the door a
+/// release's pass uses, with its guards.
+fn look_again(global_dir: &Path, seat: &str) {
+    change_looks(global_dir, |doc| {
+        doc.entry("release").or_insert_with(|| json!(""));
+        let wait = doc.entry("wait").or_insert_with(|| json!({}));
+        // One already listed keeps its time and whether a process held it.
+        if let Some(wait) = wait.as_object_mut() { wait.entry(seat.to_owned()).or_insert_with(|| json!({"at": 0.0, "held": false})); }
+    });
 }
 
 /// The second `seat`'s home the daily telling last looked at, by [`LOOKS`] as read, or None when it never did.
@@ -154,7 +274,7 @@ pub fn converge_desks(global_dir: &Path, state_root: &Path, release: &str, left:
 
 /// What one look at one running seat's home came to. All but the last two judge it for this release.
 /// [Step::Held] carries what the pass should say of it, if anything.
-enum Step { Moved, Current, Said(String), MidTurn, Held(Option<String>) }
+enum Step { Moved, Current, AlreadySaid, Said(String), MidTurn, Held(Option<String>) }
 
 fn look(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, release: &str, again: bool, until: Instant, tell: &fleetd_bones::bnw::Tell) -> Step {
     let Some(home) = record.get("worktree").and_then(Value::as_str).filter(|w| !w.is_empty()) else { return Step::Current };
@@ -167,7 +287,7 @@ fn look(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, release: &str
         State::Held => crate::seattree::record_row(&duty.global_dir, got.row.clone()),
         State::Kept | State::Waits => {}
     }
-    if got.unfetched && !first_unfetched(&duty.global_dir, seat) { return Step::Current; }
+    if got.unfetched && !first_unfetched(&duty.global_dir, seat) { return Step::AlreadySaid; }
     let stretch = if got.since.is_empty() { release } else { &got.since };
     // A key that holds a row already is a seat that was told, whatever the count in the words is by now.
     let told = tell(seat, &got.line, &format!("desk-behind:{seat}:{stretch}")).or_else(|why| if why.starts_with(fleetd_bones::bnw::REUSED) { Ok(()) } else { Err(why) });
@@ -234,7 +354,7 @@ pub(super) fn converge_desks_on(duty: &SeatsDuty, release: &str, end: Instant, t
         let step = if !turn_over(duty, seat, record, &census, &mut facts) { Step::MidTurn } else { look(duty, seat, record, release, false, end - PASS_RESERVE / 2, tell) };
         match step {
             Step::Moved => moved += 1,
-            Step::Current => current += 1,
+            Step::Current | Step::AlreadySaid => current += 1,
             Step::Said(line) => said.push(line),
             Step::MidTurn => { busy += 1; continue; }
             Step::Held(line) => { held += 1; said.extend(line); settle(&duty.global_dir, release, seat, Some(epoch() + HELD_S)); continue; }
@@ -266,35 +386,101 @@ impl SeatsDuty {
         if every <= 0 { return Vec::new(); }
         let Ok(records) = self.records_shared() else { return Vec::new() };
         let looked = looks(&self.global_dir);
+        let recheck_s = GONE_RECHECK_S.min(every as f64);
+        let gone_held = gone_cache().lock().unwrap_or_else(|e| e.into_inner());
         let mut due: Vec<_> = records.iter().filter_map(|(seat, record)| {
             let home = record.get("worktree").and_then(Value::as_str).filter(|w| !w.is_empty())?;
+            if super::observations::is_remote_node(record) || record.contains_key(super::expertwake::MARK) { return None; }
             let last = judged_at(&looked, seat).unwrap_or(0.0);
-            (!super::observations::is_remote_node(record) && now - last >= every as f64).then_some((seat, record, home, last))
+            if now - last < every as f64 { return None; }
+            let pid_live = record
+                .get("pid")
+                .and_then(Value::as_i64)
+                .is_some_and(|p| p > 0 && self.proc_root.join(p.to_string()).exists());
+            if !pid_live
+                && ["desired_down", "archived", "retired"]
+                    .iter()
+                    .any(|k| record.get(*k).is_some_and(is_truthy_mark))
+            {
+                return None;
+            }
+            let (pid, session, wt) = seat_sig(record, home);
+            if !pid_live
+                && gone_held.iter().any(|e| {
+                    e.global == self.global_dir
+                        && e.proc_root == self.proc_root
+                        && e.seat == *seat
+                        && e.pid == pid
+                        && e.session == session
+                        && e.worktree == wt
+                        && now >= e.checked_at
+                        && now - e.checked_at < recheck_s
+                })
+            {
+                return None;
+            }
+            if matches!(crate::record::archive_live(&self.global_dir, seat), Ok((Some(_), None))) {
+                return None;
+            }
+            Some((seat, record, home, last))
         }).collect();
+        drop(gone_held);
         if due.is_empty() { return Vec::new(); }
         // The oldest looked-at first; filter to running seats BEFORE capping to [`LOOK_AT_ONCE`] so gone seats
         // never starve live ones, and avoid cloning settings or building beacon-facts state when no live seat is due.
         due.sort_unstable_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(b.0)));
         let census = self.walk_census_cached();
-        let mut live_due: Vec<_> = due
-            .into_iter()
-            .filter(|(seat, record, _, _)| runs(self, seat, record, &census))
-            .collect();
+        let mut live_due = Vec::new();
+        let mut proven_gone = Vec::new();
+        for item in due {
+            let (seat, record, home, _) = item;
+            match crate::wake::relaunch::process_named(seat, record, &census, &self.proc_root) {
+                Some(crate::wake::relaunch::ProcessGone::Live) => live_due.push(item),
+                None => proven_gone.push((seat, record, home)),
+                Some(_) => {}
+            }
+        }
+        if !live_due.is_empty() || !proven_gone.is_empty() {
+            let mut held = gone_cache().lock().unwrap_or_else(|e| e.into_inner());
+            for (seat, _, _, _) in &live_due {
+                held.retain(|e| !(e.global == self.global_dir && e.proc_root == self.proc_root && e.seat == **seat));
+            }
+            for (seat, record, home) in proven_gone {
+                let (pid, session, wt) = seat_sig(record, home);
+                let entry = DeskGoneEntry {
+                    global: self.global_dir.clone(),
+                    proc_root: self.proc_root.clone(),
+                    seat: seat.clone(),
+                    pid,
+                    session: session.to_owned(),
+                    worktree: wt.to_owned(),
+                    checked_at: now,
+                };
+                fleetd_infra::filecache::hold_newest(&mut held, GONE_CACHE_CAP, entry, |a, b| {
+                    a.global == b.global && a.proc_root == b.proc_root && a.seat == b.seat
+                });
+            }
+        }
         if live_due.is_empty() { return Vec::new(); }
-        live_due.truncate(LOOK_AT_ONCE);
         let Ok(settings) = read_settings_cached(&self.global_dir) else { return Vec::new() };
         let mut facts = self.beacon_facts_pass();
-        let mut said = Vec::new();
+        let (mut said, mut judged) = (Vec::new(), 0);
         for (seat, record, home, _) in live_due {
+            // Counted after this: a seat in its turn must not use up the look, or two that are always at work starve the rest.
+            if judged == LOOK_AT_ONCE { break; }
             if !turn_over(self, seat, record, &census, &mut facts) { continue; }
+            judged += 1;
             let got = match desk::waiting(&settings, record, Path::new(home), Instant::now() + WAIT_READ) {
                 Ok(got) => got,
                 // A home nobody may judge now owes no line, and is looked at again at the next one.
                 Err(_) => continue
             };
-            // Nothing to say of it, and this home has been judged: the record keeps the next look inside the window from
-            // reading it again.
-            let Some(got) = got else { mark_judged(&self.global_dir, seat, now); continue };
+            // Nothing to say of it: within the limit, or clean and past it, which is moved rather than told. Either may
+            // change long before the next telling is due.
+            let Some(got) = got.filter(|got| got.files > 0 || { look_again(&self.global_dir, seat); false }) else {
+                mark_judged(&self.global_dir, seat, now - every as f64 + CLEAN_RECHECK_S.min(every as f64));
+                continue
+            };
             let age = if got.behind < 0 { "an unknown number of commits".to_owned() }
                 else { desk::plural(got.behind.unsigned_abs() as usize, "commit") };
             let why = format!("{} of it waited over {} for its refresh", desk::plural(got.files, "changed file"), age_word(every as f64));
@@ -333,11 +519,13 @@ impl SeatsDuty {
             let step = look(self, seat, record, release, held, Instant::now() + PASS_RESERVE, tell);
             if matches!(step, Step::MidTurn) { continue; }
             settle(&self.global_dir, release, seat, matches!(step, Step::Held(_)).then_some(now + HELD_S));
+            // A home left for its own seat (or already told unfetched on this release) waits the full telling window, not CLEAN_RECHECK_S.
+            if matches!(step, Step::Said(_) | Step::AlreadySaid) { mark_judged(&self.global_dir, seat, now); }
             return match step {
                 Step::Moved => vec![format!("{seat}: its home moved to main at its turn end")],
                 Step::Said(line) => vec![line],
                 Step::Held(line) => line.into_iter().collect(),
-                Step::Current | Step::MidTurn => Vec::new(),
+                Step::Current | Step::AlreadySaid | Step::MidTurn => Vec::new(),
             };
         }
         Vec::new()

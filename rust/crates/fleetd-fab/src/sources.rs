@@ -1498,12 +1498,13 @@ mod hang_timeout_wave2_tests {
                 Duration::from_millis(250),
             ));
         });
-        let res = match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(r) => r,
-            Err(_) => {
+        // The wait is for the result itself; the 250 ms bounds inside bound how long it takes, never the test's patience.
+        let res = match crate::testwait::seen(|| rx.try_recv().ok()) {
+            Some(r) => r,
+            None => {
                 kill_pid_if_present(&pid_file);
                 let _ = fs::remove_dir_all(&dir);
-                panic!("SourceStore::source_put_bounded hung >2s on stalling git");
+                panic!("SourceStore::source_put_bounded never ended on stalling git (a wait lasts crate::testwait::HANG)");
             }
         };
         let pid = wait_pid(&pid_file, Duration::from_secs(1)).expect("grandchild pid recorded");

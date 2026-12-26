@@ -1,10 +1,10 @@
 //! B. The order in which a change asks its tests: the likeliest to go red first, a short one before a long one.
 //!
 //! What counts is what is known for any project without a tool of its own: which tests went red before, and on changes of
-//! the same files; which files a test read (the standing runner sees that); and what of the touched files stands in the
-//! test's name. A test that is not chosen stays due for the standing runner (behind.rs), which reaches it as its cores allow.
+//! the same files; and what of the touched files stands in the test's name. A test that is not chosen stays due for the
+//! standing runner (behind.rs), which reaches it as its cores allow.
 
-use crate::kinds::{Answer, Check, Fault, Oid, Place, Proof, TestId, Touched};
+use crate::kinds::{Answer, Check, Fault, NoneOwed, Oid, Place, Proof, TestId, Touched};
 use crate::log::{Event, Log};
 use crate::seams::{Choice, Choose, Past, Picked};
 use serde::{Deserialize, Serialize};
@@ -43,8 +43,6 @@ type FastSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 pub struct Rules {
     /// The test itself was changed: its file is the program, or its name begins with that of a touched file of its part.
     pub own_file: f64,
-    /// It read a touched file when it last ran, or looked for it. Less the more tests did.
-    pub read: f64,
     /// Words of the touched files in its name, the rare ones first.
     pub words: f64,
     /// A touched file stands in its part.
@@ -65,7 +63,7 @@ pub struct Rules {
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { own_file: 2.0, read: 1.0, words: 1.0, part: 0.3, dependent: 0.05, past: 0.2, past_like: 0.4, price: 0.5, least_core_ms: 50, guess_core_ms: 400 }
+        Self { own_file: 2.0, words: 1.0, part: 0.3, dependent: 0.05, past: 0.2, past_like: 0.4, price: 0.5, least_core_ms: 50, guess_core_ms: 400 }
     }
 }
 
@@ -76,12 +74,10 @@ pub struct Before {
     pub paths: BTreeSet<String>,
 }
 
-/// A test that is there, and the files it read or looked for when it last ran.
+/// A test that is there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Known {
     pub test: TestId,
-    #[serde(default)]
-    pub read: Vec<String>,
 }
 
 /// The project's rules.json, and the reds kept from before there was a log: reds.json, if there is one.
@@ -118,8 +114,6 @@ pub struct Chooser {
     by_program: FastMap<String, Vec<usize>>,
     /// Lower-case word (len > 3) -> `(idf^2, sorted distinct test indices)`.
     word_index: FastMap<String, (f64, Vec<usize>)>,
-    /// File path read by tests -> test indices.
-    readers: FastMap<String, Vec<usize>>,
     /// Static red count per test index from constructor `reds`, sorted by test index.
     past_reds: Vec<(usize, u32)>,
     /// Test index for each static red entry that had non-empty `paths`.
@@ -176,21 +170,13 @@ impl Chooser {
             parts: Vec::new(),
             by_program: FastMap::default(),
             word_index: FastMap::with_capacity_and_hasher(cap.min(65_536), Default::default()),
-            readers: FastMap::default(),
             past_reds: Vec::new(),
             red_test: Vec::new(),
             red_by_path: FastMap::default(),
         };
         let mut buf = String::with_capacity(64);
         for t in tests {
-            let n = me.know(&t.test, &mut buf);
-            for path in &t.read {
-                if let Some(list) = me.readers.get_mut(path.as_str()) {
-                    list.push(n);
-                } else {
-                    me.readers.insert(path.clone(), vec![n]);
-                }
-            }
+            me.know(&t.test, &mut buf);
         }
         let mut kept_reds: Vec<(usize, &BTreeSet<String>)> = Vec::with_capacity(reds.len());
         for r in reds {
@@ -424,45 +410,43 @@ impl Chooser {
                 add(n, rules.part, "its part is touched");
             }
         }
+        // A touched part names its tests by its last piece too (`rust/crates/fleetd-front` -> `fleetd-front`), as behind.rs does.
+        let mut dep_parts: FastSet<usize> = FastSet::default();
         for part_name in &touched.parts {
-            if let Some(&part_id) = self.part_index.get(part_name.as_str()) {
-                if !stems_by_part.contains_key(&part_id) {
-                    for &n in &self.parts[part_id] {
-                        add(n, rules.dependent, "its part builds against a touched one");
-                    }
+            for name in [part_name.as_str(), part_name.rsplit('/').next().unwrap_or(part_name.as_str())] {
+                if let Some(&part_id) = self.part_index.get(name) {
+                    dep_parts.insert(part_id);
+                }
+            }
+        }
+        let mut dep_parts: Vec<usize> = dep_parts.into_iter().collect();
+        dep_parts.sort_unstable();
+        for part_id in dep_parts {
+            if !stems_by_part.contains_key(&part_id) {
+                for &n in &self.parts[part_id] {
+                    add(n, rules.dependent, "its part builds against a touched one");
                 }
             }
         }
 
-        // 4. Files the test read when it last ran (reuse `scratch` and `hits`).
-        for r in touched.paths.iter().filter_map(|p| self.readers.get(p.as_str())) {
-            let worth = rules.read / (1.0 + (r.len() as f64).ln());
-            for &n in r {
-                if scratch[n] == 0.0 {
-                    hits.push(n);
-                }
-                scratch[n] = scratch[n].max(worth);
-            }
-        }
-        for &n in &hits {
-            add(n, scratch[n], "it reads a touched file");
-        }
-
-        // 5. Past reds: combine static `Before` records with live non-unsteady reds from `past`.
+        // 4. Past reds: combine static `Before` records with live non-unsteady reds from `past`. Their points wait
+        //    for step 5 and the apply below: a red alone points at nothing the change touched, so it only raises a
+        //    test that already has a point (its own file, its part, a dependent part, the words, a red on a touched file).
+        let mut past: Vec<(usize, f64)> = Vec::with_capacity(self.past_reds.len());
         for &(n, static_count) in &self.past_reds {
             let times = f64::from(static_count.max(live_reds.remove(&n).unwrap_or(0)));
-            add(n, rules.past * (f64::ln_1p(times) / 2.0).min(1.0), "it went red before");
+            past.push((n, rules.past * (f64::ln_1p(times) / 2.0).min(1.0)));
         }
         if !live_reds.is_empty() {
             let mut extra: Vec<(usize, u32)> = live_reds.into_iter().collect();
             extra.sort_unstable_by_key(|&(n, _)| n);
             for (n, live_count) in extra {
                 let times = f64::from(live_count);
-                add(n, rules.past * (f64::ln_1p(times) / 2.0).min(1.0), "it went red before");
+                past.push((n, rules.past * (f64::ln_1p(times) / 2.0).min(1.0)));
             }
         }
 
-        // 6. Past reds on one of the touched files (inverted index with per-red deduplication).
+        // 5. Past reds on one of the touched files (inverted index with per-red deduplication).
         if !self.red_by_path.is_empty() {
             let mut seen_red: FastSet<usize> = FastSet::default();
             let mut like: FastMap<usize, u32> = FastMap::default();
@@ -480,14 +464,26 @@ impl Chooser {
             }
         }
 
-        if active.is_empty() {
-            return Choice::default();
-        }
-        if core_ms == 0 {
-            return Choice { tests: Vec::new(), left_out: active.len() };
+        // The deferred past reds land now that every other sign has spoken: `add`'s borrow of `scores` has ended,
+        // and a test with a point is already active, so this is `add` gated on one being there.
+        for (n, worth) in past {
+            let (sum, best, reason) = &mut scores[n];
+            if *sum > 0.0 {
+                *sum += worth;
+                if worth > *best {
+                    (*best, *reason) = (worth, "it went red before");
+                }
+            }
         }
 
-        // 7. Prices for active tests only.
+        if active.is_empty() {
+            return Choice { none_owed: Some(NoneOwed::NoTest), ..Choice::default() };
+        }
+        if core_ms == 0 {
+            return Choice { left_out: active.len(), none_owed: Some(NoneOwed::TooCostly), ..Choice::default() };
+        }
+
+        // 6. Prices for active tests only.
         let default_price = rules.guess_core_ms.max(1);
         let mut price = vec![0u64; count];
         fill_prices(&active, &scores, &mut price);
@@ -514,6 +510,10 @@ impl Chooser {
             }
             left -= cost;
             choice.tests.push(Picked { test: self.tests[*n].test.clone(), core_ms: cost, why: scores[*n].2.to_string() });
+        }
+        // Nothing fitted, so every one of them costs more than the whole limit.
+        if choice.tests.is_empty() {
+            choice.none_owed = Some(NoneOwed::TooCostly);
         }
         choice
     }
@@ -550,6 +550,8 @@ pub struct FromLog<'a> {
 struct Seen {
     to: u64,
     listed: BTreeSet<TestId>,
+    /// Those of them that name a danger.
+    guards: BTreeSet<TestId>,
     commits: FastMap<Oid, u32>,
     touched: Vec<BTreeSet<String>>,
     test_ids: FastMap<TestId, u32>,
@@ -639,8 +641,12 @@ impl<'a> FromLog<'a> {
                         }
                     }
                 }
-                Event::Listed { reads, gone, .. } => {
+                Event::Listed { reads, guards, gone, .. } => {
                     lists = true;
+                    for (test, on) in guards {
+                        if *on { seen.guards.insert(test.clone()) } else { seen.guards.remove(test) };
+                    }
+                    seen.guards.retain(|t| !gone.contains(t));
                     seen.listed.extend(reads.iter().map(|(t, _)| t.clone()));
                     seen.listed.retain(|t| !gone.contains(t));
                 }
@@ -672,7 +678,7 @@ impl<'a> FromLog<'a> {
             }
         }
         if (lists || reds) && !seen.listed.is_empty() {
-            let tests: Vec<Known> = seen.listed.iter().map(|t| Known { test: t.clone(), read: Vec::new() }).collect();
+            let tests: Vec<Known> = seen.listed.iter().map(|t| Known { test: t.clone() }).collect();
             let current_reds = seen.reds();
             seen.chooser = Some(Arc::new(Chooser::new(self.rules.clone(), &tests, &current_reds)));
         }
@@ -684,5 +690,8 @@ impl Choose for FromLog<'_> {
     fn choose(&self, place: &Place, touched: &Touched, past: &Past, core_ms: u64) -> Choice {
         // fail-open-allow: a log that does not read ends the entry itself, which writes its row there
         self.chooser().ok().flatten().map_or_else(Choice::default, |chooser| chooser.choose(place, touched, past, core_ms))
+    }
+    fn guards(&self, test: &TestId) -> bool {
+        self.chooser().is_err() || self.seen.lock().unwrap_or_else(PoisonError::into_inner).guards.contains(test)
     }
 }

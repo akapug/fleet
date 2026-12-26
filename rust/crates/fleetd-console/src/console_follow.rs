@@ -27,9 +27,12 @@ fn release_roots(estate: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut roots = Vec::new();
-    if let Ok(current_releases) = std::fs::canonicalize(estate.join("runtime").join("releases")) {
-        if current_releases.is_dir() && current_releases.parent() == Some(estate_canon.join("runtime").as_path()) {
-            roots.push(current_releases);
+    // The channel folder may be a link to a folder beside it; one that leads out of the estate is refused.
+    if let Ok(channel) = std::fs::canonicalize(estate.join("runtime")) {
+        if let Ok(releases) = std::fs::canonicalize(channel.join("releases")) {
+            if channel.parent() == Some(estate_canon.as_path()) && releases.is_dir() && releases.parent() == Some(channel.as_path()) {
+                roots.push(releases);
+            }
         }
     }
     if let Ok(releases) = std::fs::canonicalize(estate.join("releases")) {
@@ -1139,10 +1142,12 @@ fn open_page_with_timeout(cdp: &mut CdpClient, url: &str, timeout: Duration) -> 
     if matches!(&nav, Err(e) if e.contains("cdp read timed out")) && !(st.status != 0 && st.loaded) {
         nav = cdp.call("Page.navigate", json!({"url": url}), timeout, &mut |ev| st.observe(ev));
     }
-    match nav {
-        Ok(_) => {
+    // The browser says at once when a page gets no answer. Otherwise a load event before the answer is the prior page's.
+    let answered = match nav {
+        Ok(got) => {
             // Any loadEventFired queued before Page.navigate committed belonged to a prior page.
             st.loaded = false;
+            got.get("errorText").is_none()
         }
         Err(_) if st.status != 0 && st.loaded => {
             // A page that immediately redirects via location.replace can supersede Page.navigate's reply in Chromium
@@ -1150,12 +1155,16 @@ fn open_page_with_timeout(cdp: &mut CdpClient, url: &str, timeout: Duration) -> 
             return Ok(st);
         }
         Err(e) => return Err(format!("{e} (Page.navigate {url})")),
-    }
+    };
     let deadline = Instant::now() + timeout;
     while !st.loaded && Instant::now() < deadline {
         match cdp.recv_text(deadline) {
             Ok(Some(text)) => {
-                if let Some(ev) = serde_json::from_str::<Value>(&text).ok().filter(|ev| ev.get("method").is_some()) { cdp.answer_held(&ev)?; st.observe(&ev); }
+                if let Some(ev) = serde_json::from_str::<Value>(&text).ok().filter(|ev| ev.get("method").is_some()) {
+                    cdp.answer_held(&ev)?;
+                    st.observe(&ev);
+                    st.loaded &= st.status != 0 || !answered;
+                }
             }
             Ok(None) => return Err(format!("cdp closed waiting for page load ({url})")),
             Err(_) => break,
@@ -1470,6 +1479,15 @@ mod hardening_tests {
         assert_eq!(live_release(&estate).as_deref(), Some(sha.as_str()));
         std::fs::remove_file(estate.join("current")).unwrap();
         assert_eq!(live_release(&estate).as_deref(), Some(sha.as_str()));
+
+        // The channel folder renamed, the old name left as a link beside it: the release still reads.
+        let repo = home_repo(&estate, &sha);
+        let channel = live_release_dir(&estate).unwrap().ancestors().nth(2).unwrap().to_path_buf();
+        let moved = channel.with_file_name("renamed");
+        std::fs::rename(&channel, &moved).unwrap();
+        symlink("renamed", &channel).unwrap();
+        assert_eq!(live_release(&estate).as_deref(), Some(sha.as_str()), "a linked channel folder inside the estate");
+        assert_eq!(home_repo(&estate, &sha), repo);
     }
 
     #[test]
@@ -2371,6 +2389,8 @@ mod hardening_tests {
         let mut noop = |_: &Value| {};
         cdp.call("Page.enable", json!({}), Duration::from_secs(10), &mut noop).unwrap();
         cdp.call("Runtime.enable", json!({}), Duration::from_secs(10), &mut noop).unwrap();
+        // open_page waits for the page's own answer, which only this domain tells.
+        cdp.call("Network.enable", json!({}), Duration::from_secs(10), &mut noop).unwrap();
 
         // Drive one page at a width, return (split_words, inner_width_read_back).
         let mut eval_at = |cdp: &mut CdpClient, path: &str, width: u32| -> Result<(u64, u64), String> {
@@ -2503,10 +2523,12 @@ mod hardening_tests {
             for (i, b) in payload.iter_mut().enumerate() { *b ^= mask[i & 3]; }
             let req: Value = serde_json::from_slice(&payload).unwrap();
             let id = req["id"].as_u64().unwrap();
-            // Stale load event from a prior page arrives BEFORE Page.navigate commits; the new document's 200 and
-            // loadEventFired arrive after. open_page must wait for the new document rather than returning early with status 0.
+            // Stale load events from a prior page arrive BEFORE Page.navigate commits, and on a full machine right after its
+            // reply too; the new document's 200 and loadEventFired arrive after. open_page must wait for the new document
+            // rather than returning early with status 0.
             send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 1.0}}));
             send_ws(&mut s, &json!({"id": id, "result": {"frameId": "F1"}}));
+            send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 1.5}}));
             send_ws(&mut s, &json!({"method": "Network.responseReceived", "params": {"type": "Document", "response": {"status": 200}}}));
             send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 2.0}}));
         });

@@ -4,16 +4,18 @@ use crate::goals::{self, Stop};
 use crate::record::{closed, s, Expect, Record, Row};
 use crate::settings::Settings;
 use crate::text::{collapse, repr};
-use crate::verbs::{flag, obj, said, stamp, Done};
+use crate::verbs::{self, flag, obj, said, stamp, Done};
 use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(crate) const OPTS: [Opt; 13] = [
+pub(crate) const OPTS: [Opt; 16] = [
     Opt("--priority", "priority", true, false),
     Opt("--project", "project", true, false),
     Opt("--due", "due", true, false),
     Opt("--recheck", "recheck", true, false),
+    Opt("--waits-for", "waits_for", true, false),
+    Opt("--after", "after", true, false),
     Opt("--add-label", "add_label", true, false),
     Opt("--remove-label", "remove_label", true, false),
     Opt("--because", "because", true, false),
@@ -22,6 +24,9 @@ pub(crate) const OPTS: [Opt; 13] = [
     Opt("--takes", "takes", true, false),
     Opt("--if-not", "if_not", true, false),
     Opt("--ref", "ref", true, false),
+    // What done is, ADDED to the row (never replaced, so a close's words cannot be loosened): the way a row filed
+    // without it is made whole, alone or beside --ref.
+    Opt("--criterion", "criteria", true, false),
     Opt("--intent", "intent", true, false),
 ];
 
@@ -29,7 +34,7 @@ pub(crate) const OPTS: [Opt; 13] = [
 /// append dest into a list (`push_field`) and any other dest into a scalar; `label_lists` reads `add_label`/
 /// `remove_label` as a list, so a label edit parsed without its append dest reads as no edit at all. One set names
 /// both, so a verb call cannot drop one while keeping the other.
-pub(crate) const UPDATE_APPENDS: [&str; 3] = ["add_label", "remove_label", "ref"];
+pub(crate) const UPDATE_APPENDS: [&str; 5] = ["add_label", "remove_label", "ref", "criteria", "after"];
 
 /// Maximum length of a user task/goal label.
 const LABEL_MAX: usize = 64;
@@ -61,7 +66,20 @@ pub(crate) fn labels_asked(got: &Parsed) -> bool {
     got.opts.contains_key("add_label") || got.opts.contains_key("remove_label")
 }
 
+/// The criteria `--criterion` named, in order. Empty when not asked.
+pub(crate) fn criteria_asked(got: &Parsed) -> Vec<String> {
+    got.opts.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// The words `--after` named. Empty when not asked.
+pub(crate) fn after_asked(got: &Parsed) -> Vec<&str> {
+    got.opts.get("after").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
 pub(crate) fn correction(got: &Parsed) -> Option<&'static str> {
+    if !criteria_asked(got).is_empty() {
+        return Some("criteria");
+    }
     if !ref_asked(got).is_empty() {
         return Some("ref");
     }
@@ -147,13 +165,18 @@ pub(crate) fn label_args(got: &Parsed) -> (Vec<String>, Vec<String>) {
 pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), String> {
     let labels = labels_asked(got);
     let refs = ref_asked(got);
+    let criteria = criteria_asked(got);
     let asked = ["priority", "project", "due", "recheck", "intent"]
         .iter()
         .filter(|k| got.opts.contains_key(**k))
         .count()
         + usize::from(labels)
-        + usize::from(!refs.is_empty());
+        + usize::from(!after_asked(got).is_empty())
+        + usize::from(!refs.is_empty() || !criteria.is_empty());
     if asked != 1 {
+        if !criteria.is_empty() {
+            return Err("update takes exactly one of --priority, --project, --due, --recheck, label edits (--add-label/--remove-label), --intent, or --criterion TEXT with --ref PATH".into());
+        }
         if got.opts.contains_key("intent") {
             return Err("update takes exactly one of --priority, --project, --due, --recheck, label edits (--add-label/--remove-label), --ref PATH, or --intent probe|scale".into());
         }
@@ -174,6 +197,25 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
     }
     if got.opts.contains_key("intent") && why.is_empty() {
         return Err("--intent needs --because TEXT naming why the row's intent is corrected".into());
+    }
+    if !criteria.is_empty() {
+        if why.is_empty() {
+            return Err("--criterion needs --because TEXT naming why done is stated now".into());
+        }
+        let mut said: Vec<String> = Vec::new();
+        for raw in &criteria {
+            let text = crate::text::field(raw.trim());
+            if text.is_empty() {
+                return Err("--criterion names what done is".into());
+            }
+            if text.chars().count() > settings.field_max {
+                return Err(format!("--criterion carries {} characters, over the {}-character bound (tasks.field_max)", text.chars().count(), settings.field_max));
+            }
+            if !said.contains(&text) {
+                said.push(text);
+            }
+        }
+        got.opts.insert("criteria".into(), Value::Array(said.into_iter().map(Value::from).collect()));
     }
     if !refs.is_empty() {
         if why.is_empty() {
@@ -268,9 +310,9 @@ fn unread(why: &str, name: &str) -> String {
 }
 
 /// Recheck the native task and its scope under the record lock, before editing it.
-fn editable_row<'a>(r: &'a Record, id: &str, scope: Option<&str>) -> Result<&'a Row, String> {
-    let current = r.get(id).ok_or_else(|| format!("no task {id} in the native record or the routed task union"))?;
-    if s(current, "kind") != "task" {
+fn editable_row(r: &Record, id: &str, scope: Option<&str>) -> Result<Row, String> {
+    let current = r.full(id)?.ok_or_else(|| format!("no task {id} in the native record or the routed task union"))?;
+    if s(&current, "kind") != "task" {
         return Err(format!("{id} moved while it was read; run it again"));
     }
     if let Some(held) = current.get("scope").filter(|v| !v.is_null()) {
@@ -297,11 +339,25 @@ pub(crate) fn hold_of(row: &Row) -> Option<&Value> {
 }
 
 /// The hold `fab task standdown ID REASON... --until WHEN` writes over the one `current` carries, if any.
-pub(crate) fn hold_over(current: &Row, reason: &str, by: &str, until: f64, now: f64) -> Map<String, Value> {
-    let mut hold = json!({"reason": reason, "until": until, "by": by, "ts": now}).as_object().cloned().unwrap_or_default();
-    if let Some(old) = hold_of(current).and_then(Value::as_object) {
-        let same = old.get("reason").and_then(Value::as_str).map(str::trim) == Some(reason.trim());
-        let mut size = reason.chars().count() + by.chars().count() + "reason".len() + "by".len();
+pub(crate) fn hold_over(current: &Row, reason: &str, by: &str, until: Option<f64>, ends: Option<&str>, now: f64) -> Map<String, Value> {
+    let old = hold_of(current).and_then(Value::as_object);
+    let same = old.map(|old| old.get("reason").and_then(Value::as_str).map(str::trim) == Some(reason.trim())).unwrap_or(false);
+    let carried = |key: &str| old.and_then(|old| old.get(key)).filter(|v| !v.is_null());
+    let until = until.or_else(|| carried("until").and_then(|v| v.as_f64()));
+    let ends = ends.map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned)
+        .or_else(|| carried("ends").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned));
+    // An unchanged reason is the same hold said again: it keeps the hand that set it and the time it was set.
+    let (by, ts) = if same {
+        (carried("by").cloned().unwrap_or_else(|| Value::from(by)), carried("ts").cloned().unwrap_or_else(|| Value::from(now)))
+    } else {
+        (Value::from(by), Value::from(now))
+    };
+    let mut hold = json!({"reason": reason, "until": until, "by": by, "ts": ts}).as_object().cloned().unwrap_or_default();
+    if let Some(ends) = ends {
+        hold.insert("ends".into(), Value::from(ends));
+    }
+    if let Some(old) = old {
+        let mut size = reason.chars().count() + by.as_str().unwrap_or_default().chars().count() + "reason".len() + "by".len();
         for (key, carried) in [("lift", true), ("reason_test", same)] {
             if !carried { continue; }
             let Some(text) = old.get(key).filter(|v| !v.is_null()).and_then(Value::as_str).filter(|t| !t.trim().is_empty()) else { continue; };
@@ -379,7 +435,7 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
         return Err("stand-down reason and author exceed the record's 4000-character bound".into());
     }
     record.locked(|r| {
-        let current = editable_row(r, id, scope)?.clone();
+        let current = editable_row(r, id, scope)?;
         may_touch_hold(r.root(), &r.settings, &current, by, ended.is_some())?;
         if closed(&current) {
             return Err(format!("{id} is {}; nothing to stand down", s(&current, "state")));
@@ -397,10 +453,14 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
             r.publish(row, Expect::Row(&current))?;
             return Ok(Done::Wrote(format!("stand-down ended {id} (was: {was})")));
         }
-        let until = until_of(flag(&got.opts, "until").unwrap_or_default(), now)?;
-        let hold = Value::Object(hold_over(&current, &reason, by, until, now));
+        let until = match flag(&got.opts, "until").map(str::trim).filter(|t| !t.is_empty()) {
+            Some(word) => Some(until_of(word, now)?),
+            None => None,
+        };
+        let ends = flag(&got.opts, "ends").map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+        let hold = Value::Object(hold_over(&current, &reason, by, until, ends.as_deref(), now));
         let same = |key: &str| current.get("standdown").and_then(|h| h.get(key)) == hold.get(key);
-        if same("reason") && same("until") && same("by") {
+        if same("reason") && same("until") && same("by") && same("ends") {
             return Ok(Done::Unchanged(said("fab task standdown", &format!("stood down {id}"))));
         }
         let mut row = current.clone();
@@ -410,7 +470,13 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
         row.insert("rev".into(), Value::from(rev));
         stamp(&mut row, "standdown", by, Value::from(reason), now);
         r.publish(row, Expect::Row(&current))?;
-        Ok(Done::Wrote(format!("stood down {id} until {}", crate::clock::iso(until))))
+        Ok(Done::Wrote(match until {
+            Some(until) => format!("stood down {id} until {}", crate::clock::iso(until)),
+            None => match ends.as_deref() {
+                Some(ends) => format!("stood down {id}; what ends it: {ends}"),
+                None => format!("stood down {id} with no end; what ends it? Say it in the same words: `fab task standdown {id} --ends TEXT` (or renew it with `--until WHEN`, and end it with `--end WHY`)."),
+            },
+        }))
     })
 }
 
@@ -424,9 +490,44 @@ pub(crate) fn update(
 ) -> Result<Done, String> {
     let why = because(got);
     record.locked(|r| {
-        let current = editable_row(r, id, scope)?.clone();
+        let current = editable_row(r, id, scope)?;
         let now = crate::clock::now();
-        let (mut row, note, message) = if !ref_asked(got).is_empty() {
+        let (mut row, note, message) = if !criteria_asked(got).is_empty() {
+            if !may_correct(r.root(), &r.settings, &current, by) {
+                return Err("only the row's owner, its project's lead or the integrator may correct its criteria".into());
+            }
+            if closed(&current) {
+                return Err(format!("{} is {}; its criteria are stopped", s(&current, "id"), s(&current, "state")));
+            }
+            if current.get("criteria_goal").is_some_and(|v| !v.is_null()) {
+                return Err("a criteria goal states its criteria through fab goal".into());
+            }
+            let mut held: Vec<Value> = current.get("criteria").and_then(Value::as_array).cloned().unwrap_or_default();
+            let before = held.len();
+            for text in criteria_asked(got) {
+                if !held.iter().any(|h| h.as_str() == Some(&text)) {
+                    held.push(Value::from(text));
+                }
+            }
+            let added = held.len() - before;
+            let mut row = current.clone();
+            row.insert("criteria".into(), Value::Array(held));
+            verbs::guard_text_over_bound(&r.settings, &row.iter().filter(|(k, _)| k.as_str() == "criteria").map(|(k, v)| (k.clone(), v.clone())).collect())?;
+            let paths = ref_asked(got);
+            let mut moved = false;
+            if !paths.is_empty() {
+                if let Some((mut with, old)) = ref_fields(&row, &paths) {
+                    with.insert("ref_correction".into(), json!({"from": old, "to": paths, "by": by, "at": now, "because": why}));
+                    row = with;
+                    moved = true;
+                }
+            }
+            if added == 0 && !moved {
+                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+            }
+            let refs = if moved { format!(", ref -> {}", paths.join(", ")) } else { String::new() };
+            (row, format!("criteria +{added}{refs}: {why}"), format!("updated {id}: criteria +{added}{refs}"))
+        } else if !ref_asked(got).is_empty() {
             if !may_correct(r.root(), &r.settings, &current, by) {
                 return Err("only the row's owner, its project's lead or the integrator may correct its ref".into());
             }
@@ -471,12 +572,13 @@ pub(crate) fn update(
                 format!("corrected {id}'s intent to {to}"),
             )
         } else if clock_asked(got) {
-            let row = match clock_fields(r, &current, got, by, &why, now, roster) {
+            let (row, near) = match clock_fields(r, &current, got, by, &why, now, roster) {
                 Ok(row) => row,
                 Err(Stop::Same(line)) => return Ok(Done::Unchanged(line)),
                 Err(Stop::No(why) | Stop::Held { why, .. }) => return Err(why),
             };
-            (row, format!("clock move: {why}"), format!("updated {id}"))
+            let near = near.map(|n| format!("{n}\n")).unwrap_or_default();
+            (row, format!("clock move: {why}"), format!("updated {id}\n{near}").trim_end().to_owned())
         } else if let Some(target) = flag(&got.opts, "project") {
             let Some((row, old)) = move_fields(&current, target, by, now, &why) else {
                 return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
@@ -487,6 +589,32 @@ pub(crate) fn update(
             }
             let note = format!("project {} -> {target}: {why}", old.as_deref().unwrap_or("unscoped"));
             (row, note, format!("moved {id} to project {target}"))
+        } else if !after_asked(got).is_empty() {
+            if !may_correct(r.root(), &r.settings, &current, by) {
+                return Err("only the row's owner, its project's lead or the integrator may say what it waits for".into());
+            }
+            if closed(&current) {
+                return Err(format!("{} is {}; it waits for nothing", s(&current, "id"), s(&current, "state")));
+            }
+            // Judged and resolved before the lock (`verbs::fenced`); `none` arrives as itself.
+            let items: Vec<&str> = after_asked(got).into_iter().filter(|w| *w != "none").collect();
+            let mut row = current.clone();
+            row.remove("after_freed");
+            row.remove("after_begun");
+            row.remove("after_repo");
+            if items.is_empty() {
+                row.remove("after");
+            } else {
+                row.insert("after".into(), Value::from(items.clone()));
+                if let Some(repo) = flag(&got.opts, "after_repo") {
+                    row.insert("after_repo".into(), Value::from(repo));
+                }
+            }
+            if row == current {
+                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+            }
+            let shown = if items.is_empty() { "nothing".to_owned() } else { items.join(", ") };
+            (row, format!("waits for {shown}"), format!("updated {id}: waits for {shown}"))
         } else if labels_asked(got) {
             let (add, remove) = label_args(got);
             let joined = fleetd_infra::owner_wait::card_answers_on(&current, &got.opts);
@@ -631,6 +759,19 @@ fn clock_wait_refusal(row: &Row, because: &str, roster: &dyn Roster) -> Option<S
     None
 }
 
+/// The refusal of a clock move that ran past `task.due_move_max_h`. The limit is not the mover's to loosen, so the
+/// text carries the way on: a stand-down holds the row until a duration or a UTC date WITHOUT moving its clock
+/// (argv.rs:111 gives `standdown` its `--until`; verbs.rs STANDDOWN_USAGE is its own page), and `--end` takes the
+/// hold off again. A refusal that names no way on sends the mover back to the same wall.
+fn far_move_refusal(row: &Row, hours: f64) -> String {
+    let id = s(row, "id");
+    format!(
+        "clock move exceeds task.due_move_max_h ({hours} hours); hold the row until then instead: \
+         fab task standdown {id} REASON --until WHEN holds it until that duration or UTC date without moving \
+         its clock, and fab task standdown {id} --end WHY ends the hold"
+    )
+}
+
 fn clock_fields(
     r: &Record,
     row: &Row,
@@ -639,7 +780,7 @@ fn clock_fields(
     why: &str,
     now: f64,
     roster: &dyn Roster,
-) -> Result<Row, Stop> {
+) -> Result<(Row, Option<String>), Stop> {
     if !crate::handoff::may_move(r.root(), &r.settings, row, by) {
         return Err(Stop::No("only the row owner, project lead or integrator may move its clock".into()));
     }
@@ -652,7 +793,17 @@ fn clock_fields(
             fields.insert(k.into(), v.clone());
         }
     }
-    let mut new = goals::revised(r, row, &fields, by, roster, now, false, &mut Vec::new())?;
+    let reason = verbs::waits_for(&got.opts);
+    if !reason.is_empty() {
+        fields.insert("waits_for".into(), Value::from(reason.clone()));
+    }
+    let mut notes = Vec::new();
+    let mut new = goals::revised(r, row, &fields, by, roster, now, false, &mut notes)?;
+    if !reason.is_empty() {
+        new.insert("waits_for".into(), Value::from(reason));
+    }
+    // The one line `revised` said when it brought a far date near, which `update` says and then forgets.
+    let near = notes.iter().find_map(|n| n.strip_prefix("due_far ").map(str::to_owned));
     if let Some(refusal) = clock_wait_refusal(row, why, roster) {
         return Err(Stop::No(refusal));
     }
@@ -664,11 +815,20 @@ fn clock_fields(
     let limit = r.settings.due_move_max_h * 3600.0;
     let mut rebased = false;
     let mut named_date: Option<String> = None;
+    // The date ASKED, for the move limit below: `revised` has already brought a far one near, and a move that ran
+    // past task.due_move_max_h must refuse on the date the mover asked for, never on the one the far-date rule left.
+    let asked_due = got.opts.get("due").and_then(Value::as_str).and_then(|w| crate::clock::parse_when(w, now));
     for key in ["due", "recheck_s"] {
         if key == "recheck_s" && !fields.contains_key("recheck") {
             continue;
         }
-        let Some(mut new_at) = after[key].as_f64() else { continue };
+        let mut new_at = after[key].as_f64();
+        if key == "due" {
+            if let Some(asked) = asked_due {
+                new_at = Some(asked);
+            }
+        }
+        let Some(mut new_at) = new_at else { continue };
         let mut old_at = before[key].as_f64();
         if key == "recheck_s" {
             old_at = old_at.map(|o| before["touched"].as_f64().unwrap_or(0.0) + o);
@@ -690,7 +850,7 @@ fn clock_fields(
                     let (y, m, d) = fleetd_infra::time::civil_from_days(day);
                     named_date = Some(format!("{y:04}-{m:02}-{d:02}"));
                 }
-                None => return Err(Stop::No(format!("clock move exceeds task.due_move_max_h ({} hours)", limit / 3600.0))),
+                None => return Err(Stop::No(far_move_refusal(row, limit / 3600.0))),
             }
         }
     }
@@ -702,7 +862,7 @@ fn clock_fields(
         moved["named_date"] = Value::from(day);
     }
     new.insert("clock_move".into(), moved);
-    Ok(new)
+    Ok((new, near))
 }
 
 pub(crate) fn move_fields(row: &Row, target: &str, by: &str, now: f64, why: &str) -> Option<(Row, Option<String>)> {

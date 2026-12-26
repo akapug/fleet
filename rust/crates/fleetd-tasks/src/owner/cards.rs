@@ -1,14 +1,14 @@
 
-use super::{now_ts, pop_valued, say_line, sorted_rows, tail, Chat, OwnerNotifier, Queues, DECIDE_USAGE, INBOX_POINTER, NO_PUSH};
+use super::{pop_valued, say_line, sorted_rows, tail, Chat, OwnerNotifier, Queues, DECIDE_USAGE, INBOX_POINTER, NO_PUSH};
 use crate::ledger::Row;
 use crate::text::repr;
 use crate::verbs::Say;
 use fleetd_chat::askedbefore::{self, Asker, Found};
 use fleetd_chat::owner_cards::{
     card_rev, claimed, close_tail, filed_by_owner, objects, options, or, parse_body, pushed, py, pyrepr, s, sub, truthy,
-    By, Refused, ANSWERED, CLAIM, DISMISSED, NO_CHAT, WITHDRAWN,
+    By, Refused, ANSWERED, DISMISSED, NO_CHAT, WITHDRAWN,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// A card that hands the owner a command to paste is refused with 2, as `fleet asks` and `fab goal` refuse it.
 fn refused(say: Say, why: &str) -> Say {
@@ -52,7 +52,7 @@ pub(crate) fn command(
                 .iter()
                 .filter(|(key, _)| *key != "do")
                 .map(|(key, _)| (*key, pop_valued(&mut rest, &fleetd_infra::owner_wait::card_flag(key)).unwrap_or_default()))
-                .fold(serde_json::Map::new(), |mut m, (k, v)| { m.insert(k.to_owned(), serde_json::Value::from(v)); m });
+                .fold(Map::new(), |mut m, (k, v)| { m.insert(k.to_owned(), serde_json::Value::from(v)); m });
             let mut refs = Vec::new();
             while rest.iter().any(|w| w == "--ref") {
                 if let Some(r) = pop_valued(&mut rest, "--ref").filter(|r| !r.is_empty()) {
@@ -93,7 +93,7 @@ pub(crate) fn command(
             if !judged.enters() {
                 return refused(say, &fleetd_infra::owner_wait::card_refusal("fleet decide", &card, &judged));
             }
-            match q.cards.file_decision(&title, &context, options, &asker, refs, source) {
+            match q.cards.file_decision(&title, &context, options, &asker, refs, source, &answers) {
                 Err(why) => refused(say, &why),
                 Ok(row) => {
                     if let Some(line) = &beside {
@@ -109,7 +109,7 @@ pub(crate) fn command(
                         labels(&row),
                         s(&row, "asker")
                     ));
-                    notify_owner(q, notifier, &row, &mut say);
+                    say_if_unreachable(notifier, &mut say);
                     say
                 }
             }
@@ -237,7 +237,7 @@ pub(crate) fn command(
                     labels(&row),
                     fmt_answering(row.get("answering_comment_ts"))
                 ));
-                notify_owner(q, notifier, &row, say);
+                say_if_unreachable(notifier, say);
             })
         }
         "withdraw" => {
@@ -296,39 +296,10 @@ pub(crate) fn card_push_body(row: &Row) -> String {
     lines.join("\n")
 }
 
-pub(super) fn notify_owner(q: &mut Queues, notifier: Option<&dyn OwnerNotifier>, row: &Row, say: &mut Say) {
-    let Some(notifier) = notifier else {
-        say.err(&format!("fleet decide: {NO_PUSH}"));
-        return;
-    };
-    if let Some(note) = notifier.unreachable_note() {
+pub(super) fn say_if_unreachable(notifier: Option<&dyn OwnerNotifier>, say: &mut Say) {
+    let note = notifier.map_or_else(|| Some(NO_PUSH.to_owned()), OwnerNotifier::unreachable_note);
+    if let Some(note) = note {
         say.err(&format!("fleet decide: {note}"));
-        return;
-    }
-    let id = s(row, "id");
-    let body = card_push_body(row);
-    if !notifier.push_card(&body, "fleet decision", id) {
-        say.err("fleet decide: owner push failed — no transport accepted it; this card waits in the web queue");
-        return;
-    }
-    let _held = match q.cards.book.lock() {
-        Ok(held) => held,
-        Err(why) => {
-            say.err(&format!("fleet decide: the push left, but card {id} is not marked as pushed, so it can be pushed again: {why}"));
-            return;
-        }
-    };
-    if q.cards.book.read().is_ok() {
-        if let Some(current) = q.cards.book.rows.get(id).cloned() {
-            if s(&current, "status") == "open" && card_rev(&current) == card_rev(row) {
-                let ts = now_ts();
-                let mut stamped = current;
-                stamped.insert("owner_pushed_ts".into(), json!(ts));
-                stamped.insert(CLAIM.into(), Value::Null);
-                stamped.insert("last_updated".into(), json!(ts));
-                let _ = q.cards.book.append(&stamped);
-            }
-        }
     }
 }
 

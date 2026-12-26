@@ -361,22 +361,30 @@ impl Orca {
         !text(row, "ptyId").is_empty() && self.idle_shell(runtime, handle) == Some(true) && self.typed_line(runtime, handle) == Some(false)
     }
 
-    /// Close the old tabs the seat left behind in the worktree of the pane it now runs in (`seats.orca_dead_tabs`), each
-    /// right after a fresh list still shows it dead, or a fresh look still shows it a bare shell. Answers the words for the start's line; a refusal never fails the start.
-    pub(super) fn close_left_behind(&self, titles: &[String], used: &str) -> String {
+    /// Close the old tabs the seat left behind in the worktree of pane `used` (`seats.orca_dead_tabs`), each right after a
+    /// fresh list still shows it dead, or a fresh look still shows it a bare shell. `used` is the pane the seat now runs
+    /// in; with `ended`, the seat is closed and `used` is the dead pane it was last in, so it closes too and only panes
+    /// with no process do. Answers the words for the caller's line; a refusal never fails the start or the close.
+    pub(super) fn close_left_behind(&self, titles: &[String], used: &str, ended: bool) -> String {
         let Some(runtime) = self.runtime().filter(|_| self.same_pane.close_dead_tabs) else { return String::new() };
-        let Some((_, rows)) = self.look(&runtime, self.host_timeout_s) else { return String::new() };
-        let Some(running) = rows.iter().find(|r| tab_leaf(r).as_deref() == Some(used) && is(r, "connected", true)) else { return String::new() };
+        let silent = || if ended { "Orca's runtime did not answer, so its empty tab may still be open".to_owned() } else { String::new() };
+        let Some((_, rows)) = self.look(&runtime, self.host_timeout_s) else { return silent() };
+        let Some(running) = rows.iter().find(|r| tab_leaf(r).as_deref() == Some(used) && if ended { dead(r) } else { is(r, "connected", true) }) else { return String::new() };
         let worktree = text(running, "worktreeId");
-        if worktree.is_empty() || text(running, "ptyId").is_empty() { return String::new(); }
+        if worktree.is_empty() || (!ended && text(running, "ptyId").is_empty()) { return String::new(); }
+        let used = if ended { "" } else { used };
         let same = |a: &Value, b: &Value| ["tabId", "leafId", "handle", "ptyId", "incarnationId", "worktreeId", "connected"].iter().all(|k| a.get(*k) == b.get(*k));
         let (mut closed, mut refused) = (0, Vec::new());
         for old in rows.iter().filter(|r| left_behind(&rows, r, worktree, used, titles)) {
-            if !dead(old) && !self.bare_shell(&runtime, old) { continue; }
-            let Some((reply, fresh)) = self.look(&runtime, self.host_timeout_s) else { break };
-            if !fresh.iter().any(|r| same(running, r)) { break; }
+            if !dead(old) && (ended || !self.bare_shell(&runtime, old)) { continue; }
+            let Some((reply, fresh)) = self.look(&runtime, self.host_timeout_s) else {
+                if ended { refused.push("Orca's runtime did not answer".to_owned()); }
+                break;
+            };
+            if !ended && !fresh.iter().any(|r| same(running, r)) { break; }
             let Some(row) = fresh.iter().find(|r| same(old, r) && left_behind(&fresh, r, worktree, used, titles)) else { continue };
             if !dead(row) {
+                if ended { continue; }
                 if row.get("lastOutputAt") != old.get("lastOutputAt") { continue; }
                 let Ok(panes) = self.panes_in(&reply) else { continue };
                 let Some(leader) = panes.iter().find(|p| p.handle == text(row, "handle")).and_then(|p| p.leader) else { continue };
@@ -389,7 +397,8 @@ impl Orca {
                 Asked::Unsent => refused.push("Orca's runtime did not answer".to_owned()),
             }
         }
-        let tabs = |n: usize| if n == 1 { "1 old dead tab of its".to_owned() } else { format!("{n} old dead tabs of its") };
+        let kind = if ended { "empty" } else { "old dead" };
+        let tabs = |n: usize| format!("{n} {kind} tab{} of its", if n == 1 { "" } else { "s" });
         let mut said = String::new();
         if closed > 0 {
             said.push_str(&format!("; closed {}", tabs(closed)));

@@ -114,6 +114,55 @@ fn a_helper_is_told_what_became_of_the_same_work_in_its_own_project() {
 }
 
 #[test]
+fn a_seat_question_is_told_on_its_own_moment_row() {
+    let host = host("seat-moments");
+    let payload = json!({"session_id": "own-question", "prompt": "did we not already do this? the keeper blamed the newest land and reverted a good change, and the red was already on main",
+        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "ls"}});
+    host.history.seat_moment(&host.global, &host.settings, payload.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
+    let running = std::mem::take(&mut *hold(&host.history.threads));
+    running.into_iter().for_each(|t| t.join().unwrap());
+    let note = host.history.note(&host.global, &host.settings, payload.as_object().unwrap(), || Some("fleet-test".into()));
+    let note = note.expect("the seat's next call carries what the search found");
+    assert!(note.contains("had work like this on 11-16"), "{note}");
+    let rows = fs::read_to_string(host.global.join(LEDGER)).unwrap();
+    let told: Vec<&str> = rows.lines().filter(|l| l.contains("\"told\"")).collect();
+    assert_eq!(told.len(), 1, "one told row: {rows}");
+    assert!(told[0].contains("\"moment\":\"question\""), "the told row names the moment it was asked at: {}", told[0]);
+    // A second moment of the same session asks nothing: one session is asked once.
+    host.history.seat_moment(&host.global, &host.settings, payload.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
+    let rows = fs::read_to_string(host.global.join(LEDGER)).unwrap();
+    let asked = rows.lines().filter(|l| l.contains("\"moment\":\"question\"") && !l.contains("\"told\"")).count();
+    assert_eq!(asked, 1, "asked once per session: {rows}");
+}
+
+#[test]
+fn a_seat_filing_a_new_row_asks_too() {
+    let host = host("seat-row");
+    let payload = json!({"session_id": "own-row", "cwd": host.root.join("src/shop"), "tool_name": "Bash",
+        "tool_input": {"command": "fab task add the invoice printer prints a wrong currency sign"}});
+    host.history.seat_moment(&host.global, &host.settings, payload.as_object().unwrap(), crate::Event::PreToolUse, Some("fleet-test".into()));
+    let running = std::mem::take(&mut *hold(&host.history.threads));
+    running.into_iter().for_each(|t| t.join().unwrap());
+    let rows = fs::read_to_string(host.global.join(LEDGER)).unwrap_or_default();
+    assert!(rows.contains("\"moment\":\"row\""), "the row moment asked: {rows}");
+    assert!(rows.contains("invoice"), "the words searched are named: {rows}");
+}
+
+#[test]
+fn quiet_talk_and_a_helper_ask_nothing() {
+    let host = host("seat-quiet");
+    let plain = json!({"session_id": "own-quiet", "prompt": "land the change and report what landed",
+        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "git status"}});
+    host.history.seat_moment(&host.global, &host.settings, plain.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
+    let helper = json!({"session_id": "own-session", "agent_id": "agent-new1", "prompt": "did we not build this already?",
+        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "ls"}});
+    host.history.seat_moment(&host.global, &host.settings, helper.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
+    let running = std::mem::take(&mut *hold(&host.history.threads));
+    running.into_iter().for_each(|t| t.join().unwrap());
+    assert!(host.events().is_empty(), "quiet when nothing is asked, and a helper is no seat: {:?}", host.events());
+}
+
+#[test]
 fn work_nobody_did_before_adds_nothing_but_a_row() {
     let host = host("nothing");
     host.start("new2", "CLASS: the kitchen timer rings twice. CURE: debounce the buzzer relay.");
@@ -244,9 +293,31 @@ fn the_lines_fleet_added_are_not_the_callers_brief() {
     let path = std::env::temp_dir().join(format!("start-history-mark-{}.jsonl", std::process::id()));
     fs::write(&path, session("2026-11-16T10:00:00Z", &format!("CURE: the footer.\n\n{mark}\nrules/a.ts: 0123abcd fix"), "done")).unwrap();
     let payload = json!({"agent_id": "a1", "agent_transcript_path": path.to_str().unwrap()});
-    let again = super::brief_again(payload.as_object().unwrap(), 0).expect("a brief");
+    let told = super::told_again(payload.as_object().unwrap(), 6_000, 12_000);
+    let again = [told.lead, told.brief].into_iter().flatten().collect::<Vec<_>>().join("\n");
     let _ = fs::remove_file(&path);
     assert!(again.ends_with("\nCURE: the footer."), "{again}");
+}
+
+// danger: lost-data: lead_words ignoring its own headers overruns compaction.helper_lead_chars and crowds out standing rules on SessionStart
+#[test]
+fn lead_words_stays_within_budget_including_headers() {
+    let path = std::env::temp_dir().join(format!("start-history-lead-cap-{}.jsonl", std::process::id()));
+    let mut lines = Vec::new();
+    for i in 1..=50 {
+        lines.push(json!({
+            "type": "user",
+            "timestamp": format!("2026-12-25T01:{:02}:00Z", i % 60),
+            "origin": {"kind": "coordinator"},
+            "message": {"role": "user", "content": format!("lead msg {i:02}: {}", "keep tests green ".repeat(10))},
+        }).to_string());
+    }
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let got = super::lead_words(&path, 6_000).expect("lead_words");
+    let _ = fs::remove_file(&path);
+    assert!(got.chars().count() <= 6_000, "lead_words exceeded 6,000 chars: {}", got.chars().count());
+    assert!(got.contains("lead msg 50:"), "newest message must be kept: {got}");
+    assert!(got.contains("are left out here:"), "omitted older messages must be noted: {got}");
 }
 
 /// danger: stuck: answered() reading the entire start-history.jsonl on every helper spawn burns front read I/O

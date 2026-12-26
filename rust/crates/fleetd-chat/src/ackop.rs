@@ -77,7 +77,7 @@ pub(crate) struct AckGate<'a> {
 impl<'a> AckGate<'a> {
     pub(crate) fn for_seat(store: &'a ChatStore, seat: &str) -> Self {
         let mine = mine_names(store, seat);
-        let (known, roster_failed) = roster::roster_checked(store);
+        let (known, roster_failed) = roster::roster_checked_shared(store);
         let now = crate::readop::now_epoch();
         let mut keys: BTreeMap<String, String> = known
             .keys()
@@ -491,7 +491,9 @@ pub fn tell_ask_state(
             now_ts(),
         );
         let mut row = ChatRow::new(&ts, ASK_CLOSE, &text);
-        row.id = Some(post::keyed_id(ASK_CLOSE, &key));
+        let new_id = post::keyed_id_for_room(&resolved, ASK_CLOSE, &key);
+        let legacy_id = post::keyed_id(ASK_CLOSE, &key);
+        row.id = Some(new_id.clone());
         row.origin = Some("fleetd".into());
         row.to = Some(vec![asker_cf.clone()]);
         row.extra.insert("dm".into(), json!(asker_cf));
@@ -507,10 +509,8 @@ pub fn tell_ask_state(
         );
         sign_row(&mut row, &seed)?;
         let _lock = store.room_lock(&resolved)?;
-        let missing = match row.id.as_deref() {
-            Some(id) => !crate::span_index::has_row_id_fast(store, &resolved, id)?,
-            None => true,
-        };
+        let missing = !crate::span_index::has_row_id_fast(store, &resolved, &new_id)?
+            && (legacy_id == new_id || !crate::span_index::has_row_id_fast(store, &resolved, &legacy_id)?);
         if missing {
             store.append_row_locked(&resolved, &mut row, true)?;
         }
@@ -536,7 +536,10 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str,
     let res = (|| -> crate::error::Result<String> {
         let (seed, resolved, ts) = (crate::machinekey::ensure(&store.global_dir)?, store.resolve_dm_target(&target_room)?, now_ts());
         let mut row = ChatRow::new(&ts, ASK_CLOSE, &text);
-        row.id = Some(post::keyed_id(ASK_CLOSE, &format!("close:{aid}:{seat}")));
+        let close_key = format!("close:{aid}:{seat}");
+        let new_id = post::keyed_id_for_room(&resolved, ASK_CLOSE, &close_key);
+        let legacy_id = post::keyed_id(ASK_CLOSE, &close_key);
+        row.id = Some(new_id.clone());
         row.origin = Some("fleetd".into());
         row.extra.insert("closes".into(), json!({"ask": aid, "by": seat, "room": room, "evidence": words}));
         row.to = Some(vec![asker.to_lowercase()]);
@@ -550,10 +553,8 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str,
         }
         sign_row(&mut row, &seed)?;
         let _lock = store.room_lock(&resolved)?;
-        let missing = match row.id.as_deref() {
-            Some(id) => !crate::span_index::has_row_id_fast(store, &resolved, id)?,
-            None => true,
-        };
+        let missing = !crate::span_index::has_row_id_fast(store, &resolved, &new_id)?
+            && (legacy_id == new_id || !crate::span_index::has_row_id_fast(store, &resolved, &legacy_id)?);
         if missing {
             store.append_row_locked(&resolved, &mut row, true)?;
         }
@@ -720,7 +721,7 @@ impl Acker<'_> {
         let scf = canonical(seat).unwrap_or_default();
         let gate = AckGate::for_seat(self.store, seat);
         let (mut rooms, mut skipped): (Vec<(String, Vec<Row>)>, Vec<Skip>) = (Vec::new(), Vec::new());
-        for got in crate::locate::locate_rows_for_seat(self.store, tids, "ack", seat) {
+        for got in crate::locate::locate_rows_for_ack(self.store, tids, "ack", seat, &gate) {
             let (rid, room) = got?;
             let Some(m) = self.row_of(&rid, &room) else {
                 return Err(format!("no message matches id {} (fleet chat read)", py_repr(&json!(rid))));

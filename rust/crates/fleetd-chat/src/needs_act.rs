@@ -209,7 +209,7 @@ pub fn asks(settings: &Settings, text: &str) -> bool {
     for sentence in split_sentences(body_after_lead(text)) {
         let sentence = strip_enumerator(sentence.trim());
         let first: String = body_after_lead(&sentence).chars().take_while(|c| c.is_ascii_alphabetic() || *c == '\'' || *c == '-').collect();
-        if !first.is_empty() && words.verb(&first.to_lowercase()) { return true; }
+        if words.imperative(&first, body_after_lead(&sentence)) { return true; }
     }
     false
 }
@@ -375,13 +375,164 @@ pub fn sealed_form(settings: &Settings, row: &Row, names: &[String]) -> Option<&
     Some(loud)
 }
 
+/// Words that ring a seat wherever the row names it: its lead's control and a meld's verdicts.
+const ORDER_WORDS: [&str; 9] = ["STOP", "P0", "HOLD", "AGREE", "AGREED", "SPLIT", "REFUTE", "REFUTED", "RED"];
+
+/// Phrases that ask out loud, whole words wherever they stand.
+const CLEAR_ASKS: [&str; 16] = [
+    "please", "pls", "can you", "could you", "would you", "will you", // a request
+    "must", "waiting on you", "waiting for you", // somebody is held up
+    "let me know", "lmk", "asap", "tell me", "asked you", "to me", "yours to", // an answer is wanted
+];
+
+/// Does the row plainly ask: a "?", a [CLEAR_ASKS] phrase, or an imperative of `chat.dm_ask_words` (its `^` entries) opening
+/// what follows this seat's own name? A pair room's row that does not name the seat speaks to it from the start. Words that
+/// do not read answer `true`.
+fn clear_ask(settings: &Settings, text: &str, names: &[String]) -> bool {
+    let compile = |w: Vec<String>| AskWords::compile(&w);
+    let (Some(words), Some(phrases)) = (
+        setting_words(settings, "chat.dm_ask_words").and_then(compile),
+        compile(CLEAR_ASKS.map(String::from).to_vec()),
+    ) else {
+        return true;
+    };
+    if text.contains('?') || phrases.loose_hit(&text.to_lowercase()) { return true; }
+    let opens_with_verb = |mut rest: &str| {
+        loop {
+            rest = rest.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '[');
+            let lead = lead_tokens(rest).len();
+            if lead == 0 { break; }
+            rest = &rest[lead..];
+        }
+        let first: String = rest.chars().take_while(|c| c.is_ascii_alphabetic() || *c == '\'' || *c == '-').collect();
+        words.imperative(&first, rest)
+    };
+    let clean = strip_code_spans(text);
+    if !mentions_any(text, names) { return opens_with_verb(&clean); }
+    clean.match_indices('@').any(|(at, _)| {
+        let after = clean[at + 1..].split('@').next().unwrap_or_default();
+        let this = &clean[at..at + 1 + after.len()];
+        names.iter().filter(|n| crate::address::mentions(this, n)).any(|n| this.get(1 + n.len()..).is_some_and(&opens_with_verb))
+    })
+}
+
+/// Does an [ACT] or [ASK] stand beside one of `names` in `clean`: in the run of @names and tags that holds the mention, or
+/// after it and before the next `@` of its line?
+fn order_beside(clean: &str, names: &[String]) -> bool {
+    let tagged = |s: &str| has_tag(s, "ACT") || has_tag(s, "ASK");
+    clean.split('\n').any(|line| {
+        line.match_indices('@').any(|(at, _)| {
+            // This one mention and what follows it, up to the next `@`.
+            let after = line[at + 1..].split('@').next().unwrap_or_default();
+            if !names.iter().any(|n| crate::address::mentions(&line[at..at + 1 + after.len()], n)) {
+                return false;
+            }
+            tagged(after)
+                || line.match_indices(['@', '[']).take_while(|(from, _)| *from <= at).any(|(from, _)| {
+                    let run = lead_tokens(&line[from..]);
+                    run.len() > at - from && tagged(&run)
+                })
+        })
+    })
+}
+
+/// May a row the seat is only named under wait? [`orders_nothing`], and not private, a reaction, a meld turn or a reply.
+fn may_hold(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    !["dm", "react", "meld_marker"].iter().any(|k| truthy(row.get(*k)))
+        && !rfrom_matches(row, names)
+        && orders_nothing(settings, row, names)
+}
+
+/// Is there no order in this row for the seat? Not the owner's, no broadcast, no [MELD] or [LOCK] lead, no order word,
+/// not routed to it, nothing sealed for it. Any doubt is `false`.
+fn orders_nothing(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    let Some(text) = text_of(row) else { return false };
+    if !known_names(names) || owner_message(row, settings) || is_broadcast(settings, row, text) {
+        return false;
+    }
+    let lead = lead_tokens(text);
+    if has_tag(&lead, "MELD") || has_tag(&lead, "LOCK")
+        || words(&strip_code_spans(text)).any(|w| ORDER_WORDS.contains(&w))
+    {
+        return false;
+    }
+    // A rest's router added this seat to the row (restroute.rs); an <ask> or a verdict sealed for it is an order too.
+    let routed = row.get("addressees").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
+        .any(|a| a.contains_key(crate::restroute::ROUTED_FROM) && addr_matches(a, names));
+    let sealed_order = crate::tags::form(row).into_iter().flatten().any(|item| match item.get("tag").and_then(Value::as_str) {
+        Some("verdict") => true,
+        Some("ask") => item.get("attrs").and_then(|a| a.get("of")).and_then(Value::as_str)
+            .is_none_or(|of| names_match(of.strip_prefix("seat:").unwrap_or(of), names.iter())),
+        _ => false,
+    });
+    !routed && !sealed_order
+}
+
+pub fn named_only_below(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    let Some(text) = text_of(row) else { return false };
+    may_hold(settings, row, names)
+        && mentions_any(text, names)
+        && !crate::address::addressee_tokens(&lead_tokens(text)).is_empty()
+        && !crate::address::lead_names_match(&crate::address::addressed_tokens(text), names)
+        && !order_beside(&strip_code_spans(text), names)
+}
+
+/// A meeting's room (`meld-<number>...`), not a pair's standing room.
+fn meeting_room(room: &str) -> bool { room.starts_with("meld-") && !crate::meld::standing::is_standing_room(room) }
+
+/// The words of `text` outside its code spans: how an order word such as RED is read.
+fn words(clean: &str) -> impl Iterator<Item = &str> { clean.split(|c: char| !c.is_alphanumeric()) }
+
+/// May this row not be held by the gap between two wakes (`beacon_doorbell.min_gap_s`)? A meeting's turn, a [P0] or
+/// [CLEAR] or P0 row, or one that says RED of main. The owner's own rows are read apart, by `owner`.
+pub fn never_waits(row: &Row, room: &str) -> bool {
+    let clean = strip_code_spans(text_of(row).unwrap_or_default());
+    // P0 as a tag anywhere, or as the first word past the leading names and tags ("[ACT] P0: ...").
+    let head = words(&clean[lead_tokens(&clean).len()..]).find(|w| !w.is_empty());
+    meeting_room(room) || head == Some("P0") || ["P0", "CLEAR"].iter().any(|tag| has_tag(&clean, tag))
+        || (words(&clean).any(|w| w == "RED") && words(&clean).any(|w| w == "main"))
+}
+
+/// Is there nothing in this row for the seat to do as it is written? No meeting or task room, no order
+/// ([`orders_nothing`]), no [ACT] or [ASK], no [CLEAR_ASKS] ask and no deadline. Any doubt is `false`.
+fn only_tells(settings: &Settings, row: &Row, room: &str, names: &[String]) -> bool {
+    let Some(text) = text_of(row) else { return false };
+    !(meeting_room(room) || (crate::meld::is_pair(room) && !room.starts_with("meld-")))
+        && orders_nothing(settings, row, names)
+        && !["ACT", "ASK", "MELD", "LOCK"].iter().any(|tag| has_tag(text, tag))
+        && !clear_ask(settings, text, names)
+        && !urgent_over_fyi(settings, row)
+}
+
+pub fn named_report(settings: &Settings, row: &Row, room: &str, names: &[String]) -> bool {
+    let Some(text) = text_of(row) else { return false };
+    !room.starts_with(crate::store::DM_PREFIX)
+        && may_hold(settings, row, names)
+        && (mentions_any(text, names) || crate::deliverable::pair_row(settings, row, room, names))
+        && !crate::store::is_service_name(settings, &from_str(row))
+        && only_tells(settings, row, room, names)
+}
+
+pub fn asks_nothing(settings: &Settings, row: &Row, room: &str, names: &[String]) -> bool {
+    let Some(text) = text_of(row) else { return false };
+    let marker = row.get("meld_marker").and_then(Value::as_str).unwrap_or_default();
+    only_tells(settings, row, room, names)
+        && !truthy(row.get("react"))
+        && ["", "YIELD", "DONE"].contains(&marker)
+        // A free-text private message stays an ask whatever its words (chat.dm_ask_words): only its sender's [FYI] tells.
+        && (own_fyi_declaration(row) || !(room.starts_with(crate::store::DM_PREFIX) || truthy(row.get("dm")) || asks(settings, text)))
+        && !(crate::store::is_verify_sender(&from_str(row)) && urgent(settings, row))
+}
+
 /// `needs_act(row, names)`: does this row need an ACT from the seat whose names are given?
 pub fn needs_act(settings: &Settings, row: &Row, names: &[String]) -> bool {
     if !known_names(names) { return true; }
     let from = from_str(row);
     if from.trim().is_empty() || !stamp_resolved(row) || owner_message(row, settings) { return true; }
+    if named_only_below(settings, row, names) { return false; }
     if let Some(sealed) = sealed_form(settings, row, names) { return sealed == RING; }
-    if declared_act(text_of(row).unwrap_or_default()) { return true; }
+    let text = text_of(row).unwrap_or_default();
+    if declared_act(text) && !crate::address::declared_fyi_for(text, names) { return true; }
     if text_of(row).is_none_or(|t| t.trim().is_empty()) { return true; }
     if stalebot_sweep(row) || machine_typed_fyi(row) { return false; }
     if settings.flag("chat.lean") && friction_report(row, names).is_some() { return false; }
@@ -544,5 +695,23 @@ mod tests {
             mentions("@seat-b/child go", "seat-b"),
             "a child address is the canonical parent's"
         );
+    }
+
+    #[test]
+    fn needs_act_scopes_mixed_act_fyi_per_addressee() {
+        let s = settings();
+        for text in [
+            "@seat-orca [ACT] @seat-meta @seat-claude [FYI] ready for READ FIRST",
+            "[ACT] @seat-orca [FYI] @seat-meta @seat-claude ready for READ FIRST",
+            "@seat-meta @seat-claude [FYI] @seat-orca [ACT] reversed postfix",
+            "[FYI] @seat-meta @seat-claude [ACT] @seat-orca reversed prefix",
+        ] {
+            let msg = row(json!({"from": "peer-a", "text": text}));
+            assert!(needs_act(&s, &msg, &["seat-orca".into()]), "ACT addressee must need act: {text}");
+            assert!(!needs_act(&s, &msg, &["seat-meta".into()]), "FYI addressee must not need act: {text}");
+            assert!(!needs_act(&s, &msg, &["seat-claude".into()]), "FYI addressee must not need act: {text}");
+        }
+        let adjacent = row(json!({"from": "peer-a", "text": "@seat-orca [FYI] [ACT] still an act"}));
+        assert!(needs_act(&s, &adjacent, &["seat-orca".into()]), "adjacent [FYI] [ACT] keeps ACT");
     }
 }

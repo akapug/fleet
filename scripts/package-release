@@ -1,5 +1,6 @@
 #!/bin/sh
 # Pack this checkout as a release that installs without a compiler.
+# light-modes: --needs --stamp-install --verify-macho --sign-macho
 #
 #   sh scripts/package-release [--target TARGET] TAG OUT [STAGED]
 #   sh scripts/package-release --stamp-install DIR
@@ -311,9 +312,13 @@ def verify_macho_file(arch, path):
         raise ValueError(f"{path}: LC_CODE_SIGNATURE contains no CodeDirectory")
 
 
-def is_shell_script(path):
+# The programs of bin/ that are scripts. Every other file there is proven to be a signed Mach-O program.
+SCRIPTS = ("fleet-upgrade", "mac-job")
+
+
+def is_script(path):
     with open(path, "rb") as f:
-        return f.read(2) == b"#!"
+        return os.path.basename(path) in SCRIPTS and f.read(2) == b"#!"
 
 
 def sign_darwin_dir(release_dir):
@@ -324,7 +329,7 @@ def sign_darwin_dir(release_dir):
         path = os.path.join(bin_dir, name)
         if os.path.islink(path) or not os.path.isfile(path):
             continue
-        if name == "fleet-upgrade" and is_shell_script(path):
+        if is_script(path):
             continue
         sign_macho_file(path)
 
@@ -354,7 +359,7 @@ def verify_darwin_dir(arch, release_dir):
             continue
         if not os.path.isfile(path):
             raise ValueError(f"{release_dir}: bin/{name} is not a regular file")
-        if name == "fleet-upgrade" and is_shell_script(path):
+        if is_script(path):
             continue
         verify_macho_file(arch, path)
         checked += 1

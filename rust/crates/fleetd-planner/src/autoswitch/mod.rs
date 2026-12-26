@@ -12,8 +12,10 @@ mod login_end;
 mod near_wall;
 pub mod evidence;
 pub mod pace;
+pub mod rehearse;
 pub mod rule;
 
+use crate::orcaread;
 use crate::settings::Settings;
 use crate::Verb;
 use fleetd_infra::duty::CliAnswer;
@@ -191,7 +193,7 @@ pub(crate) fn state_path(root: &Path, s: &Settings) -> PathBuf {
     state_dir(root).join(s.text("autoswitch.state_file"))
 }
 
-fn read_doc_with(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
+pub(crate) fn read_doc_with(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
     let path = state_path(root, s);
     let max = s.number("autoswitch.state_max_bytes").unwrap_or_default().max(0.0) as u64;
     let bytes = match fleetd_infra::filecache::read_bounded(&path, max) {
@@ -531,6 +533,13 @@ impl Kicker {
         for h in held.into_iter().flatten() { let _ = h.join(); }
     }
 
+    /// Whether the looks a timer's pass started (`follow_pass`) are still under way. THE END OF A FOLLOW IS AN EVENT, and
+    /// a test that waits for it waits for this, never for the silence after the looks: a wait on silence pays its whole
+    /// limit every run (`rust/testsupport/wait.rs`).
+    pub fn follow_running(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).follow.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
     /// Observe a served hook event: kick one autoswitch pass on a weekly-limit refusal from `StopFailure`
     /// (`error == "rate_limit"`) or a failed subagent task notification in `UserPromptSubmit`.
     pub fn on_hook_event(self: &Arc<Self>, root: &Path, seams: Bound, event: &str, payload: &Map<String, Value>) -> bool {
@@ -653,6 +662,8 @@ impl Kicker {
     /// none.
     pub fn follow_pass(self: &Arc<Self>, root: &Path, seams: Bound, span: Duration) {
         let end = Instant::now() + span;
+        // A follow under way already looks. The reading under the lock stays: this one is not atomic with the spawn below.
+        if self.follow_running() { return; }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped || st.follow.as_ref().is_some_and(|h| !h.is_finished()) || !(pass_runs(root) || moved_lately(root)) { return; }
         let (this, root) = (Arc::clone(self), root.to_path_buf());
@@ -853,6 +864,7 @@ fn run_loaded(root: &Path, s: Settings, seams: &dyn Seams, now: f64, dry: bool, 
     lines.extend(pass.claude(threshold, if dry { assume } else { None }));
     lines.extend(agy::pass(&mut pass));
     lines.extend(pace::codex(&mut pass));
+    lines.extend(rehearse::check_blind(&mut pass));
     if !dry {
         pass.flush(&mut lines);
         append_log_line(&log, now, &format!("{log_as}: {}", if lines.is_empty() { "nothing to say".to_owned() } else { lines.join("; ") }));
@@ -918,7 +930,7 @@ const EXCLUDED_UNREAD: &str = "excluded_homes_unread_said";
 const STREAK: &str = "unrecorded_streak";
 /// Each held dialog debt's last said (debt, reason), so the line is said once per change (`Pass::dialogs`).
 const HELD_SAID: &str = "dialog_held_said";
-const RETIRING: &str = "retiring account";
+pub(super) const RETIRING: &str = "retiring account";
 
 impl<'a> Pass<'a> {
     pub fn new(root: &Path, s: Settings, seams: &'a dyn Seams, now: f64, dry: bool) -> Pass<'a> {
@@ -1193,7 +1205,7 @@ impl<'a> Pass<'a> {
         self.page_to(seat.map(|s| self.seams.lead(s)).unwrap_or(Ok(None)), body, key)
     }
 
-    fn page_to(&self, lead: Result<Option<String>, String>, body: &str, key: &str) -> String {
+    pub(super) fn page_to(&self, lead: Result<Option<String>, String>, body: &str, key: &str) -> String {
         let room = self.s.text("autoswitch.chat_room");
         match lead {
             Ok(Some(lead)) if !resting(&self.root, &lead, self.now) => match self.seams.say(&room, body, Some(&lead), Some(key)) {
@@ -1289,20 +1301,51 @@ fn holds_prefix(longer: &Path, prefix: &Path) -> std::io::Result<bool> {
 }
 
 fn email_of(dir: &Path, max: u64) -> Option<String> {
-    let doc = read_json(&dir.join(".claude.json"), max).ok()?;
-    let email = doc["oauthAccount"]["emailAddress"].as_str()?.trim().to_lowercase();
-    email.contains('@').then_some(email)
+    let path = dir.join(".claude.json");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let (stamp, settled) = transcript_stamp(&meta);
+    let key = (path.clone(), max);
+    if settled {
+        let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.next_tick();
+        if let Some(entry) = guard.email_of.get_mut(&key) {
+            if entry.stamp == stamp {
+                entry.tick = tick;
+                return entry.email.clone();
+            }
+        }
+    }
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, max, false).ok()?;
+    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
+    let email = doc["oauthAccount"]["emailAddress"]
+        .as_str()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|e| e.contains('@'));
+    if settled && fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, ok)| ok && after == stamp) {
+        let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.next_tick();
+        if !guard.email_of.contains_key(&key) && guard.email_of.len() >= EMAIL_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = guard.email_of.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| k.clone()) {
+                guard.email_of.remove(&oldest);
+            }
+        }
+        guard.email_of.insert(key, CachedEmail { tick, stamp, email: email.clone() });
+    }
+    email
 }
 
 /// Only the existing two-refreshers check needs the chain fingerprint. Never retain the token itself.
-struct Login {
-    live: bool,
-    refresh_digest: Option<String>,
-    refresh_until: f64,
-    plan: String,
+pub(super) struct Login {
+    pub(super) live: bool,
+    pub(super) refresh_digest: Option<String>,
+    pub(super) refresh_until: f64,
+    pub(super) plan: String,
 }
 
-fn login(dir: &Path, now: f64, margin: f64, max: u64) -> Option<Login> {
+pub(super) fn login(dir: &Path, now: f64, margin: f64, max: u64) -> Option<Login> {
     let doc = read_json(&dir.join(".credentials.json"), max).ok()?;
     let o = doc.get("claudeAiOauth")?.as_object()?;
     let ms = |k: &str| o.get(k).and_then(Value::as_f64).map(|v| v / 1000.0);
@@ -1314,7 +1357,7 @@ fn login(dir: &Path, now: f64, margin: f64, max: u64) -> Option<Login> {
     })
 }
 
-fn real(p: &Path) -> Option<PathBuf> {
+pub(super) fn real(p: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(p).ok()
 }
 
@@ -1414,8 +1457,17 @@ impl Pass<'_> {
             .ok_or_else(|| "the usage reader holds no reading of it".into())
     }
 
-    /// (live reading or why not, held (percent, reset, at) from the usage reader's record) for one account.
-    fn usage(&self, email: &str) -> (Result<Reading, String>, Option<HeldReading>) {
+    /// (live reading or why not, held (percent, reset, at) from the usage reader's record) for one account. A reading
+    /// inside orcaread.max_age_s is MEASURED. The record is the usage reader's copy of the pane host's, taken up to
+    /// usageread.interval_s after the host made it, so one past its age is looked for in the host's own before the
+    /// account reads as not live.
+    pub(super) fn usage(&self, email: &str) -> (Result<Reading, String>, Option<HeldReading>) {
+        let (read, held) = self.usage_record(email);
+        (read.or_else(|why| self.host_reading(email).map(|h| h.0).ok_or(why)), held)
+    }
+
+    /// [`Self::usage`] as the usage reader's record alone says it.
+    fn usage_record(&self, email: &str) -> (Result<Reading, String>, Option<HeldReading>) {
         let e = match self.usage_entry(email) { Ok(e) => e, Err(why) => return (Err(why), None) };
         let gauge = |label: &str| e["gauges"].as_array().into_iter().flatten().find(|g| g["label"] == label).cloned().unwrap_or(Value::Null);
         let (week, five) = (gauge("7d"), gauge("5h"));
@@ -1425,8 +1477,22 @@ impl Pass<'_> {
         let ok_at = e["ok_at"].as_f64();
         let held = ok_at.and_then(|at| r.percent.map(|p| (p, r.resets_at, at)));
         let fresh = ok_at.is_some_and(|at| self.now - at <= self.num("orcaread.max_age_s")) && r.percent.is_some();
-        let why = e["why"].as_str().map_or_else(|| "no fresh reading".to_owned(), str::to_owned);
+        let why = e["why"].as_str().map(str::to_owned).unwrap_or_else(|| ok_at.map_or_else(|| "no fresh reading".to_owned(),
+            |at| format!("the usage reader's reading is {:.0} min old, past orcaread.max_age_s", (self.now - at) / 60.0)));
         (if fresh { Ok(r) } else { Err(why) }, held)
+    }
+
+    /// The pane host's own reading of the account (orcaread.rs) and when it observed it; None when the host has none
+    /// inside orcaread.max_age_s or says why not (a sign-in that ended, a rate limit).
+    fn host_reading(&self, account: &str) -> Option<(Reading, f64)> {
+        let rows = orcaread::account_readings(orcaread::load(&self.root, &self.s).as_ref(), &self.s, self.now);
+        let row = orcaread::reading_of(&rows, "claude", &rule::measured_key(account))?;
+        let window = |label: &str| row["windows"].as_array().into_iter().flatten().find(|w| w["label"] == label);
+        let (week, five) = (window("7d")?, window("5h"));
+        let reading = Reading { percent: Some(week["used_pct"].as_f64()?), resets_at: week["reset_at"].as_f64(),
+            session_percent: five.and_then(|w| w["used_pct"].as_f64()), session_resets_at: five.and_then(|w| w["reset_at"].as_f64()),
+            ..Reading::default() };
+        Some((reading, row["observed_at"].as_f64()?))
     }
 
     /// The newest held reading of either store (this pass's own and the usage reader's record).
@@ -1436,7 +1502,7 @@ impl Pass<'_> {
         [mine, self.usage(email).1].into_iter().flatten().max_by(|a, b| a.2.total_cmp(&b.2))
     }
 
-    fn remembered(&self, email: &str, owner: bool) -> Option<Held> {
+    pub(super) fn remembered(&self, email: &str, owner: bool) -> Option<Held> {
         let held = self.newest_held(email);
         let seen = owner.then(|| rule::observed(&self.s.words("capacity.observed_readings"), email, held.map(|h| h.2),
                                                 held.and_then(|h| h.1), self.now)).flatten();
@@ -1615,6 +1681,14 @@ impl Pass<'_> {
         const REFUSAL_CURSOR_MIN_HOLD_S: f64 = 3600.0;
         const REFUSAL_CURSOR_MAX_ENTRIES: usize = 512;
         let words = self.s.words("autoswitch.refusal_words");
+        let refusal_max = self.bytes("autoswitch.refusal_tail_bytes");
+        let helper_words = self.s.words(helpers::WORDS_KEY);
+        let fused = FusedTailTargets {
+            resume_max: self.bytes("autoswitch.resume_tail_bytes"),
+            helper_words_key: fleetd_infra::crypto::sha256_hex(helper_words.join("\0").as_bytes()),
+            helper_words: &helper_words,
+            refusal_max,
+        };
         let window = self.num("autoswitch.refusal_window_s");
         let cursor_hold = window.max(REFUSAL_CURSOR_MIN_HOLD_S);
         let mut cursors: Map<String, Value> = self.get("refusal_transcript_offsets").as_object().cloned().unwrap_or_default();
@@ -1634,7 +1708,7 @@ impl Pass<'_> {
                 let raw_key = path.display().to_string();
                 let key = std::fs::canonicalize(&path).map_or_else(|_| raw_key.clone(), |p| p.display().to_string());
                 let held_cursor = cursors.get(&key).or_else(|| cursors.get(&raw_key));
-                let rows = match Self::tail_rows(&path, self.bytes("autoswitch.refusal_tail_bytes"), "\"isApiErrorMessage\"", held_cursor) {
+                let rows = match cached_refusal_rows(&path, refusal_max, held_cursor, &fused) {
                     Ok((rows, mut c, problem)) => {
                         if let Some(p) = problem {
                             problems.push(format!("{name}: {p}"));
@@ -1905,7 +1979,7 @@ impl Pass<'_> {
             row.why = None;
             row.switchable = true;
             row.switch_until = Some(l.refresh_until);
-            match if l.live { self.usage(&a.email).0 } else { Err("no live access token".into()) } {
+            match if l.live { self.usage(&a.email).0 } else { Err("its short sign-in token has run out (no live access token)".into()) } {
                 Ok(r) => {
                     row.basis = Some(MEASURED.into());
                     self.remember(&a.email, &r);
@@ -1917,7 +1991,10 @@ impl Pass<'_> {
                         row.unmeasured = true;
                         row.why = Some(format!("unmeasured: no live token and no reading ({err})"));
                     }
-                    Some(h) => row.w = Some(rule::held_reading(&self.rule, &h, &mut row, self.now)),
+                    Some(h) => {
+                        row.unread = Some(err);
+                        row.w = Some(rule::held_reading(&self.rule, &h, &mut row, self.now));
+                    }
                 },
             }
             rows.push(row);
@@ -3330,13 +3407,31 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         let mut lines = Vec::new();
         let max = self.bytes("autoswitch.claude_json_max_bytes");
         let (Some(alias), Some(now_on)) = (self.alias(), self.alias_target()) else {
-            lines.push(format!("no fleet Claude account resolved: the alias {} names no account", self.alias().map_or("?".into(), |a| a.display().to_string())));
-            lines.extend(self.off_home(threshold, Err("no fleet Claude account resolved".into())));
+            let why = "no fleet Claude account resolved";
+            lines.push(format!("{why}: the alias {} names no account", self.alias().map_or("?".into(), |a| a.display().to_string())));
+            lines.extend(self.off_home(threshold, Err(why.into())));
+            if self.alias().is_some_and(|a| a.symlink_metadata().is_ok()) && assume.is_none() {
+                rehearse::note_reading(self, "claude", Err(why));
+                if rehearse::should_rehearse(self, "claude") {
+                    let rlines = vec![format!("rehearsal claude: would not move fleet-claude-home from ?: {why} (no move)")];
+                    rehearse::record_rehearsal(self, "claude", &rlines);
+                    lines.extend(rlines);
+                }
+            }
             return lines;
         };
         let Some(account) = email_of(&now_on, max) else {
-            lines.push(format!("no fleet Claude account resolved: the alias {} names no account", alias.display()));
-            lines.extend(self.off_home(threshold, Err("no fleet Claude account resolved".into())));
+            let why = "no fleet Claude account resolved";
+            lines.push(format!("{why}: the alias {} names no account", alias.display()));
+            lines.extend(self.off_home(threshold, Err(why.into())));
+            if assume.is_none() {
+                rehearse::note_reading(self, "claude", Err(why));
+                if rehearse::should_rehearse(self, "claude") {
+                    let rlines = vec![format!("rehearsal claude: would not move fleet-claude-home from ?: {why} (no move)")];
+                    rehearse::record_rehearsal(self, "claude", &rlines);
+                    lines.extend(rlines);
+                }
+            }
             return lines;
         };
         match self.get("fleet_target").as_str().map(PathBuf::from) {
@@ -3371,6 +3466,12 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         if let Some(p) = assume {
             reading = Some(Reading { percent: Some(p), ..reading.unwrap_or_default() });
             err = None;
+        } else {
+            match (&reading, err.as_deref()) {
+                (Some(_), _) => rehearse::note_reading(self, "claude", Ok(())),
+                (None, Some(e)) => rehearse::note_reading(self, "claude", Err(e)),
+                (None, None) => {}
+            }
         }
         let (mut why, mut hard_read) = (None, None);
         if let Some(r) = &reading {
@@ -3410,7 +3511,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         let fire = [why.clone(), refused.clone(), computed, leaving.as_ref().map(|l| l.why.clone())].into_iter().flatten().collect::<Vec<_>>().join("; ");
         let tail = if fire.is_empty() { "hold".to_owned() } else { format!("FIRE: {fire}") };
         lines.push(match &reading {
-            None => format!("gauge unavailable for {account} ({}){}", err.unwrap_or_default(), if fire.is_empty() { ": retry next pass".into() } else { format!(" -> {tail}") }),
+            None => format!("gauge unavailable for {account} ({}){}", err.as_deref().unwrap_or_default(), if fire.is_empty() { ": retry next pass".into() } else { format!(" -> {tail}") }),
             Some(r) => format!("gauge {account}: weekly_all {}% resets {}, session {}% -> {tail}", r.percent.map_or("None".into(), rule::g),
                                rule::short(r.resets_at), r.session_percent.map_or("None".into(), rule::g)),
         });
@@ -3427,6 +3528,11 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
             (Some(_), false) => Err(format!("{account} is at its own wall ({fire})")),
         };
         lines.extend(self.off_home(threshold, onto));
+        if assume.is_none() && rehearse::should_rehearse(self, "claude") {
+            let rlines = rehearse::claude(self, &alias, &now_on, &account, reading.as_ref(), err.as_deref(), accounts);
+            rehearse::record_rehearsal(self, "claude", &rlines);
+            lines.extend(rlines);
+        }
         if fire.is_empty() {
             // An unavailable gauge can also leave `fire` empty; that is not evidence of recovery.
             if reading.is_some() { self.clear_headroom_page(); }
@@ -3587,7 +3693,7 @@ seats.orca_switch_guard is warn; set it to refuse once the host keeps running pa
     }
 }
 
-fn host_reading_why(a: &HostAccount, peers: &[&HostAccount], any_host_reading: bool) -> Option<String> {
+pub(super) fn host_reading_why(a: &HostAccount, peers: &[&HostAccount], any_host_reading: bool) -> Option<String> {
     let duplicate = peers.len() > 1;
     let any_peer_ok = peers.iter().any(|p| p.reading.is_ok());
     let any_peer_reading = peers.iter().any(|p| !p.reading.is_unread());
@@ -3643,9 +3749,40 @@ fn agent_name(text: &str) -> Option<String> {
 
 const TRANSCRIPT_CACHE_MAX_ENTRIES: usize = 64;
 const TRANSCRIPT_CACHE_MAX_NOTIFS_PER_FILE: usize = 2048;
+const REFUSAL_CACHE_MAX_ENTRIES: usize = 256;
+const REFUSAL_CACHE_MAX_ROWS_PER_FILE: usize = 2048;
+const EMAIL_CACHE_MAX_ENTRIES: usize = 64;
 const TRANSCRIPT_PROBE_BYTES: usize = 4096;
 
 type TranscriptStamp = fleetd_infra::filecache::FileStamp;
+
+#[derive(Clone, Debug)]
+struct CachedEmail {
+    tick: u64,
+    stamp: TranscriptStamp,
+    email: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedRefusals {
+    tick: u64,
+    stamp: TranscriptStamp,
+    base_offset: u64,
+    base_probe: Vec<u8>,
+    cursor_offset: u64,
+    tail_probe: Vec<u8>,
+    window_start: Option<u64>,
+    widened: bool,
+    rows: Vec<(u64, Value)>,
+    over_offsets: Vec<u64>,
+}
+
+struct FusedTailTargets<'a> {
+    resume_max: u64,
+    helper_words: &'a [String],
+    helper_words_key: String,
+    refusal_max: u64,
+}
 
 #[derive(Clone, Debug)]
 struct CachedLastWord {
@@ -3687,6 +3824,8 @@ struct TranscriptTailCache {
     tick: u64,
     last_word: BTreeMap<(PathBuf, u64), CachedLastWord>,
     walled_notifs: BTreeMap<(PathBuf, u64, String), CachedWalledNotifs>,
+    refusals: BTreeMap<(PathBuf, u64), CachedRefusals>,
+    email_of: BTreeMap<(PathBuf, u64), CachedEmail>,
 }
 
 impl TranscriptTailCache {
@@ -3718,6 +3857,22 @@ impl TranscriptTailCache {
                 .saturating_add(entries_bytes)
                 .saturating_add(128);
         }
+        for ((path, _), entry) in &self.refusals {
+            let rows_bytes: u64 = entry.rows.iter().map(|(_, v)| v.to_string().len() as u64 + 32).sum();
+            total = total
+                .saturating_add(path.as_os_str().len() as u64)
+                .saturating_add(entry.base_probe.len() as u64)
+                .saturating_add(entry.tail_probe.len() as u64)
+                .saturating_add(rows_bytes)
+                .saturating_add((entry.over_offsets.len() * 8) as u64)
+                .saturating_add(128);
+        }
+        for ((path, _), entry) in &self.email_of {
+            total = total
+                .saturating_add(path.as_os_str().len() as u64)
+                .saturating_add(entry.email.as_ref().map_or(0, |e| e.len() as u64))
+                .saturating_add(64);
+        }
         total
     }
 }
@@ -3730,19 +3885,439 @@ fn transcript_tail_cache() -> &'static Mutex<TranscriptTailCache> {
             let r = fleetd_infra::heap::Reading::new(
                 "planner.autoswitch.transcript_tail",
                 "autoswitch/mod.rs:TRANSCRIPT_TAIL_CACHE",
-                "stat-keyed incremental transcript tail summaries for autoswitch last_word and walled_agents",
+                "stat-keyed incremental transcript tail summaries for autoswitch refusals, last_word, walled_agents, and email_of",
             )
-            .bound(TRANSCRIPT_CACHE_MAX_ENTRIES * 2);
+            .bound(TRANSCRIPT_CACHE_MAX_ENTRIES * 2 + REFUSAL_CACHE_MAX_ENTRIES + EMAIL_CACHE_MAX_ENTRIES);
             let Some(cache) = TRANSCRIPT_TAIL_CACHE.get() else {
                 return Some(vec![r.entries(0).bytes(0)]);
             };
             Some(vec![r.read(cache, |r, guard| {
-                r.entries(guard.last_word.len() + guard.walled_notifs.len())
+                r.entries(guard.last_word.len() + guard.walled_notifs.len() + guard.refusals.len() + guard.email_of.len())
                     .bytes(guard.approx_bytes())
             })])
         });
         Mutex::new(TranscriptTailCache::default())
     })
+}
+
+struct FusedStream {
+    rows: Vec<(u64, Value)>,
+    offset: u64,
+    over_offsets: Vec<u64>,
+    tail_probe: Option<Vec<u8>>,
+}
+
+/// Stream `[from..EOF]` once for `session_refusals`, piggybacking any warm `walled_notifs` or `last_word` entry
+/// whose cursor already stands at `from` so steady-state `autoswitch-pass` reads each growing main transcript once.
+fn stream_rows_fused(
+    probe_file: &std::fs::File,
+    path: &Path,
+    canonical_path: &Path,
+    stamp: TranscriptStamp,
+    from: u64,
+    skip: bool,
+    fused: &FusedTailTargets<'_>,
+) -> Result<FusedStream, String> {
+    let kind = |e: std::io::Error| format!("{:?}", e.kind());
+    let wn_keys: Vec<(PathBuf, u64, String)> = if canonical_path != path {
+        vec![
+            (path.to_path_buf(), fused.resume_max, fused.helper_words_key.clone()),
+            (canonical_path.to_path_buf(), fused.resume_max, fused.helper_words_key.clone()),
+        ]
+    } else {
+        vec![(path.to_path_buf(), fused.resume_max, fused.helper_words_key.clone())]
+    };
+    let lw_keys: Vec<(PathBuf, u64)> = if canonical_path != path {
+        vec![(path.to_path_buf(), fused.refusal_max), (canonical_path.to_path_buf(), fused.refusal_max)]
+    } else {
+        vec![(path.to_path_buf(), fused.refusal_max)]
+    };
+
+    let (mut wn_cand, mut lw_cand) = (None, None);
+    if !skip {
+        let guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for k in &wn_keys {
+            if let Some(entry) = guard.walled_notifs.get(k) {
+                if !entry.widened
+                    && entry.stamp.dev == stamp.dev
+                    && entry.stamp.ino == stamp.ino
+                    && stamp.len > entry.stamp.len
+                    && entry.cursor_offset == from
+                    && stamp.len - from < fused.resume_max
+                {
+                    wn_cand = Some((k.clone(), entry.clone()));
+                    break;
+                }
+            }
+        }
+        for k in &lw_keys {
+            if let Some(entry) = guard.last_word.get(k) {
+                if !entry.widened
+                    && entry.stamp.dev == stamp.dev
+                    && entry.stamp.ino == stamp.ino
+                    && stamp.len > entry.stamp.len
+                    && entry.cursor_offset == from
+                    && stamp.len - from < fused.refusal_max
+                {
+                    lw_cand = Some((k.clone(), entry.clone()));
+                    break;
+                }
+            }
+        }
+    }
+
+    if wn_cand.is_some() || lw_cand.is_some() {
+        let probe_len = TRANSCRIPT_PROBE_BYTES.min(from as usize);
+        let at_from = read_probe_at(probe_file, from - probe_len as u64, probe_len);
+        let matches = |expected: &[u8]| {
+            if expected.is_empty() {
+                from == 0
+            } else {
+                at_from.as_ref().is_some_and(|actual| actual.ends_with(expected))
+            }
+        };
+        if wn_cand.as_ref().is_some_and(|(_, e)| !matches(&e.tail_probe)) {
+            wn_cand = None;
+        }
+        if lw_cand.as_ref().is_some_and(|(_, e)| !matches(&e.tail_probe)) {
+            lw_cand = None;
+        }
+    }
+
+    let stream_file = probe_file.try_clone().map_err(kind)?;
+    let mut lines = fleetd_infra::lines::Lines::from_offset(stream_file, from).map_err(kind)?;
+    let (mut ref_rows, mut wn_rows, mut lw_rows, mut over_offsets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut offset = from;
+    if skip {
+        over_offsets.push(from);
+        offset += lines.skip_line().map_err(kind)?;
+    }
+    while let Some(line) = lines.next_line().map_err(kind)? {
+        if line.over_long {
+            over_offsets.push(line.at);
+            offset = line.at + line.len;
+            continue;
+        }
+        if !line.terminated {
+            break;
+        }
+        offset = line.at + line.len;
+        let Ok(s) = std::str::from_utf8(line.bytes()) else { continue };
+        let want_ref = s.contains("\"isApiErrorMessage\"");
+        let want_wn = wn_cand.is_some() && s.contains("<task-notification>");
+        let want_lw = lw_cand.is_some() && s.contains("\"message\"");
+        if !(want_ref || want_wn || want_lw) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line.bytes()) else { continue };
+        if !v.is_object() {
+            continue;
+        }
+        if want_wn {
+            wn_rows.push((line.at, v.clone()));
+        }
+        if want_lw {
+            lw_rows.push((line.at, v.clone()));
+        }
+        if want_ref {
+            ref_rows.push((line.at, v));
+        }
+    }
+
+    let tail_len = TRANSCRIPT_PROBE_BYTES.min(offset as usize);
+    let tail_probe = read_probe_at(probe_file, offset - tail_len as u64, tail_len);
+
+    if let Some((wn_key, wn_entry)) = wn_cand {
+        let new_begin = stamp.len.saturating_sub(fused.resume_max);
+        let mut merged: Vec<CachedNotif> = wn_entry
+            .entries
+            .into_iter()
+            .filter(|e| new_begin == 0 || e.line_start > new_begin)
+            .collect();
+        merged.extend(parse_walled_notifs(wn_rows, fused.helper_words));
+        let head_len = TRANSCRIPT_PROBE_BYTES.min((stamp.len - new_begin) as usize);
+        let head_probe = if new_begin == wn_entry.window_start && wn_entry.head_probe.len() == head_len {
+            Some(wn_entry.head_probe)
+        } else {
+            read_probe_at(probe_file, new_begin, head_len)
+        };
+        let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if merged.len() <= TRANSCRIPT_CACHE_MAX_NOTIFS_PER_FILE {
+            if let (Some(head_probe), Some(tp)) = (head_probe, tail_probe.clone()) {
+                let tick = guard.next_tick();
+                guard.walled_notifs.insert(wn_key, CachedWalledNotifs {
+                    tick,
+                    stamp,
+                    window_start: new_begin,
+                    head_probe,
+                    cursor_offset: offset,
+                    tail_probe: tp,
+                    widened: false,
+                    entries: merged,
+                });
+            } else {
+                guard.walled_notifs.remove(&wn_key);
+            }
+        } else {
+            guard.walled_notifs.remove(&wn_key);
+        }
+    }
+
+    if let Some((lw_key, lw_entry)) = lw_cand {
+        let new_best = pick_best_message(lw_entry.best, lw_rows);
+        let new_begin = stamp.len.saturating_sub(fused.refusal_max);
+        let window_ok = match &new_best {
+            None => true,
+            Some((_, _, line_start)) => new_begin == 0 || *line_start > new_begin,
+        };
+        if window_ok {
+            let head_len = TRANSCRIPT_PROBE_BYTES.min((stamp.len - new_begin) as usize);
+            let head_probe = if new_begin == lw_entry.window_start && lw_entry.head_probe.len() == head_len {
+                Some(lw_entry.head_probe)
+            } else {
+                read_probe_at(probe_file, new_begin, head_len)
+            };
+            if let (Some(head_probe), Some(tp)) = (head_probe, tail_probe.clone()) {
+                let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let tick = guard.next_tick();
+                guard.last_word.insert(lw_key, CachedLastWord {
+                    tick,
+                    stamp,
+                    window_start: new_begin,
+                    head_probe,
+                    cursor_offset: offset,
+                    tail_probe: tp,
+                    widened: false,
+                    best: new_best,
+                });
+            }
+        }
+    }
+
+    Ok(FusedStream { rows: ref_rows, offset, over_offsets, tail_probe })
+}
+
+fn store_refusal_cache(key: (PathBuf, u64), entry: Option<CachedRefusals>) {
+    let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match entry {
+        Some(mut e) if e.rows.len() <= REFUSAL_CACHE_MAX_ROWS_PER_FILE => {
+            e.tick = guard.next_tick();
+            if !guard.refusals.contains_key(&key) && guard.refusals.len() >= REFUSAL_CACHE_MAX_ENTRIES {
+                if let Some(oldest) = guard.refusals.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| k.clone()) {
+                    guard.refusals.remove(&oldest);
+                }
+            }
+            guard.refusals.insert(key, e);
+        }
+        _ => {
+            guard.refusals.remove(&key);
+        }
+    }
+}
+
+/// Stat-and-probe cached equivalent of `Pass::tail_rows(path, max, "\"isApiErrorMessage\"", cursor)` for
+/// `Pass::session_refusals`. Reuses incremental in-memory cursors across `--dry-run` passes (which never flush
+/// `autoswitch.json`) and fuses warm `walled_notifs` / `last_word` delta updates into the same single read.
+fn cached_refusal_rows(
+    path: &Path,
+    max: u64,
+    cursor: Option<&Value>,
+    fused: &FusedTailTargets<'_>,
+) -> Result<(Vec<Value>, Value, Option<String>), String> {
+    if fleetd_infra::transcript::is_packed(path) || fleetd_infra::transcript::partly_packed(path) {
+        return Pass::tail_rows(path, max, "\"isApiErrorMessage\"", cursor);
+    }
+    let kind = |e: std::io::Error| format!("{:?}", e.kind());
+    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(kind)?;
+    let meta = file.metadata().map_err(kind)?;
+    if !meta.is_file() {
+        return Err("InvalidInput".into());
+    }
+    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+    let (stamp, settled) = transcript_stamp(&meta);
+    let line_max = fleetd_infra::lines::line_max() as u64;
+    let held = cursor
+        .filter(|c| c["dev"].as_u64() == Some(dev) && c["ino"].as_u64() == Some(ino))
+        .and_then(|c| c["offset"].as_u64())
+        .filter(|o| *o <= len && len - *o <= line_max);
+    if let Some(from) = held {
+        if from == len {
+            return Ok((Vec::new(), json!({"dev": dev, "ino": ino, "offset": from}), None));
+        }
+    }
+
+    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = (canonical_path.clone(), max);
+    let existing = {
+        let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.next_tick();
+        guard.refusals.get_mut(&key).map(|entry| {
+            entry.tick = tick;
+            entry.clone()
+        })
+    };
+
+    if let Some(entry) = existing {
+        if entry.stamp == stamp && !entry.widened {
+            let covers = match held {
+                Some(from) => entry.base_offset <= from && from <= entry.cursor_offset,
+                None => entry.window_start == Some(len.saturating_sub(max)),
+            };
+            if covers {
+                let ok = settled
+                    || (verify_probe_at(&file, entry.base_offset, &entry.base_probe)
+                        && verify_tail_probe(&file, entry.cursor_offset, &entry.tail_probe));
+                if ok {
+                    let min_at = held.unwrap_or(0);
+                    let rows: Vec<Value> = entry.rows.into_iter().filter(|(at, _)| *at >= min_at).map(|(_, v)| v).collect();
+                    let over = entry.over_offsets.iter().filter(|&&at| at >= min_at).count() as u64;
+                    return Ok((rows, json!({"dev": dev, "ino": ino, "offset": entry.cursor_offset}), Pass::over_problem(over, line_max)));
+                }
+            }
+        } else if !entry.widened
+            && entry.stamp.dev == dev
+            && entry.stamp.ino == ino
+            && len > entry.stamp.len
+            && entry.cursor_offset <= len
+            && len - entry.cursor_offset <= line_max
+        {
+            let covers = match held {
+                Some(from) => entry.base_offset <= from && from <= entry.cursor_offset,
+                None => len - entry.cursor_offset < max && entry.window_start.is_some_and(|ws| ws <= len.saturating_sub(max)),
+            };
+            if covers && verify_tail_probe(&file, entry.cursor_offset, &entry.tail_probe) {
+                let FusedStream { rows: delta_rows, offset: new_offset, over_offsets: delta_over, tail_probe } =
+                    stream_rows_fused(&file, path, &canonical_path, stamp, entry.cursor_offset, false, fused)?;
+                let mut merged_rows = entry.rows;
+                merged_rows.extend(delta_rows);
+                let mut merged_over = entry.over_offsets;
+                merged_over.extend(delta_over);
+                let (new_base, new_window_start) = match held {
+                    Some(from) => {
+                        merged_rows.retain(|(at, _)| *at >= from);
+                        merged_over.retain(|&at| at >= from);
+                        (from, None)
+                    }
+                    None => {
+                        let new_begin = len.saturating_sub(max);
+                        merged_rows.retain(|(at, _)| new_begin == 0 || *at > new_begin);
+                        merged_over.retain(|&at| new_begin == 0 || at > new_begin);
+                        (if new_begin == 0 { 0 } else { new_offset }, Some(new_begin))
+                    }
+                };
+                let base_len = TRANSCRIPT_PROBE_BYTES.min(len.saturating_sub(new_base) as usize);
+                let base_probe = if new_base == entry.base_offset && entry.base_probe.len() == base_len {
+                    Some(entry.base_probe)
+                } else {
+                    read_probe_at(&file, new_base, base_len)
+                };
+                let out_rows: Vec<Value> = merged_rows.iter().map(|(_, v)| v.clone()).collect();
+                let over_count = merged_over.len() as u64;
+                let cached = base_probe.zip(tail_probe).map(|(bp, tp)| CachedRefusals {
+                    tick: 0,
+                    stamp,
+                    base_offset: new_base,
+                    base_probe: bp,
+                    cursor_offset: new_offset,
+                    tail_probe: tp,
+                    window_start: new_window_start,
+                    widened: false,
+                    rows: merged_rows,
+                    over_offsets: merged_over,
+                });
+                store_refusal_cache(key, cached);
+                return Ok((out_rows, json!({"dev": dev, "ino": ino, "offset": new_offset}), Pass::over_problem(over_count, line_max)));
+            }
+        }
+    }
+
+    if let Some(from) = held {
+        let FusedStream { rows, offset: new_offset, over_offsets, tail_probe } =
+            stream_rows_fused(&file, path, &canonical_path, stamp, from, false, fused)?;
+        let base_len = TRANSCRIPT_PROBE_BYTES.min(len.saturating_sub(from) as usize);
+        let base_probe = read_probe_at(&file, from, base_len);
+        let out_rows: Vec<Value> = rows.iter().map(|(_, v)| v.clone()).collect();
+        let over_count = over_offsets.len() as u64;
+        let cached = base_probe.zip(tail_probe).map(|(bp, tp)| CachedRefusals {
+            tick: 0,
+            stamp,
+            base_offset: from,
+            base_probe: bp,
+            cursor_offset: new_offset,
+            tail_probe: tp,
+            window_start: None,
+            widened: false,
+            rows,
+            over_offsets,
+        });
+        store_refusal_cache(key, cached);
+        return Ok((out_rows, json!({"dev": dev, "ino": ino, "offset": new_offset}), Pass::over_problem(over_count, line_max)));
+    }
+
+    let begin = len.saturating_sub(max);
+    let mut data = Vec::new();
+    file.seek(SeekFrom::Start(begin)).map_err(kind)?;
+    (&mut file).take(max).read_to_end(&mut data).map_err(kind)?;
+    let start = if begin > 0 { data.iter().position(|b| *b == b'\n').map_or(data.len(), |i| i + 1) } else { 0 };
+    let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1).max(start);
+    if start < complete {
+        let mut rows = Vec::new();
+        let mut rel = 0usize;
+        for line in data[start..complete].split(|b| *b == b'\n') {
+            let line_start = begin + start as u64 + rel as u64;
+            rel += line.len() + 1;
+            if line.is_empty() {
+                continue;
+            }
+            if std::str::from_utf8(line).is_ok_and(|s| s.contains("\"isApiErrorMessage\"")) {
+                if let Ok(v) = serde_json::from_slice::<Value>(line) {
+                    if v.is_object() {
+                        rows.push((line_start, v));
+                    }
+                }
+            }
+        }
+        let cursor_offset = begin + complete as u64;
+        let first_line_at = begin + start as u64;
+        let base_len = TRANSCRIPT_PROBE_BYTES.min(data.len().saturating_sub(start));
+        let base_probe = data[start..start + base_len].to_vec();
+        let tail_len = TRANSCRIPT_PROBE_BYTES.min(cursor_offset as usize);
+        let tail_probe = if complete >= tail_len {
+            Some(data[complete - tail_len..complete].to_vec())
+        } else {
+            read_probe_at(&file, cursor_offset - tail_len as u64, tail_len)
+        };
+        let out_rows: Vec<Value> = rows.iter().map(|(_, v)| v.clone()).collect();
+        let cached = tail_probe.map(|tp| CachedRefusals {
+            tick: 0,
+            stamp,
+            base_offset: first_line_at,
+            base_probe,
+            cursor_offset,
+            tail_probe: tp,
+            window_start: Some(begin),
+            widened: false,
+            rows,
+            over_offsets: Vec::new(),
+        });
+        store_refusal_cache(key, cached);
+        return Ok((out_rows, json!({"dev": dev, "ino": ino, "offset": cursor_offset}), None));
+    }
+
+    let (from, skip) = if begin == 0 {
+        (0, false)
+    } else if data.first() == Some(&b'\n') {
+        (begin + 1, false)
+    } else {
+        match Pass::line_start(&file, begin, line_max) {
+            Ok(from) => (from, false),
+            Err(_) => (begin, true),
+        }
+    };
+    let FusedStream { rows, offset, over_offsets, .. } = stream_rows_fused(&file, path, &canonical_path, stamp, from, skip, fused)?;
+    store_refusal_cache(key, None);
+    let out_rows: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
+    Ok((out_rows, json!({"dev": dev, "ino": ino, "offset": offset}), Pass::over_problem(over_offsets.len() as u64, line_max)))
 }
 
 fn transcript_stamp(meta: &std::fs::Metadata) -> (TranscriptStamp, bool) {
@@ -4805,5 +5380,141 @@ mod unreadable_state_warning_tests {
         assert!(Pass::tail_rows(&parent_packed, 65_536, "\"isApiErrorMessage\"", None).is_err());
         assert!(cached_walled_notifs(&parent_packed, 65_536, &words).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: dry-run session_refusals re-reads the entire unread transcript delta since the last 5-minute flush on every call
+    #[test]
+    fn dry_run_session_refusals_caches_appended_delta_without_rereading() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-asw-refcache-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("_global");
+        let home = dir.join("home");
+        let proj = home.join("projects/-w");
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let tx = proj.join("sess-dry.jsonl");
+        let pad = "p".repeat(8000);
+        let mut buf = String::with_capacity(2_200_000);
+        for i in 0..250 {
+            buf.push_str(&json!({"type":"user","timestamp":"2026-12-20T05:00:00Z","message":{"role":"user","content":format!("{i}-{pad}")}}).to_string());
+            buf.push('\n');
+        }
+        buf.push_str(&json!({"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","uuid":"ref-1","timestamp":"2026-12-20T05:50:00Z","message":{"role":"assistant","content":"You've hit your weekly limit"}}).to_string());
+        buf.push('\n');
+        std::fs::write(&tx, &buf).unwrap();
+        let meta = std::fs::metadata(&tx).unwrap();
+        let key = std::fs::canonicalize(&tx).unwrap().display().to_string();
+        let now = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-20T06:00:00Z").unwrap().as_unix_f64();
+        let state = json!({"refusal_transcript_offsets": {key: {"dev": meta.dev(), "ino": meta.ino(), "offset": 0, "at": now - 60.0}}});
+        std::fs::write(root.join(".state/autoswitch.json"), state.to_string()).unwrap();
+
+        let s = Settings::load(&root).unwrap();
+        let sessions = BTreeMap::from([("sess-dry".to_owned(), Some("seat-a".to_owned()))]);
+        let mut p1 = Pass::new(&root, s.clone(), &NoDoors, now, true);
+        let got1 = p1.session_refusals(&home, &sessions, now - 3600.0, &mut Vec::new());
+        assert_eq!(got1.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["ref-1"]);
+
+        // Append a tiny delta (new refusal) while autoswitch.json still holds offset=0.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tx).unwrap();
+        writeln!(f, "{}", json!({"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","uuid":"ref-2","timestamp":"2026-12-20T05:55:00Z","message":{"role":"assistant","content":"You've hit your weekly limit"}})).unwrap();
+        drop(f);
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..3 {
+            let mut pd = Pass::new(&root, s.clone(), &NoDoors, now, true);
+            let got = pd.session_refusals(&home, &sessions, now - 3600.0, &mut Vec::new());
+            assert_eq!(got.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["ref-1", "ref-2"]);
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("rchar");
+        assert!(delta < 64 * 1024, "3 dry-run session_refusals must reuse in-memory refusal cursor (< 64 KiB), read {delta} B");
+
+        // Truncation/rewrite must fail closed and drop old cached refusals.
+        std::fs::write(&tx, format!("{}\n", json!({"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","uuid":"ref-3","timestamp":"2026-12-20T05:58:00Z","message":{"role":"assistant","content":"You've hit your weekly limit"}}))).unwrap();
+        let mut pt = Pass::new(&root, s, &NoDoors, now, true);
+        let got_trunc = pt.session_refusals(&home, &sessions, now - 3600.0, &mut Vec::new());
+        assert_eq!(got_trunc.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["ref-3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: autoswitch-pass streams every active main transcript twice per pass (session_refusals then helpers::tell cached_walled_notifs)
+    #[test]
+    fn session_refusals_fuses_walled_notifs_delta_in_single_pass() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-asw-fuse-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("_global");
+        let home = dir.join("home");
+        let proj = home.join("projects/-w");
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let tx = proj.join("sess-fuse.jsonl");
+        let seed = json!({"type":"user","timestamp":"2026-12-20T05:00:00Z","message":{"role":"user","content":"start"}}).to_string();
+        std::fs::write(&tx, format!("{seed}\n")).unwrap();
+
+        let now = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-20T06:00:00Z").unwrap().as_unix_f64();
+        let s = Settings::load(&root).unwrap();
+        let resume_max = s.number("autoswitch.resume_tail_bytes").unwrap_or(8_388_608.0) as u64;
+        let helper_words = s.words(helpers::WORDS_KEY);
+        let sessions = BTreeMap::from([("sess-fuse".to_owned(), Some("seat-a".to_owned()))]);
+
+        // Pass 1 (warm both refusal cursor and walled_notifs cache at seed EOF).
+        let mut p1 = Pass::new(&root, s.clone(), &NoDoors, now, false);
+        assert!(p1.session_refusals(&home, &sessions, now - 3600.0, &mut Vec::new()).is_empty());
+        assert!(cached_walled_notifs(&tx, resume_max, &helper_words).unwrap().is_empty());
+        p1.flush(&mut Vec::new());
+
+        // Append ~1.5 MiB + a failed-on-limit task-notification + a refusal.
+        let pad = "d".repeat(8000);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tx).unwrap();
+        for i in 0..180 {
+            writeln!(f, "{}", json!({"type":"user","timestamp":"2026-12-20T05:40:00Z","message":{"role":"user","content":format!("{i}-{pad}")}})).unwrap();
+        }
+        writeln!(f, "{}", json!({"type":"user","timestamp":"2026-12-20T05:50:00Z","message":{"role":"user","content":"<task-notification><task-id>h-fuse</task-id><status>failed</status><summary>You've hit your weekly limit</summary></task-notification>"}})).unwrap();
+        writeln!(f, "{}", json!({"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","uuid":"ref-fuse","timestamp":"2026-12-20T05:51:00Z","message":{"role":"assistant","content":"You've hit your weekly limit"}})).unwrap();
+        drop(f);
+
+        // Pass 2: session_refusals streams the 1.5 MiB delta ONCE and must fuse walled_notifs update.
+        let mut p2 = Pass::new(&root, s, &NoDoors, now, false);
+        let refs = p2.session_refusals(&home, &sessions, now - 3600.0, &mut Vec::new());
+        assert_eq!(refs.len(), 1);
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let notifs = cached_walled_notifs(&tx, resume_max, &helper_words).unwrap();
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("rchar");
+        assert!(notifs.iter().any(|n| n.id == "h-fuse" && n.walled), "fused cache must hold new notif: {notifs:?}");
+        assert!(delta < 32 * 1024, "cached_walled_notifs after fused session_refusals must not re-stream 1.5 MiB delta (< 32 KiB), read {delta} B");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: email_of reads 300 KiB .claude.json uncached up to 10 times per autoswitch pass
+    #[test]
+    fn email_of_caches_settled_claude_json() {
+        let dir = std::env::temp_dir().join(format!("g5-asw-email-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cj = dir.join(".claude.json");
+        let doc = json!({"oauthAccount": {"emailAddress": "User@Example.Invalid"}, "pad": "x".repeat(300_000)});
+        std::fs::write(&cj, doc.to_string()).unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+
+        assert_eq!(email_of(&dir, 1 << 20).as_deref(), Some("user@example.invalid"));
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..20 {
+            assert_eq!(email_of(&dir, 1 << 20).as_deref(), Some("user@example.invalid"));
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("rchar");
+        assert!(delta < 4096, "20 warm email_of calls on settled 300 KiB .claude.json must hit cache (< 4 KiB), read {delta} B");
+
+        // Invalidation on content/size change.
+        std::fs::write(&cj, json!({"oauthAccount": {"emailAddress": "other@example.invalid"}}).to_string()).unwrap();
+        assert_eq!(email_of(&dir, 1 << 20).as_deref(), Some("other@example.invalid"));
+
+        // Symlink fails closed.
+        let target = dir.join("real.json");
+        std::fs::rename(&cj, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &cj).unwrap();
+        assert_eq!(email_of(&dir, 1 << 20), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

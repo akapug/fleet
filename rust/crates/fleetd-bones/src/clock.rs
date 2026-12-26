@@ -174,6 +174,9 @@ pub struct Ctx {
     revalidate: bool,
     worker: Option<Spent>,
     reads: Vec<(String, u64)>,
+    /// The body's own named sub-steps' CPU, wall and read cost this run (`time_part` / `note_part`), kept on
+    /// `PassRecord::parts` for `fleet q clock --passes` and `framecard`'s `bones clock job` PARTS line.
+    parts: Vec<PartSpent>,
     pub job_budget_until: Option<Instant>,
     live: crate::settings::Live,
 }
@@ -212,6 +215,28 @@ impl Ctx {
         self.reads.push((name.to_owned(), bytes));
     }
 
+    /// Record one named sub-step's CPU, wall and read cost on this pass (`PassRecord::parts`).
+    pub fn note_part(&mut self, name: &str, spent: &Spent) {
+        self.parts.push(PartSpent {
+            name: name.to_owned(),
+            cpu_ms: spent.cpu.as_secs_f64() * 1000.0,
+            wall_ms: spent.wall.as_secs_f64() * 1000.0,
+            read_bytes: spent.read,
+        });
+    }
+
+    /// Measure one named sub-step on this thread via `Spent::of` and record it on this pass.
+    pub fn time_part<T>(&mut self, name: &str, work: impl FnOnce() -> T) -> T {
+        let (out, spent) = Spent::of(work);
+        self.note_part(name, &spent);
+        out
+    }
+
+    /// The named sub-step timings recorded so far in this run.
+    pub fn parts(&self) -> &[PartSpent] {
+        &self.parts
+    }
+
     /// An event into the ring, handed to every other job that declared its kind (`Input::Event`), which then runs.
     pub fn emit(&mut self, etype: &str, key: &str, data: Value) {
         self.events.push((etype.into(), key.into(), data, None));
@@ -245,6 +270,7 @@ impl Ctx {
             revalidate: false,
             worker: None,
             reads: Vec::new(),
+            parts: Vec::new(),
             job_budget_until: None,
             live: crate::settings::Live::new(Path::new("/nonexistent"), &Settings::defaults()),
         }
@@ -290,6 +316,15 @@ pub struct Mount {
     pub body: Box<dyn Body>,
 }
 
+/// One named sub-step's measured CPU, wall time, and bytes read within a single clock pass.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartSpent {
+    pub name: String,
+    pub cpu_ms: f64,
+    pub wall_ms: f64,
+    pub read_bytes: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PassRecord {
     pub name: String,
@@ -297,6 +332,8 @@ pub struct PassRecord {
     pub millis: f64,
     /// (piece name, bytes it read on the pass's thread), in the order the body noted them.
     pub reads: Vec<(String, u64)>,
+    /// Named sub-step timings recorded via `Ctx::time_part` / `Ctx::note_part`.
+    pub parts: Vec<PartSpent>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -307,6 +344,8 @@ pub struct Cost {
     pub max: Duration,
     pub last: Duration,
     pub wall: Duration,
+    /// Slowest single run's wall time (used for automatic slow-pass offload past `clock.offload_slow_s`).
+    pub max_wall: Duration,
     pub calls: u64,
     pub read: Option<u64>,
 }
@@ -317,6 +356,7 @@ impl Cost {
         self.last = spent.cpu;
         self.max = self.max.max(spent.cpu);
         self.wall += spent.wall;
+        self.max_wall = self.max_wall.max(spent.wall);
         self.calls += 1;
         if self.calls == 1 {
             self.first = spent.cpu;
@@ -353,6 +393,24 @@ impl Spent {
         };
         (out, Spent { cpu, wall: wall0.elapsed(), read })
     }
+
+    /// Start measuring a sub-step on this thread without wrapping it in a closure (pair with [`Self::elapsed`]).
+    pub fn start() -> (Option<Duration>, Option<u64>, Instant) {
+        (proc::thread_cpu(), proc::thread_read_bytes(), Instant::now())
+    }
+
+    /// Complete a measurement started by [`Self::start`].
+    pub fn finish((cpu0, read0, wall0): (Option<Duration>, Option<u64>, Instant)) -> Spent {
+        let cpu = match (cpu0, proc::thread_cpu()) {
+            (Some(a), Some(b)) => b.saturating_sub(a),
+            _ => Duration::ZERO,
+        };
+        let read = match (read0, proc::thread_read_bytes()) {
+            (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+            _ => None,
+        };
+        Spent { cpu, wall: wall0.elapsed(), read }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +443,8 @@ pub struct JobBook {
     pub queryable: bool,
     /// The ledger puts it on the look clock (`Registration::looks`).
     pub look: bool,
+    /// Runs on an off-clock worker thread (`"clock": "worker"` in `ledger/duty5.jsonl`, or promoted past `clock.offload_slow_s`).
+    pub offload: bool,
     /// Why its last run stopped at its job budget with work left (`Ctx::more`), until a run finishes.
     pub more: Option<String>,
     /// The ledger's disposition, if the job has no body of its own.
@@ -470,9 +530,33 @@ pub(crate) enum Command {
     Changed(String),
     /// A look clock job retired: its inputs are dropped.
     Retire(String),
+    /// An off-clock worker thread finished one run of a pass: the clock books its answer, stats and downstream wakes.
+    WorkerDone(Box<WorkerFinished>),
     /// The front serves: a held clock runs what came due while it was held, and runs as usual from now on.
     Open,
     Stop,
+}
+
+/// One finished run on an off-clock worker thread, handed back to `bones-clock` to book and propagate.
+pub(crate) struct WorkerFinished {
+    job: String,
+    trigger: String,
+    outcome: Outcome,
+    worker_spent: Spent,
+    extra_worker: Option<Spent>,
+    wake: Option<Duration>,
+    retire: bool,
+    more: Option<String>,
+    revalidate: bool,
+    events: Vec<(String, String, Value, Option<SystemTime>)>,
+    reads: Vec<(String, u64)>,
+    parts: Vec<PartSpent>,
+    finished_at: SystemTime,
+}
+
+struct InFlight {
+    handle: std::thread::JoinHandle<()>,
+    dispatch_spent: Spent,
 }
 
 /// What the clock thread and its readers share.
@@ -494,6 +578,8 @@ pub struct Shared {
     /// have not each run once. The front's warm mark waits on it (`Duty::warm`), so its phase record says
     /// ready-not-warm, a start a hook waits out, through the start pass.
     pub(crate) warming: std::sync::atomic::AtomicBool,
+    /// Set under `commands` lock when `Command::Stop` begins shutdown so in-flight worker threads never block on `Mount`.
+    pub(crate) stopping: std::sync::atomic::AtomicBool,
 }
 
 /// Lock, taking over a lock a panicking holder left: the book is plain data, and a reader must still answer.
@@ -503,7 +589,12 @@ pub fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shared {
     pub(crate) fn command(&self, c: Command) -> Result<(), String> {
-        hold(&self.commands).push(c);
+        let mut q = hold(&self.commands);
+        if !matches!(c, Command::Stop) && self.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("bones clock: stopping".into());
+        }
+        q.push(c);
+        drop(q);
         self.waker
             .wake()
             .map_err(|e| format!("bones clock: wake: {e}"))
@@ -582,7 +673,14 @@ pub(crate) fn start(
         pass_records: Mutex::new(VecDeque::new()),
         muted: false,
         warming: std::sync::atomic::AtomicBool::new(held),
+        stopping: std::sync::atomic::AtomicBool::new(false),
     });
+    let static_offload: HashSet<String> = hold(&shared.book)
+        .jobs
+        .iter()
+        .filter(|(_, j)| j.offload)
+        .map(|(id, _)| id.clone())
+        .collect();
     let mut clock = Clock {
         shared: Arc::clone(&shared),
         waiter,
@@ -601,6 +699,9 @@ pub(crate) fn start(
         inbox: HashMap::new(),
         looked: HashSet::new(),
         look: None,
+        static_offload,
+        in_flight: HashMap::new(),
+        pending_worker: HashMap::new(),
         waiting: HashMap::new(),
         held: held.then(Vec::new),
     };
@@ -646,6 +747,7 @@ pub(crate) fn compose(settings: Settings, live: crate::settings::Live, book: Boo
         pass_records: Mutex::new(VecDeque::new()),
         muted: true,
         warming: std::sync::atomic::AtomicBool::new(false),
+        stopping: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 
@@ -688,6 +790,12 @@ struct Clock {
     looked: HashSet<String>,
     /// The look clock's door and thread.
     look: Option<(mpsc::Sender<Look>, std::thread::JoinHandle<()>)>,
+    /// Jobs declared `"clock": "worker"` in `ledger/duty5.jsonl`: always run on an off-clock worker thread.
+    static_offload: HashSet<String>,
+    /// Active off-clock worker threads, at most one per job id.
+    in_flight: HashMap<String, InFlight>,
+    /// Coalesced follow-up trigger for a non-deadline wake that arrived while a job was already in flight on a worker.
+    pending_worker: HashMap<String, String>,
     /// A watched ancestor -> the (missing directory, input) pairs waiting on it to appear.
     waiting: HashMap<PathBuf, Vec<(PathBuf, String)>>,
     /// Until `Command::Open` (the front serves), the runs that came due: mounts are answered at once and nothing runs, so
@@ -735,12 +843,21 @@ impl Clock {
             for c in commands {
                 match c {
                     Command::Stop => {
+                        {
+                            let mut q = hold(&self.shared.commands);
+                            self.shared.stopping.store(true, std::sync::atomic::Ordering::Release);
+                            q.clear();
+                        }
                         if let Some((tx, thread)) = self.look.take() {
                             let _ = tx.send(Look::Stop);
                             let _ = thread.join();
                         }
+                        for (_, slot) in self.in_flight.drain() {
+                            let _ = slot.handle.join();
+                        }
                         return;
                     }
+                    Command::WorkerDone(done) => self.finish_worker(*done, &mut dirty),
                     Command::Open => {
                         let held = self.held.take().unwrap_or_default();
                         let opened_at = now_system_time();
@@ -1210,8 +1327,8 @@ impl Clock {
                 continue;
             }
             ran.insert(job.clone());
-            let heard = self.inbox.remove(&job).unwrap_or_default();
             if self.looked.contains(&job) {
+                let heard = self.inbox.remove(&job).unwrap_or_default();
                 // Its run is the look clock's, never queued behind this clock's jobs; a change it makes comes back as
                 // `Command::Changed`.
                 if let Some((tx, _)) = &self.look {
@@ -1219,6 +1336,20 @@ impl Clock {
                 }
                 continue;
             }
+            if self.should_offload(&job) {
+                if self.in_flight.contains_key(&job) {
+                    if trigger != "deadline" {
+                        self.pending_worker.entry(job).or_insert(trigger);
+                    }
+                    continue;
+                }
+                if hold(&self.shared.bodies).contains_key(&job) {
+                    let heard = self.inbox.remove(&job).unwrap_or_default();
+                    self.dispatch_worker(&job, trigger, heard);
+                    continue;
+                }
+            }
+            let heard = self.inbox.remove(&job).unwrap_or_default();
             let (outcome, said) = self.run_one(&job, trigger, heard);
             let mut more = Vec::new();
             self.hear(said, &mut more);
@@ -1245,7 +1376,21 @@ impl Clock {
         }
     }
 
-    fn run_one(&mut self, job: &str, trigger: String, heard: Vec<Event>) -> (Outcome, Vec<Event>) {
+    fn should_offload(&self, job: &str) -> bool {
+        if self.static_offload.contains(job) {
+            return true;
+        }
+        let threshold = self.shared.live.now().offload_slow;
+        if threshold.is_zero() {
+            return false;
+        }
+        hold(&self.shared.book)
+            .jobs
+            .get(job)
+            .is_some_and(|j| j.cost.max_wall >= threshold || j.worker.max_wall >= threshold)
+    }
+
+    fn prepare_run(&mut self, job: &str) -> (Vec<(PathBuf, Delta)>, Before) {
         let mut deltas = Vec::new();
         let mut failed = None;
         let ledgers: Vec<PathBuf> = self
@@ -1254,7 +1399,8 @@ impl Clock {
             .filter(|(j, _)| j == job)
             .map(|(_, p)| p.clone())
             .collect();
-        let max = self.shared.live.now().ledger_read_max_bytes;
+        let live = self.shared.live.now();
+        let max = live.ledger_read_max_bytes;
         let mut left = None;
         let tail_read0 = (!ledgers.is_empty()).then(proc::thread_read_bytes).flatten();
         for path in ledgers {
@@ -1286,13 +1432,166 @@ impl Clock {
             (Some(a), Some(b)) => Some(b.saturating_sub(a)),
             _ => None,
         };
+        let budget = live.job_budget;
+        let budget_until = (budget > Duration::ZERO).then(|| Instant::now() + budget);
+        (deltas, Before { failed, left, budget_until, tail_read })
+    }
+
+    fn dispatch_worker(&mut self, job: &str, trigger: String, heard: Vec<Event>) {
+        let dispatch_t0 = Spent::start();
+        let Some(cell) = hold(&self.shared.bodies).get(job).cloned() else {
+            return;
+        };
+        let (deltas, before) = self.prepare_run(job);
+        {
+            let mut book = hold(&self.shared.book);
+            book.running.insert(job.to_string());
+            if let Some(j) = book.jobs.get_mut(job) {
+                j.offload = true;
+            }
+        }
+        let shared = Arc::clone(&self.shared);
+        let job_id = job.to_string();
+        let trigger_copy = trigger.clone();
+        match std::thread::Builder::new()
+            .name("bones-worker".into())
+            .spawn(move || run_on_worker(shared, cell, job_id, trigger_copy, deltas, heard, before))
+        {
+            Ok(handle) => {
+                let dispatch_spent = Spent::finish(dispatch_t0);
+                self.in_flight.insert(job.to_string(), InFlight { handle, dispatch_spent });
+            }
+            Err(e) => {
+                let clock_spent = Spent::finish(dispatch_t0);
+                let mut book = hold(&self.shared.book);
+                book.running.remove(job);
+                book.runs += 1;
+                if let Some(j) = book.jobs.get_mut(job) {
+                    j.runs += 1;
+                    j.last = Some(Run {
+                        at: now_system_time(),
+                        trigger,
+                        outcome: Outcome::Failed(format!("bones worker spawn: {e}")),
+                    });
+                    j.cost.book(&clock_spent);
+                }
+                drop(book);
+                self.shared.idle.notify_all();
+            }
+        }
+    }
+
+    fn finish_worker(&mut self, done: WorkerFinished, dirty: &mut Vec<(String, String)>) {
+        let finish_t0 = Spent::start();
+        let dispatch_spent = self
+            .in_flight
+            .remove(&done.job)
+            .map(|slot| {
+                let _ = slot.handle.join();
+                slot.dispatch_spent
+            })
+            .unwrap_or_default();
+        {
+            let mut records = hold(&self.shared.pass_records);
+            records.push_back(PassRecord {
+                name: done.job.clone(),
+                read_bytes: done.worker_spent.read,
+                millis: done.worker_spent.wall.as_secs_f64() * 1000.0,
+                reads: done.reads,
+                parts: done.parts,
+            });
+            while records.len() > PASS_RECORDS_MAX {
+                records.pop_front();
+            }
+        }
+        let finish_spent = Spent::finish(finish_t0);
+        let clock_spent = combine_spent(&dispatch_spent, &finish_spent);
+        let cap = self.shared.settings.ring_events;
+        let said: Vec<Event> = {
+            let mut book = hold(&self.shared.book);
+            let said = done
+                .events
+                .into_iter()
+                .map(|(etype, key, data, at)| book.emit_at(cap, etype, key, data, &done.job, at))
+                .collect();
+            book.runs += 1;
+            book.running.remove(&done.job);
+            if let Some(j) = book.jobs.get_mut(&done.job) {
+                j.runs += 1;
+                j.last = Some(Run {
+                    at: done.finished_at,
+                    trigger: done.trigger,
+                    outcome: done.outcome.clone(),
+                });
+                j.more = done.more.clone();
+                j.cost.book(&clock_spent);
+                j.worker.book(&done.worker_spent);
+                if let Some(extra) = &done.extra_worker {
+                    j.worker.book(extra);
+                }
+                if done.retire {
+                    j.mounted = false;
+                    j.inputs.clear();
+                    j.due = None;
+                    j.period = None;
+                }
+            }
+            said
+        };
+        self.shared.idle.notify_all();
+        if let Some(after) = done.wake {
+            self.arm(&done.job, after);
+        } else if !matches!(done.outcome, Outcome::Failed(_)) {
+            if let Some(j) = hold(&self.shared.book).jobs.get_mut(&done.job) {
+                j.period = None;
+            }
+        }
+        if done.retire {
+            self.pending_worker.remove(&done.job);
+            self.unmount(&done.job);
+        } else if done.more.is_some() {
+            self.pending_worker.remove(&done.job);
+            self.again.push((done.job.clone(), "more".into()));
+        } else if let Some(pending_trigger) = self.pending_worker.remove(&done.job) {
+            dirty.push((done.job.clone(), pending_trigger));
+        } else if self.inbox.get(&done.job).is_some_and(|e| !e.is_empty()) {
+            dirty.push((done.job.clone(), "event".into()));
+        }
+        if done.revalidate {
+            let mut moved = Vec::new();
+            for input in self.paths.keys().cloned().collect::<Vec<_>>() {
+                self.on_path(&input, &mut moved);
+            }
+            self.again.extend(moved);
+        }
+        self.hear(said, dirty);
+        if done.outcome == Outcome::Changed {
+            let downstream = format!("job:{}", done.job);
+            for d in self.by_input.get(&downstream).cloned().unwrap_or_default() {
+                if d == done.job {
+                    continue;
+                }
+                dirty.push((d, downstream.clone()));
+            }
+            if let Some(ib) = hold(&self.shared.book).inputs.get_mut(&downstream) {
+                ib.signals += 1;
+            }
+        }
+    }
+
+    fn run_one(&mut self, job: &str, trigger: String, heard: Vec<Event>) -> (Outcome, Vec<Event>) {
+        let (deltas, before) = self.prepare_run(job);
         let began = Instant::now();
-        let budget = self.shared.live.now().job_budget;
-        let budget_until = (budget > Duration::ZERO).then(|| began + budget);
         let said = trigger.clone();
-        let ran = run_body(&self.shared, job, trigger, deltas, heard, Before { failed, left, budget_until, tail_read });
+        let ran = run_body(&self.shared, job, trigger, deltas, heard, before);
         if began.elapsed() >= crate::SLOW {
             eprintln!("fleetd-bones: {job} ran ({said}) for {:.2} s", began.elapsed().as_secs_f64());
+        }
+        let threshold = self.shared.live.now().offload_slow;
+        if !threshold.is_zero() && ran.wall >= threshold {
+            if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
+                j.offload = true;
+            }
         }
         if let Some(after) = ran.wake {
             self.arm(job, after);
@@ -1319,6 +1618,7 @@ impl Clock {
     /// Drop a retired job's inputs and deadline; its body and book stay for the readers.
     fn unmount(&mut self, job: &str) {
         self.inbox.remove(job);
+        self.pending_worker.remove(job);
         self.again.retain(|(j, _)| j != job);
         if let Some(held) = self.held.as_mut() {
             held.retain(|(j, _)| j != job);
@@ -1419,6 +1719,7 @@ impl Clock {
 /// What one run answered besides its outcome.
 struct Ran {
     outcome: Outcome,
+    wall: Duration,
     wake: Option<Duration>,
     retire: bool,
     more: bool,
@@ -1426,6 +1727,75 @@ struct Ran {
     revalidate: bool,
     /// The events the run emitted, as the ring holds them.
     said: Vec<Event>,
+}
+
+fn combine_spent(a: &Spent, b: &Spent) -> Spent {
+    Spent {
+        cpu: a.cpu + b.cpu,
+        wall: a.wall + b.wall,
+        read: match (a.read, b.read) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        },
+    }
+}
+
+/// Run one offloaded job's body on its dedicated worker thread and hand the finished result back to `bones-clock`.
+fn run_on_worker(
+    shared: Arc<Shared>,
+    cell: Cell,
+    job: String,
+    trigger: String,
+    deltas: Vec<(PathBuf, Delta)>,
+    heard: Vec<Event>,
+    before: Before,
+) {
+    let mut ctx = Ctx {
+        trigger: trigger.clone(),
+        now: now_system_time(),
+        deltas,
+        heard,
+        wake: None,
+        retire: false,
+        events: Vec::new(),
+        more: None,
+        revalidate: false,
+        worker: None,
+        reads: Vec::new(),
+        parts: Vec::new(),
+        job_budget_until: before.budget_until,
+        live: shared.live.clone(),
+    };
+    if let Some(why) = before.left {
+        ctx.more(why);
+    }
+    let (outcome, mut spent) = Spent::of(|| match before.failed {
+        Some(why) => Outcome::Failed(why),
+        None => catch_unwind(AssertUnwindSafe(|| hold(&cell).run(&mut ctx)))
+            .unwrap_or_else(|_| Outcome::Failed("the body panicked".into())),
+    });
+    spent.read = match (before.tail_read, spent.read) {
+        (Some(t), Some(b)) => Some(t.saturating_add(b)),
+        (Some(t), None) => Some(t),
+        (None, b) => b,
+    };
+    let finished = WorkerFinished {
+        job,
+        trigger,
+        outcome,
+        worker_spent: spent,
+        extra_worker: ctx.worker,
+        wake: ctx.wake,
+        retire: ctx.retire,
+        more: ctx.more,
+        revalidate: ctx.revalidate,
+        events: ctx.events,
+        reads: ctx.reads,
+        parts: ctx.parts,
+        finished_at: now_system_time(),
+    };
+    let _ = shared.command(Command::WorkerDone(Box::new(finished)));
 }
 
 struct Before {
@@ -1464,7 +1834,7 @@ fn run_body(
             }
             None => Outcome::Unchanged,
         };
-        return Ran { outcome, wake: None, retire: false, more: false, revalidate: false, said: Vec::new() };
+        return Ran { outcome, wall: Duration::ZERO, wake: None, retire: false, more: false, revalidate: false, said: Vec::new() };
     };
     hold(&shared.book).running.insert(job.to_string());
     let mut ctx = Ctx {
@@ -1479,6 +1849,7 @@ fn run_body(
         revalidate: false,
         worker: None,
         reads: Vec::new(),
+        parts: Vec::new(),
         job_budget_until: before.budget_until,
         live: shared.live.clone(),
     };
@@ -1504,6 +1875,7 @@ fn run_body(
             read_bytes: spent.read,
             millis: spent.wall.as_secs_f64() * 1000.0,
             reads: std::mem::take(&mut ctx.reads),
+            parts: std::mem::take(&mut ctx.parts),
         });
         while records.len() > PASS_RECORDS_MAX {
             records.pop_front();
@@ -1536,6 +1908,7 @@ fn run_body(
     shared.idle.notify_all();
     Ran {
         outcome,
+        wall: spent.wall,
         wake: ctx.wake,
         retire: ctx.retire,
         more: ctx.more.is_some(),
@@ -1918,6 +2291,7 @@ mod tests {
             pass_records: Mutex::new(VecDeque::new()),
             muted: false,
             warming: std::sync::atomic::AtomicBool::new(false),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         });
         let mut clock = Clock {
             shared,
@@ -1937,6 +2311,9 @@ mod tests {
             inbox: HashMap::new(),
             looked: HashSet::new(),
             look: None,
+            static_offload: HashSet::new(),
+            in_flight: HashMap::new(),
+            pending_worker: HashMap::new(),
             waiting: HashMap::new(),
             held: None,
         };
@@ -1988,6 +2365,7 @@ mod tests {
                     mounted_at: None,
                     queryable: false,
                     look: false,
+                    offload: false,
                     more: None,
                     no_body: None,
                 },
@@ -2017,6 +2395,7 @@ mod tests {
             pass_records: Mutex::new(VecDeque::new()),
             muted: false,
             warming: std::sync::atomic::AtomicBool::new(false),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         });
         let mut clock = Clock {
             shared: Arc::clone(&shared),
@@ -2036,6 +2415,9 @@ mod tests {
             inbox: HashMap::new(),
             looked: HashSet::new(),
             look: None,
+            static_offload: HashSet::new(),
+            in_flight: HashMap::new(),
+            pending_worker: HashMap::new(),
             waiting: HashMap::new(),
             held: Some(vec![("job:solo".into(), "start".into())]),
         };
@@ -2150,6 +2532,7 @@ mod hardening_tests {
             pass_records: Mutex::new(VecDeque::new()),
             muted: false,
             warming: std::sync::atomic::AtomicBool::new(false),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         });
         assert!(shared.body_when_idle("job:missing", Duration::MAX).is_some());
 
@@ -2171,6 +2554,9 @@ mod hardening_tests {
             inbox: HashMap::new(),
             looked: HashSet::new(),
             look: None,
+            static_offload: HashSet::new(),
+            in_flight: HashMap::new(),
+            pending_worker: HashMap::new(),
             waiting: HashMap::new(),
             held: None,
         };

@@ -177,7 +177,7 @@ fn rule(token: &str, owners: &[String], index: &Record, gone: &Gone, path: &Path
         Some((ident, n)) => (ident, Some(n.parse::<usize>().ok().filter(|n| *n > 0).ok_or("no such sentence")?)),
         None => (token, None),
     };
-    let (_, row) = standing(ident, index, gone, path)?;
+    let row = &standing(ident, index, gone, path)?;
     let words = own_words(row.as_object().ok_or(NOT_PROVEN)?, owners)?;
     let words = match nth {
         Some(n) => sentences(&words).get(n - 1).ok_or("no such sentence")?.to_string(),
@@ -278,8 +278,7 @@ struct Grant {
 
 #[derive(Clone)]
 struct Record {
-    ids: HashSet<String>,
-    rows: HashMap<String, (String, Value)>,
+    rows: HashMap<Arc<str>, Arc<str>>,
     why: Option<&'static str>,
 }
 
@@ -456,7 +455,7 @@ fn snapshot(path: &Path) -> Arc<Record> {
     }
     let (rec, end, probe) = match read_regular(path) {
         Ok(bytes) => {
-            let mut parsed = Record { ids: HashSet::new(), rows: HashMap::new(), why: None };
+            let mut parsed = Record { rows: HashMap::new(), why: None };
             let end = parse_lines(&bytes, &mut parsed);
             let probe = probe_slice(&bytes[..end]);
             (Arc::new(parsed), end as u64, probe)
@@ -479,7 +478,7 @@ fn store_held(path: &Path, stamp: FileStamp, end: u64, probe: Vec<u8>, rec: Arc<
 }
 
 fn unreadable(why: &'static str) -> Record {
-    Record { ids: HashSet::new(), rows: HashMap::new(), why: Some(why) }
+    Record { rows: HashMap::new(), why: Some(why) }
 }
 
 /// `Index._read`/`_add`: every first row by id; a line that does not parse, or holds no id or text, makes the whole
@@ -490,18 +489,17 @@ fn parse_lines(bytes: &[u8], rec: &mut Record) -> usize {
     let mut corrupt = false;
     for line in bytes[..end].split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let row = serde_json::from_slice::<Value>(line).ok().filter(Value::is_object);
-        let (Some(id), Some(text)) = (
+        let (Some(id), Some(_), Ok(line)) = (
             row.as_ref().and_then(|r| r.get("id")).and_then(Value::as_str).filter(|s| !s.is_empty()),
             row.as_ref().and_then(|r| r.get("text")).and_then(Value::as_str),
+            std::str::from_utf8(line),
         ) else {
             corrupt = true;
             continue;
         };
-        let (id, text) = (id.to_string(), text.to_string());
-        if !rec.ids.insert(id.clone()) {
-            continue;
+        if !rec.rows.contains_key(id) {
+            rec.rows.insert(id.into(), line.into());
         }
-        rec.rows.insert(id, (text, row.unwrap_or(Value::Null)));
     }
     rec.why = if corrupt {
         Some("corrupt owner record")
@@ -672,36 +670,35 @@ fn firsts() -> &'static Mutex<Firsts> {
 /// his words and grants nothing (fleetd-chat askedbefore). Who typed the row is the caller's to ask.
 pub fn standing_row(global_dir: &Path, settings: &BTreeMap<String, Value>, ident: &str) -> Result<Value, &'static str> {
     let path = record_file(global_dir, settings);
-    standing(ident, &snapshot(&path), &withdrawals(&path), &path).map(|(_, row)| row.clone())
+    standing(ident, &snapshot(&path), &withdrawals(&path), &path)
 }
 
-/// The words and the row `ident` names, as they stand now and stood at this process's first read.
-fn standing<'a>(ident: &str, index: &'a Record, gone: &Gone, path: &Path) -> Result<(&'a String, &'a Value), &'static str> {
+/// The row `ident` names, as it stands now and stood at this process's first read.
+fn standing(ident: &str, index: &Record, gone: &Gone, path: &Path) -> Result<Value, &'static str> {
     if index.why.is_some() || gone.why.is_some() {
         return Err(UNREADABLE);
     }
-    if !index.ids.contains(ident) {
-        return Err(NOT_HIS);
-    }
+    let Some(line) = index.rows.get(ident) else { return Err(NOT_HIS) };
     if gone.ids.contains(ident) {
         return Err(WITHDRAWN);
     }
-    let Some((text, row)) = index.rows.get(ident) else { return Err(NOT_HIS) };
+    let row: Value = serde_json::from_str(line).map_err(|_| UNREADABLE)?;
+    let text = row.get("text").and_then(Value::as_str).ok_or(UNREADABLE)?;
     let first = firsts()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry((path.to_path_buf(), ident.to_string()))
-        .or_insert_with(|| text.clone())
+        .or_insert_with(|| text.to_owned())
         .clone();
-    if *text != first {
+    if text != first {
         return Err(CHANGED);
     }
-    Ok((text, row))
+    Ok(row)
 }
 
 /// `standinggrants.judge`: the grant that `ident` names now, or why it is not one.
 fn judge(ident: &str, owners: &[String], index: &Record, gone: &Gone, acts_cache: &mut Option<Arc<Acts>>, path: &Path) -> Result<Grant, &'static str> {
-    let (_, row) = standing(ident, index, gone, path)?;
+    let row = &standing(ident, index, gone, path)?;
     let words = own_words(row.as_object().ok_or(NOT_PROVEN)?, owners)?;
     match recipient(row, acts_cache, path)? {
         Some(seat) => Ok(Grant {

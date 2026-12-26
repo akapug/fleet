@@ -41,6 +41,9 @@ pub struct SampleInput<'a> {
     pub memo_s: f64,
     /// `bones.lanecap.gone_after_s`: a memo older than this is a gone seat, left out.
     pub gone_after_s: Option<f64>,
+    /// The ready rows waiting per project (`{project: count}`), read this minute by the tick's own offer read:
+    /// None when they did not read, and then the row says none and [`free_beside`] counts the minute UNKNOWN.
+    pub waiting: Option<&'a BTreeMap<String, i64>>,
 }
 
 pub const WORKING: &str = "Working";
@@ -72,7 +75,7 @@ pub fn sample(input: &SampleInput<'_>) -> Value {
         let turn = i64::from(state.as_deref() == Some(WORKING));
         let turn_word = if turn == 1 { "1" } else if state.is_some() { "0" } else { "?" };
         let source = format!("turn {turn_word} + {subs} subagent{}", if subs == 1 { "" } else { "s" });
-        seats.push(json!([m.seat, m.project, m.family, turn + subs, 1 + effective.max(subs), source]));
+        seats.push(json!([m.seat, m.project, m.family, turn + subs, 1 + effective.max(subs), source, 1 + effective]));
     }
     let mut families: Vec<(String, Value)> = Vec::new();
     for (key, mode, lanes) in input.families {
@@ -110,6 +113,9 @@ pub fn sample(input: &SampleInput<'_>) -> Value {
     out.insert("families".into(), Value::Object(families));
     if !paced.is_empty() {
         out.insert("pace".into(), serde_json::to_value(paced).unwrap_or(Value::Null));
+    }
+    if let Some(waiting) = input.waiting {
+        out.insert("waiting".into(), serde_json::to_value(waiting).unwrap_or(Value::Null));
     }
     Value::Object(out)
 }
@@ -153,8 +159,325 @@ pub fn helper_use(ledger: &str, since: f64) -> BTreeMap<String, HelperUse> {
     out
 }
 
+/// A seat allowed this many lanes or more has no real limit (an override such as 400 means "do not cap").
+pub const NO_LIMIT_LANES: i64 = 100;
+
+/// A sampled seat's own limit, its own lane counted: the seventh field, else (a row older than it) the fifth, where that
+/// field cannot be what the seat ran instead. None is a limit the row does not say.
+pub fn limit_of(entry: &Value) -> Option<i64> {
+    if let Some(limit) = entry.get(6).and_then(Value::as_i64) {
+        return Some(limit);
+    }
+    let (allowed, helpers) = (entry.get(4).and_then(Value::as_i64)?, helpers_of(entry)?);
+    (allowed > 1 + helpers || helpers == 0).then_some(allowed)
+}
+
+/// The roll-up beside the ring: one row a half hour, kept [`HALF_HOURS_KEPT`] long, so a page can draw a week without
+/// the ring's megabytes (which hold two to five days).
+pub const HALF_HOURS: &str = "lane-half-hours.jsonl";
+pub const HALF_HOUR_S: i64 = 1800;
+/// Eight days: the week a page shows, and room before the next trim.
+pub const HALF_HOURS_KEPT: usize = 8 * 48;
+
+/// The start of the half hour a moment is in.
+pub fn half_hour_of(at: f64) -> i64 { (at as i64).div_euclid(HALF_HOUR_S) * HALF_HOUR_S }
+
+/// One seat's samples in a half hour, as sums: a mean is taken once, by who draws it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeatHalf {
+    pub project: String,
+    pub family: String,
+    /// The samples that counted the seat.
+    pub seen: i64,
+    pub running: i64,
+    /// The samples whose row says the seat's own limit, and those limits' sum; one with no real limit is in neither.
+    pub limits: i64,
+    pub limit: i64,
+    /// The samples at which the seat had no real limit ([`NO_LIMIT_LANES`]).
+    pub free: i64,
+}
+
+/// The samples of one half hour. `samples` 0 is a half hour nobody sampled, never one in which nothing ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HalfHour {
+    pub at: i64,
+    pub samples: i64,
+    pub seats: BTreeMap<String, SeatHalf>,
+}
+
+impl HalfHour {
+    fn add(&mut self, row: &Value) {
+        self.samples += 1;
+        for entry in row["seats"].as_array().into_iter().flatten() {
+            let (Some(seat), Some(running)) = (entry[0].as_str(), entry[3].as_i64()) else { continue };
+            let s = self.seats.entry(seat.to_owned()).or_default();
+            s.project = entry[1].as_str().unwrap_or("").to_owned();
+            s.family = entry[2].as_str().unwrap_or("").to_owned();
+            s.seen += 1;
+            s.running += running.max(0);
+            match limit_of(entry) {
+                Some(limit) if limit >= NO_LIMIT_LANES => s.free += 1,
+                Some(limit) => {
+                    s.limits += 1;
+                    s.limit += limit.max(0);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn row(&self) -> Value {
+        let seats: Vec<Value> = self.seats.iter().map(|(seat, s)| json!([seat, s.project, s.family, s.seen, s.running, s.limits, s.limit, s.free])).collect();
+        json!({"at": self.at, "samples": self.samples, "seats": seats})
+    }
+
+    fn read(row: &Value) -> Option<HalfHour> {
+        let mut out = HalfHour { at: row["at"].as_i64()?, samples: row["samples"].as_i64()?, seats: BTreeMap::new() };
+        for e in row["seats"].as_array()? {
+            let n = |i: usize| e[i].as_i64().unwrap_or(0);
+            let seat = SeatHalf {
+                project: e[1].as_str()?.to_owned(),
+                family: e[2].as_str()?.to_owned(),
+                seen: n(3),
+                running: n(4),
+                limits: n(5),
+                limit: n(6),
+                free: n(7),
+            };
+            out.seats.insert(e[0].as_str()?.to_owned(), seat);
+        }
+        Some(out)
+    }
+}
+
+/// Add ring rows to the half hours they fall in.
+pub fn fold<'a>(halves: &mut BTreeMap<i64, HalfHour>, rows: impl IntoIterator<Item = &'a Value>) {
+    for row in rows {
+        let Some(at) = row["at"].as_f64().filter(|at| at.is_finite()) else { continue };
+        let at = half_hour_of(at);
+        halves.entry(at).or_insert_with(|| HalfHour { at, ..HalfHour::default() }).add(row);
+    }
+}
+
+/// The roll-up's half hours; none where no roll-up was written yet.
+pub fn half_hours(state_dir: &Path) -> std::io::Result<BTreeMap<i64, HalfHour>> {
+    let text = match fleetd_infra::fs::read_regular(&state_dir.join(HALF_HOURS)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(text.split(|b| *b == b'\n').filter_map(|l| HalfHour::read(&serde_json::from_slice(l).ok()?)).map(|h| (h.at, h)).collect())
+}
+
+/// The ring's rows from `since` on, read back from its end as far as they reach, and the offset after the last whole one.
+/// `file` is the opened ring, `len` its length then.
+pub fn rows_since(file: &mut std::fs::File, len: u64, since: i64) -> std::io::Result<(Vec<Value>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let at_of = |row: &Value| row["at"].as_f64().map(half_hour_of);
+    let mut back = 512 << 10;
+    loop {
+        let start = len.saturating_sub(back);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        Read::by_ref(file).take(len - start).read_to_end(&mut bytes)?;
+        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let first = if start == 0 { 0 } else { bytes[..end].iter().position(|b| *b == b'\n').map_or(end, |i| i + 1) };
+        let oldest = bytes[first..end].split(|b| *b == b'\n').find_map(|l| at_of(&serde_json::from_slice(l).ok()?));
+        if start > 0 && oldest.is_none_or(|at| at >= since) {
+            back *= 4;
+            continue;
+        }
+        let rows = bytes[first..end].split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()).filter(|r| at_of(r).is_some_and(|at| at >= since)).collect();
+        return Ok((rows, start + end as u64));
+    }
+}
+
+/// Write the half hours that ended since the roll-up's last row; the first time, every one the ring still holds. The
+/// half hour before this one always gets its row, with no samples when there were none, so each is read back once.
+fn roll_up(state_dir: &Path, now: f64) -> std::io::Result<()> {
+    let open = half_hour_of(now);
+    let path = state_dir.join(HALF_HOURS);
+    let last = match fleetd_infra::fs::read_no_follow(&path, 64 << 10, true) {
+        Ok((tail, _)) => tail.split(|b| *b == b'\n').rev().find_map(|l| serde_json::from_slice::<Value>(l).ok()?["at"].as_i64()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if last.is_some_and(|at| at >= open - HALF_HOUR_S) {
+        return Ok(());
+    }
+    let since = last.map_or(i64::MIN, |at| at + HALF_HOUR_S);
+    let mut ring = open_no_follow(&state_dir.join(LEDGER), std::fs::OpenOptions::new().read(true), true)?;
+    let len = ring.metadata()?.len();
+    let (rows, _) = rows_since(&mut ring, len, since)?;
+    let mut ended = BTreeMap::new();
+    fold(&mut ended, rows.iter().filter(|r| r["at"].as_f64().is_some_and(|at| half_hour_of(at) < open)));
+    ended.entry(open - HALF_HOUR_S).or_insert_with(|| HalfHour { at: open - HALF_HOUR_S, ..HalfHour::default() });
+    let mut kept = half_hours(state_dir)?;
+    kept.extend(ended);
+    let text: String = kept.values().skip(kept.len().saturating_sub(HALF_HOURS_KEPT)).map(|h| format!("{}\n", h.row())).collect();
+    fleetd_infra::fs::replace_atomic(&path, text.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+        .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
 fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
 fn round3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Hour {
+    /// The hour's own start, as the ledger's `at` reads it.
+    pub at: f64,
+    /// Minutes with a free place beside a ready row.
+    pub count: u64,
+    /// Minutes the hour holds.
+    pub minutes: u64,
+    /// Minutes whose waiting did not read: unknown, never counted as 0.
+    pub unknown: u64,
+    /// The hour's own wall clock in the zone the number is drawn in (`6 PM`): the reader draws what the number says.
+    pub when: String,
+    /// Why minutes went unknown, when any did.
+    pub why: String,
+}
+
+pub fn free_beside(rows: &[&Value], project: Option<&str>, from: f64, span: f64, zone: &fleetd_infra::time::Zone) -> Vec<Hour> {
+    let mut out: Vec<Hour> = Vec::new();
+    for row in rows {
+        let Some(at) = row.get("at").and_then(Value::as_f64) else { continue };
+        if !(from..from + span).contains(&at) {
+            continue;
+        }
+        // One hour per ledger row: the local hour that contains the minute, in the zone the number is drawn in.
+        // `at` is a UTC second; the wall clock it names is `at + offset`, and the hour's own start converts back.
+        let at_i = at as i64;
+        let at = zone.wall_to_utc((at_i + zone.offset_at(at_i)).div_euclid(3600) * 3600) as f64;
+        let mut free_per_project: BTreeMap<&str, i64> = BTreeMap::new();
+        row.get("seats")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|s| s[3].as_i64().is_some_and(|run| run < s[4].as_i64().unwrap_or(i64::MAX)))
+            .for_each(|s| {
+                if let Some(name) = s.get(1).and_then(Value::as_str) {
+                    *free_per_project.entry(name).or_insert(0) += 1;
+                }
+            });
+        // `waiting` present: the tick read it, and a project the map does not name had no ready rows (0). Absent or
+        // null: the tick did not read it, and the minute is UNKNOWN.
+        let waiting = row.get("waiting").and_then(Value::as_object);
+        let hour = out.iter().position(|h| h.at == at).unwrap_or_else(|| {
+            out.push(Hour { at, ..Hour::default() });
+            out.len() - 1
+        });
+        let hour = &mut out[hour];
+        hour.minutes += 1;
+        if hour.when.is_empty() {
+            hour.when = zone.clock_12h(at as i64);
+        }
+        match waiting {
+            Some(m) => {
+                let counted = match project {
+                    Some(name) => free_per_project.get(name).copied().unwrap_or(0) > 0
+                        && m.get(name).and_then(Value::as_i64).unwrap_or(0) > 0,
+                    None => free_per_project
+                        .keys()
+                        .any(|name| m.get(*name).and_then(Value::as_i64).unwrap_or(0) > 0),
+                };
+                if counted {
+                    hour.count += 1;
+                }
+            }
+            None => {
+                hour.unknown += 1;
+                if hour.why.is_empty() {
+                    hour.why = "the waiting rows did not read on these minutes".into();
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectHour {
+    /// UTC hour start (epoch seconds, multiple of 3600).
+    pub at: i64,
+    pub project: String,
+    /// Sampled minutes in this hour with ready rows (`waiting[project] > 0`) beside a free place (`running < available`).
+    pub ready_beside_free_min: u64,
+    /// Largest ready-row count seen beside a free place in this hour.
+    pub peak_ready: i64,
+    /// Longest consecutive run of sampled minutes in this hour with ready rows beside a free place.
+    pub longest_wait_min: u64,
+    /// Total sampled minutes in this hour.
+    pub minutes: u64,
+    /// Sampled minutes whose `waiting` map did not read (UNKNOWN, never 0).
+    pub unknown: u64,
+}
+
+/// Per-hour, per-project ready rows beside a free place and longest consecutive wait from `lane-capacity.jsonl`
+/// (`at >= since`). One pass over the ledger; unread `waiting` minutes count as `unknown`, never 0.
+pub fn free_beside_hours(ledger: &str, since: f64) -> Vec<ProjectHour> {
+    let mut by_hour: BTreeMap<i64, Vec<(f64, Value)>> = BTreeMap::new();
+    for row in ledger.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        let Some(at) = row.get("at").and_then(Value::as_f64).filter(|a| a.is_finite() && *a >= since) else {
+            continue;
+        };
+        let hour = (at as i64).div_euclid(3600) * 3600;
+        by_hour.entry(hour).or_default().push((at, row));
+    }
+    let mut out = Vec::new();
+    for (hour, mut rows) in by_hour {
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut projects: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (_, row) in &rows {
+            for entry in row["seats"].as_array().into_iter().flatten() {
+                if let Some(p) = entry.get(1).and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                    projects.insert(p.to_owned());
+                }
+            }
+        }
+        if projects.is_empty() {
+            continue;
+        }
+        let mut acc: BTreeMap<String, (ProjectHour, u64)> = projects
+            .into_iter()
+            .map(|p| (p.clone(), (ProjectHour { at: hour, project: p, ..ProjectHour::default() }, 0)))
+            .collect();
+        for (_, row) in &rows {
+            let mut free_proj: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            for entry in row["seats"].as_array().into_iter().flatten() {
+                if entry[3].as_i64().zip(entry[4].as_i64()).is_some_and(|(run, avail)| run < avail) {
+                    if let Some(p) = entry.get(1).and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                        free_proj.insert(p);
+                    }
+                }
+            }
+            let waiting = row.get("waiting").and_then(Value::as_object);
+            for (proj, (ph, streak)) in &mut acc {
+                ph.minutes += 1;
+                match waiting {
+                    Some(m) => {
+                        let ready = m.get(proj.as_str()).and_then(Value::as_i64).unwrap_or(0);
+                        if ready > 0 && free_proj.contains(proj.as_str()) {
+                            ph.ready_beside_free_min += 1;
+                            ph.peak_ready = ph.peak_ready.max(ready);
+                            *streak += 1;
+                            ph.longest_wait_min = ph.longest_wait_min.max(*streak);
+                        } else {
+                            *streak = 0;
+                        }
+                    }
+                    None => {
+                        ph.unknown += 1;
+                        *streak = 0;
+                    }
+                }
+            }
+        }
+        out.extend(acc.into_values().map(|(ph, _)| ph));
+    }
+    out
+}
 
 pub fn record(state_dir: &Path, row: &Value, max_bytes: u64) -> bool {
     let path = state_dir.join(LEDGER);
@@ -173,6 +496,10 @@ pub fn record(state_dir: &Path, row: &Value, max_bytes: u64) -> bool {
         }
         Ok(())
     })();
+    // A roll-up that did not write is tried again by the next sample; the sample itself stands.
+    if let Some(at) = row["at"].as_f64().filter(|_| wrote.is_ok()) {
+        let _ = roll_up(state_dir, at);
+    }
     wrote.is_ok()
 }
 

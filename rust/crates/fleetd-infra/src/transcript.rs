@@ -154,6 +154,11 @@ pub fn config_home(home: &str) -> bool {
         && path.is_dir()
 }
 
+/// The tools a Code Mode script runs in (Claude Code 2.1.330: Eo="REPL", _Z="Eval").
+pub const REPL_TOOLS: [&str; 2] = ["REPL", "Eval"];
+/// The informational row a resumed session gets when Code Mode is on but the session is pinned to the ordinary tools.
+pub const CODE_MODE_OFF_NOTE: &str = "isn't using it, so it continues with the ordinary tools";
+
 /// Whether `path` names a transcript a cold-file cleaner has packed.
 pub fn is_packed(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name.as_encoded_bytes().ends_with(b".jsonl.zst"))
@@ -204,20 +209,38 @@ pub fn newest_transcript(home: &str, session: &str) -> Option<PathBuf> {
     newest.map(|(_, path)| path)
 }
 
+/// The Antigravity (`agy`) transcript for `session` under `home`:
+/// `<home>/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl`, regular file only.
+pub fn agy_transcript(home: &str, session: &str) -> Option<PathBuf> {
+    if !config_home(home) || !session_id(session) {
+        return None;
+    }
+    let path = Path::new(home)
+        .join(".gemini/antigravity-cli/brain")
+        .join(session)
+        .join(".system_generated/logs/transcript.jsonl");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    meta.file_type().is_file().then_some(path)
+}
+
 /// `newest_assistant_model`'s per-line test: the line decodes to an assistant row off the sidechain whose `message.model`
-/// reads trimmed, non-empty and not `<synthetic>`.
+/// reads trimmed, non-empty and not `<synthetic>`, OR an Antigravity `PLANNER_RESPONSE` row whose `model` reads trimmed,
+/// non-empty and not `<synthetic>`.
 pub fn assistant_model(line: &str) -> Option<String> {
     if !line.contains("\"model\"") {
         return None;
     }
     let Value::Object(row) = crate::json::decode::<Value>(line.as_bytes()).ok()? else { return None };
-    if row.get("type").and_then(Value::as_str) != Some("assistant") {
-        return None;
-    }
-    if row.get("isSidechain").and_then(Value::as_bool).unwrap_or(false) {
-        return None;
-    }
-    let model = row.get("message")?.get("model")?.as_str()?.trim();
+    let model = match row.get("type").and_then(Value::as_str) {
+        Some("assistant") => {
+            if row.get("isSidechain").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
+            }
+            row.get("message")?.get("model")?.as_str()?.trim()
+        }
+        Some("PLANNER_RESPONSE") => row.get("model")?.as_str()?.trim(),
+        _ => return None,
+    };
     (!model.is_empty() && model != "<synthetic>").then(|| model.to_owned())
 }
 
@@ -345,11 +368,21 @@ fn store_model_memo(key: (PathBuf, usize), stamp: FileStamp, cursor_offset: u64,
 }
 
 /// Like [`served_model`], but skip any model rejected by `accepts` and keep looking within the same tail.
-pub fn served_model_matching(home: &str, session: &str, tail_bytes: usize, mut accepts: impl FnMut(&str) -> bool) -> Option<String> {
+pub fn served_model_matching(home: &str, session: &str, tail_bytes: usize, accepts: impl FnMut(&str) -> bool) -> Option<String> {
     if !config_home(home) || !session_id(session) {
         return None;
     }
     let path = newest_transcript(home, session)?;
+    served_model_in_file(path, tail_bytes, accepts)
+}
+
+/// Like [`served_model_matching`], for an Antigravity (`agy`) session transcript under `home`.
+pub fn served_model_matching_agy(home: &str, session: &str, tail_bytes: usize, accepts: impl FnMut(&str) -> bool) -> Option<String> {
+    let path = agy_transcript(home, session)?;
+    served_model_in_file(path, tail_bytes, accepts)
+}
+
+fn served_model_in_file(path: PathBuf, tail_bytes: usize, mut accepts: impl FnMut(&str) -> bool) -> Option<String> {
     let tail = tail_bytes.max(1);
     let meta = std::fs::symlink_metadata(&path).ok()?;
     if !meta.file_type().is_file() {
@@ -458,6 +491,24 @@ pub fn tail(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool)> {
         return crate::fs::read_no_follow(&plain, max, true);
     }
     tail_and_length(path, max).map(|(held, length)| (held, length > max))
+}
+
+/// Stream a transcript's decoded bytes (plain, packed `.jsonl.zst`, or joined) in bounded 64 KiB
+/// chunks without buffering a multi-MiB tail or inserting into `PACKED_TAIL_CACHE`.
+/// Calls `on_chunk(offset, chunk)` for each chunk read and returns the total decoded byte length.
+pub fn stream_chunks(path: &Path, mut on_chunk: impl FnMut(u64, &[u8])) -> std::io::Result<u64> {
+    let source = Source::of(path)?;
+    let mut reader = source.reader()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        on_chunk(total, &buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
 }
 
 /// The last `max` bytes of a transcript and how many it holds in all. A packed one is decoded past, never written

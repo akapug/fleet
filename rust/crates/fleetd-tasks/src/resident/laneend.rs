@@ -1,6 +1,6 @@
 
 use super::{secs, values, Rows, Tell};
-use crate::actuator::{row_reason, NO_REASON};
+use crate::actuator::{row_reason_in, NO_REASON};
 use crate::record::OPEN_STATUSES;
 use fleetd_bones::clock::{hold, Body, Ctx, Input, JsonlCursor, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
@@ -47,6 +47,16 @@ fn at(epoch: f64) -> SystemTime {
 }
 
 pub fn disposition(row: Option<&str>, rows: &Result<Arc<crate::union::View>, String>, seat: &str) -> (String, Option<String>) {
+    disposition_in(row, rows, seat, None)
+}
+
+/// [`disposition`] with an explicit fleet `_global` root for resolving project-lead / integrator / owner `UNBLOCKED:` authority.
+pub fn disposition_in(
+    row: Option<&str>,
+    rows: &Result<Arc<crate::union::View>, String>,
+    seat: &str,
+    global: Option<&Path>,
+) -> (String, Option<String>) {
     let said = |state: &str, why: Option<String>| (state.to_owned(), why);
     let rows = match rows {
         Err(why) => return said("unknown", Some(if why.is_empty() { "the task fold did not read".into() } else { why.clone() })),
@@ -61,7 +71,7 @@ pub fn disposition(row: Option<&str>, rows: &Result<Arc<crate::union::View>, Str
     if !OPEN_STATUSES.contains(&status) {
         return said("closed", Some(format!("the row is {}", if status.is_empty() { "closed" } else { status })));
     }
-    match row_reason(&Value::Object((**got).clone()), seat) {
+    match row_reason_in(&Value::Object((**got).clone()), seat, global) {
         Err(_) => said("unknown", Some("row ownership or blocker schema unread".into())),
         Ok(None) => said("open", None),
         Ok(Some((text, true))) if text.contains(NO_REASON) => said("open", None),
@@ -184,7 +194,7 @@ impl Body for Tick {
                 let finished = lane.get("running") == Some(&Value::Bool(false));
                 let named = super::text(lane, "row");
                 let (state, why) = if finished {
-                    let (s, w) = disposition(named, &rows, seat);
+                    let (s, w) = disposition_in(named, &rows, seat, Some(&self.root));
                     (Some(s), w)
                 } else {
                     (None, None)

@@ -24,7 +24,6 @@ pub const SENDER: &str = "upstream-watch";
 pub const TITLE: &str = "Claude Code upstream watch";
 
 pub const DO_NOT_TRACK_KEY: &str = "seats.do_not_track";
-pub const DO_NOT_TRACK_WHY: &str = "seats.do_not_track is true; no source read or state write";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamWatchSettings {
@@ -547,7 +546,7 @@ where
     };
 
     let limit = settings.changelog_excerpt_chars.max(1) as usize;
-    let mut excerpts: Vec<String> = chosen.iter().map(|(_, b)| bounded_text(b, limit)).collect();
+    let mut excerpts: Vec<String> = chosen.iter().map(|(_, b)| bounded_text(&crate::changes::inert(b), limit)).collect();
     let lines = if old.as_deref() == Some(new.as_str()) {
         if prior_digest == Some(digest.as_str()) {
             vec![
@@ -555,7 +554,7 @@ where
                 "Installed version and bounded CHANGELOG evidence are unchanged. No new fleet task is filed by this pass.".into(),
             ]
         } else {
-            let excerpt = bounded_text(&current_body, limit);
+            let excerpt = bounded_text(&crate::changes::inert(&current_body), limit);
             let prior_shown = prior_digest
                 .map(|p| p.chars().take(12).collect::<String>())
                 .unwrap_or_else(|| "no prior snapshot".into());
@@ -912,24 +911,15 @@ where
     }
     let dry_run = words.contains(&"--dry-run");
     let as_json = words.contains(&"--json");
-    let scheduled = words.contains(&"--scheduled");
 
     let rows: Vec<ReportRow> = if only == Some("dependencies") {
         // Dependency-release watch reads local override tags and structured `release_source` probes
         // (credential-free bounded HTTP), decoupled from `seats.do_not_track`.
         crate::upgrades::run_dependencies_pass(fleet_global, dry_run, now_s, &http_get, &poster)
     } else {
-        let mut out = if scheduled && settings.do_not_track {
-            vec![ReportRow {
-                watch: None,
-                day: None,
-                outcome: "do_not_track".into(),
-                why: Some(DO_NOT_TRACK_WHY.into()),
-                ..ReportRow::base(String::new())
-            }]
-        } else {
-            vec![run_claude_pass(fleet_global, settings, dry_run, now_s, &http_get, &poster)]
-        };
+        // The Claude content watch reads a public changelog and local version folders — credential-free like the
+        // dependencies pass below, so `seats.do_not_track` does not hold it either; the daily timer reads it again.
+        let mut out = vec![run_claude_pass(fleet_global, settings, dry_run, now_s, &http_get, &poster)];
         // When no --only filter is given (including the daily fleet-upstream-watch timer), also run the
         // dependency-release pass (decoupled from seats.do_not_track), appending actionable/error rows
         // while keeping quiet runs silent.

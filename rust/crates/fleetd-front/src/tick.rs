@@ -234,7 +234,8 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return 1;
     };
     if args.first().map(String::as_str) == Some("follow")
-        && (args.get(1).is_some_and(|a| a == "lag") || args.iter().any(|a| a == "--break-glass") || args.windows(2).any(|w| w[0] == "--channel" && w[1] == "current"))
+        && (args.get(1).is_some_and(|a| a == "lag") || is_row_verb(args) || args.iter().any(|a| a == "--break-glass" || a == "--take-back")
+            || args.windows(2).any(|w| w[0] == "--channel" && fleetd_release::argv::is_channel_word(&w[1], &fleetd_release::release_follower::channel(&global))))
     {
         return run_release_follower(&global, args, now, out, err);
     }
@@ -287,11 +288,15 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     rc
 }
 
-const CURRENT_FOLLOW_USAGE: &str = "usage: fleetd tick release follow [run [--timer] | install | status | units [--dry-run] | seat-config [--state-root DIR] | flip-units [--state-root DIR]] --channel current\n       fleetd tick release follow lag --channel current --timer";
+const CURRENT_FOLLOW_USAGE: &str = "usage: fleetd tick release follow [run [--timer] | install | status | units [--dry-run] | seat-config [--state-root DIR] | flip-units [--state-root DIR]] --channel current\n       fleetd tick release follow lag --channel current --timer\n       fleetd tick release follow --take-back SHA --actor NAME --reason TEXT\n       fleetd tick release follow not-without BAD [--cure SHA] | needs CURE | drop-row SHA, each with --actor NAME --reason TEXT, the first two [--ttl SECS]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReleaseFollowSubcmd {
+enum FollowSubcmd {
     Run,
+    /// Ask for the live release under its watch to be taken back.
+    TakeBack,
+    /// A row of what may not go live: say one, or take one away.
+    Rows,
     Install,
     Status,
     Lag,
@@ -305,20 +310,52 @@ enum ReleaseFollowSubcmd {
     FlipUnits,
 }
 
-fn parse_release_follow_args(args: &[String]) -> Result<ReleaseFollowSubcmd, String> {
+fn is_row_verb(args: &[String]) -> bool { args.get(1).is_some_and(|a| matches!(a.as_str(), "not-without" | "needs" | "drop-row")) }
+
+/// `follow not-without BAD [--cure SHA]`, `follow needs CURE` and `follow drop-row SHA`: the outer error is a wrong word, the inner one a refusal.
+fn follow_rows(global: &Path, s: &fleetd_release::release_follower::ReleaseFollowerSettings, host: &mut dyn fleetd_release::release_follower::Host, args: &[String], now: u64) -> Result<Result<String, String>, String> {
+    use fleetd_release::release_follow_rows::{drop_row, record, Ask};
+    let (verb, mut ask, mut sha) = (args[1].as_str(), Ask::default(), None);
+    let mut words = args[2..].iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        let mut value = || words.next().filter(|v| !v.starts_with("--")).ok_or_else(|| format!("{word} needs a value"));
+        match word {
+            "--channel" => { let named = value()?; if !fleetd_release::argv::is_channel_word(named, &s.channel) { return Err(format!("expected --channel {}, got {named}", s.channel)); } }
+            "--actor" => ask.actor = value()?,
+            "--reason" => ask.reason = value()?,
+            "--cure" if verb == "not-without" => ask.cure = Some(value()?),
+            "--ttl" if verb != "drop-row" => { let v = value()?; ask.ttl_s = Some(v.parse().map_err(|_| format!("--ttl takes seconds, not {v}"))?); }
+            _ if !word.starts_with("--") && sha.is_none() => sha = Some(word),
+            _ => return Err(format!("unknown word for {verb}: {word}")),
+        }
+    }
+    let sha = sha.ok_or_else(|| format!("{verb} names one commit"))?;
+    if let Some(why) = fleetd_release::follow::typed_owner(global, ask.actor) { return Ok(Err(why)); }
+    Ok(match verb {
+        "drop-row" => drop_row(s, sha, ask.actor, ask.reason, now),
+        "needs" => record(s, host, &Ask { cure: Some(sha), ..ask }, now),
+        _ => record(s, host, &Ask { bad: Some(sha), ..ask }, now),
+    })
+}
+
+fn parse_follow_words(args: &[String], channel: &str) -> Result<FollowSubcmd, String> {
+    let ours = |word: &str| fleetd_release::argv::is_channel_word(word, channel);
+    if is_row_verb(args) { return Ok(FollowSubcmd::Rows); }
     let rest = args.get(1..).unwrap_or(&[]);
     let mut positional: Vec<&str> = Vec::new();
     let mut saw_timer = false;
     let mut saw_breakglass = false;
     let mut saw_breakglass_word = false;
+    let mut saw_take_back = false;
+    let mut saw_ttl = false;
     let mut saw_dry_run = false;
     let mut saw_state_root = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--channel" => match rest.get(i + 1).map(String::as_str) {
-                Some("current") => i += 2,
-                other => return Err(format!("expected --channel current, got {}", other.unwrap_or("<missing>"))),
+                Some(word) if ours(word) => i += 2,
+                other => return Err(format!("expected --channel {channel}, got {}", other.unwrap_or("<missing>"))),
             },
             "--timer" => {
                 saw_timer = true;
@@ -334,8 +371,16 @@ fn parse_release_follow_args(args: &[String]) -> Result<ReleaseFollowSubcmd, Str
                 i += 2;
             }
             // main's --break-glass SHA --actor NAME --reason TEXT [--ttl SECS]: validated by parse_release_argv in the run arm.
-            flag @ ("--break-glass" | "--actor" | "--reason" | "--ttl") => {
+            // --take-back SHA --actor NAME --reason TEXT: read by the same arm's own words.
+            "--now" => {
+                saw_ttl = true;
+                saw_breakglass_word = true;
+                i += 1;
+            }
+            flag @ ("--break-glass" | "--take-back" | "--actor" | "--reason" | "--ttl") => {
                 saw_breakglass |= flag == "--break-glass";
+                saw_take_back |= flag == "--take-back";
+                saw_ttl |= flag == "--ttl";
                 saw_breakglass_word = true;
                 i += 2;
             }
@@ -345,8 +390,12 @@ fn parse_release_follow_args(args: &[String]) -> Result<ReleaseFollowSubcmd, Str
             }
         }
     }
+    if saw_take_back {
+        if saw_breakglass || saw_timer || saw_dry_run || saw_ttl || !positional.is_empty() { return Err("--take-back SHA goes with --actor NAME and --reason TEXT alone".to_owned()); }
+        return Ok(FollowSubcmd::TakeBack);
+    }
     if saw_breakglass_word && !saw_breakglass {
-        return Err("--actor, --reason and --ttl go with --break-glass SHA".to_owned());
+        return Err("--actor and --reason go with --break-glass SHA or --take-back SHA, --ttl with --break-glass".to_owned());
     }
     if saw_dry_run && positional.as_slice() != ["units"] {
         return Err("--dry-run goes with units".to_owned());
@@ -355,18 +404,18 @@ fn parse_release_follow_args(args: &[String]) -> Result<ReleaseFollowSubcmd, Str
         return Err("--state-root goes with seat-config or flip-units".to_owned());
     }
     match positional.as_slice() {
-        ["units"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::Units { dry_run: saw_dry_run }),
+        ["units"] if !saw_timer && !saw_breakglass_word => Ok(FollowSubcmd::Units { dry_run: saw_dry_run }),
         ["units"] => Err("units takes no --timer or --break-glass".to_owned()),
-        ["seat-config"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::SeatConfig),
+        ["seat-config"] if !saw_timer && !saw_breakglass_word => Ok(FollowSubcmd::SeatConfig),
         ["seat-config"] => Err("seat-config takes no --timer or --break-glass".to_owned()),
-        ["flip-units"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::FlipUnits),
+        ["flip-units"] if !saw_timer && !saw_breakglass_word => Ok(FollowSubcmd::FlipUnits),
         ["flip-units"] => Err("flip-units takes no --timer or --break-glass".to_owned()),
-        ["lag"] if args == ["follow", "lag", "--channel", "current", "--timer"] => Ok(ReleaseFollowSubcmd::Lag),
-        ["lag"] => Err("lag requires exactly --channel current --timer".to_owned()),
-        [] | ["run"] if saw_timer || saw_breakglass => Ok(ReleaseFollowSubcmd::Run),
-        [] | ["run"] => Err(format!("the pass runs in its unit, whose journal is the record of what went live: systemctl --user start {}.service", fleetd_release::release_follower::UNIT_BASE)),
-        ["install"] if !saw_timer && !saw_breakglass => Ok(ReleaseFollowSubcmd::Install),
-        ["status"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::Status),
+        ["lag"] if matches!(args, [follow, lag, flag, word, timer] if follow == "follow" && lag == "lag" && flag == "--channel" && ours(word) && timer == "--timer") => Ok(FollowSubcmd::Lag),
+        ["lag"] => Err(format!("lag requires exactly --channel {channel} --timer")),
+        [] | ["run"] if saw_timer || saw_breakglass => Ok(FollowSubcmd::Run),
+        [] | ["run"] => Err(format!("the pass runs in its unit, whose journal is the record of what went live: systemctl --user start {}.service", fleetd_release::release_follower::unit_base(channel))),
+        ["install"] if !saw_timer && !saw_breakglass => Ok(FollowSubcmd::Install),
+        ["status"] if !saw_timer && !saw_breakglass_word => Ok(FollowSubcmd::Status),
         ["status"] => Err("status takes no --timer or --break-glass".to_owned()),
         ["install"] if saw_breakglass => Err("install does not accept --break-glass".to_owned()),
         ["install"] => Err("install does not accept --timer".to_owned()),
@@ -411,7 +460,7 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
     // The seat that holds the release takes both pages while it can answer.
     let root = global.join(crate::listen::DEFAULT_ROOT_DIR);
     let chat = crate::settings::Settings::load(global).map(|s| root.join(s.chat_dir)).unwrap_or_else(|_| root.join("chat"));
-    let duties = fleetd_bones::holder::Duties::new(global, crate::away(global, &chat));
+    let duties = fleetd_bones::holder::Duties::new(global, crate::away(global, &chat), crate::keeper(global));
     let ask = |lead: String| duties.ask("layer:live", || Some(lead)).map_or_else(Default::default, |a| (a.seat, a.why.unwrap_or_default()));
     let (page_seat, _) = ask(page_seat);
     (lag.seat, lag.why) = ask(std::mem::take(&mut lag.seat));
@@ -428,6 +477,7 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
         estate_root: release_follower::estate_root(global),
         repo,
         front_unit: text("release.follow.front_unit", "fleet-fleetd-current.service"),
+        channel: release_follower::channel(global),
         scratch: expand(&text("release.follow.scratch", "{global}/.state/release-follow-current"), global),
         unit_dir,
         route_unit_global: setting(global, release_follower::ROUTE_UNITS_KEY).as_bool().filter(|on| *on)
@@ -464,6 +514,9 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
             },
             baseline_s: num("release.follow.watch_baseline_s", 60),
             unanswered_ticks: u32::try_from(num("release.follow.watch_unanswered_ticks", 2)).unwrap_or(u32::MAX),
+            look_board: (setting(global, "sensors.enabled") != false).then(|| fleetd_bones::sensors::board_path(global)),
+            board_age_s: num("release.follow.watch_board_age_s", 180),
+            board_page_s: num("release.follow.board_page_s", 300),
             unit_cores_max: setting(global, "release.follow.unit_cores_max").as_f64().unwrap_or(0.8),
             unit_sustain_s: num("release.follow.unit_sustain_s", 300),
             unit_warm_s: num("release.follow.unit_warm_s", 420),
@@ -515,7 +568,7 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
 
 fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     use fleetd_release::release_follower;
-    let subcmd = match parse_release_follow_args(args) {
+    let subcmd = match parse_follow_words(args, &release_follower::channel(global)) {
         Ok(cmd) => cmd,
         Err(why) => {
             let _ = writeln!(err, "fab release follow: {why}\n{CURRENT_FOLLOW_USAGE}");
@@ -526,7 +579,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
     let lag_page = |to: &str, text: &str, key: &str| release_lag_page(global, &s.front_state_root, to, text, key);
     let host = |timeout_s| release_follower::RealHost { timeout_s, lag_page: &lag_page };
     match subcmd {
-        ReleaseFollowSubcmd::Lag => match release_follower::run_lag_tick(&s, &mut host(120), now) {
+        FollowSubcmd::Lag => match release_follower::run_lag_tick(&s, &mut host(120), now) {
             Ok(line) => {
                 let _ = writeln!(out, "fab release follow lag: {line}");
                 0
@@ -536,7 +589,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
                 1
             }
         },
-        ReleaseFollowSubcmd::Units { dry_run } => match release_follower::rerender_units(&s, &mut host(120), now, dry_run) {
+        FollowSubcmd::Units { dry_run } => match release_follower::rerender_units(&s, &mut host(120), now, dry_run) {
             Ok(line) => {
                 let _ = writeln!(out, "fab release follow units: {line}");
                 0
@@ -546,7 +599,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
                 1
             }
         },
-        ReleaseFollowSubcmd::SeatConfig => match seat_config(&s, global) {
+        FollowSubcmd::SeatConfig => match seat_config(&s, global) {
             Ok(line) => {
                 let _ = writeln!(out, "{line}");
                 0
@@ -556,7 +609,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
                 1
             }
         },
-        ReleaseFollowSubcmd::FlipUnits => match flip_units(&s, &mut host(120), now) {
+        FollowSubcmd::FlipUnits => match flip_units(&s, &mut host(120), now) {
             Ok(line) => {
                 let _ = writeln!(out, "{line}");
                 0
@@ -567,7 +620,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
             }
         },
         // What the follower last did and its release-lag reading (release_follower::status), as JSON.
-        ReleaseFollowSubcmd::Status => match release_follower::status(&s) {
+        FollowSubcmd::Status => match release_follower::status(&s) {
             Ok(doc) => {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 0
@@ -577,7 +630,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
                 1
             }
         },
-        ReleaseFollowSubcmd::Install => {
+        FollowSubcmd::Install => {
             let release = match std::env::current_exe().map(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf)) {
                 Ok(Some(r)) => r,
                 Ok(None) | Err(_) => {
@@ -587,10 +640,23 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
             };
             install_release_follower(&s, &release, &mut host(120), out, err)
         }
-        ReleaseFollowSubcmd::Run => {
+        FollowSubcmd::Rows => match follow_rows(global, &s, &mut host(120), args, now) {
+            Ok(Ok(line)) => { let _ = writeln!(out, "fab release follow: {line}"); 0 }
+            Ok(Err(why)) => { let _ = writeln!(err, "fab release follow: nothing recorded: {why}"); 1 }
+            Err(why) => { let _ = writeln!(err, "fab release follow: {why}\n{CURRENT_FOLLOW_USAGE}"); 2 }
+        },
+        FollowSubcmd::TakeBack => {
+            let word = |flag: &str| args.windows(2).find(|w| w[0] == flag).map_or("", |w| w[1].as_str());
+            let said = crate::break_glass::take_back(global, &s, &mut host(60), [word("--take-back"), word("--actor"), word("--reason")], now);
+            match said {
+                Ok((started, line)) => { let _ = writeln!(out, "fab release follow: {line}"); i32::from(!started) }
+                Err(why) => { let _ = writeln!(err, "fab release follow: nothing recorded: {why}"); 1 }
+            }
+        }
+        FollowSubcmd::Run => {
             // An ask by name is the verb's: a row for the follower, whose own unit deploys it, never this process.
             if args.iter().any(|a| a == "--break-glass") {
-                return match fleetd_release::argv::parse_release_argv(args) {
+                return match fleetd_release::argv::parse_release_argv_for(args, &s.channel) {
                     Ok(cmd) => {
                         let said = crate::break_glass::words(global, &cmd, None, now);
                         for line in &said.lines { let _ = writeln!(out, "{line}"); }
@@ -608,7 +674,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
 /// The pass that may put a release live, in the follower's own unit alone: `--timer` is only a word, and a pass run with it by
 /// hand deployed with nothing of it in the unit's journal, the record of what was live.
 fn follow_pass(s: &fleetd_release::release_follower::ReleaseFollowerSettings, host: &mut dyn fleetd_release::release_follower::Host, now: u64, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let unit = format!("{}.service", fleetd_release::release_follower::UNIT_BASE);
+    let unit = format!("{}.service", fleetd_release::release_follower::unit_base(&s.channel));
     if s.watch.own_unit.as_deref() != Some(unit.as_str()) {
         let here = s.watch.own_unit.as_deref().unwrap_or("no unit");
         let _ = writeln!(err, "fab release follow: this process is in {here}, and the pass runs in its unit, whose journal is the record of what went live: systemctl --user start {unit}. Nothing was looked at. To ask for one release by name: fab release follow --break-glass SHA --actor NAME --reason TEXT");
@@ -756,7 +822,7 @@ fn compaction_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn 
             let asked = match (&page.class, &named) {
                 (None, _) => fleetd_bones::holder::choose("its own compaction", Some(seat), &away, lead),
                 (Some(_), Some(named)) => Some(fleetd_bones::holder::Asked { seat: named.clone(), why: None }),
-                (Some(_), None) => fleetd_bones::holder::Duties::new(global, away.clone()).ask("layer:memory", lead),
+                (Some(_), None) => fleetd_bones::holder::Duties::new(global, away.clone(), crate::keeper(global)).ask("layer:memory", lead),
             };
             let lines = page.lines().join("\n");
             let (key, body) = match &page.class {
@@ -783,57 +849,124 @@ fn compaction_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn 
     }
 }
 
-// writes: fleet's own
 fn unit_identity_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn Write) {
-    let repo = expand(setting(global, "release.follow.repo").as_str().unwrap_or_default(), global);
-    let script = repo.join("scripts/unit_identity.py");
-    if !script.is_file() {
-        let _ = writeln!(err, "unit identity check: {} does not read; the census did not run", script.display());
-        return;
-    }
-    // The census's daily pass: {rows: [{unit, posts_in, why, fingerprint, enrol}], counted}. Read-only: it writes nothing.
-    let mut child = std::process::Command::new("python3");
-    child.args(["-I", script.display().to_string().as_str(), "daily", "--json", "--fleet-home", &global.parent().unwrap_or(global).to_string_lossy()]);
-    let ran = match fleetd_infra::child::bounded(&mut child, None, Duration::from_secs(60)) {
-        Ok(ran) if ran.ok() => ran,
-        Ok(ran) => { let _ = writeln!(err, "unit identity check: the census exited {}: {}", ran.code().unwrap_or(-1), ran.err_text()); return; },
-        Err(e) => { let _ = writeln!(err, "unit identity check: the census did not run ({e})"); return; },
+    let rows = match crate::unit_identity::daily(global) {
+        Ok(rows) => rows,
+        Err(why) => {
+            let _ = writeln!(err, "unit identity check: the census did not run ({why})");
+            return;
+        }
     };
-    let doc: Value = match serde_json::from_slice(&ran.out) { Ok(v) => v, Err(e) => { let _ = writeln!(err, "unit identity check: the census's answer does not read ({e})"); return; } };
-    let rows = doc["rows"].as_array().cloned().unwrap_or_default();
+    unit_identity_apply(global, now, &rows, out, err);
+}
+
+fn unit_identity_cursor_key(row: &crate::unit_identity::DailyRow) -> String {
+    if row.posts_in == row.unit {
+        row.unit.clone()
+    } else {
+        format!("{}\t{}", row.unit, row.posts_in)
+    }
+}
+
+const UNIT_IDENTITY_MAX_LINES: usize = 40;
+
+// writes: fleet's own
+fn unit_identity_apply(
+    global: &Path,
+    now: f64,
+    rows: &[crate::unit_identity::DailyRow],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) {
+    let cursor = global.join("unit-identity-named.json");
     if rows.is_empty() {
+        let _ = std::fs::write(&cursor, serde_json::json!({"named": {}}).to_string());
         let _ = writeln!(out, "unit identity check: every posting unit proves a bound key.");
         return;
     }
-    // Dedup: a unit named once is not named again until its fingerprint moves. Read the cursor, post the new rows, write
-    // every row's fingerprint back so the next pass names only what changed. The cursor is this pass's own bookkeeping.
-    // This pass writes <global>/unit-identity-named.json, its own cursor; the census reads it through read_named.
-    let cursor = global.join("unit-identity-named.json");
+    // Dedup: a unit named once is not named again until its fingerprint moves. Read the cursor (accepting both the
+    // documented `{"named": {key: fp}}` shape and legacy flat `{key: fp}`), post ONE row for all newly-named units
+    // (at most 40 lines inline, then "and N more, all in unit-identity-named.json"), and write back `{"named": kept}`
+    // so the next pass names only what changed. Non-batch rows key by `unit`; batch rows with `posts_in != unit` key
+    // by `unit\tposts_in` so multi-ExecStart units keep every target's fingerprint.
     // fail-open-allow: a missing or malformed cursor means nothing named yet; the pass posts every row.
-    let named: serde_json::Map<String, Value> = std::fs::read_to_string(&cursor).ok().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default();
+    let named: serde_json::Map<String, Value> = std::fs::read_to_string(&cursor)
+        .ok()
+        .and_then(|b| serde_json::from_str::<Value>(&b).ok())
+        .and_then(|doc| match doc {
+            Value::Object(mut map) => match map.remove("named") {
+                Some(Value::Object(inner)) => Some(inner),
+                _ => Some(map),
+            },
+            _ => None,
+        })
+        .unwrap_or_default();
     let mut kept = serde_json::Map::<String, Value>::new();
-    let mut posted = 0usize;
-    for row in &rows {
-        let unit = row["unit"].as_str().unwrap_or_default();
-        let fingerprint = row["fingerprint"].as_str().unwrap_or_default();
-        kept.insert(unit.to_owned(), serde_json::Value::String(fingerprint.to_owned()));
-        if named.get(unit).and_then(Value::as_str) == Some(fingerprint) { continue; }
-        let enrol = row["enrol"].as_str().unwrap_or_default();
-        let why = row["why"].as_str().unwrap_or_default();
-        let body = format!("The daily unit-identity check: {unit} posts with no bound key ({why}). Run `{enrol}` to bind it.\nEnrolment is the lead's to run; this row names the unit and the one command.");
-        // The unit's project lead, resolved through the registry's projects mapping (the same walk seat-events takes).
-        let lead = fleetd_seats::duty::project_lead(global.parent().unwrap_or(global), unit).ok().flatten();
-        let text = format!("{body}\n{enrol}");
-        let sent = lead.map(|seat| post_machine_row(global.parent().unwrap_or(global), &seat, "unit-identity", &text, Some(&format!("unit-identity-check/{unit}/{}", now as u64))))
-            .unwrap_or(Err("no lead reads for it".to_owned()));
-        match sent {
-            Ok(_) => posted += 1,
-            Err(why) => { let _ = writeln!(err, "unit identity check: the row {unit} did not send, kept for the next pass: {why}"); kept.remove(unit); }
+    let mut due: Vec<(&crate::unit_identity::DailyRow, String)> = Vec::new();
+    for row in rows {
+        let cursor_key = unit_identity_cursor_key(row);
+        kept.insert(cursor_key.clone(), Value::String(row.fingerprint.clone()));
+        let prev = named
+            .get(&cursor_key)
+            .or_else(|| (row.posts_in != row.unit).then(|| named.get(&row.unit)).flatten())
+            .and_then(Value::as_str);
+        if prev != Some(row.fingerprint.as_str()) {
+            due.push((row, cursor_key));
         }
     }
-    // Write the cursor so the next pass names only what changed; a row that did not send stays owed.
-    let _ = std::fs::write(&cursor, serde_json::to_string(&kept).unwrap_or_default());
+    let mut posted = 0usize;
+    if !due.is_empty() {
+        let mut lines = Vec::with_capacity(due.len().min(UNIT_IDENTITY_MAX_LINES) + 2);
+        lines.push(format!(
+            "The daily unit-identity check: {} unit(s) post with no bound key. Enrolment is the lead's to run; each line names the unit, why, and the one command:",
+            due.len()
+        ));
+        for (row, _) in due.iter().take(UNIT_IDENTITY_MAX_LINES) {
+            lines.push(format!("- {}: {} — {}", row.unit, row.why, row.enrol));
+        }
+        if due.len() > UNIT_IDENTITY_MAX_LINES {
+            lines.push(format!(
+                "and {} more, all in unit-identity-named.json",
+                due.len() - UNIT_IDENTITY_MAX_LINES
+            ));
+        }
+        let text = lines.join("\n");
+        let digest = due
+            .iter()
+            .map(|(row, ck)| format!("{ck}={}", row.fingerprint))
+            .collect::<Vec<_>>()
+            .join(",");
+        let key = format!("unit-identity-check/{}/{digest}", now as u64);
+        match unit_identity_tell(global, &text, &key) {
+            Ok(()) => posted = due.len(),
+            Err(why) => {
+                let _ = writeln!(
+                    err,
+                    "unit identity check: the row for {} unit(s) did not send, kept for the next pass: {why}",
+                    due.len()
+                );
+                for (_, cursor_key) in &due {
+                    kept.remove(cursor_key);
+                }
+            }
+        }
+    }
+    // Write the cursor so the next pass names only what changed; when the row did not send, none of its units is kept.
+    let _ = std::fs::write(&cursor, serde_json::json!({"named": kept}).to_string());
     let _ = writeln!(out, "unit identity check: named {posted} unit(s) with no bound key.");
+}
+
+/// One keyed machine row naming a unit with no bound key. A unit belongs to no project, so its row goes to
+/// `seats.integrator_seat`'s DM lane — the catch-all an incident no project lead owns reaches — or, when the estate
+/// names none, to `chat.alerts_room`. -> the post's answer.
+fn unit_identity_tell(global: &Path, text: &str, key: &str) -> Result<(), String> {
+    let seat = setting(global, "seats.integrator_seat").as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let alerts = setting(global, "chat.alerts_room");
+    let (room, text) = match seat {
+        Some(seat) => (fleetd_chat::store::dm_room(&seat), fleetd_chat::store::address_dm_text(&seat, text)),
+        None => (alerts.as_str().unwrap_or("alerts").to_owned(), text.to_owned()),
+    };
+    post_machine_row(global, &room, "unit-identity", &text, Some(key)).map(|_| ())
 }
 
 fn chat_key_audit(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn Write) {
@@ -1010,7 +1143,23 @@ fn stale(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (rc, said, notes) = fleetd_tasks::stale::tick(&root, &st, &rows, &unavailable, has("--dry-run"), has("--quiet"), has("--json"));
     let _ = out.write_all(said.as_bytes());
     let _ = err.write_all(notes.as_bytes());
-    rc
+    // An unread record is said once, above, and ends no ask.
+    if !unavailable.is_empty() {
+        return rc;
+    }
+    match fleetd_tasks::stale::end_asks(&root, &tasks, has("--dry-run")) {
+        Ok(ended) => {
+            if !ended.is_empty() && !has("--json") {
+                let verb = if has("--dry-run") { "would be withdrawn" } else { "withdrawn" };
+                let _ = writeln!(out, "staletick: {} ask(s) {verb}, every task they name ended after them", ended.len());
+            }
+            rc
+        }
+        Err(why) => {
+            let _ = writeln!(err, "staletick: the asks of ended tasks did not settle: {why}");
+            1
+        }
+    }
 }
 
 /// A person waits on one seat's run, so what it refuses ends with what is owed and who makes it, in the refusal's one line.
@@ -1815,12 +1964,14 @@ fn vitals(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{install_release_follower, parse_release_follow_args, run_release_follower, ReleaseFollowSubcmd, TICKS};
+    use super::{install_release_follower, run_release_follower, FollowSubcmd, TICKS};
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn parse_follow_default(args: &[String]) -> Result<FollowSubcmd, String> { super::parse_follow_words(args, fleetd_release::release_follower::CHANNEL_DEFAULT) }
 
     static CHECK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1950,7 +2101,7 @@ mod tests {
     // of what was live, still names the one before.
     #[test]
     fn only_the_followers_own_unit_runs_the_pass_that_deploys() {
-        let own = format!("{}.service", fleetd_release::release_follower::UNIT_BASE);
+        let own = format!("{}.service", fleetd_release::release_follower::unit_base(fleetd_release::release_follower::CHANNEL_DEFAULT));
         for (unit, runs) in [(None, false), (Some(own.replace("follow", "lag")), false), (Some(own.clone()), true)] {
             let global = temp_dir("follow-unit").join("_global");
             fs::create_dir_all(&global).unwrap();
@@ -1970,44 +2121,44 @@ mod tests {
     #[test]
     fn release_follow_current_refuses_unknown_subcommands_and_flags() {
         for by_hand in [&["follow", "--channel", "current"][..], &["follow", "run", "--channel", "current"]] {
-            assert!(parse_release_follow_args(&words(by_hand)).unwrap_err().contains("runs in its unit"), "{by_hand:?}");
+            assert!(parse_follow_default(&words(by_hand)).unwrap_err().contains("runs in its unit"), "{by_hand:?}");
         }
         assert_eq!(
-            parse_release_follow_args(&words(&["follow", "run", "--channel", "current", "--timer"])),
-            Ok(ReleaseFollowSubcmd::Run)
+            parse_follow_default(&words(&["follow", "run", "--channel", "current", "--timer"])),
+            Ok(FollowSubcmd::Run)
         );
         assert_eq!(
-            parse_release_follow_args(&words(&["follow", "--channel", "current", "run", "--timer"])),
-            Ok(ReleaseFollowSubcmd::Run)
+            parse_follow_default(&words(&["follow", "--channel", "current", "run", "--timer"])),
+            Ok(FollowSubcmd::Run)
         );
         assert_eq!(
-            parse_release_follow_args(&words(&["follow", "install", "--channel", "current"])),
-            Ok(ReleaseFollowSubcmd::Install)
+            parse_follow_default(&words(&["follow", "install", "--channel", "current"])),
+            Ok(FollowSubcmd::Install)
         );
         assert_eq!(
-            parse_release_follow_args(&words(&["follow", "--channel", "current", "install"])),
-            Ok(ReleaseFollowSubcmd::Install)
+            parse_follow_default(&words(&["follow", "--channel", "current", "install"])),
+            Ok(FollowSubcmd::Install)
         );
 
         assert_eq!(
-            parse_release_follow_args(&words(&["follow", "seat-config", "--channel", "current", "--state-root", "/estate"])),
-            Ok(ReleaseFollowSubcmd::SeatConfig)
+            parse_follow_default(&words(&["follow", "seat-config", "--channel", "current", "--state-root", "/estate"])),
+            Ok(FollowSubcmd::SeatConfig)
         );
-        assert!(parse_release_follow_args(&words(&["follow", "seat-config", "--channel", "current", "--timer"])).is_err());
+        assert!(parse_follow_default(&words(&["follow", "seat-config", "--channel", "current", "--timer"])).is_err());
         assert_eq!(
-            parse_release_follow_args(&words(&["follow", "flip-units", "--channel", "current", "--state-root", "/estate"])),
-            Ok(ReleaseFollowSubcmd::FlipUnits)
+            parse_follow_default(&words(&["follow", "flip-units", "--channel", "current", "--state-root", "/estate"])),
+            Ok(FollowSubcmd::FlipUnits)
         );
-        assert!(parse_release_follow_args(&words(&["follow", "flip-units", "--channel", "current", "--timer"])).is_err());
-        assert!(parse_release_follow_args(&words(&["follow", "run", "--channel", "current", "--state-root", "/estate"])).is_err());
+        assert!(parse_follow_default(&words(&["follow", "flip-units", "--channel", "current", "--timer"])).is_err());
+        assert!(parse_follow_default(&words(&["follow", "run", "--channel", "current", "--state-root", "/estate"])).is_err());
 
         // main's --break-glass (merged with this parser): its words parse as Run; parse_release_argv validates them there.
         assert_eq!(
-            parse_release_follow_args(&words(&["follow", "--channel", "current", "--break-glass", "abc", "--actor", "a", "--reason", "r"])),
-            Ok(ReleaseFollowSubcmd::Run)
+            parse_follow_default(&words(&["follow", "--channel", "current", "--break-glass", "abc", "--actor", "a", "--reason", "r"])),
+            Ok(FollowSubcmd::Run)
         );
-        assert!(parse_release_follow_args(&words(&["follow", "install", "--channel", "current", "--break-glass", "abc"])).is_err());
-        assert!(parse_release_follow_args(&words(&["follow", "--channel", "current", "--actor", "a"])).is_err());
+        assert!(parse_follow_default(&words(&["follow", "install", "--channel", "current", "--break-glass", "abc"])).is_err());
+        assert!(parse_follow_default(&words(&["follow", "--channel", "current", "--actor", "a"])).is_err());
 
         let t = temp_dir("current-subcmd");
         let global = t.join("_global");
@@ -2136,7 +2287,7 @@ mod tests {
     #[test]
     fn release_follow_current_lag_only_dispatches_the_exact_timer_argv() {
         let args = words(&["follow", "lag", "--channel", "current", "--timer"]);
-        assert_eq!(parse_release_follow_args(&args), Ok(ReleaseFollowSubcmd::Lag));
+        assert_eq!(parse_follow_default(&args), Ok(FollowSubcmd::Lag));
         for bad in [
             words(&["follow", "lag", "--timer"]),
             words(&["follow", "lag", "--channel", "prior", "--timer"]),
@@ -2148,7 +2299,7 @@ mod tests {
             words(&["follow", "lag", "--channel", "current", "--timer", "run"]),
             words(&["follow", "lag", "install", "--channel", "current"]),
         ] {
-            assert!(parse_release_follow_args(&bad).is_err(), "must refuse {bad:?}");
+            assert!(parse_follow_default(&bad).is_err(), "must refuse {bad:?}");
         }
 
         let global = temp_dir("current-lag");
@@ -2201,6 +2352,7 @@ mod tests {
             estate_root: current.clone(),
             repo: t.join("repo"),
             front_unit: "fleet-fleetd-current.service".into(),
+            channel: fleetd_release::release_follower::CHANNEL_DEFAULT.into(),
             unit_dir: units.clone(),
             route_unit_global: None,
             scratch: t.join("scratch"),
@@ -2331,6 +2483,371 @@ mod running_image_tests {
         assert!(!stale_exists, "post_machine_row must never write into stale <global>/chat/alerts.jsonl");
         assert_eq!(rows.len(), 1, "row must land in live <global>/fleetd-front/chat/alerts.jsonl: {rows:?}");
         assert_eq!(rows[0].text.as_deref(), Some("split-root ping"));
+    }
+
+    /// danger: reached-people: without it the daily unit-identity row can silently stop reaching the integrator's DM
+    /// lane or the alerts room again (unregistered sender, dead project-lead walk, wrong store root) and no unit with
+    /// an unbound key is ever named to a reader.
+    /// The daily unit-identity check's row must reach a reader: a unit belongs to no project, so the row goes to
+    /// `seats.integrator_seat`'s DM lane (addressed, so deliverable() hands it over), or `chat.alerts_room` when the
+    /// estate names none — never to a project-lead walk that always answers "no lead reads for it".
+    #[test]
+    fn unit_identity_tell_reaches_the_integrators_dm_or_the_alerts_room() {
+        let mk = |tag: &str| {
+            let global = std::env::temp_dir().join(format!(
+                "tick-unit-identity-{tag}-{}-{}",
+                std::process::id(),
+                fleetd_infra::time::unix_now_ns().unwrap_or(0)
+            ));
+            let _ = std::fs::remove_dir_all(&global);
+            std::fs::create_dir_all(global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
+            global
+        };
+
+        // With an integrator seat named, the row lands addressed in that seat's DM lane.
+        let global = mk("dm");
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+        )
+        .unwrap();
+        super::unit_identity_tell(&global, "unit x.service posts with no bound key", "unit-identity-check/x.service/1")
+            .expect("the tell posts");
+        let store = fleetd_chat::store::resolve_chat_store(&global, None);
+        let room = fleetd_chat::store::dm_room("fleet-lead");
+        let dm = fleetd_chat::read::read_room_all(&store, &room).unwrap_or_default();
+        assert_eq!(dm.len(), 1, "one row in the integrator's DM lane: {dm:?}");
+        let text = dm[0].text.as_deref().unwrap_or_default();
+        assert!(text.starts_with("@fleet-lead "), "DM machine row must be addressed to the seat: {text:?}");
+        assert!(text.contains("x.service posts with no bound key"), "{text:?}");
+        let alerts = fleetd_chat::read::read_room_all(&store, "alerts").unwrap_or_default();
+        assert!(alerts.is_empty(), "no row may leak into alerts while an integrator is named: {alerts:?}");
+        let _ = std::fs::remove_dir_all(&global);
+
+        // With none named, the row lands in the alerts room instead of being dropped.
+        let global = mk("alerts");
+        super::unit_identity_tell(&global, "unit y.service posts with no bound key", "unit-identity-check/y.service/2")
+            .expect("the tell posts without an integrator");
+        let store = fleetd_chat::store::resolve_chat_store(&global, None);
+        let alerts = fleetd_chat::read::read_room_all(&store, "alerts").unwrap_or_default();
+        assert_eq!(alerts.len(), 1, "one row in the alerts room: {alerts:?}");
+        assert!(alerts[0].text.as_deref().unwrap_or_default().contains("y.service posts with no bound key"));
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn unit_identity_check_names_planted_unit_once_without_repo_or_python() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tick-unit-identity-planted-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let global = tmp.join("fleet/_global");
+        let unit_dir = tmp.join("units");
+        let wants = unit_dir.join("timers.target.wants");
+        std::fs::create_dir_all(global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
+        std::fs::create_dir_all(&wants).unwrap();
+
+        // Deliberately NO release.follow.repo in settings.json: the release binary must not need a git checkout or python3.
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+        )
+        .unwrap();
+
+        let script = tmp.join("planted.sh");
+        std::fs::write(&script, "#!/bin/sh\nfleet chat post --room alerts -- 'hello'\n").unwrap();
+        let gate_script = tmp.join("gate.sh");
+        std::fs::write(&gate_script, "#!/bin/sh\nfab task list\n").unwrap();
+        // Planted enabled template instance under timers.target.wants (not returned by list-unit-files).
+        std::fs::write(wants.join("planted-gate@seat1.service"), "").unwrap();
+
+        let mode = std::cell::Cell::new(1u8);
+        let run = |words: &[&str]| -> Result<String, String> {
+            match words.first().copied() {
+                Some("list-unit-files") => Ok("planted-nightly.service enabled\n".to_owned()),
+                Some("show") => {
+                    let mut out = String::new();
+                    for &arg in &words[1..] {
+                        match arg {
+                            "planted-nightly.service" => {
+                                out.push_str("Id=planted-nightly.service\n");
+                                out.push_str(&format!(
+                                    "ExecStart={{ path=/bin/sh ; argv[]=/bin/sh {} ; ignore_errors=no }}\n",
+                                    script.display()
+                                ));
+                                if mode.get() == 2 {
+                                    out.push_str("Environment=FLEET_CHAT_NAME=planted-bot\n");
+                                } else {
+                                    out.push_str("Environment=\n");
+                                }
+                                out.push_str("Triggers=\n\n");
+                            }
+                            "planted-gate@seat1.service" => {
+                                out.push_str("Id=planted-gate@seat1.service\n");
+                                out.push_str(&format!(
+                                    "ExecStart={{ path=/bin/sh ; argv[]=/bin/sh {} ; ignore_errors=no }}\n",
+                                    gate_script.display()
+                                ));
+                                out.push_str("Environment=\nTriggers=\n\n");
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(out)
+                }
+                other => Err(format!("unexpected systemctl call: {other:?}")),
+            }
+        };
+
+        let run_pass = |now: f64| -> (String, String) {
+            let rows = crate::unit_identity::daily_with(&global, &run, Some(&unit_dir)).unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            super::unit_identity_apply(&global, now, &rows, &mut out, &mut err);
+            (
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&err).into_owned(),
+            )
+        };
+
+        let store = fleetd_chat::store::resolve_chat_store(&global, None);
+        let dm = fleetd_chat::store::dm_room("fleet-lead");
+
+        // Pass 1: names both planted-nightly.service and planted-gate@seat1.service together in ONE row, never auto-enrols.
+        let (out1, err1) = run_pass(1_798_156_800.0);
+        assert!(err1.is_empty(), "pass 1 must not fail: out={out1:?} stderr={err1:?}");
+        let rows1 = fleetd_chat::read::read_room_all(&store, &dm).unwrap_or_default();
+        assert_eq!(rows1.len(), 1, "expected 1 combined row on pass 1, got {rows1:?}");
+        let text1 = rows1[0].text.as_deref().unwrap_or_default();
+        eprintln!(
+            "task/24571 posted row: id={} room={} from={} text={:?}",
+            rows1[0].id.as_deref().unwrap_or_default(),
+            dm,
+            rows1[0].from,
+            text1
+        );
+        assert!(
+            text1.lines().any(|l| l.contains("planted-nightly.service")
+                && l.contains("no bound key")
+                && l.contains("fleet unit enrol planted-nightly.service --name planted-nightly.service --apply")),
+            "missing planted-nightly line (unit + why + enrol): {text1:?}"
+        );
+        assert!(
+            text1.lines().any(|l| l.contains("planted-gate@seat1.service")
+                && l.contains("no bound key")
+                && l.contains("fleet unit enrol planted-gate@seat1.service --name planted-gate@seat1.service --apply")),
+            "missing planted-gate@seat1 line (unit + why + enrol): {text1:?}"
+        );
+        assert!(
+            !global.join("unit-identities.json").exists(),
+            "daily pass must never enrol by itself"
+        );
+        let cursor1: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(global.join("unit-identity-named.json")).unwrap()).unwrap();
+        assert!(cursor1["named"]["planted-nightly.service"].is_string(), "cursor1={cursor1}");
+        assert!(cursor1["named"]["planted-gate@seat1.service"].is_string(), "cursor1={cursor1}");
+
+        // Pass 2: unchanged units must NOT be named again.
+        let (_, err2) = run_pass(1_798_156_860.0);
+        assert!(err2.is_empty(), "pass 2 stderr={err2:?}");
+        let rows2 = fleetd_chat::read::read_room_all(&store, &dm).unwrap_or_default();
+        assert_eq!(rows2.len(), 1, "unchanged units must not be named again: {rows2:?}");
+
+        // Pass 3: planted-nightly.service changes its declared chat name -> fingerprint moves -> named once more (and only it).
+        mode.set(2);
+        let (_, err3) = run_pass(1_798_156_920.0);
+        assert!(err3.is_empty(), "pass 3 stderr={err3:?}");
+        let rows3 = fleetd_chat::read::read_room_all(&store, &dm).unwrap_or_default();
+        assert_eq!(rows3.len(), 2, "changed unit must be named again: {rows3:?}");
+        let latest = rows3[1].text.as_deref().unwrap_or_default();
+        assert!(
+            latest.contains("fleet unit enrol planted-nightly.service --name planted-bot --apply"),
+            "changed unit row must carry updated enrol command: {latest:?}"
+        );
+        assert!(
+            !latest.contains("planted-gate@seat1.service"),
+            "unchanged unit must not reappear in changed-only row: {latest:?}"
+        );
+
+        // Pass 4: enrolling both units clears the cursor and posts nothing new.
+        let key1 = tmp.join("k1.key");
+        let key2 = tmp.join("k2.key");
+        std::fs::write(&key1, "k1").unwrap();
+        std::fs::write(&key2, "k2").unwrap();
+        std::fs::write(
+            global.join("unit-identities.json"),
+            serde_json::json!({
+                "units": {
+                    "planted-nightly.service": {"name": "planted-bot", "key": key1.display().to_string()},
+                    "planted-gate@seat1.service": {"name": "planted-gate@seat1.service", "key": key2.display().to_string()},
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (_, err4) = run_pass(1_798_156_980.0);
+        assert!(err4.is_empty(), "pass 4 stderr={err4:?}");
+        let rows4 = fleetd_chat::read::read_room_all(&store, &dm).unwrap_or_default();
+        assert_eq!(rows4.len(), 2, "enrolled units must post no new rows: {rows4:?}");
+        let cursor4: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(global.join("unit-identity-named.json")).unwrap()).unwrap();
+        assert_eq!(cursor4["named"], serde_json::json!({}), "cursor must clear when all units pass: {cursor4}");
+
+        // Pass 5: when the one row fails to send, NONE of its units is kept as named.
+        let fail_global = tmp.join("fail/_global");
+        std::fs::create_dir_all(fail_global.join(crate::listen::DEFAULT_ROOT_DIR)).unwrap();
+        // Blocking chat dir with a regular file forces post_machine_row to fail.
+        std::fs::write(fail_global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat"), "not-a-dir").unwrap();
+        std::fs::write(
+            fail_global.join("settings.json"),
+            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+        )
+        .unwrap();
+        let two_rows: Vec<crate::unit_identity::DailyRow> = [("fail-a.service", "fp-a"), ("fail-b.service", "fp-b")]
+            .into_iter()
+            .map(|(u, fp)| crate::unit_identity::DailyRow {
+                unit: u.into(),
+                posts_in: u.into(),
+                why: format!("posts in {u}, which has no bound key"),
+                fingerprint: fp.into(),
+                enrol: format!("fleet unit enrol {u} --name {u} --apply"),
+            })
+            .collect();
+        let (mut fout, mut ferr) = (Vec::new(), Vec::new());
+        super::unit_identity_apply(&fail_global, 1_798_157_040.0, &two_rows, &mut fout, &mut ferr);
+        assert!(
+            !ferr.is_empty(),
+            "failed send must report an error on stderr: out={}",
+            String::from_utf8_lossy(&fout)
+        );
+        let fail_cursor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fail_global.join("unit-identity-named.json")).unwrap()).unwrap();
+        assert_eq!(
+            fail_cursor["named"],
+            serde_json::json!({}),
+            "failed send must keep NONE of its units as named: {fail_cursor}"
+        );
+
+        // Pass 6: >40 units -> ONE row with at most 40 unit lines and "and N more, all in unit-identity-named.json".
+        let cap_global = tmp.join("cap/_global");
+        std::fs::create_dir_all(cap_global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
+        std::fs::write(
+            cap_global.join("settings.json"),
+            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+        )
+        .unwrap();
+        let many_rows: Vec<crate::unit_identity::DailyRow> = (0..43)
+            .map(|i| {
+                let u = format!("u{i:02}.service");
+                crate::unit_identity::DailyRow {
+                    unit: u.clone(),
+                    posts_in: u.clone(),
+                    why: format!("posts in {u}, which has no bound key"),
+                    fingerprint: format!("fp-{i:02}"),
+                    enrol: format!("fleet unit enrol {u} --name {u} --apply"),
+                }
+            })
+            .collect();
+        let (mut cout, mut cerr) = (Vec::new(), Vec::new());
+        super::unit_identity_apply(&cap_global, 1_798_157_100.0, &many_rows, &mut cout, &mut cerr);
+        assert!(cerr.is_empty(), "cap pass stderr={}", String::from_utf8_lossy(&cerr));
+        let cap_store = fleetd_chat::store::resolve_chat_store(&cap_global, None);
+        let cap_dm = fleetd_chat::read::read_room_all(&cap_store, &dm).unwrap_or_default();
+        assert_eq!(cap_dm.len(), 1, "43 units must still send ONE row: {cap_dm:?}");
+        let cap_text = cap_dm[0].text.as_deref().unwrap_or_default();
+        let unit_line_count = cap_text.lines().filter(|l| l.starts_with("- ")).count();
+        assert_eq!(unit_line_count, 40, "inline list must cap at 40 lines: {cap_text:?}");
+        assert!(cap_text.contains("u00.service") && cap_text.contains("u39.service"), "{cap_text:?}");
+        assert!(!cap_text.contains("u40.service"), "41st unit must be omitted inline: {cap_text:?}");
+        assert!(
+            cap_text.contains("and 3 more, all in unit-identity-named.json"),
+            "missing overflow tail: {cap_text:?}"
+        );
+        let cap_cursor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cap_global.join("unit-identity-named.json")).unwrap()).unwrap();
+        assert_eq!(
+            cap_cursor["named"].as_object().map(serde_json::Map::len),
+            Some(43),
+            "all 43 units must be recorded in unit-identity-named.json: {cap_cursor}"
+        );
+        let (mut cout2, mut cerr2) = (Vec::new(), Vec::new());
+        super::unit_identity_apply(&cap_global, 1_798_157_160.0, &many_rows, &mut cout2, &mut cerr2);
+        assert!(cerr2.is_empty(), "cap pass 2 stderr={}", String::from_utf8_lossy(&cerr2));
+        assert_eq!(
+            fleetd_chat::read::read_room_all(&cap_store, &dm).unwrap_or_default().len(),
+            1,
+            "re-running unchanged 43 units must post no second row"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// danger: reached-people: keying unit-identity-named.json by outer `unit` alone overwrites earlier rows when
+    /// one unit has multiple ExecStart batch targets, re-posting alerts to the integrator DM every day forever.
+    #[test]
+    fn unit_identity_multi_exec_start_batch_units_do_not_repost_daily() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tick-unit-identity-multi-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let global = tmp.join("fleet/_global");
+        let unit_dir = tmp.join("units");
+        std::fs::create_dir_all(global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+        )
+        .unwrap();
+        let script_a = tmp.join("a.sh");
+        let script_b = tmp.join("b.sh");
+        std::fs::write(&script_a, "#!/bin/sh\nfleet chat post --room alerts -- a\n").unwrap();
+        std::fs::write(&script_b, "#!/bin/sh\nfleet chat post --room alerts -- b\n").unwrap();
+        let run = |words: &[&str]| -> Result<String, String> {
+            match words.first().copied() {
+                Some("list-unit-files") => Ok("multi.service enabled\n".to_owned()),
+                Some("show") => Ok(format!(
+                    "Id=multi.service\n\
+                     ExecStart={{ path=/usr/local/bin/hub-batch-run ; argv[]=/usr/local/bin/hub-batch-run --unit=batch-a -- /bin/sh {} ; ignore_errors=no }}\n\
+                     ExecStart={{ path=/usr/local/bin/hub-batch-run ; argv[]=/usr/local/bin/hub-batch-run --unit=batch-b -- /bin/sh {} ; ignore_errors=no }}\n\
+                     Environment=\nTriggers=\n\n",
+                    script_a.display(),
+                    script_b.display()
+                )),
+                other => Err(format!("unexpected systemctl call: {other:?}")),
+            }
+        };
+
+        let store = fleetd_chat::store::resolve_chat_store(&global, None);
+        let dm = fleetd_chat::store::dm_room("fleet-lead");
+
+        let rows1 = crate::unit_identity::daily_with(&global, &run, Some(&unit_dir)).unwrap();
+        assert_eq!(rows1.len(), 2, "expected 2 batch rows for multi.service: {rows1:?}");
+        let (mut out1, mut err1) = (Vec::new(), Vec::new());
+        super::unit_identity_apply(&global, 1_798_156_800.0, &rows1, &mut out1, &mut err1);
+        assert!(err1.is_empty(), "day 1 err={}", String::from_utf8_lossy(&err1));
+        assert_eq!(fleetd_chat::read::read_room_all(&store, &dm).unwrap_or_default().len(), 1);
+
+        // Day 2 with identical rows must post 0 new DMs and keep both (unit, posts_in) entries in the cursor.
+        let rows2 = crate::unit_identity::daily_with(&global, &run, Some(&unit_dir)).unwrap();
+        let (mut out2, mut err2) = (Vec::new(), Vec::new());
+        super::unit_identity_apply(&global, 1_798_243_200.0, &rows2, &mut out2, &mut err2);
+        assert!(err2.is_empty(), "day 2 err={}", String::from_utf8_lossy(&err2));
+        let dm_rows2 = fleetd_chat::read::read_room_all(&store, &dm).unwrap_or_default();
+        assert_eq!(
+            dm_rows2.len(),
+            1,
+            "unchanged multi-ExecStart batch unit must not re-post on day 2: {dm_rows2:?}"
+        );
+        let cursor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(global.join("unit-identity-named.json")).unwrap()).unwrap();
+        let map = cursor["named"].as_object().expect("named cursor map");
+        assert_eq!(map.len(), 2, "cursor must retain both batch targets: {cursor}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

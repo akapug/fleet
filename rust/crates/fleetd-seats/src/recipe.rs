@@ -619,13 +619,29 @@ pub fn program_row(record: &serde_json::Map<String, serde_json::Value>) -> Optio
 /// serving its record runs fleet's hooks and wakes itself (`Family::hookless`: agy, pi).
 pub fn hookless(harness: &str, record: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
     if turn_source(harness) != TURN_DRIVER { return false; }
-    let mut owned = serde_json::Map::new();
-    if let Some(record) = record { owned = record.clone(); }
-    owned.insert("harness".to_owned(), serde_json::Value::String(harness.to_owned()));
-    match program_row(&owned) {
+    match family_row(harness, record) {
         None => true,
         Some(row) => row.hookless(),
     }
+}
+
+/// The family row that serves a record of this harness, with `harness` forced to the word asked for.
+fn family_row(harness: &str, record: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<&'static Family> {
+    let mut owned = serde_json::Map::new();
+    if let Some(record) = record { owned = record.clone(); }
+    owned.insert("harness".to_owned(), serde_json::Value::String(harness.to_owned()));
+    program_row(&owned)
+}
+
+/// The hook host fleet writes for a seat of this family (`Family::hooks`): the file its hook entries are rendered into at
+/// the seat's start (`devin-config`, `gemini-hooks`, `claude-settings`, `opencode-plugin`, ...). None when no row serves
+/// the record, or the row names no hook host: a CLI fleet writes no hooks for.
+///
+/// This is NOT [`hookless`], which answers the other question — whether only a pane line can WAKE the seat. A row that
+/// names a hook host but does not wake itself (devin, grok: `wakes_itself` not `Some(true)`) is hookless for the wake and
+/// still carries a hook host, so a reader that says "no hook host" from [`hookless`] names a fault that is none.
+pub fn hook_host(harness: &str, record: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<&'static str> {
+    family_row(harness, record).and_then(|row| row.hooks)
 }
 
 /// The names a seat's beacon recipe (`beacons.arm_recipes`, [`crate::wake::waiters::beacon_arm`]) is looked up by, most

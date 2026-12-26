@@ -460,7 +460,7 @@ fn session_ask(global: &Path, rest: &[String]) -> CliAnswer {
         vec![
             format!("expert for '{domain}': {sid} (handoff {handoff})"),
             // The ask runs on a fork of the expert's session, never a plain resume, which would write the expert's own
-            // transcript; `fleet expert ask` also refuses a cold session by name.
+            // transcript; `fleet expert ask` also refuses one too large to pay again.
             format!("fleet expert ask {sid} {q_json}"),
         ],
     )

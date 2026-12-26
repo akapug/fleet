@@ -27,6 +27,7 @@ pub const NOTES_FACT: &str = "width.notes";
 pub const ROOM_FACT: &str = "width.room";
 /// The ready rows `width.room` names, first to take first.
 const ROOM_ROWS: usize = 3;
+pub const ROOM_HELPERS: usize = 3;
 /// The fact that serves the open lane deficits to the hook rules (`WidthState::owing_facts`).
 pub const OWING_FACT: &str = "width.owing";
 const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
@@ -80,6 +81,7 @@ pub struct Reading {
     pub effective: Option<i64>,
     /// Its places are a limit, never a number it owes ([`crate::board::bursts`]): no line asks it for one more helper.
     pub bursts: bool,
+    pub posture: crate::board::LoadPosture,
     pub since: Option<f64>,
     pub held: Option<i64>,
     pub waiting: Option<i64>,
@@ -90,6 +92,7 @@ pub struct Reading {
     pub ready: Option<i64>,
     /// The ready rows behind `ready`, the first to take first ([`ROOM_ROWS`] at most): priority, then the oldest filed.
     pub ready_rows: Vec<String>,
+    pub ready_urgent: Vec<String>,
     pub resource: Option<String>,
     pub valid_until: Option<f64>,
     pub load: Option<String>,
@@ -207,7 +210,7 @@ impl Owned {
     }
 }
 
-struct Holds<'a> {
+pub(crate) struct Holds<'a> {
     root: &'a Path,
     project: &'a str,
     seat_aliases: Arc<BTreeMap<String, String>>,
@@ -218,9 +221,18 @@ struct Holds<'a> {
     now: f64,
 }
 
-impl Holds<'_> {
-    fn reason(&self, id: &str, row: &Row, seat: &str) -> Option<(String, bool)> {
-        reason(row, seat)
+impl<'a> Holds<'a> {
+    /// The holds of one seat's rows in `project` by the settings the width reads, with no umbrella named: `Reader` alone walks
+    /// the rows for those.
+    pub(crate) fn new(root: &'a Path, project: &'a str, seat_aliases: Arc<BTreeMap<String, String>>, settings: &'a Settings,
+                      now: f64) -> Self {
+        let standdown = settings.flag("capacity.width_hold_standdown")
+            .then(|| settings.number("tasks.standdown.principal_lift_max_h").unwrap_or_default() * 3600.0);
+        Holds { root, project, seat_aliases, settings, states: settings.words("capacity.width_hold_states"), umbrellas: BTreeSet::new(), standdown, now }
+    }
+
+    pub(crate) fn reason(&self, id: &str, row: &Row, seat: &str) -> Option<(String, bool)> {
+        reason_in(row, seat, Some(self.root))
             .or_else(|| {
                 fleetd_bones::seat_passes::awaiting_close_confirmation(
                     row,
@@ -319,12 +331,20 @@ impl Reader {
         }
     }
 
-    pub fn reading(&self, seat: &str, now: f64, s: &Settings, union: &Fold) -> Reading {
-        let mut pass = crate::board::StartablePass::new(&self.root);
-        let mut leads = HashMap::new();
-        self.reading_in_pass(seat, now, s, union, &mut pass, &mut leads)
+    fn finished(&self, union: &Fold, now: f64) -> fleetd_tasks::finished::Finished {
+        match union {
+            Ok(u) => fleetd_tasks::finished::Finished::of(&self.root, u.rows.values().map(|r| &**r), now, Duration::from_secs(30), None),
+            Err(_) => fleetd_tasks::finished::Finished::empty(&self.root, now),
+        }
     }
 
+    pub fn reading(&self, seat: &str, now: f64, s: &Settings, union: &Fold) -> Reading {
+        let mut pass = crate::board::StartablePass::new(&self.root, self.finished(union, now));
+        let mut leads = HashMap::new();
+        self.reading_in_pass(seat, now, s, union, &mut pass, &mut leads, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reading_in_pass(
         &self,
         seat: &str,
@@ -333,8 +353,9 @@ impl Reader {
         union: &Fold,
         pass: &mut crate::board::StartablePass<'_>,
         leads: &mut HashMap<String, Result<Option<String>, String>>,
+        ceilings: Option<&BTreeMap<String, (u64, String)>>,
     ) -> Reading {
-        let mut doc = self.raw_in_pass(seat, now, s, union, pass, leads);
+        let mut doc = self.raw_in_pass(seat, now, s, union, pass, leads, ceilings);
         if doc.under == Some(true) {
             let lock = safe_duration(s.number("planner.settings_lock_wait_s").unwrap_or_default(), 3600.0);
             let input = lanes::ContinuityInput { seat, under: true, project: doc.project.as_deref(), resource: doc.resource.as_deref(),
@@ -348,11 +369,12 @@ impl Reader {
     }
 
     fn raw(&self, seat: &str, now: f64, s: &Settings, union: &Fold) -> Reading {
-        let mut pass = crate::board::StartablePass::new(&self.root);
+        let mut pass = crate::board::StartablePass::new(&self.root, self.finished(union, now));
         let mut leads = HashMap::new();
-        self.raw_in_pass(seat, now, s, union, &mut pass, &mut leads)
+        self.raw_in_pass(seat, now, s, union, &mut pass, &mut leads, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn raw_in_pass(
         &self,
         seat: &str,
@@ -361,6 +383,7 @@ impl Reader {
         union: &Fold,
         pass: &mut crate::board::StartablePass<'_>,
         leads: &mut HashMap<String, Result<Option<String>, String>>,
+        ceilings: Option<&BTreeMap<String, (u64, String)>>,
     ) -> Reading {
         let mut doc = Reading { seat: seat.to_owned(), ..Reading::default() };
         // A resting seat's free lanes are no capacity: it owes no row and is under no width, so no obligation opens on it
@@ -386,6 +409,9 @@ impl Reader {
         doc.effective = int(&memo["effective"]);
         let rec = crate::capacity::register_record(&self.root, s, seat);
         doc.bursts = rec.as_ref().is_some_and(|r| crate::board::bursts(r["family"].as_str(), r["role"].as_str(), s));
+        // The same role_traits answer the live board reads, so this seat's own line says what the board says.
+        doc.posture = crate::board::load_posture(&fleetd_seats::duty::role_trait_rows(&self.root), seat,
+                                                 rec.as_ref().and_then(|r| r["role"].as_str()));
         let native_fam = rec.as_ref()
             .filter(|r| r["harness"].as_str() == Some(s.text("seats.native_harness").as_str()))
             .map(|_| s.text("seats.native_family"));
@@ -393,7 +419,7 @@ impl Reader {
             .or(native_fam.as_deref().filter(|f| !f.is_empty()))
             .or_else(|| memo["family"].as_str().filter(|f| !f.is_empty() && *f != "UNKNOWN"));
         let px = crate::ceilings::parked_x(s, Some(seat), family);
-        bound_by_measured_ceiling(&mut doc, &self.root, now, s, px);
+        bound_by_measured_ceiling(&mut doc, &self.root, now, s, px, ceilings);
         bound_by_pace_cut(&mut doc, &self.root, now, s, px);
         if let Some(room) = crate::ceilings::free_of(doc.effective, doc.running, doc.helpers_waiting, px) {
             doc.available = Some(doc.available.map_or(room, |a| a.min(room)));
@@ -433,10 +459,7 @@ impl Reader {
             let umbrellas = mine.iter().filter(|id| owned.umbrellas.contains(*id)).cloned().collect();
             (mine, umbrellas)
         };
-        let standdown = s.flag("capacity.width_hold_standdown")
-            .then(|| s.number("tasks.standdown.principal_lift_max_h").unwrap_or_default() * 3600.0);
-        let seat_aliases = pass.seat_aliases();
-        let holds = Holds { root: &self.root, project: &project, seat_aliases, settings: s, states: s.words("capacity.width_hold_states"), umbrellas, standdown, now };
+        let holds = Holds { umbrellas, ..Holds::new(&self.root, &project, pass.seat_aliases(), s, now) };
         let rows: Vec<(&String, &Row)> = mine.iter().filter_map(|id| union.rows.get_key_value(id)).map(|(k, r)| (k, &**r)).collect();
         let is_lead = lead.as_deref().is_some_and(|l| fold(l) == fold(seat));
         let queue = s.words("capacity.lead_queue_statuses");
@@ -448,11 +471,15 @@ impl Reader {
             return doc;
         }
         doc.nowork = if doc.bursts { None } else { nowork(&doc, &held, seat, &holds) };
-        let ready_statuses = s.words("capacity.width_ready_statuses");
-        let startable: Vec<(&String, &Row)> = held.iter().copied().filter(|(id, row)| {
-            let status = fleetd_tasks::record::work_status(row).unwrap_or_default();
-            ready_statuses.iter().any(|w| w == status) && holds.reason(id, row, seat).is_none()
-        }).collect();
+        let claimed = lane_claims(&self.root, now);
+        // One answer for the deficit's count, the owed row and `ready_rows`: the board's `may_begin`, and on top of it the two
+        // things only this reader reads, an umbrella and a lane claim.
+        let may_begin = |pass: &mut crate::board::StartablePass<'_>, id: &String, row: &Row| {
+            !holds.umbrellas.contains(id)
+                && !claimed.contains(&fleetd_tasks::record::normalize_id(id).unwrap_or_else(|| id.clone()))
+                && pass.may_begin(row, seat, &project, family, s, now)
+        };
+        let startable: Vec<(&String, &Row)> = held.iter().copied().filter(|(id, row)| may_begin(pass, id, row)).collect();
         let mut doc = deficit(doc, s, Ok(startable.len() as i64));
         (doc.owing, doc.owing_valid_until) = owing(&doc, &memo, &startable, is_lead, s);
         if doc.running.is_none() {
@@ -462,10 +489,7 @@ impl Reader {
         let mut ready_rows: Vec<(String, f64, String)> = Vec::new();
         for (id, row) in &rows {
             let status = fleetd_tasks::record::work_status(row).unwrap_or_default();
-            if skip.iter().any(|w| w == status)
-                || !pass.is_startable_map(row, seat, &project, &ready_statuses)
-                || holds.reason(id, row, seat).is_some()
-            {
+            if skip.iter().any(|w| w == status) || !may_begin(pass, id, row) {
                 continue;
             }
             let priority = row.get("priority").map(py).filter(|p| !p.is_empty()).unwrap_or_else(|| "~".into());
@@ -475,7 +499,13 @@ impl Reader {
         let ready = ready_rows.len() as i64;
         (doc.ready, doc.waiting) = (Some(ready), Some(ready));
         ready_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-        doc.ready_rows = ready_rows.into_iter().take(ROOM_ROWS).map(|(_, _, id)| id).collect();
+        let top: Vec<(String, f64, String)> = ready_rows.into_iter().take(ROOM_ROWS).collect();
+        doc.ready_urgent = top
+            .iter()
+            .filter(|(prio, _, _)| matches!(prio.to_ascii_uppercase().as_str(), "P0" | "P1"))
+            .map(|(_, _, id)| id.clone())
+            .collect();
+        doc.ready_rows = top.into_iter().map(|(_, _, id)| id).collect();
         if ready == 0 || doc.bursts {
             doc.under = Some(false);
             return doc;
@@ -649,12 +679,30 @@ fn held_row_list<'a>(
         else {
             return false;
         };
-        pass.canonical(raw) == project
+        pass.canonical(raw) == project && !pass.is_finished_map(row)
     }).collect()
 }
 
-fn reason(row: &Row, seat: &str) -> Option<(String, bool)> {
-    match fleetd_tasks::actuator::row_reason_map(row, seat) {
+/// The task ids a LIVE lane claim serves, one read of the claims book per reading.
+fn lane_claims(root: &Path, now: f64) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let Ok(book) = fleetd_infra::claimsbook::path(root) else { return ids };
+    let Ok(raw) = fleetd_infra::filecache::read_bounded(&book, 16 << 20) else { return ids };
+    let Ok(doc) = serde_json::from_slice::<Map<String, Value>>(&raw) else { return ids };
+    for (resource, grant) in doc {
+        if resource == fleetd_tasks::custody::FENCE || !fleetd_infra::claimsbook::live(&grant, now) {
+            continue;
+        }
+        let Some(lane) = fleetd_tasks::custody::worktree_lane(&resource) else { continue };
+        for id in fleetd_tasks::custody::grant_task_ids(lane, grant.get("task").and_then(Value::as_str)) {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+fn reason_in(row: &Row, seat: &str, global: Option<&Path>) -> Option<(String, bool)> {
+    match fleetd_tasks::actuator::row_reason_map_in(row, seat, global) {
         Ok(got) => got,
         Err(why) => Some((why.into(), true)),
     }
@@ -665,12 +713,27 @@ fn reason(row: &Row, seat: &str) -> Option<(String, bool)> {
 /// A seat at that ceiling owes no lane: the memo's free slots count the qualified width the planner withheld, so they and the
 /// width text are clamped here, at the one reader every width clause, deficit and owing row is built from. An unread, stale or
 /// fallback ceiling is not published, so it changes nothing; off with [`crate::capacity::MEASURED_BINDS_KEY`] false.
-fn bound_by_measured_ceiling(doc: &mut Reading, root: &Path, now: f64, s: &Settings, px: f64) {
+fn bound_by_measured_ceiling(
+    doc: &mut Reading,
+    root: &Path,
+    now: f64,
+    s: &Settings,
+    px: f64,
+    ceilings: Option<&BTreeMap<String, (u64, String)>>,
+) {
     if s.get(crate::capacity::MEASURED_BINDS_KEY) == Value::Bool(false) {
         return;
     }
     let Some(running) = doc.running else { return };
-    let Some(ceiling) = crate::usagefold::published_ceilings(root, now).get(&doc.seat).and_then(|(lanes, _)| i64::try_from(*lanes).ok()) else { return };
+    let owned;
+    let map = match ceilings {
+        Some(c) => c,
+        None => {
+            owned = crate::usagefold::published_ceilings(root, now);
+            &owned
+        }
+    };
+    let Some(ceiling) = map.get(&doc.seat).and_then(|(lanes, _)| i64::try_from(*lanes).ok()) else { return };
     if doc.effective.is_some_and(|e| e <= ceiling) || crate::capacity::seat_word_stands(root, s, &doc.seat, now) {
         return;
     }
@@ -718,7 +781,7 @@ fn nowork(doc: &Reading, held: &[(&String, &Row)], seat: &str, holds: &Holds) ->
 fn deficit(mut doc: Reading, s: &Settings, startable: Result<i64, String>) -> Reading {
     let th = if doc.bursts { crate::board::burst_thresholds(s) } else { crate::board::thresholds(s) };
     let ready = startable.as_ref().ok().copied();
-    let (load, said, _more) = crate::board::load_verdict_ready(doc.running, doc.available, doc.held, &th, doc.effective.is_none(), doc.effective, ready);
+    let (load, said, _more) = crate::board::load_verdict_ready(doc.running, doc.available, doc.held, &th, doc.effective.is_none(), doc.effective, ready, doc.posture);
     let owed = !doc.bursts && (load == "IDLE LANES" || (load == "UNKNOWN" && doc.running.is_some() && doc.available != Some(0)));
     doc.deficit = owed.then(|| startable.err().unwrap_or_else(|| said.clone()));
     (doc.load, doc.load_why) = (Some(load), Some(said));
@@ -891,9 +954,13 @@ impl Width {
         }
     }
 
-    /// One seat's helper places, its ready rows and its newest open asks now, `{width, running, free, ready, asks}`, from the
-    /// reading `notes` says its clause of; asks that did not read are none, and the rows still speak. it posts nothing and moves no stretch, so a rule may ask inside a turn. Null where the settings, the slots
-    /// memo or the rows did not read, or the seat rests: an unread room is never a free one.
+    /// One seat's helper places, its ready rows, its newest open asks and its living headless helpers now
+    /// `{width, running, free, ready, asks, helpers}`, from the reading `notes` says its clause of; asks that did not read
+    /// are none, and the rows still speak. `helpers` is [`WIDTH_HELPERS`] of the seat's own LIVING headless helpers, oldest
+    /// last output first, `{row, age}` each: what a seat that says "nobody of mine is on that one" cannot otherwise check.
+    /// A seat with none carries an empty list, so a telling that names no helper says nothing new. it posts nothing and
+    /// moves no stretch, so a rule may ask inside a turn. Null where the settings, the slots memo or the rows did not read,
+    /// or the seat rests: an unread room is never a free one. Helpers that did not read are none, never a refusal of the room.
     pub fn room(&self, seat: &str, now: f64) -> Value {
         if seat.is_empty() {
             return Value::Null;
@@ -903,7 +970,26 @@ impl Width {
         let (Some(width), Some(running), Some(free), Some(_)) = (doc.effective, doc.running, doc.available, doc.ready) else { return Value::Null };
         let mut asks = self.asks.as_ref().filter(|_| free > 0).and_then(|read| read(seat, now).ok()).unwrap_or_default();
         asks.truncate(ROOM_ROWS - 1);
-        json!({"width": width, "running": running, "free": free, "ready": doc.ready_rows, "asks": asks})
+        json!({"width": width, "running": running, "free": free, "ready": doc.ready_rows, "urgent": doc.ready_urgent, "asks": asks, "helpers": self.helpers(seat)})
+    }
+
+    /// The seat's own LIVING headless helpers as `room` names them: at most [`ROOM_HELPERS`], oldest last output first, each `{row, age}` where `age` is its last output in whole minutes and is absent when the pane host stamped none.
+    fn helpers(&self, seat: &str) -> Vec<Value> {
+        // `self.root` IS the global dir (the front builds `Width::new(global, ..)`), and the headless pane host keeps
+        // its records under `<global>/fleetd-front` — the convention `lanefill` already reads.
+        let global = self.root.as_path();
+        let state_root = global.join("fleetd-front");
+        let Ok(found) = fleetd_seats::duty::headless_helpers(global, &state_root, Some(seat)) else {
+            return Vec::new();
+        };
+        found
+            .into_iter()
+            .take(ROOM_HELPERS)
+            .map(|helper| match helper.age() {
+                Some(age) => json!({"row": helper.row, "age": age}),
+                None => json!({"row": helper.row}),
+            })
+            .collect()
     }
 
     pub fn notes(&self, seat: &str, now: f64) -> Vec<String> {
@@ -1172,11 +1258,13 @@ pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
         };
         let (now, union) = (secs(ctx.now), w.reader.union());
         w.look_at_lanes(now);
-        let mut pass = crate::board::StartablePass::new(&w.root);
+        let mut pass = crate::board::StartablePass::new(&w.root, w.reader.finished(&union, now));
         let mut leads = HashMap::new();
+        let ceilings = (s.get(crate::capacity::MEASURED_BINDS_KEY) != Value::Bool(false))
+            .then(|| crate::usagefold::published_ceilings(&w.root, now));
         let mut moved = false;
         for seat in &names {
-            let doc = w.reader.reading_in_pass(seat, now, &s, &union, &mut pass, &mut leads);
+            let doc = w.reader.reading_in_pass(seat, now, &s, &union, &mut pass, &mut leads, ceilings.as_ref());
             w.tell_asked(seat, &doc.asked);
             let data = doc.event();
             if w.news(seat, &data) {

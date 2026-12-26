@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Run one command on somebody's Mac, in a folder of its own, without a look at what is theirs, and leave nothing there.
+
+  scripts/mac-job [--in FILE]... [--out DIR [--from FOLDER] [--take=NAME]...] [--loopback | --network] HOST -- CMD [ARG...]
+
+HOST is an ssh name. CMD starts in an empty folder on the Mac with a copy of each FILE (or folder) in it, HOME and TMPDIR
+in there too. The files and folders it writes to $MAC_JOB_OUT come back in DIR; links are left out. With --from and --take only
+the files and folders of these names come back, from that folder of its own (. is the one it starts in); a name that is not there
+is no fault here, and nothing comes back of a job that gave way to the person or was ended by its caller.
+
+The command runs in macOS's sandbox (sandbox-exec, PROFILE below): it reads the programs of macOS and Xcode and its own
+folder, and writes only there. /Users, other disks, other programs' processes, settings and windows are closed to it. That
+is shown before every job with a file outside its folder; when the job could read that, nothing runs. It has no network
+without --loopback (this Mac only) or --network. --network opens more than the internet: also what listens on the Mac, every
+device of the network the Mac is in, and what the Mac may reach over a VPN, this machine's own ports too.
+
+Of other processes a job sees the numbers and nothing more, so a program that must know each one, as Fleet before it starts an
+agent, stops there. macOS has one right for all of it: who may ask when a process began may read its environment, keys in it too.
+
+It gives way: it runs one at a time, at the lowest priority and on the slow cores, starts only when nobody has touched the
+Mac for a while and stops when somebody does. It ends with everything it started, and its folder goes, also when this
+program or the connection is gone. Memory is looked at about every second, so a job can be over its limit that long. Known
+limit: a process that cuts itself loose from its parent, its group and the folder between two looks is found at the end by the
+sandbox it is in; where the Mac has no Python of Xcode to ask that, it runs on, still shut in and with its CPU time limited.
+
+Settings, from the environment:
+  MAC_JOB_IDLE_MIN=10       minutes without a key or the mouse before a job may start or go on; 0 does not ask
+  MAC_JOB_MEMORY_MB=2048    memory of all its processes together
+  MAC_JOB_CORES=4           told to the command (MAC_JOB_CORES, CARGO_BUILD_JOBS); its CPU time is at most this times the time
+  MAC_JOB_WALL_S=3600       seconds until it is ended
+  MAC_JOB_DISK_MB=4096      how much emptier the disk may get
+  MAC_JOB_OUT_MB=100        the most that comes back
+  MAC_JOB_FOLDER=/private/tmp/mj    its folder; short, for a socket's path has at most 103 bytes there
+
+Exit: the command's own; 75 not now: a person uses the Mac, another job runs on it, or it did not answer before the command
+began; 124 time, 137 memory, 122 disk or results too large, 130 ended by the caller, 70 this is no Mac, the sandbox does not
+hold or something was left; 255 the connection was lost while the command ran.
+A command may end with 75 or 255 itself. With MAC_JOB_SAYS=FILE this program's own word is in that file here, where no job can
+write: "wait WHY" with its 75, "lost" with its 255, and no file with an exit of the command's."""
+import argparse, os, re, secrets, shlex, signal, subprocess, sys, tarfile, tempfile, threading
+
+PROFILE = r'''(version 1)
+(deny default)
+(import "system.sb")
+; What system.sb opens and a job does not need: the person's settings, helpers of other programs, and the command lines and
+; surroundings of other processes.
+(deny mach-lookup (xpc-service-name-prefix "") (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.cfprefsd.daemon") (local-name "com.apple.cfprefsd.agent"))
+(deny ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))
+(deny sysctl-read (sysctl-name-regex #"^kern\.proc"))
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+(allow process-info-listpids)
+(allow signal (target same-sandbox))
+(allow process-fork)
+; The programs of macOS and Xcode, read only. Xcode's own ask for the licence somebody agreed to.
+(allow file-read* file-test-existence file-map-executable process-exec
+    (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Developer") (subpath "/Applications/Xcode.app"))
+(allow file-read* file-test-existence
+    (literal "/dev") (subpath "/private/etc/ssl") (literal "/private/etc/shells") (subpath "/private/var/select")
+    (literal "/Library/Preferences/com.apple.dt.Xcode.plist"))
+(allow file-read-metadata file-test-existence
+    (literal "/Applications") (literal "/Library") (literal "/private") (literal "/private/etc") (literal "/private/tmp")
+    (literal "/private/var") (literal "/private/var/db") (literal (param "ROOT")))
+; A terminal of its own, nobody else's.
+(allow pseudo-tty)
+(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
+(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
+; Its folder.
+(allow file* process-exec (subpath (param "W")))
+(deny file-write-setugid)
+(allow network-bind network-inbound (local unix-socket (subpath (param "W"))))
+(allow network-outbound (remote unix-socket (subpath (param "W"))))
+'''
+LOOPBACK = r'''(allow network-bind network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+'''
+NETWORK = LOOPBACK + r'''(system-network)
+(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))
+(allow file-read* (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf") (literal "/private/var/run/resolv.conf"))
+'''
+GUARD = r'''# Runs on the Mac as its person's login, outside the sandbox; the command runs inside. bash 3.2.
+set -u
+umask 077
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH LC_ALL=C
+root=$1 idle_min=$2 memory_mb=$3 cores=$4 wall_s=$5 out_mb=$6 disk_mb=$7 pack=$8 mark=$9 from=${10} n=${11}; shift 11
+take=("${@:1:n}"); shift "$n"
+w=$root/w
+say() { printf 'mac-job: %s\n' "$*" >&2; }
+# For the caller alone: the command never sees the mark, so nothing it prints passes for one of these lines.
+word() { printf '\n%s %s\n' "$mark" "$*"; }
+refuse() { say "$*; nothing ran"; word "wait $*"; word "ended 75"; exit 75; }
+
+# Seconds since somebody last touched this Mac; nothing when that cannot be read, which counts as somebody being there.
+idle() { ioreg -c IOHIDSystem -d 4 -r -k HIDIdleTime | awk '/"HIDIdleTime"/ {print int($NF / 1000000000); exit}'; }
+person() {
+    [ "$idle_min" -gt 0 ] || return 1
+    idle_s=$(idle)
+    [ -n "$idle_s" ] || { idle_s=unread; return 0; }
+    [ "$idle_s" -lt $((idle_min * 60)) ]
+}
+free_mb() { df -Pk "$root" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print int($4 / 1024)}'; }
+
+# Which processes are the job's: its first one, every child of one of these, and everybody in one of their process groups;
+# "known" keeps them between two looks with the time each began, so a number the system gives out again is never taken for
+# one. No command line is read. Prints how many run and the memory they hold (KB).
+look() {
+    ps -axo pid=,ppid=,pgid=,rss=,stat=,lstart= | awk -v file="$root/known" -v guard="$$" '
+        BEGIN { while ((getline line < file) > 0) { split(line, f, " "); if (f[1] == "g") group[f[2]] = 1; else was[f[2]] = substr(line, length(f[1]) + length(f[2]) + 3) } }
+        { up[$1] = $2; pg[$1] = $3; kb[$1] = $4; dead[$1] = $5 ~ /^Z/; at[$1] = $6 " " $7 " " $8 " " $9 " " $10; if ($1 == guard) mine = $3 }
+        END {
+            delete group[mine]
+            do {
+                more = 0
+                for (p in up) if (!(p in ours) && p != guard && p > 1 && ((p in was) && (was[p] == at[p] || was[p] == "") || (up[p] in ours) || (pg[p] in group))) {
+                    ours[p] = 1; more = 1
+                    if (pg[p] != mine) group[pg[p]] = 1
+                }
+            } while (more)
+            new = file ".new"
+            printf "" > new
+            for (p in ours) { print "p " p " " at[p] > new; if (pg[p] != mine) keep[pg[p]] = 1; if (!dead[p]) { n++; sum += kb[p] } }
+            for (g in keep) print "g " g > new
+            close(new)
+            print n + 0, sum + 0
+        }'
+    mv -f "$root/known.new" "$root/known"
+}
+running() { set -- $(look); echo "$1"; }
+send_all() { awk '$1 == "p" {print $2}' "$root/known" | while read -r p; do kill -"$1" "$p" 2>/dev/null; done; }
+# Who got away from the count (it cut itself loose between two looks): it stands in the folder, has a file of it open, or is in its sandbox.
+strays() {
+    { lsof -w -n -P -t +D "$w" 2>/dev/null
+      # Whose sandbox opens this job's folder and shuts the one above is of this job: without a sandbox both are open, in any other both shut.
+      [ ! -x "$dev/usr/bin/python3" ] || "$dev/usr/bin/python3" -I -c '
+import ctypes, sys
+check = ctypes.CDLL("/usr/lib/libSystem.B.dylib").sandbox_check
+check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+may = lambda pid, path: check(pid, b"file-read-data", 0x40000001, ctypes.c_char_p(path.encode())) == 0
+for pid in map(int, sys.stdin.read().split()):
+    if may(pid, sys.argv[1] + "/w/home") and check(pid, b"file-read-data", 0x40000001, ctypes.c_char_p((sys.argv[1] + "/profile").encode())) == 1:
+        print(pid)
+' "$root" < <(ps -axo pid=,uid=,stat= | awk -v u="$(id -u)" '$2 == u && $3 !~ /^Z/ {print $1}')
+    } | sort -u | grep -vxF -e "$$" -e "$(cat "$root/sweeper" 2>/dev/null || echo none)"
+}
+end_all() {
+    n=0
+    while [ "$(running)" -gt 0 ]; do
+        n=$((n + 1))
+        [ "$n" -le 25 ] || return 1
+        if [ "$n" -le 5 ]; then send_all TERM; else send_all KILL; fi
+        sleep 1
+    done
+    for n in 1 2 3 4 5; do
+        left=$(strays) || return 0
+        kill -KILL $left 2>/dev/null
+        sleep 1
+    done
+    return 1
+}
+clear_folder() {
+    [ -d "$w" ] && [ -f "$root/profile" ] && { "${box[@]}" chflags -R nouchg "$w"; "${box[@]}" chmod -R u+rwx "$w"; } >/dev/null 2>&1
+    rm -rf -- "$root" 2>/dev/null
+    [ ! -e "$root" ]
+}
+finish() { end_all; ended=$?; clear_folder && [ "$ended" -eq 0 ]; }
+
+# Xcode's programs by their own names: those in /usr/bin look for them anew each time, for they may not keep a note of it here.
+dev=$(xcode-select -p 2>/dev/null) path=$PATH sdk=
+dev=${dev:-/none}
+for d in "$dev/Toolchains/XcodeDefault.xctoolchain/usr/bin" "$dev/usr/bin"; do [ ! -d "$d" ] || path=$d:$path; done
+for d in "$dev/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" "$dev/SDKs/MacOSX.sdk"; do [ ! -d "$d" ] || sdk=$d; done
+box=(env -i "HOME=$w/home" "TMPDIR=$w/tmp" "CLANG_MODULE_CACHE_PATH=$w/tmp/modules" "USER=${USER:-}" "LOGNAME=${USER:-}" LANG=en_US.UTF-8 TERM=dumb "PATH=$path" ${sdk:+"SDKROOT=$sdk"}
+    GIT_CONFIG_NOSYSTEM=1 PYTHONDONTWRITEBYTECODE=1 "MAC_JOB_OUT=$w/out" "MAC_JOB_CORES=$cores" "CARGO_BUILD_JOBS=$cores"
+    sandbox-exec -D "W=$w" -D "ROOT=$root" -f "$root/profile")
+
+[ "$(uname -s)" = Darwin ] || { say "this is no Mac; nothing ran"; word "ended 70"; exit 70; }
+if person; then refuse "somebody used this Mac $idle_s s ago (MAC_JOB_IDLE_MIN $idle_min)"; fi
+if [ -L "$root" ] || { [ -e "$root" ] && { [ ! -d "$root" ] || [ ! -O "$root" ]; }; }; then refuse "$root is there and is not ours"; fi
+if [ -d "$root" ] && ! rmdir "$root" 2>/dev/null; then
+    [ -f "$root/own" ] || refuse "$root is there and is not ours"
+    read -r pid began <"$root/own"
+    [ "$(ps -o lstart= -p "$pid" | awk '{$1 = $1; print}')" != "$began" ] || refuse "another job runs on this Mac"
+    touch "$root/known"
+    finish || refuse "a job that was cut off left something that does not go away"
+    say "cleared what a job that was cut off had left"
+fi
+mkdir -m 700 "$root" 2>/dev/null || refuse "another job runs on this Mac"
+echo "$$ $(ps -o lstart= -p $$ | awk '{$1 = $1; print}')" >"$root/own"
+echo "$mark" >"$root/mark"
+: >"$root/known"
+
+why= code=0
+trap 'why="its caller ended it" code=130' HUP INT TERM
+trap : PIPE   # not ignored: the command would inherit that
+# If this shell is killed, somebody else ends the job and takes the folder away.
+set -m
+( trap '' HUP INT TERM
+  while case $(ps -o stat= -p "$$") in ''|Z*) false ;; esac; do sleep 2; done
+  [ "$(cat "$root/mark" 2>/dev/null)" = "$mark" ] && finish ) </dev/null >/dev/null 2>&1 &
+sweeper=$!
+set +m
+echo "$sweeper" >"$root/sweeper"
+bye() {
+    finish || { say "FAIL: something of the job is left in $root or still runs"; code=70; }
+    kill -KILL -"$sweeper" 2>/dev/null
+    [ "$code" -ne 75 ] || [ -z "$why" ] || word "wait $why"
+    word "ended $code"
+    exit "$code"
+}
+
+mkdir "$w" "$w/home" "$w/tmp" "$w/out"
+printf '%s\n' "$PROFILE" >"$root/profile"
+head -c "$pack" >"$root/pack.tar"
+[ "$(wc -c <"$root/pack.tar" | tr -d ' ')" = "$pack" ] || { why="the files did not arrive" code=75; say "$why; nothing ran"; bye; }
+tar -xf "$root/pack.tar" -C "$w" || { why="the files could not be unpacked" code=75; say "$why; nothing ran"; bye; }
+rm -f "$root/pack.tar"
+
+# The sandbox is shown to hold before each job: a file outside the job's folder that this shell reads and the job must not.
+echo canary >"$root/canary"
+echo inside >"$w/tmp/inside"
+wall_broken=
+[ "$(cat "$root/canary")" = canary ] && [ "$("${box[@]}" cat "$w/tmp/inside" 2>/dev/null)" = inside ] || wall_broken="a job cannot read its own folder"
+if "${box[@]}" cat "$root/canary" >/dev/null 2>&1; then wall_broken="a job reads outside its folder"; fi
+if "${box[@]}" touch "$root/written" >/dev/null 2>&1 || [ -e "$root/written" ]; then wall_broken="a job writes outside its folder"; fi
+for d in "$HOME" /Users /Volumes; do
+    if "${box[@]}" test -r "$d" 2>/dev/null; then wall_broken="a job reads $d"; fi
+done
+rm -f "$w/tmp/inside"
+[ -z "$wall_broken" ] || { say "the sandbox does not hold: $wall_broken; nothing ran"; code=70; bye; }
+
+caffeinate -i -s -w "$$" </dev/null >/dev/null 2>&1 &
+began=$SECONDS beat=$SECONDS peak=0 free_was=$(free_mb)
+free_was=${free_was:-0}
+word began
+set -m
+(cd "$w" && ulimit -c 0 && ulimit -t $((wall_s * cores)) && exec taskpolicy -b nice -n 19 "${box[@]}" "$@") </dev/null &
+job=$!
+set +m
+printf 'p %s \ng %s\n' "$job" "$job" >"$root/known"
+while kill -0 "$job" 2>/dev/null; do
+    if read -r -t 1 word; then
+        beat=$SECONDS
+        [ "$word" != end ] || { why="its caller ended it" code=130; }
+    else
+        sleep 1
+    fi
+    set -- $(look)
+    mb=$((${2:-0} / 1024))
+    [ "$mb" -le "$peak" ] || peak=$mb
+    if [ "$mb" -gt "$memory_mb" ]; then why="it held $mb MB (MAC_JOB_MEMORY_MB $memory_mb)" code=137
+    elif [ $((SECONDS - began)) -ge "$wall_s" ]; then why="its time is up (MAC_JOB_WALL_S $wall_s)" code=124
+    elif [ $((SECONDS - beat)) -ge 30 ]; then why="its caller is gone" code=130
+    elif free=$(free_mb); [ $((free_was - ${free:-$free_was})) -gt "$disk_mb" ]; then why="the disk lost more than $disk_mb MB (MAC_JOB_DISK_MB)" code=122
+    elif person; then why="somebody uses this Mac (MAC_JOB_IDLE_MIN $idle_min)" code=75
+    fi
+    [ -z "$why" ] || break
+done
+took=$((SECONDS - began))
+if [ -z "$why" ]; then
+    wait "$job"
+    code=$?
+    set -- $(look)
+    [ "${1:-0}" -eq 0 ] || say "the command has ended; $1 of its processes still ran and are ended"
+else
+    say "stopped after $took s: $why"
+fi
+end_all || { say "FAIL: something of the job still runs"; code=70; }
+if [ "$from" != out ] && [ -n "$why" ]; then case $code in 75|130) out_mb=0 ;; esac; fi
+if [ "$out_mb" -gt 0 ]; then
+    # Read by the job's own rights: a link in the folder leads nowhere the job could not go. COPYFILE_DISABLE: no ._ file beside each.
+    "${box[@]}" /usr/bin/env COPYFILE_DISABLE=1 tar -cf - -C "$w/$from" "${take[@]}" 2>/dev/null | head -c $((out_mb * 1048576 + 1)) >"$root/out.tar"
+    n=$(wc -c <"$root/out.tar" | tr -d ' ')
+    if [ "$n" -gt $((out_mb * 1048576)) ]; then say "the results are over $out_mb MB (MAC_JOB_OUT_MB) and stay behind"; [ "$code" -ne 0 ] || code=122
+    else word "files $n"; cat "$root/out.tar"; fi
+fi
+say "ran $took s, at most $peak MB; exit $code"
+bye
+'''
+
+
+def setting(name, default, least=1):
+    text = os.environ.get("MAC_JOB_" + name) or str(default)
+    if not re.fullmatch(r"[0-9]{1,7}", text) or int(text) < least:
+        sys.exit("mac-job: MAC_JOB_%s is a number from %d on, not %r" % (name, least, text))
+    return int(text)
+
+
+def listen(stream, mark, show, keep, limit):
+    """Show the command's output; answer what the lines with the mark say, and keep the results that follow "files"."""
+    head, held, said = b"\n" + mark.encode() + b" ", b"", {}
+    while True:
+        at = held.find(head)
+        line = held.find(b"\n", at + len(head)) if at >= 0 else -1
+        if line >= 0:
+            show.write(held[:at])
+            show.flush()
+            name, _, rest = held[at + len(head):line].decode(errors="replace").partition(" ")
+            held = held[line + 1:]
+            if name == "files":
+                size = int(rest)
+                if size > limit:
+                    return said
+                while size > len(held):
+                    keep.write(held)
+                    size -= len(held)
+                    held = stream.read1(1 << 20)
+                    if not held:
+                        return said
+                keep.write(held[:size])
+                held = held[size:]
+            said[name] = rest
+            continue
+        # Hold back only what may be the beginning of such a line.
+        safe = at if at >= 0 else next((len(held) - n for n in range(min(len(head), len(held)), 0, -1) if head.startswith(held[-n:])), len(held))
+        show.write(held[:safe])
+        show.flush()
+        held = held[safe:]
+        new = stream.read1(65536)
+        if not new:
+            show.write(held)
+            show.flush()
+            return said
+        held += new
+
+
+def unpack(back, folder):
+    """The results, written by a job nobody here vouches for: files and folders in the folder, never a link or a name that leaves it."""
+    files = set()
+    def take(item, path):
+        # A file with two names is there once in the archive; its second name is only taken for a file that came out of this one.
+        if item.isdir() or item.isfile() or item.islnk() and item.linkname in files:
+            files.add(item.name)
+            return tarfile.data_filter(item, path)
+        print("mac-job: left out of the results, no file or folder: %r" % item.name, file=sys.stderr)
+    try:
+        with tarfile.open(fileobj=back, mode="r:") as tar:
+            tar.extractall(folder, filter=take)
+    except (tarfile.TarError, OSError) as e:
+        print("mac-job: the results are refused: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+def main():
+    if "--" not in sys.argv or sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0 if sys.argv[1:2] in (["-h"], ["--help"]) else 2
+    cut = sys.argv.index("--")
+    command = sys.argv[cut + 1:]
+    ask = argparse.ArgumentParser(prog="mac-job", add_help=False, allow_abbrev=False)
+    ask.add_argument("--in", dest="files", action="append", default=[])
+    ask.add_argument("--out")
+    ask.add_argument("--from", dest="folder", default="out")
+    ask.add_argument("--take", dest="names", action="append", default=[])
+    ask.add_argument("--loopback", action="store_true")
+    ask.add_argument("--network", action="store_true")
+    ask.add_argument("host")
+    given = ask.parse_args(sys.argv[1:cut])
+    if not command:
+        sys.exit("mac-job: no command after --")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", given.host):
+        sys.exit("mac-job: %r is no host" % given.host)
+    root = os.environ.get("MAC_JOB_FOLDER") or "/private/tmp/mj"
+    if not re.fullmatch(r"/private/tmp/[A-Za-z0-9_-][A-Za-z0-9_.-]*", root):
+        sys.exit("mac-job: MAC_JOB_FOLDER is a folder right under /private/tmp, not %r" % root)
+    if given.out and os.path.lexists(given.out) and (not os.path.isdir(given.out) or os.listdir(given.out)):
+        sys.exit("mac-job: %s is there already and is not empty" % given.out)
+    names = [os.path.basename(os.path.abspath(f)) for f in given.files]
+    if len(set(names)) != len(names) or {"home", "tmp", "out"} & set(names):
+        sys.exit("mac-job: two files of one name, or one named home, tmp or out")
+    out_mb = setting("OUT_MB", 100) if given.out else 0
+    limits = [setting("IDLE_MIN", 10, 0), setting("MEMORY_MB", 2048), setting("CORES", 4), setting("WALL_S", 3600), out_mb, setting("DISK_MB", 4096)]
+    mark = secrets.token_hex(16)
+    take = ["./" + name for name in given.names] or ["."]
+    if given.out:
+        os.makedirs(given.out, exist_ok=True)
+    with tempfile.TemporaryFile() as pack, tempfile.TemporaryFile(dir=given.out) as back:
+        with tarfile.open(fileobj=pack, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for path, name in zip(given.files, names):
+                tar.add(path, name)
+        size = pack.tell()
+        pack.seek(0)
+        profile = PROFILE + (NETWORK if given.network else LOOPBACK if given.loopback else "")
+        guard = "PROFILE=%s\n%s" % (shlex.quote(profile), GUARD)
+        remote = shlex.join(["exec", "/bin/bash", "-c", guard, "mac-job", root, *map(str, limits), str(size), mark, given.folder, str(len(take)), *take, *command])
+        # In a session of its own: Ctrl-C reaches this program, which tells the Mac and waits until all is gone there.
+        ssh = subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                                "--", given.host, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+        end, over = threading.Event(), threading.Event()
+
+        def beat():
+            try:
+                while chunk := pack.read(65536):
+                    ssh.stdin.write(chunk)
+                while not over.is_set():
+                    ssh.stdin.write(b"end\n" if end.is_set() else b"on\n")
+                    ssh.stdin.flush()
+                    over.wait(1) if end.is_set() else end.wait(5)
+            except (BrokenPipeError, ValueError):
+                pass
+        threading.Thread(target=beat, daemon=True).start()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda *_: end.set())
+        said = listen(ssh.stdout, mark, sys.stdout.buffer, back, out_mb << 20)
+        code = ssh.wait()
+        over.set()
+        word = None
+        if code == 75 and "wait" in said:
+            word = "wait " + said["wait"]
+        elif code == 255 and "ended" not in said and not end.is_set():
+            if "began" in said:
+                word = "lost"
+                print("mac-job: the connection to %s was lost while the command ran" % given.host, file=sys.stderr)
+            else:
+                word, code = "wait it does not answer", 75
+                print("mac-job: %s does not answer; nothing ran" % given.host, file=sys.stderr)
+        end.set()
+        if word and os.environ.get("MAC_JOB_SAYS"):
+            with open(os.environ["MAC_JOB_SAYS"], "w") as f:
+                f.write(word + "\n")
+        if given.out and "files" in said:
+            back.seek(0)
+            code = unpack(back, given.out) or code
+        elif given.out and not word:
+            print("mac-job: no results came back", file=sys.stderr)
+            code = code or 1
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

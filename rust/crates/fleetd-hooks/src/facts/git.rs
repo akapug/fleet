@@ -27,12 +27,26 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("git.stash_top", |_, a| read_git_stash_top(a)), ("git.common_dir", |_, a| read_git_common_dir(a)),
     ("git.remote_slugs", read_git_remote_slugs), ("git.push_to", read_git_push_to), ("git.checked_out_ref", |_, a| read_git_checked_out_ref(a)),
     ("git.clean_ff", |_, a| read_git_clean_ff(a)),
-    ("git.ignored", |_, a| read_git_ignored(a)), ("git.rev_parse", |c, a| super::git_attribution::read_git_rev_parse(Some(c), a)),
+    ("git.ignored", |c, a| read_git_ignored(Some(c), a)), ("git.tracked", |_, a| read_git_tracked(a)), ("git.rev_parse", |c, a| super::git_attribution::read_git_rev_parse(Some(c), a)),
     ("git.published_tips", |c, a| super::git_attribution::read_git_published_tips(Some(c), a)),
     ("git.other_remote_tips", |c, a| super::git_attribution::read_git_other_remote_tips(Some(c), a)),
     ("git.scan_commits", |c, a| super::git_attribution::read_git_scan_commits(Some(c), a)),
-    ("git.path_log", |_, a| super::path_log::read(a)),
+    ("git.path_log", |_, a| super::path_log::read(a)), ("realm.of", read_realm_of),
 ];
+
+/// `realm.of`: the seat that keeps each named path, by the one lookup ([`fleetd_seats::realms`]), past the caller's own.
+fn read_realm_of(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    use fleetd_seats::realms::{Keeper, Realms};
+    let at = args.get("at").and_then(Value::as_str).ok_or("realm.of wants at: string")?;
+    let paths = args.get("paths").and_then(Value::as_array).ok_or("realm.of wants paths: string[]")?;
+    let setting = |key: &str| ctx.settings.get(key).cloned();
+    let realms = Realms { global: &ctx.global_dir, state_root: ctx.front_state_root(), chat_dir: None, setting: &setting, now: ctx.now_epoch };
+    let (claims, own) = (realms.claims(), super::seat::resolved_seat(ctx));
+    Ok(paths.iter().filter_map(Value::as_str).filter(|p| p.contains('/')).filter_map(|path| match realms.keeper(&claims, path, Some(Path::new(at))) {
+        Keeper::One { seat, .. } if !own.as_deref().is_some_and(|own| own.eq_ignore_ascii_case(&seat)) => Some(json!({"path": path, "seat": seat})),
+        _ => None,
+    }).collect())
+}
 
 fn word_json(w: &ShellWord, with_glob: bool) -> Value {
     let mut m = Map::new();
@@ -786,14 +800,14 @@ struct GitCfgLine {
     value: String,
 }
 
-const GIT_CONFIG_CACHE_MAX_ENTRIES: usize = 64;
+const GIT_CONFIG_CACHE_MAX_ENTRIES: usize = 512;
 const GIT_CONFIG_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const NS_PER_SEC: i64 = 1_000_000_000;
 const GIT_CONFIG_RACY_NS: i64 = 2 * NS_PER_SEC;
 
-type GitConfigStamp = (u64, u64, u64, i64, i64);
+pub(super) type GitConfigStamp = (u64, u64, u64, i64, i64);
 
-struct CachedGitConfig {
+pub(super) struct CachedGitConfig {
     push_lines: Vec<GitCfgLine>,
     branch_lease_values: BTreeMap<(String, String), String>,
     has_worktree_config_ext: bool,
@@ -931,16 +945,28 @@ fn parse_cached_git_config(bytes: &[u8]) -> Arc<CachedGitConfig> {
 
 /// Bounded, settled-stat-keyed, symlink-refusing cache for git config files (`.git/config`,
 /// `config.worktree`, included configs). Refuses symlinks and non-regular files fail-closed.
-fn cached_git_config_nofollow(path: &Path) -> Result<Arc<CachedGitConfig>, std::io::Error> {
+/// When `ctx` is present, also consults/populates `ctx.git_configs` (stat-validated per call, never
+/// caching unsettled configs across calls) so multiple rungs inside one hook call read an unsettled
+/// `.git/config` once while immediately invalidating on any mid-call edit.
+fn cached_git_config_in(ctx: Option<&LiveFactContext>, path: &Path) -> Result<Arc<CachedGitConfig>, std::io::Error> {
+    let evict_call = |p: &Path| {
+        if let Some(ctx) = ctx {
+            if let Ok(mut m) = ctx.git_configs.lock() {
+                m.remove(p);
+            }
+        }
+    };
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => {
             git_config_evict(path);
+            evict_call(path);
             return Err(e);
         }
     };
     if !meta.file_type().is_file() {
         git_config_evict(path);
+        evict_call(path);
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "git config is not a regular file"));
     }
     let (stamp, settled) = git_config_stamp(&meta);
@@ -959,38 +985,57 @@ fn cached_git_config_nofollow(path: &Path) -> Result<Arc<CachedGitConfig>, std::
             }
         }
     }
+    if let Some(ctx) = ctx {
+        if let Ok(m) = ctx.git_configs.lock() {
+            if let Some((cached_stamp, cfg)) = m.get(path) {
+                if *cached_stamp == stamp {
+                    return Ok(Arc::clone(cfg));
+                }
+            }
+        }
+    }
     let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
         Err(e) => {
             git_config_evict(path);
+            evict_call(path);
             return Err(e);
         }
     };
     let parsed = parse_cached_git_config(&bytes);
-    if settled && parsed.approx_bytes <= GIT_CONFIG_CACHE_MAX_BYTES / 2 {
-        let post_ok = fs::symlink_metadata(path)
+    let post_ok = if settled || ctx.is_some() {
+        fs::symlink_metadata(path)
             .ok()
             .filter(|m| m.file_type().is_file())
-            .is_some_and(|m| git_config_stamp(&m).0 == stamp);
-        if post_ok {
-            if let Ok(mut c) = git_config_cache().lock() {
-                if let Some((_, _, old)) = c.entries.remove(path) {
+            .is_some_and(|m| git_config_stamp(&m).0 == stamp)
+    } else {
+        false
+    };
+    if settled && post_ok && parsed.approx_bytes <= GIT_CONFIG_CACHE_MAX_BYTES / 2 {
+        if let Ok(mut c) = git_config_cache().lock() {
+            if let Some((_, _, old)) = c.entries.remove(path) {
+                c.total_bytes = c.total_bytes.saturating_sub(old.approx_bytes);
+            }
+            while c.entries.len() >= GIT_CONFIG_CACHE_MAX_ENTRIES
+                || c.total_bytes.saturating_add(parsed.approx_bytes) > GIT_CONFIG_CACHE_MAX_BYTES
+            {
+                let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                if let Some((_, _, old)) = c.entries.remove(&oldest) {
                     c.total_bytes = c.total_bytes.saturating_sub(old.approx_bytes);
                 }
-                while c.entries.len() >= GIT_CONFIG_CACHE_MAX_ENTRIES
-                    || c.total_bytes.saturating_add(parsed.approx_bytes) > GIT_CONFIG_CACHE_MAX_BYTES
-                {
-                    let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
-                        break;
-                    };
-                    if let Some((_, _, old)) = c.entries.remove(&oldest) {
-                        c.total_bytes = c.total_bytes.saturating_sub(old.approx_bytes);
-                    }
-                }
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                c.total_bytes = c.total_bytes.saturating_add(parsed.approx_bytes);
-                c.entries.insert(path.to_path_buf(), (tick, stamp, Arc::clone(&parsed)));
+            }
+            c.tick = c.tick.wrapping_add(1);
+            let tick = c.tick;
+            c.total_bytes = c.total_bytes.saturating_add(parsed.approx_bytes);
+            c.entries.insert(path.to_path_buf(), (tick, stamp, Arc::clone(&parsed)));
+        }
+    }
+    if let Some(ctx) = ctx.filter(|_| post_ok) {
+        if let Ok(mut m) = ctx.git_configs.lock() {
+            if m.len() < GIT_CONFIG_CACHE_MAX_ENTRIES || m.contains_key(path) {
+                m.insert(path.to_path_buf(), (stamp, Arc::clone(&parsed)));
             }
         }
     }
@@ -998,19 +1043,17 @@ fn cached_git_config_nofollow(path: &Path) -> Result<Arc<CachedGitConfig>, std::
 }
 
 /// Fail-closed check for `hiderefs` or `[include` in a git config file, backed by `GIT_CONFIG_CACHE`.
-pub(super) fn config_needs_ls_remote(cfg_path: &Path) -> bool {
-    match cached_git_config_nofollow(cfg_path) {
+pub(super) fn config_needs_ls_remote(ctx: Option<&LiveFactContext>, cfg_path: &Path) -> bool {
+    match cached_git_config_in(ctx, cfg_path) {
         Ok(cfg) => cfg.has_hiderefs_or_include,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
     }
 }
 
-fn load_settled_simple_configs(at: &str) -> Option<Vec<Arc<CachedGitConfig>>> {
+fn load_settled_simple_configs(ctx: Option<&LiveFactContext>, at: &str) -> Option<Vec<Arc<CachedGitConfig>>> {
     for env_key in [
-        "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_NOSYSTEM",
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
         "GIT_DIR",
@@ -1020,52 +1063,82 @@ fn load_settled_simple_configs(at: &str) -> Option<Vec<Arc<CachedGitConfig>>> {
             return None;
         }
     }
-    let (_, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(at))?;
+    let skip_global = match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        None => false,
+        Some(v) if v == std::ffi::OsStr::new("/dev/null") => true,
+        Some(_) => return None,
+    };
+    let skip_system = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some();
+    let (gitdir, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(at))?;
+    // Legacy remotes/ and branches/ directories bypass git config; fail closed when non-empty.
+    for legacy in ["remotes", "branches"] {
+        match fs::read_dir(common.join(legacy)) {
+            Ok(mut d) => {
+                if d.next().is_some() {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
     let common_cfg = common.join("config");
-    let common_meta = fs::symlink_metadata(&common_cfg).ok()?;
-    if !common_meta.file_type().is_file() || !git_config_stamp(&common_meta).1 {
-        return None;
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(4);
+    if !skip_system {
+        paths.push(PathBuf::from("/etc/gitconfig"));
     }
-    let mut paths: Vec<PathBuf> = vec![PathBuf::from("/etc/gitconfig")];
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|x| !x.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".config")));
-    if let Some(x) = xdg {
-        paths.push(x.join("git/config"));
-    }
-    if let Some(h) = home {
-        paths.push(h.join(".gitconfig"));
+    if !skip_global {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|x| !x.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")));
+        if let Some(x) = xdg {
+            paths.push(x.join("git/config"));
+        }
+        if let Some(h) = home {
+            paths.push(h.join(".gitconfig"));
+        }
     }
     paths.push(common_cfg);
 
-    let mut loaded = Vec::with_capacity(paths.len());
+    let mut loaded = Vec::with_capacity(paths.len() + 1);
+    let mut has_worktree_config_ext = false;
     for path in paths {
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
+        let cfg = match cached_git_config_in(ctx, &path) {
+            Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
-        if !meta.file_type().is_file() || !git_config_stamp(&meta).1 {
+        if cfg.has_hiderefs_or_include || cfg.has_url_rewrite {
             return None;
         }
-        let cfg = cached_git_config_nofollow(&path).ok()?;
-        if cfg.has_hiderefs_or_include || cfg.has_url_rewrite || cfg.has_worktree_config_ext {
-            return None;
-        }
+        has_worktree_config_ext |= cfg.has_worktree_config_ext;
         loaded.push(cfg);
+    }
+    if has_worktree_config_ext {
+        let wt_cfg = gitdir.join("config.worktree");
+        match cached_git_config_in(ctx, &wt_cfg) {
+            Ok(cfg) => {
+                if cfg.has_hiderefs_or_include || cfg.has_url_rewrite {
+                    return None;
+                }
+                loaded.push(cfg);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
     }
     Some(loaded)
 }
 
 /// Zero-spawn replacement for `git remote get-url [--push] --all -- <target>` backed by settled `GIT_CONFIG_CACHE`.
 /// Returns `None` on any complex/unsettled/overridden config so callers fall back cleanly to spawning `git`.
-pub(super) fn remote_urls_no_spawn(at: &str, target: &str, push: bool) -> Option<Vec<String>> {
+pub(super) fn remote_urls_no_spawn(ctx: Option<&LiveFactContext>, at: &str, target: &str, push: bool) -> Option<Vec<String>> {
     if target.is_empty() {
         return None;
     }
-    let configs = load_settled_simple_configs(at)?;
+    let configs = load_settled_simple_configs(ctx, at)?;
     let (mut urls, mut pushurls) = (Vec::new(), Vec::new());
     for cfg in &configs {
         for line in &cfg.push_lines {
@@ -1086,17 +1159,17 @@ pub(super) fn remote_urls_no_spawn(at: &str, target: &str, push: bool) -> Option
 }
 
 /// Zero-spawn replacement for `git config --get-all remote.<name>.push` backed by settled `GIT_CONFIG_CACHE`.
-pub(super) fn remote_has_push_refspec_no_spawn(at: &str, target: &str) -> Option<bool> {
+pub(super) fn remote_has_push_refspec_no_spawn(ctx: Option<&LiveFactContext>, at: &str, target: &str) -> Option<bool> {
     if target.is_empty() {
         return None;
     }
-    let configs = load_settled_simple_configs(at)?;
+    let configs = load_settled_simple_configs(ctx, at)?;
     Some(configs.iter().any(|cfg| cfg.remote_push_refspecs.contains(target)))
 }
 
 /// Zero-spawn replacement for `resolve_default_target` backed by settled `GIT_CONFIG_CACHE`.
-pub(super) fn default_push_target_no_spawn(at: &str, branch: Option<&str>) -> Option<String> {
-    let configs = load_settled_simple_configs(at)?;
+pub(super) fn default_push_target_no_spawn(ctx: Option<&LiveFactContext>, at: &str, branch: Option<&str>) -> Option<String> {
+    let configs = load_settled_simple_configs(ctx, at)?;
     let (mut push_remote, mut push_default, mut branch_remote) = (None, None, None);
     for cfg in &configs {
         for line in &cfg.push_lines {
@@ -1117,8 +1190,8 @@ pub(super) fn default_push_target_no_spawn(at: &str, branch: Option<&str>) -> Op
 }
 
 /// Zero-spawn replacement for `git remote` backed by settled `GIT_CONFIG_CACHE`.
-pub(super) fn remote_names_no_spawn(at: &str) -> Option<Vec<String>> {
-    let configs = load_settled_simple_configs(at)?;
+pub(super) fn remote_names_no_spawn(ctx: Option<&LiveFactContext>, at: &str) -> Option<Vec<String>> {
+    let configs = load_settled_simple_configs(ctx, at)?;
     let mut names = Vec::new();
     for cfg in &configs {
         for r in &cfg.all_remotes {
@@ -1142,8 +1215,8 @@ impl GitCfgLine {
 type CfgChars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
 /// Read `branch.<branch>.fableaseholder` and `branch.<branch>.fableaseends` in one cached config lookup.
-pub(super) fn branch_lease(common: &str, branch: &str) -> Option<(String, Option<String>)> {
-    let cfg = cached_git_config_nofollow(&Path::new(common).join("config")).ok()?;
+pub(super) fn branch_lease(ctx: Option<&LiveFactContext>, common: &str, branch: &str) -> Option<(String, Option<String>)> {
+    let cfg = cached_git_config_in(ctx, &Path::new(common).join("config")).ok()?;
     let holder = cfg.branch_lease_values.get(&(branch.to_owned(), "fableaseholder".to_owned()))?.clone();
     let ends = cfg.branch_lease_values.get(&(branch.to_owned(), "fableaseends".to_owned())).cloned();
     Some((holder, ends))
@@ -1334,16 +1407,16 @@ impl PushScope {
             ..Self::default()
         };
         if !own.contains_key("GIT_CONFIG_NOSYSTEM") && !ctx.environ.contains_key("GIT_CONFIG_NOSYSTEM") {
-            scope.load(&env("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into()), home.as_deref(), true, 0);
+            scope.load(ctx, &env("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into()), home.as_deref(), true, 0);
         }
         if own.contains_key("GIT_CONFIG_GLOBAL") || ctx.environ.contains_key("GIT_CONFIG_GLOBAL") {
             if let Some(path) = env("GIT_CONFIG_GLOBAL") {
-                scope.load(&path, home.as_deref(), true, 0);
+                scope.load(ctx, &path, home.as_deref(), true, 0);
             }
         } else {
             let xdg = env("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
             for path in [xdg.map(|x| x.join("git/config")), home.as_ref().map(|h| h.join(".gitconfig"))].into_iter().flatten() {
-                scope.load(&path, home.as_deref(), true, 0);
+                scope.load(ctx, &path, home.as_deref(), true, 0);
             }
         }
         let picks = ["GIT_DIR", "GIT_COMMON_DIR"];
@@ -1354,13 +1427,13 @@ impl PushScope {
         if let Some(gitdir) = env("GIT_DIR").map(|d| d.to_string_lossy().into_owned()).or_else(|| find_git_dir(dir)) {
             let common = env("GIT_COMMON_DIR").unwrap_or_else(|| PathBuf::from(git_common_dir(&gitdir)));
             let common_cfg_path = common.join("config");
-            let own_cfg = cached_git_config_nofollow(&common_cfg_path).map_err(|_| match picks.into_iter().find(|n| given(n).is_some()) {
+            let own_cfg = cached_git_config_in(Some(ctx), &common_cfg_path).map_err(|_| match picks.into_iter().find(|n| given(n).is_some()) {
                 Some(name) => plain(name, "no git config reads there"),
                 None => format!("the git config of {dir} does not read; mend it (`git config --list` names the line), then push"),
             })?;
-            scope.apply_loaded(&common_cfg_path, &own_cfg, home.as_deref(), true, 0);
+            scope.apply_loaded(ctx, &common_cfg_path, &own_cfg, home.as_deref(), true, 0);
             if scope.has_worktree_config_ext {
-                scope.load(&Path::new(&gitdir).join("config.worktree"), home.as_deref(), own_cfg.has_worktree_config_ext, 0);
+                scope.load(ctx, &Path::new(&gitdir).join("config.worktree"), home.as_deref(), own_cfg.has_worktree_config_ext, 0);
             }
             scope.no_remote_files = ["remotes", "branches"].iter().all(|kind| match fs::read_dir(common.join(kind)) {
                 Ok(mut files) => files.next().is_none(),
@@ -1369,12 +1442,12 @@ impl PushScope {
             scope.top = Path::new(dir).ancestors().find(|d| d.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf);
             scope.branch = head_branch(&gitdir);
         }
-        scope.take_environment(own, &given, home.as_deref())?;
+        scope.take_environment(ctx, own, &given, home.as_deref())?;
         Ok(scope)
     }
 
     /// The config lines the environment holds (git-config(1) GIT_CONFIG_COUNT), which git reads after every file.
-    fn take_environment(&mut self, own: &PushEnv, given: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Result<(), String> {
+    fn take_environment(&mut self, ctx: &LiveFactContext, own: &PushEnv, given: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Result<(), String> {
         let unread = |name: &str| format!("{name} sets a git config line nobody here can read; set it with `git config` in its own command, then push without {name}");
         let held = |name: &str| own.contains_key(name) || given(name).is_some();
         if held("GIT_CONFIG_PARAMETERS") {
@@ -1390,7 +1463,7 @@ impl PushScope {
             let line = GitCfgLine::named(&name, given(&value).unwrap_or_default());
             let settled = !matches!(own.get(&value), Some(None)) && held(&value);
             match (line.section.as_str(), line.key.as_str()) {
-                ("include" | "includeif", "path") if settled => self.include(Path::new("/"), &line, home, true, 0),
+                ("include" | "includeif", "path") if settled => self.include(ctx, Path::new("/"), &line, home, true, 0),
                 _ if settled => self.now.take(line),
                 ("remote", "url" | "pushurl" | "pushdefault") | ("branch", "remote" | "pushremote") | ("url" | "include" | "includeif", _) => {
                     return Err(unread(&value));
@@ -1403,25 +1476,25 @@ impl PushScope {
 
     /// One config file and, as git does at that line, the files it includes: a missing one holds nothing, and one past a
     /// plain local path (or past git's own depth of ten) is `unread`. A conditional include is never evaluated: it may hold.
-    fn load(&mut self, path: &Path, home: Option<&Path>, sure: bool, depth: u8) {
+    fn load(&mut self, ctx: &LiveFactContext, path: &Path, home: Option<&Path>, sure: bool, depth: u8) {
         if path == Path::new("/dev/null") {
             return;
         }
-        let cfg = match fs::canonicalize(path).and_then(|real| cached_git_config_nofollow(&real)) {
+        let cfg = match fs::canonicalize(path).and_then(|real| cached_git_config_in(Some(ctx), &real)) {
             Ok(cfg) => cfg,
             Err(e) => {
                 self.unread |= e.kind() != std::io::ErrorKind::NotFound;
                 return;
             }
         };
-        self.apply_loaded(path, &cfg, home, sure, depth);
+        self.apply_loaded(ctx, path, &cfg, home, sure, depth);
     }
 
-    fn apply_loaded(&mut self, path: &Path, cfg: &CachedGitConfig, home: Option<&Path>, sure: bool, depth: u8) {
+    fn apply_loaded(&mut self, ctx: &LiveFactContext, path: &Path, cfg: &CachedGitConfig, home: Option<&Path>, sure: bool, depth: u8) {
         self.has_worktree_config_ext |= cfg.has_worktree_config_ext;
         for line in &cfg.push_lines {
             if matches!(line.section.as_str(), "include" | "includeif") && line.key == "path" {
-                self.include(path, line, home, sure, depth);
+                self.include(ctx, path, line, home, sure, depth);
             } else if sure {
                 self.now.take(line.clone());
             } else {
@@ -1430,7 +1503,7 @@ impl PushScope {
         }
     }
 
-    fn include(&mut self, from: &Path, line: &GitCfgLine, home: Option<&Path>, sure: bool, depth: u8) {
+    fn include(&mut self, ctx: &LiveFactContext, from: &Path, line: &GitCfgLine, home: Option<&Path>, sure: bool, depth: u8) {
         let target = match (line.value.strip_prefix("~/"), home) {
             (Some(rest), Some(home)) => home.join(rest),
             _ => from.parent().unwrap_or(Path::new("/")).join(&line.value),
@@ -1438,7 +1511,7 @@ impl PushScope {
         if line.value.is_empty() || line.value.starts_with("%(") || target.components().any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"~")) || depth >= 10 {
             self.unread = true;
         } else {
-            self.load(&target, home, sure && line.section == "include", depth + 1);
+            self.load(ctx, &target, home, sure && line.section == "include", depth + 1);
         }
     }
 
@@ -1805,7 +1878,7 @@ fn opt_settled_stamp(path: &Path) -> Option<(Option<GitConfigStamp>, bool)> {
     }
 }
 
-fn ignore_cache_key_and_stamps(dir: &str, path: &str) -> Option<((PathBuf, String), IgnoreStampVec)> {
+fn ignore_cache_key_and_stamps(ctx: Option<&LiveFactContext>, dir: &str, path: &str) -> Option<((PathBuf, String), IgnoreStampVec)> {
     if path.is_empty() || path.contains('\0') {
         return None;
     }
@@ -1824,7 +1897,7 @@ fn ignore_cache_key_and_stamps(dir: &str, path: &str) -> Option<((PathBuf, Strin
     }
     // Decline caching if repo or system config declares core.excludesFile or [include*].
     for cfg_path in [common.join("config"), PathBuf::from("/etc/gitconfig")] {
-        match cached_git_config_nofollow(&cfg_path) {
+        match cached_git_config_in(ctx, &cfg_path) {
             Ok(cfg) if cfg.has_excludes_file || cfg.has_hiderefs_or_include => return None,
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1856,11 +1929,11 @@ fn ignore_cache_key_and_stamps(dir: &str, path: &str) -> Option<((PathBuf, Strin
     Some(((common, rel_str.to_owned()), stamps))
 }
 
-fn read_git_ignored(args: &Value) -> Result<Value, String> {
+fn read_git_ignored(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value, String> {
     let arr = args.as_array().ok_or("git.ignored wants [dir, path]")?;
     let (Some(dir), Some(path)) = (arr.first().and_then(Value::as_str), arr.get(1).and_then(Value::as_str)) else { return Ok(Value::Null); };
     let cache_handle = git_ignored_cache();
-    let cache_probe = ignore_cache_key_and_stamps(dir, path);
+    let cache_probe = ignore_cache_key_and_stamps(ctx, dir, path);
     if let Some((ref key, ref stamps)) = cache_probe {
         if let Ok(mut c) = cache_handle.lock() {
             let hit = c.entries.get(key).and_then(|(_, saved, ignored)| (saved == stamps).then_some(*ignored));
@@ -1880,7 +1953,7 @@ fn read_git_ignored(args: &Value) -> Result<Value, String> {
         _ => None,
     };
     if let (Some(ignored), Some((key, stamps))) = (ans, cache_probe) {
-        if ignore_cache_key_and_stamps(dir, path).is_some_and(|(k2, s2)| k2 == key && s2 == stamps) {
+        if ignore_cache_key_and_stamps(ctx, dir, path).is_some_and(|(k2, s2)| k2 == key && s2 == stamps) {
             if let Ok(mut c) = cache_handle.lock() {
                 if !c.entries.contains_key(&key) && c.entries.len() >= GIT_IGNORED_CACHE_MAX_ENTRIES {
                     if let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) {
@@ -1894,6 +1967,60 @@ fn read_git_ignored(args: &Value) -> Result<Value, String> {
         }
     }
     Ok(ans.map_or(Value::Null, Value::Bool))
+}
+
+/// `git.tracked {dir, paths}`: true ONLY when `dir` sits inside a git checkout and EVERY path in `paths` resolves
+/// (following symlinks via `canonicalize`) to an existing regular file strictly inside that checkout's worktree root
+/// that `git ls-files` tracks. Missing, untracked, symlink-escaping, `.git/*`, or non-checkout paths return false.
+fn read_git_tracked(args: &Value) -> Result<Value, String> {
+    let ask = args.as_object().ok_or("git.tracked wants {dir, paths}")?;
+    let dir = ask.get("dir").and_then(Value::as_str).ok_or("git.tracked wants dir: string")?;
+    let raw_paths = ask.get("paths").and_then(Value::as_array).ok_or("git.tracked wants paths: string[]")?;
+    if !dir.starts_with('/') || raw_paths.is_empty() || raw_paths.len() > 64 {
+        return Ok(Value::Bool(false));
+    }
+    let Some((0, top_raw)) = run_git_bounded(dir, &["rev-parse", "--show-toplevel"], 2.0) else {
+        return Ok(Value::Bool(false));
+    };
+    let top_trimmed = top_raw.trim();
+    if top_trimmed.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    let Ok(top_canon) = fs::canonicalize(top_trimmed) else {
+        return Ok(Value::Bool(false));
+    };
+    let mut rels: Vec<String> = Vec::with_capacity(raw_paths.len());
+    for item in raw_paths {
+        let Some(p) = item.as_str() else { return Ok(Value::Bool(false)); };
+        if p.is_empty() || p.contains('\0') {
+            return Ok(Value::Bool(false));
+        }
+        let joined = if p.starts_with('/') { PathBuf::from(p) } else { Path::new(dir).join(p) };
+        let Ok(canon) = fs::canonicalize(&joined) else { return Ok(Value::Bool(false)); };
+        if !canon.is_file() {
+            return Ok(Value::Bool(false));
+        }
+        let Ok(rel) = canon.strip_prefix(&top_canon) else { return Ok(Value::Bool(false)); };
+        let Some(rel_str) = rel.to_str() else { return Ok(Value::Bool(false)); };
+        if rel_str.is_empty() || rel_str == ".git" || rel_str.starts_with(".git/") {
+            return Ok(Value::Bool(false));
+        }
+        let owned = rel_str.to_string();
+        if !rels.contains(&owned) {
+            rels.push(owned);
+        }
+    }
+    if rels.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    let Some(top_str) = top_canon.to_str() else { return Ok(Value::Bool(false)); };
+    let mut git_args: Vec<&str> = vec!["--literal-pathspecs", "ls-files", "-z", "--full-name", "--"];
+    git_args.extend(rels.iter().map(String::as_str));
+    let Some((0, out)) = run_git_bounded(top_str, &git_args, 2.0) else {
+        return Ok(Value::Bool(false));
+    };
+    let tracked: std::collections::HashSet<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
+    Ok(Value::Bool(rels.iter().all(|r| tracked.contains(r.as_str()))))
 }
 
 fn str_list(obj: &Map<String, Value>, key: &str, lower: bool) -> Vec<String> {
@@ -2314,25 +2441,29 @@ fn proj_path(v: &Value) -> Option<String> {
         .and_then(Value::as_str).map(|p| realpath(p).unwrap_or_else(|_| p.to_string()))
 }
 
-fn read_shared_top(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let obj = args.as_object().ok_or("shared.top wants object")?;
-    let (path, rail) = (obj.get("path").and_then(Value::as_str).unwrap_or(""), obj.get("rail_profile").and_then(Value::as_str).unwrap_or(""));
-    if !path.starts_with('/') { return Ok(Value::Null); }
-    let Some(gitdir) = find_git_dir(&realpath(path).unwrap_or_else(|_| path.to_string())) else { return Ok(Value::Null); };
+pub(crate) fn shared_top_of(ctx: &LiveFactContext, path: &str, rail: &str) -> Option<String> {
+    if !path.starts_with('/') { return None; }
+    let gitdir = find_git_dir(&realpath(path).unwrap_or_else(|_| path.to_string()))?;
     let gd = Path::new(&gitdir);
     if gd.join("commondir").is_file() || !fs::read_dir(gd.join("worktrees")).ok().is_some_and(|mut it| it.next().is_some()) {
-        return Ok(Value::Null);
+        return None;
     }
-    let Some(top) = gd.parent().and_then(Path::to_str) else { return Ok(Value::Null); };
-    let profile = cached_git_config_nofollow(&gd.join("config"))
+    let top = gd.parent().and_then(Path::to_str)?;
+    let profile = cached_git_config_in(Some(ctx), &gd.join("config"))
         .ok()
         .and_then(|cfg| cfg.guard_profile.clone());
     if !profile.is_some_and(|p| rail.split(',').map(str::trim).any(|w| !w.is_empty() && w == p)) {
-        return Ok(Value::Null);
+        return None;
     }
     let top_real = realpath(top).unwrap_or_else(|_| top.to_string());
     let reg = cached_registry(ctx).roots.iter().any(|(root, _)| root == &top_real);
-    Ok(if reg { Value::String(top_real) } else { Value::Null })
+    reg.then_some(top_real)
+}
+
+fn read_shared_top(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let obj = args.as_object().ok_or("shared.top wants object")?;
+    let (path, rail) = (obj.get("path").and_then(Value::as_str).unwrap_or(""), obj.get("rail_profile").and_then(Value::as_str).unwrap_or(""));
+    Ok(shared_top_of(ctx, path, rail).map_or(Value::Null, Value::String))
 }
 
 fn guard_profile(config: &str) -> Option<String> {
@@ -2484,23 +2615,26 @@ fn read_shared_followed(ctx: &LiveFactContext, _: &Value) -> Result<Value, Strin
     Ok(path.map_or(Value::Null, |p| Value::String(realpath(&p).unwrap_or(p))))
 }
 
-fn read_shared_opted_in(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let obj = args.as_object().ok_or("shared.opted_in wants object")?;
-    let (top, opted) = (obj.get("top").and_then(Value::as_str).unwrap_or(""), str_list(obj, "projects", false));
-    if opted.is_empty() || top.is_empty() { return Ok(Value::Bool(false)); }
+pub(crate) fn shared_opted_in(ctx: &LiveFactContext, top: &str, opted: &[String]) -> bool {
+    if opted.is_empty() || top.is_empty() { return false; }
     let base = Path::new(top).file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if opted.iter().any(|p| p == base) { return Ok(Value::Bool(true)); }
+    if opted.iter().any(|p| p == base) { return true; }
     let top_real = realpath(top).unwrap_or_else(|_| top.to_string());
     let reg = cached_registry(ctx);
-    let hit = reg.roots.iter().any(|(root, k)| {
+    reg.roots.iter().any(|(root, k)| {
         root == &top_real
             && opted.iter().any(|p| {
                 p == k
                     || reg.projects.get(k).and_then(|v| v.get("name")).and_then(Value::as_str)
                         == Some(p.as_str())
             })
-    });
-    Ok(Value::Bool(hit))
+    })
+}
+
+fn read_shared_opted_in(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let obj = args.as_object().ok_or("shared.opted_in wants object")?;
+    let (top, opted) = (obj.get("top").and_then(Value::as_str).unwrap_or(""), str_list(obj, "projects", false));
+    Ok(Value::Bool(shared_opted_in(ctx, top, &opted)))
 }
 
 fn read_claims_state(ctx: &LiveFactContext) -> Result<Value, String> {
@@ -3169,15 +3303,15 @@ mod git_facts_security_tests {
         let _clock_guard = ClockShiftGuard(prev_shift);
 
         let ig_cold = count_bounded_spawns(&|| {
-            assert_eq!(read_git_ignored(&json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
-            assert_eq!(read_git_ignored(&json!([at, "untracked.rs"])).unwrap(), Value::Bool(false));
+            assert_eq!(read_git_ignored(None, &json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
+            assert_eq!(read_git_ignored(None, &json!([at, "untracked.rs"])).unwrap(), Value::Bool(false));
         });
         assert_eq!(ig_cold, 2, "cold git.ignored spawns once per distinct path");
 
         let ig_warm = count_bounded_spawns(&|| {
             for _ in 0..10 {
-                assert_eq!(read_git_ignored(&json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
-                assert_eq!(read_git_ignored(&json!([at, "untracked.rs"])).unwrap(), Value::Bool(false));
+                assert_eq!(read_git_ignored(None, &json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
+                assert_eq!(read_git_ignored(None, &json!([at, "untracked.rs"])).unwrap(), Value::Bool(false));
             }
         });
         assert_eq!(ig_warm, 0, "20 warm settled git.ignored calls must spawn 0 git children");
@@ -3185,7 +3319,7 @@ mod git_facts_security_tests {
         // Editing .gitignore must invalidate immediately (returning true for untracked.rs).
         fs::write(dir.join(".gitignore"), "*.tmp\n*.rs\n").unwrap();
         assert_eq!(
-            read_git_ignored(&json!([at, "untracked.rs"])).unwrap(),
+            read_git_ignored(None, &json!([at, "untracked.rs"])).unwrap(),
             Value::Bool(true),
             "editing .gitignore must invalidate git.ignored cache immediately"
         );
@@ -3194,7 +3328,7 @@ mod git_facts_security_tests {
         fs::write(dir.join("x.tmp"), "tracked\n").unwrap();
         run(&["add", "-f", "x.tmp"]);
         assert_eq!(
-            read_git_ignored(&json!([at, "x.tmp"])).unwrap(),
+            read_git_ignored(None, &json!([at, "x.tmp"])).unwrap(),
             Value::Bool(false),
             "updating .git/index must invalidate git.ignored cache immediately"
         );
@@ -3313,7 +3447,7 @@ mod git_facts_security_tests {
         TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(5 * NS_PER_SEC));
 
         let assert_mine = |holder: &str| {
-            assert_eq!(branch_lease(common, "lane/mine"), Some((holder.into(), Some("2026-12-25T00:00:00Z".into()))));
+            assert_eq!(branch_lease(None, common, "lane/mine"), Some((holder.into(), Some("2026-12-25T00:00:00Z".into()))));
         };
         assert_mine("seat-a");
 
@@ -3339,9 +3473,158 @@ mod git_facts_security_tests {
         fs::write(&decoy, &body).unwrap();
         fs::remove_file(&cfg_path).unwrap();
         std::os::unix::fs::symlink(&decoy, &cfg_path).unwrap();
-        assert_eq!(branch_lease(common, "lane/mine"), None);
+        assert_eq!(branch_lease(None, common, "lane/mine"), None);
 
         TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(0));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: live fleetd-front spawns git config/remote on every attribution check in fleet because
+    /// load_settled_simple_configs declines whenever extensions.worktreeConfig=true or config is unsettled.
+    #[test]
+    fn worktree_config_ext_remote_and_push_target_no_spawn() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-hooks-wtcfg-attr-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&top).unwrap();
+        let top = fs::canonicalize(&top).unwrap();
+        let repo = top.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let sh = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("f.txt"), "1\n").unwrap();
+        sh(&repo, &["add", "f.txt"]);
+        sh(&repo, &["commit", "-q", "-m", "init"]);
+        sh(&repo, &["remote", "add", "origin", "https://example.invalid/repo.git"]);
+        sh(&repo, &["config", "--local", "extensions.worktreeConfig", "true"]);
+        let wt = top.join("wt-sparse");
+        sh(&repo, &["worktree", "add", "-q", "-b", "lane/x", wt.to_str().unwrap()]);
+        sh(&wt, &["config", "--worktree", "core.sparseCheckout", "true"]);
+
+        let at = wt.to_str().unwrap();
+        assert_eq!(default_push_target_no_spawn(None, at, Some("lane/x")), Some("origin".to_owned()));
+        assert_eq!(remote_urls_no_spawn(None, at, "origin", true), Some(vec!["https://example.invalid/repo.git".to_owned()]));
+        assert_eq!(remote_names_no_spawn(None, at), Some(vec!["origin".to_owned()]));
+
+        // Per-worktree override in config.worktree must be respected.
+        sh(&wt, &["config", "--worktree", "branch.lane/x.pushRemote", "fork"]);
+        assert_eq!(default_push_target_no_spawn(None, at, Some("lane/x")), Some("fork".to_owned()));
+
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    /// danger: stuck: unsettled .git/config re-reads 600+ KiB once per rung inside the same hook call
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsettled_git_config_is_read_once_within_one_hook_call_and_invalidates_on_edit() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-hooks-unsettled-cfg-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let repo = top.join("repo");
+        let gd = repo.join(".git");
+        fs::create_dir_all(gd.join("worktrees/wt1")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut body = String::from("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n[fab \"guard\"]\n\tprofile = fleet\n[branch \"lane/mine\"]\n\tfableaseholder = seat-a\n");
+        for i in 0..4000 {
+            body.push_str(&format!("[branch \"lane/o-{i:05}\"]\n\tremote = origin\n\tmerge = refs/heads/lane/o-{i:05}\n"));
+        }
+        let cfg_path = gd.join("config");
+        fs::write(&cfg_path, &body).unwrap();
+        let cfg_len = body.len() as u64;
+        assert!(cfg_len > 250_000, "fixture must be > 250 KiB, got {cfg_len}");
+
+        let ctx = LiveFactContext::new(
+            top.join("global"),
+            top.join("state"),
+            crate::facts::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &crate::Object::new(), None),
+            crate::Object::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            crate::facts::FactCaps::default(),
+            None,
+        );
+        let repo_s = repo.to_string_lossy().into_owned();
+        // Warm the process-wide settings catalog OnceLock before measuring thread rchar.
+        let _ = fleetd_store::store_jit::racy_s(&ctx.global_dir);
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..4 {
+            let _ = shared_top_of(&ctx, &repo_s, "fleet");
+            let _ = read_git_remote_slugs(&ctx, &json!(repo_s)).unwrap();
+        }
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(
+            delta < cfg_len + 128 * 1024,
+            "8 fact reads over unsettled {cfg_len}-byte .git/config inside one hook call read {delta} B (expected 1 read)"
+        );
+
+        // A mid-call edit must invalidate immediately via symlink_metadata stamp.
+        let edited = body.replace("https://github.com/org/repo.git", "https://github.com/org/repo2.git");
+        fs::write(&cfg_path, &edited).unwrap();
+        let slugs = read_git_remote_slugs(&ctx, &json!(repo_s)).unwrap();
+        assert_eq!(slugs["origin"], json!("org/repo2"));
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    /// danger: stuck: GIT_CONFIG_CACHE_MAX_ENTRIES=64 evicts hot 697 KiB repo configs while 80% of its 8 MiB byte cap sits unused
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_config_cache_holds_over_64_small_configs_within_byte_cap() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-git-cfg-cap-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&top).unwrap();
+
+        let mut big = String::from("[core]\n\trepositoryformatversion = 0\n[branch \"lane/hot\"]\n\tfableaseholder = seat-a\n");
+        for i in 0..3600 {
+            big.push_str(&format!("[branch \"lane/b-{i:05}\"]\n\tremote = origin\n\tmerge = refs/heads/lane/b-{i:05}\n"));
+        }
+        let big_dir = top.join("big");
+        fs::create_dir_all(&big_dir).unwrap();
+        let big_cfg = big_dir.join("config");
+        fs::write(&big_cfg, &big).unwrap();
+        assert!(big.len() > 250_000, "big config must be > 250 KiB");
+
+        let mut small_dirs = Vec::with_capacity(80);
+        for i in 0..80 {
+            let d = top.join(format!("small-{i:03}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("config"), "[core]\n\trepositoryformatversion = 0\n").unwrap();
+            small_dirs.push(d);
+        }
+
+        struct ShiftGuard(i64);
+        impl Drop for ShiftGuard {
+            fn drop(&mut self) {
+                TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.replace(10 * NS_PER_SEC));
+        let _guard = ShiftGuard(prev);
+
+        // Warm big config, then touch 80 tiny configs (still well under 8 MiB byte cap).
+        assert_eq!(branch_lease(None, big_dir.to_str().unwrap(), "lane/hot"), Some(("seat-a".into(), None)));
+        for d in &small_dirs {
+            let _ = branch_lease(None, d.to_str().unwrap(), "lane/none");
+        }
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        assert_eq!(branch_lease(None, big_dir.to_str().unwrap(), "lane/hot"), Some(("seat-a".into(), None)));
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let _ = fs::remove_dir_all(&top);
+        assert!(
+            delta < 16 * 1024,
+            "hot 250+ KiB repo config was evicted after 80 tiny configs: re-read {delta} B (expected < 16 KiB cache hit)"
+        );
     }
 }

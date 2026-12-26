@@ -10,8 +10,8 @@
 //! at both ends of the length it had when the fork started, and no record naming the fork's id among what was appended.
 //!
 //! Warmth is read from the transcript itself: the age of its last model request against the cache TTL its last cache
-//! write names (a 5-minute write caps it at 300 s), never above `experts.ask_warm_ttl_s`. A cold session is refused by
-//! name unless the caller passes --cold, because a fork of it pays for the whole context again.
+//! write names (a 5-minute write caps it at 300 s), never above `experts.ask_warm_ttl_s`. Warm or cold, a
+//! fork writes the whole context again, so an ask is refused by its size (`experts.ask_max_tokens`), not by its age.
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -32,6 +32,12 @@ const WITNESS_WINDOW: u64 = 1 << 20;
 
 /// The bytes of appended transcript read at once when looking for the fork's id in it.
 const SCAN_CHUNK: u64 = 8 << 20;
+
+/// Minimum transcript size before searching backward for a self-contained post-`compact_boundary` tail.
+const COMPACT_COPY_MIN_BYTES: u64 = 4 << 20;
+
+/// Progressive reverse-tail spans for locating a self-contained post-`compact_boundary` copy (zero re-reads).
+const COMPACT_COPY_STEPS: [u64; 4] = [2 << 20, 8 << 20, 32 << 20, 64 << 20];
 
 /// What the transcript says about the session a fork would resume.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,20 +115,23 @@ pub fn warmth(bytes: &[u8], now: f64, ttl_setting: f64) -> Warmth {
     Warmth { last_request: last, age_s, ttl_s, tier_s: tier, warm: age_s.is_some_and(|a| a < ttl_s), context_tokens: context, model, cwd }
 }
 
-/// [`warmth`] of the transcript at `path`, read from its tail: the newest [`WARMTH_SPAN`] bytes first, four times as many
-/// each time a fact (the last request, its cwd, the tier of the last cache write) is not yet in them, up to the whole file.
-pub fn read_warmth(path: &Path, now: f64, ttl_setting: f64) -> Result<Warmth, String> {
+/// [`warmth`] of the transcript at `path`, read from its tail: the newest [`WARMTH_SPAN`] bytes first, four times as many each time a fact (the last request, its cwd, the tier of the last cache write) is not yet in them, up to the whole file.
+pub fn read_warmth(path: &Path, now: f64, ttl_setting: f64, stop_at_foreign_model: bool) -> Result<Warmth, String> {
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), false).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
     let mut span = WARMTH_SPAN.min(len);
-    loop {
-        let bytes = read_at(&file, len - span, span).map_err(|e| format!("{}: {e}", path.display()))?;
-        let w = warmth(&bytes, now, ttl_setting);
-        if span == len || (w.last_request.is_some() && w.cwd.is_some() && w.tier_s.is_some()) {
-            return Ok(w);
-        }
+    let mut w = warmth(&read_at(&file, len - span, span).map_err(|e| format!("{}: {e}", path.display()))?, now, ttl_setting);
+    while span != len
+        && !(w.last_request.is_some() && w.cwd.is_some() && w.tier_s.is_some())
+        && !(stop_at_foreign_model && w.model.as_deref().is_some_and(|m| !is_claude_model(m)))
+    {
         span = span.saturating_mul(4).min(len);
+        w = warmth(&read_at(&file, len - span, span).map_err(|e| format!("{}: {e}", path.display()))?, now, ttl_setting);
     }
+    if w.context_tokens == 0 {
+        w.context_tokens = crate::experts::transcript_tokens(len);
+    }
+    Ok(w)
 }
 
 fn read_at(file: &std::fs::File, at: u64, n: u64) -> std::io::Result<Vec<u8>> {
@@ -135,6 +144,11 @@ fn read_at(file: &std::fs::File, at: u64, n: u64) -> std::io::Result<Vec<u8>> {
 /// not `.` or `..`.
 pub fn valid_session(sid: &str) -> bool {
     !sid.is_empty() && !sid.starts_with('-') && !matches!(sid, "." | "..") && !sid.bytes().any(|b| b == b'/' || b == b'\\' || b == 0 || b.is_ascii_control())
+}
+
+/// Whether a model word names a Claude model.
+pub fn is_claude_model(model: &str) -> bool {
+    model.trim().to_lowercase().starts_with("claude")
 }
 
 /// The transcript of `sid` under the first Claude config home that holds one (`<home>/projects/<project>/<sid>.jsonl`,
@@ -371,6 +385,11 @@ pub struct Answer {
     pub fork_session: Option<String>,
     /// The first request's usage: input, cache read, cache write.
     pub first_usage: Value,
+    /// The whole run's usage, as the fork's result record totals it; null when it wrote none.
+    pub usage: Value,
+    /// The model the fork's own stream initialized with (its `system init` record): what the fork asked with, which is
+    /// not always the model the ask named — the live session's launch flags carry their own `--model`.
+    pub init_model: Option<String>,
     /// Seconds from the ask's start to the fork's start, and the fork's own run.
     pub prep_s: f64,
     pub elapsed_s: f64,
@@ -491,6 +510,212 @@ fn keep_stream(path: &Path, out: &[u8], keep: usize) -> Result<(), String> {
     file.write_all(tail).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The records before a compact boundary that it names as kept (`compactMetadata.preservedSegment` and
+/// `preservedMessages`: Claude Code links them in again after the summary). Not `allUuids`, which also names records that
+/// were never written. The anchor they are linked to is the summary after the boundary, so it is not one of them.
+fn kept_uuids(boundary: &Value) -> std::collections::HashSet<String> {
+    let mut kept = std::collections::HashSet::new();
+    let Some(meta) = boundary.get("compactMetadata") else { return kept };
+    for part in ["preservedSegment", "preservedMessages"].iter().filter_map(|p| meta.get(*p)) {
+        let named = ["headUuid", "tailUuid"].iter().filter_map(|k| part.get(*k));
+        let listed = part.get("uuids").and_then(Value::as_array).into_iter().flatten();
+        kept.extend(named.chain(listed).filter_map(Value::as_str).map(str::to_owned));
+    }
+    for anchor in ["preservedSegment", "preservedMessages"].iter().filter_map(|p| meta.get(*p)?.get("anchorUuid")?.as_str()) {
+        kept.remove(anchor);
+    }
+    kept
+}
+
+/// Find the newest main-chain `compact_boundary` line in `buf` whose following records form a
+/// self-contained `parentUuid` chain (resolving both `uuid` and Claude Code v2.1 `copyOf` aliases)
+/// from the newest main-chain record back to that `compact_boundary`. Returns its byte offset in `buf`.
+fn self_contained_compact_tail(buf: &[u8]) -> Option<usize> {
+    use std::collections::{HashMap, HashSet};
+
+    let needle = b"compact_boundary";
+    let mut search_end = buf.len();
+    while search_end >= needle.len() {
+        let pos = buf[..search_end]
+            .windows(needle.len())
+            .rposition(|w| w == needle)?;
+        let line_start = buf[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let line_end = buf[pos..].iter().position(|&b| b == b'\n').map_or(buf.len(), |i| pos + i);
+        search_end = line_start;
+        let Ok(cb) = fleetd_infra::json::decode::<Value>(&buf[line_start..line_end]) else {
+            continue;
+        };
+        let is_main_cb = cb.get("type").and_then(Value::as_str) == Some("system")
+            && cb.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+            && cb.get("isSidechain").and_then(Value::as_bool) != Some(true)
+            && cb.get("parentUuid").is_none_or(Value::is_null);
+        let Some(cb_uuid) = is_main_cb
+            .then(|| cb.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .flatten()
+        else {
+            continue;
+        };
+
+        let mut by_id: HashMap<String, Option<String>> = HashMap::new();
+        let mut last_main: Option<String> = None;
+        for raw in buf[line_start..].split(|&b| b == b'\n') {
+            if raw.is_empty() {
+                continue;
+            }
+            let Ok(rec) = fleetd_infra::json::decode::<Value>(raw) else {
+                continue;
+            };
+            let Some(uuid) = rec.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let parent = rec
+                .get("parentUuid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            by_id.insert(uuid.to_owned(), parent.clone());
+            if let Some(copy_of) = rec.get("copyOf").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                by_id.entry(copy_of.to_owned()).or_insert(parent);
+            }
+            let main_kind = matches!(
+                rec.get("type").and_then(Value::as_str),
+                Some("user" | "assistant" | "attachment" | "system")
+            );
+            if main_kind && rec.get("isSidechain").and_then(Value::as_bool) != Some(true) {
+                last_main = Some(uuid.to_owned());
+            }
+        }
+
+        let Some(mut cur) = last_main else { continue };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut reached_cb = false;
+        while seen.insert(cur.clone()) {
+            if cur == cb_uuid {
+                reached_cb = true;
+                break;
+            }
+            match by_id.get(&cur).and_then(|p| p.as_ref()) {
+                Some(parent) => cur = parent.clone(),
+                None => break,
+            }
+        }
+        if reached_cb {
+            // The records the boundary names as kept lie before it, and a resume loads them too: the cut starts at the
+            // earliest. One not in these bytes: no cut here, the caller reads farther back or copies the whole file.
+            let mut kept = kept_uuids(&cb);
+            let (mut offset, mut from) = (line_start, line_start);
+            for line in buf[..line_start].split_inclusive(|&b| b == b'\n').rev() {
+                if kept.is_empty() {
+                    break;
+                }
+                offset -= line.len();
+                let found = fleetd_infra::json::decode::<Value>(line.trim_ascii_end()).ok()
+                    .and_then(|rec| rec.get("uuid").and_then(Value::as_str).map(|u| kept.remove(u)));
+                if found == Some(true) {
+                    from = offset;
+                }
+            }
+            return kept.is_empty().then_some(from);
+        }
+    }
+    None
+}
+
+/// The bytes of `author`'s `0..end` from its newest self-contained main-chain `compact_boundary` (and what that boundary
+/// keeps), reading back from `end` in `steps`; None when no such cut is in them. The one cut an ask's fork copy and a
+/// restart's small copy ([`small_copy`]) share.
+fn compact_tail(author: &std::fs::File, end: u64, steps: &[u64]) -> std::io::Result<Option<Vec<u8>>> {
+    let mut tail: Vec<u8> = Vec::new();
+    let mut covered: u64 = 0;
+    for &step in steps {
+        let target = step.min(end);
+        if target <= covered {
+            break;
+        }
+        let mut prefix = read_at(author, end - target, target - covered)?;
+        prefix.extend_from_slice(&tail);
+        tail = prefix;
+        covered = target;
+        let valid_start = if covered < end {
+            tail.iter().position(|&b| b == b'\n').map_or(tail.len(), |i| i + 1)
+        } else {
+            0
+        };
+        if let Some(rel) = self_contained_compact_tail(&tail[valid_start..]) {
+            tail.drain(..valid_start + rel);
+            if covered >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+                fleetd_infra::fs::fadvise_dontneed_range(author, end - covered, covered);
+            }
+            return Ok(Some(tail));
+        }
+    }
+    Ok(None)
+}
+
+/// How far back a restart's small copy reads for its compaction boundary.
+const RESTART_COPY_STEPS: [u64; 5] = [2 << 20, 8 << 20, 32 << 20, 128 << 20, 256 << 20];
+
+/// Write at `new` the conversation of `old` (session `old_id`) from its last compaction on, as session `new_id`: its
+/// complete records from the newest self-contained `compact_boundary`, each naming `new_id`. Claude Code loads no more of
+/// a large transcript than that. `old` is only read. Err, with nothing left at `new`, whenever the copy cannot be proven:
+/// no such boundary, ids of two lengths, `old` written while it was read, or a write that did not hold (a full disk).
+// writes: <the agent's claude home>/projects, a new file only; asked fleet seat relaunch
+pub(crate) fn small_copy(old: &Path, new: &Path, old_id: &str, new_id: &str) -> Result<u64, String> {
+    let said = |e: std::io::Error| format!("{}: {e}", old.display());
+    if old_id.len() != new_id.len() {
+        return Err(format!("session {old_id} is not named by a uuid"));
+    }
+    let author = fleetd_infra::fs::open_no_follow(old, std::fs::OpenOptions::new().read(true), false).map_err(said)?;
+    let end = author.metadata().map_err(said)?.len();
+    let mut tail = compact_tail(&author, end, &RESTART_COPY_STEPS).map_err(said)?
+        .ok_or_else(|| format!("no self-contained compaction boundary in its last {} MB", RESTART_COPY_STEPS[RESTART_COPY_STEPS.len() - 1] >> 20))?;
+    tail.truncate(tail.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1));
+    if tail.is_empty() || tail.len() as u64 >= end {
+        return Err("a copy from its last compaction would be no smaller".to_owned());
+    }
+    for key in ["sessionId", "session_id"] {
+        let (from, to) = (format!("\"{key}\":\"{old_id}\""), format!("\"{key}\":\"{new_id}\""));
+        let mut at = 0;
+        while let Some(found) = tail[at..].windows(from.len()).position(|w| w == from.as_bytes()) {
+            at += found;
+            tail[at..at + from.len()].copy_from_slice(to.as_bytes());
+            at += from.len();
+        }
+    }
+    if author.metadata().map_err(said)?.len() != end {
+        return Err(format!("{} was written while it was copied", old.display()));
+    }
+    let part = new.with_extension("part");
+    let wrote = fleetd_infra::fs::open_no_follow(&part, std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600), false)
+        .and_then(|mut file| file.write_all(&tail).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&part, new));
+    wrote.map(|()| tail.len() as u64).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("the copy {}: {e}", new.display())
+    })
+}
+
+/// Copy the resumable prefix of `author` (`0..end`) into `dest`. For large compacted transcripts,
+/// copies only the verified self-contained tail from the newest main-chain `compact_boundary`
+/// (avoiding multi-GB ext4 copies while falling back cleanly to `0..end` when uncompacted or
+/// whenever any parent reference crosses before the boundary).
+fn copy_for_fork(author: &std::fs::File, end: u64, dest: &mut std::fs::File) -> std::io::Result<u64> {
+    if end > COMPACT_COPY_MIN_BYTES {
+        if let Some(tail) = compact_tail(author, end, &COMPACT_COPY_STEPS)? {
+            dest.write_all(&tail)?;
+            return Ok(tail.len() as u64);
+        }
+    }
+    let copied = std::io::copy(&mut std::io::Read::take(author, end), dest)?;
+    if copied != end {
+        return Err(std::io::Error::other(format!("took {copied} of {end} bytes")));
+    }
+    if end >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed_range(author, 0, end);
+    }
+    Ok(copied)
+}
+
 /// Ask `question` of the session `sid`, whose transcript is `transcript`, on Claude Code's unsaved fork of a copy of it
 /// named `copy_id`. Every ending after the fork ran says whether the author's transcript held.
 // writes: fleet's own
@@ -524,10 +749,7 @@ pub fn ask(transcript: &Path, sid: &str, question: &str, run: &Run, copy_id: &st
     let mut dest = fleetd_infra::fs::open_no_follow(&copy_path, std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600), false)
         .map_err(|e| format!("the fork's copy {}: {e}", copy_path.display()))?;
     let copy = Removed(copy_path);
-    let copied = std::io::copy(&mut std::io::Read::take(&author, end), &mut dest).map_err(|e| format!("the fork's copy {}: {e}", copy.0.display()))?;
-    if copied != end {
-        return Err(format!("the fork's copy {} took {copied} of {end} bytes", copy.0.display()).into());
-    }
+    copy_for_fork(&author, end, &mut dest).map_err(|e| format!("the fork's copy {}: {e}", copy.0.display()))?;
     drop((dest, author));
 
     let mut cmd = claude_command(&run.claude_exe);
@@ -547,7 +769,7 @@ pub fn ask(transcript: &Path, sid: &str, question: &str, run: &Run, copy_id: &st
     if let Err(why) = keep_stream(&run.stream_file, &done.out, run.stream_keep_bytes) {
         eprintln!("fleet expert ask: the fork's stream was not kept: {why}");
     }
-    let (result_text, fork_session, first_usage, failed) = read_stream(&done.out);
+    let (result_text, fork_session, first_usage, usage, init_model, failed) = read_stream(&done.out);
     // The first reply that ended a turn is the answer; the result record is the fallback for a stream with no such reply.
     let first = first_answer(&done.out);
     let (text, failed) = if first.is_some() { (first, false) } else { (result_text, failed) };
@@ -565,7 +787,7 @@ pub fn ask(transcript: &Path, sid: &str, question: &str, run: &Run, copy_id: &st
     if text.trim().is_empty() {
         return Err(failed_with(format!("the fork ended with no answer: {}", ending(&done.out))));
     }
-    Ok(Answer { text, fork_session, first_usage, prep_s, elapsed_s, author_untouched })
+    Ok(Answer { text, fork_session, first_usage, usage, init_model, prep_s, elapsed_s, author_untouched })
 }
 
 /// A fork run that may end at its answer: what [`fleetd_infra::child::Bounded`] holds, and whether the answer arrived
@@ -821,9 +1043,10 @@ fn result_failed(rec: &Value) -> bool {
     rec.get("is_error").and_then(Value::as_bool).unwrap_or(false) || rec.get("subtype").and_then(Value::as_str).is_some_and(|s| s != "success")
 }
 
-/// The answer, the fork's id, the first request's usage and whether the result is an error, from stream-json lines.
-fn read_stream(out: &[u8]) -> (Option<String>, Option<String>, Value, bool) {
-    let (mut text, mut sid, mut first, mut failed) = (None, None, Value::Null, false);
+/// The answer, the fork's id, the first request's usage, the fork's init model and whether the result is an error,
+/// from stream-json lines.
+fn read_stream(out: &[u8]) -> (Option<String>, Option<String>, Value, Value, Option<String>, bool) {
+    let (mut text, mut sid, mut first, mut total, mut init_model, mut failed) = (None, None, Value::Null, Value::Null, None, false);
     for line in out.split(|b| *b == b'\n') {
         let Ok(rec) = fleetd_infra::json::decode::<Value>(line) else { continue };
         let kind = rec.get("type").and_then(Value::as_str).unwrap_or("");
@@ -840,14 +1063,18 @@ fn read_stream(out: &[u8]) -> (Option<String>, Option<String>, Value, bool) {
                     });
                 }
             }
+            "system" if init_model.is_none() && rec.get("subtype").and_then(Value::as_str) == Some("init") => {
+                init_model = rec.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned);
+            }
             "result" => {
                 failed = result_failed(&rec);
+                total = rec["usage"].clone();
                 text = rec.get("result").and_then(Value::as_str).map(str::to_owned);
             }
             _ => {}
         }
     }
-    (text, sid, first, failed)
+    (text, sid, first, total, init_model, failed)
 }
 
 #[cfg(test)]
@@ -885,6 +1112,32 @@ mod tests {
         let synth = rec("2026-12-18T09:00:00Z", "<synthetic>", 0, 0);
         let w = warmth(synth.as_bytes(), t0, 3600.0);
         assert_eq!((w.age_s, w.warm, w.model), (None, false, None));
+    }
+
+    #[test]
+    fn read_warmth_stops_at_a_foreign_model_but_scans_on_for_a_claude_one() {
+        let dir = std::env::temp_dir().join(format!("warmth-foreign-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = crate::experts::parse_iso(Some(&json!("2026-12-18T09:00:00Z"))).unwrap() + 60.0;
+        // Over WARMTH_SPAN so the first tail window cannot hold the file: the newest request — no cwd of its own and
+        // no cache-write tier near it — ends the transcript, and the cwd and tier facts sit at its head.
+        let deep = json!({"type":"assistant","timestamp":"2026-12-18T08:00:00Z","cwd":"/deep","message":{"model":"claude-old","usage":{"input_tokens":2,"cache_read_input_tokens":1000,"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_1h_input_tokens":50,"ephemeral_5m_input_tokens":0}}}}).to_string();
+        let pad = json!({"type":"user","pad":"x".repeat((WARMTH_SPAN + (1 << 20)) as usize)}).to_string();
+        for model in ["glm-5.4", "claude-test-1"] {
+            let path = dir.join(format!("{model}.jsonl"));
+            let newest = json!({"type":"assistant","timestamp":"2026-12-18T09:00:00Z","message":{"model":model,"usage":{"input_tokens":2,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0}}}}).to_string();
+            std::fs::write(&path, format!("{deep}\n{pad}\n{newest}\n")).unwrap();
+            let early = read_warmth(&path, now, 3600.0, true).unwrap();
+            assert_eq!(early.model.as_deref(), Some(model));
+            let full = read_warmth(&path, now, 3600.0, false).unwrap();
+            assert_eq!((full.cwd.as_deref(), full.tier_s), (Some("/deep"), Some(3600.0)), "the unscoped scan still reaches the deep facts");
+            if is_claude_model(model) {
+                assert_eq!((early.cwd.as_deref(), early.tier_s), (Some("/deep"), Some(3600.0)), "a Claude model never stops the scan early");
+            } else {
+                assert!(early.cwd.is_none() && early.tier_s.is_none(), "a foreign model's partial warmth keeps only what the tail held");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -949,6 +1202,48 @@ mod tests {
         assert_eq!(progress(out), "its stream had shown 0 model replies and the system events [init, status, compact_boundary]");
     }
 
+
+    /// danger: lost-data: a seat resumed on a copy that is not its conversation, or a copy that wrote into the old file.
+    #[test]
+    fn a_small_copy_holds_the_last_compaction_on_under_the_new_id_and_leaves_the_old_file_alone() {
+        let (old_id, new_id) = ("00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b");
+        let dir = std::env::temp_dir().join(format!("small-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.jsonl"), dir.join("new.jsonl"));
+        let row = |v: Value| v.to_string() + "\n";
+        let before = row(json!({"type": "user", "uuid": "a", "sessionId": old_id, "message": "BEFORE"}));
+        let after = row(json!({"type": "system", "subtype": "compact_boundary", "uuid": "b", "parentUuid": null, "sessionId": old_id}))
+            + &row(json!({"type": "user", "uuid": "c", "parentUuid": "b", "sessionId": old_id, "message": format!("said of {old_id}")}))
+            + &row(json!({"type": "custom-title", "customTitle": "t", "sessionId": old_id}));
+        std::fs::write(&old, before.clone() + &after).unwrap();
+        let size = small_copy(&old, &new, old_id, new_id).unwrap();
+        let copy = std::fs::read_to_string(&new).unwrap();
+        assert_eq!(copy, after.replace(&format!("\"sessionId\":\"{old_id}\""), &format!("\"sessionId\":\"{new_id}\"")), "from the boundary on, and only the ids move");
+        assert!(size as usize == copy.len() && copy.contains(&format!("said of {old_id}")));
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), before.clone() + &after);
+        // No boundary, or a boundary at the first byte: no copy, and nothing left behind.
+        for text in [before, after] {
+            std::fs::write(&old, text).unwrap();
+            assert!(small_copy(&old, &dir.join("none.jsonl"), old_id, new_id).is_err());
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: lost-data: a cut at the boundary left out the records it keeps, so the expert lost its newest turns.
+    #[test]
+    fn the_cut_starts_at_the_first_record_the_newest_boundary_keeps() {
+        let user = |uuid: &str, parent: &str| json!({"type": "user", "uuid": uuid, "parentUuid": parent}).to_string() + "\n";
+        let boundary = |uuid: &str, kept: &[&str]| json!({"type": "system", "subtype": "compact_boundary", "uuid": uuid, "parentUuid": null,
+            "compactMetadata": {"preservedMessages": {"anchorUuid": "s", "uuids": kept, "allUuids": ["never-written"]}}}).to_string() + "\n";
+        let old = user("a", "") + &boundary("b1", &[]) + &user("k1", "b1") + &user("k2", "k1");
+        let after = |b: &str| user("s", b) + &user("n", "s");
+        let text = old.clone() + &boundary("b2", &["k1", "k2", "s"]) + &after("b2");
+        assert_eq!(self_contained_compact_tail(text.as_bytes()), text.find(&user("k1", "b1")));
+        assert_eq!(self_contained_compact_tail((old.clone() + &boundary("b2", &[]) + &after("b2")).as_bytes()), Some(old.len()));
+        assert_eq!(self_contained_compact_tail((old + &boundary("b2", &["gone"]) + &after("b2")).as_bytes()), None);
+    }
 
     fn scratch_file(tag: &str, bytes: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("expert-fork-{tag}-{}", std::process::id()));
@@ -1073,7 +1368,7 @@ mod tests {
     fn review_stream_error_is_not_an_answer() {
         let stream = br#"{"type":"assistant","error":"rate_limit","message":{"id":"a","content":[{"type":"text","text":"rate limited"}]}}
 {"type":"result","is_error":true,"result":"rate limited"}"#;
-        assert!(read_stream(stream).3);
+        assert!(read_stream(stream).5);
         assert_eq!(first_answer(stream), None);
     }
 
@@ -1121,10 +1416,71 @@ mod tests {
             json!({"type": "assistant", "message": {"usage": {"input_tokens": 9, "cache_read_input_tokens": 1, "cache_creation_input_tokens": 1}}}).to_string(),
             json!({"type": "result", "subtype": "success", "is_error": false, "result": "PERSIMMON", "session_id": "f-1"}).to_string(),
         ].join("\n");
-        let (text, sid, first, failed) = read_stream(out.as_bytes());
+        let (text, sid, first, _total, _init_model, failed) = read_stream(out.as_bytes());
         assert_eq!((text.as_deref(), sid.as_deref(), failed), (Some("PERSIMMON"), Some("f-1"), false));
         assert_eq!(first["cache_read_input_tokens"], json!(36348));
         let err = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "x"}).to_string();
-        assert!(read_stream(err.as_bytes()).3);
+        assert!(read_stream(err.as_bytes()).5);
+    }
+
+    /// danger: stuck: expert_fork::ask copies entire multi-GB transcripts from byte 0 instead of the self-contained post-compact_boundary tail, blowing resident read/write rate past 100 MB/s
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ask_copies_only_self_contained_post_compact_boundary_tail_and_falls_back_when_uncompacted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("expert-fork-compact-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tr = dir.join("author-sid.jsonl");
+        let pad = "p".repeat(4000);
+        let mut f = std::fs::File::create(&tr).unwrap();
+        for i in 0..3200 {
+            writeln!(f, "{}", json!({"type":"user","uuid":format!("old-{i}"),"parentUuid":null,"message":{"role":"user","content":pad}})).unwrap();
+        }
+        writeln!(f, "{}", json!({"type":"system","subtype":"compact_boundary","uuid":"cb-1","parentUuid":null,"isSidechain":false})).unwrap();
+        writeln!(f, "{}", json!({"type":"user","uuid":"sum-1","parentUuid":"cb-1","isCompactSummary":true,"isSidechain":false,"message":{"role":"user","content":"summary"}})).unwrap();
+        writeln!(f, "{}", json!({"type":"assistant","uuid":"a-1","parentUuid":"sum-1","copyOf":"old-3199","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"kept"}]}})).unwrap();
+        writeln!(f, "{}", json!({"type":"user","uuid":"u-2","parentUuid":"old-3199","isSidechain":false,"message":{"role":"user","content":"next"}})).unwrap();
+        drop(f);
+        let full_len = std::fs::metadata(&tr).unwrap().len();
+        assert!(full_len > 12 * 1024 * 1024);
+
+        let seen_size = dir.join("copy.size");
+        let seen_head = dir.join("copy.head");
+        let stub = dir.join("claude-stub.sh");
+        let ok_line = json!({"type":"result","subtype":"success","result":"OK","session_id":"f-1"}).to_string();
+        std::fs::write(&stub, format!(
+            "#!/bin/sh\nc=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --resume ] && c=\"$2\"; shift; done\n\
+             wc -c < \"{0}/$c.jsonl\" > \"{1}\"\nhead -n 1 \"{0}/$c.jsonl\" > \"{2}\"\nprintf '%s\\n' '{3}'\n",
+            dir.display(), seen_size.display(), seen_head.display(), ok_line
+        )).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run = Run {
+            claude_exe: stub.display().to_string(), config_home: None, cwd: Some(dir.display().to_string()),
+            launch: Vec::new(), allowed_tools: vec!["Read".into()], settings_file: dir.join("fork.settings.json"),
+            stream_file: PathBuf::new(), stream_keep_bytes: 0, model: "m".into(), timeout_s: 30.0,
+        };
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let ans = ask(&tr, "author-sid", "q", &run, "copy-1").unwrap();
+        let rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0);
+        let copied: u64 = std::fs::read_to_string(&seen_size).unwrap().trim().parse().unwrap();
+        let head = std::fs::read_to_string(&seen_head).unwrap();
+        assert!(ans.author_untouched && ans.text == "OK");
+        assert!(head.contains("compact_boundary"), "head: {head}");
+        assert!(copied < 64 * 1024, "copied {copied} B vs full {full_len} B");
+        assert!(rchar < 7 * 1024 * 1024, "ask read {rchar} B");
+
+        let tr2 = dir.join("uncompacted.jsonl");
+        let mut f2 = std::fs::File::create(&tr2).unwrap();
+        for i in 0..1200 {
+            writeln!(f2, "{}", json!({"type":"user","uuid":format!("u-{i}"),"parentUuid":null,"message":{"role":"user","content":pad}})).unwrap();
+        }
+        drop(f2);
+        let full2 = std::fs::metadata(&tr2).unwrap().len();
+        let ans2 = ask(&tr2, "uncompacted", "q", &run, "copy-2").unwrap();
+        let copied2: u64 = std::fs::read_to_string(&seen_size).unwrap().trim().parse().unwrap();
+        assert!(ans2.author_untouched && copied2 == full2, "fallback {copied2} vs {full2}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

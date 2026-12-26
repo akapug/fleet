@@ -917,8 +917,8 @@ mod tests {
 
     #[test]
     fn the_age_starts_when_the_switch_reached_main() {
-        let dir = fleetd_judge::runner::create_temp_dir(&std::env::temp_dir(), "switch-age").unwrap();
-        let repo = &dir.0;
+        let dir = crate::testhome::Home::new("switch-age");
+        let repo = dir.path();
         let at = |date: &str, args: &[&str]| {
             let got = git::run(
                 repo,

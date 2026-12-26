@@ -91,6 +91,7 @@ fn away_ending_headline_format_legend_and_tz_drive_directive_and_short() {
         Some("sess-hl"),
         || Arrival::Passive,
         || Ok(None),
+        || false,
         1024,
     );
     assert!(lane.block.as_deref().is_some_and(|b| b.contains("TZ=America/New_York")), "{lane:?}");

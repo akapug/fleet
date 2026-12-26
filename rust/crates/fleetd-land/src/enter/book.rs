@@ -6,7 +6,7 @@ use crate::kinds::{Answer, Because, ChangeId, Check, Landed, Oid, Place, Proof, 
 use crate::log::{Ending, Entry, Event, LandedRef};
 use crate::seams::{Lack, Past};
 use crate::words;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// So many type checks say what is usual.
 const USUAL: usize = 50;
@@ -88,6 +88,10 @@ pub struct Book {
     reds: HashMap<Oid, Vec<TestId>>,
     /// Something went out, ever.
     pub any_out: bool,
+    /// Consecutive `Answer::cannot_tell()` answers per test since its last `Passed` or `Failed`.
+    cannot_tell_streak: HashMap<TestId, u32>,
+    /// Tests for which a `NO_ANSWER_TWICE` beat has already been recorded during the current cannot-tell streak.
+    cannot_tell_told: HashSet<TestId>,
 }
 
 impl Book {
@@ -167,6 +171,9 @@ impl Book {
                     if let Some(change) = words::whose_pass(did) {
                         *self.lost_passes.entry(change).or_default() += 1;
                     }
+                    if let Some(none) = words::no_answer(did) {
+                        self.cannot_tell_told.extend(none.tests);
+                    }
                 }
                 _ => {}
             }
@@ -205,6 +212,11 @@ impl Book {
     /// The newest landing of this branch that is on main.
     pub fn newest(&self, branch: &str) -> Option<&Landed> {
         self.landed_of.get(branch)?.iter().rev().filter_map(|n| self.stays.get(*n)).find(|s| s.out.is_none()).map(|s| &*s.landed)
+    }
+
+    /// The newest landing of this branch, if it is out of main again.
+    pub fn newest_gone(&self, branch: &str) -> Option<Stay> {
+        self.stays.get(*self.landed_of.get(branch)?.last()?).filter(|s| s.out.is_some()).cloned()
     }
 
     /// The commits that took out something whose author has no word of it.
@@ -251,6 +263,12 @@ impl Book {
     }
 
     fn record_test_proof(&mut self, test: &TestId, commit: &Oid, answer: &Answer, core_ms: u64) {
+        if answer.cannot_tell() {
+            *self.cannot_tell_streak.entry(test.clone()).or_default() += 1;
+        } else if matches!(answer, Answer::Passed | Answer::Failed) {
+            self.cannot_tell_streak.remove(test);
+            self.cannot_tell_told.remove(test);
+        }
         self.past.record(test, commit, answer, core_ms);
         self.past_seq += 1;
         let seq = self.past_seq;
@@ -370,6 +388,14 @@ impl Book {
     pub fn at(&self, commit: &Oid) -> Option<&Stay> {
         self.stays.get(*self.at.get(commit)?)
     }
+
+    pub fn cannot_tell_streak(&self, test: &TestId) -> u32 {
+        self.cannot_tell_streak.get(test).copied().unwrap_or(0)
+    }
+
+    pub fn cannot_tell_told(&self, test: &TestId) -> bool {
+        self.cannot_tell_told.contains(test)
+    }
 }
 
 #[cfg(test)]
@@ -411,6 +437,7 @@ mod tests {
                     waited: vec![],
                     undoes: None,
                     unread: false,
+                    none_owed: None,
                 }),
             ));
             seq += 1;
@@ -457,6 +484,7 @@ mod tests {
                     waited: vec![],
                     undoes: None,
                     unread: false,
+                    none_owed: None,
                 }),
             )
         };

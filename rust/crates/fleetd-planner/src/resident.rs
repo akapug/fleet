@@ -254,9 +254,8 @@ impl Resident {
     pub fn start_full(root: &Path, program: Option<LiveReader>, verdicts: Option<LiveReader>) -> Resident {
         let init_settings = Settings::load(root).unwrap_or_else(|_| Settings::empty());
         let buffer = init_settings
-            .number("planner.watch_buffer_bytes")
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .map_or(0, |n| n.min((16 * 1024 * 1024) as f64) as usize);
+            .spec()
+            .usize(&fleetd_infra::settings_spec::planner::PLANNER_WATCH_BUFFER_BYTES);
         // The watches are taken BEFORE round 0 reads: a change after round 0's read is then always signalled, and one
         // before it is in round 0.
         let waiter = Waiter::new(buffer).map(|mut w| {
@@ -327,7 +326,11 @@ impl Resident {
         let held = self.held();
         let seat = args.as_str().unwrap_or_default();
         let at = now();
-        let census = self.lanes_live(&held, seat, payload, None, at);
+        let census = if payload.get("hook_event_name").and_then(Value::as_str) == Some("Stop") {
+            Value::Null
+        } else {
+            self.lanes_live(&held, seat, payload, None, at)
+        };
         Ok(facts::capacity_note_read(reading::read_for_capacity_note(
             &held.inputs,
             &held.room,
@@ -380,6 +383,26 @@ impl Resident {
             Err(why) => return unread("helpers", "the helpers fleet started", &why),
         }
         census
+    }
+
+    /// `seat`'s living helpers at this moment, `(alive, waiting)`: the spawn door's own count (`subagents.live`), over the
+    /// session `memo`, the seat's published count, names. For a start, which must not trust a count taken before the starts
+    /// just let through; whoever only shows a number reads the published one. A memo that names no session keeps its own
+    /// count of the seat's subagents, and the helpers fleet runs are always read anew.
+    pub fn living(&self, seat: &str, memo: &reading::Memo, at: f64) -> Result<(i64, i64), String> {
+        let session = memo.session_id.as_deref().unwrap_or_default();
+        let devin = session.strip_prefix("devin:");
+        if devin.is_none() && memo.transcript_path.is_none() {
+            let own = memo.running.ok_or("its published count holds no number")? - memo.helpers;
+            return Ok((own.max(0) + self.helpers(seat)?, memo.waiting.unwrap_or(0)));
+        }
+        let payload = json!({"session_id": devin.unwrap_or(session), "transcript_path": memo.transcript_path});
+        let census = self.lanes_live(&self.held(), seat, &payload, None, at);
+        let alive = census["live"].as_i64().ok_or_else(|| {
+            let why = |k: &str| census["why"][k].as_str().unwrap_or("the census");
+            format!("{} {}", why("what"), why("how"))
+        })?;
+        Ok((alive, census["parts"]["waiting"].as_i64().unwrap_or(0)))
     }
 
     /// One door fact by name, from the held reading, with its age; the live census is counted at the call, for the
@@ -452,11 +475,15 @@ impl Resident {
         let s = held.inputs.settings.as_ref().ok()?;
         let at = now();
         let effective = canonical_census_payload(&held, "", payload, at);
+        let mut k = Knobs::of(s).reserving(&self.shared.root);
+        k.shell_snapshot_s = k
+            .shell_snapshot_s
+            .max(s.number("stopguard.slots_shell_snapshot_s").unwrap_or_default());
         self.shared
             .census
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .live_split(effective.as_ref(), at, &Knobs::of(s).reserving(&self.shared.root))
+            .live_split(effective.as_ref(), at, &k)
     }
 
     /// The lane ledger's read for the session `payload` names (`census::Census::lanes`), or an UNKNOWN naming why the
@@ -947,6 +974,8 @@ mod tests {
             session: Some(session.clone()),
             seat: Some("seat-a".into()),
             root: None,
+            rows: Vec::new(),
+            kind: None,
         };
         fleetd_infra::spawnreserve::under_lock(&path, |takes| takes.insert(take.id.clone(), take)).unwrap();
         assert_eq!(r.live_split(&payload).map(|n| (n.live, n.waiting)), Some((1, 0)), "the held take is a lane the census cannot see on disk yet");
@@ -962,6 +991,44 @@ mod tests {
         assert_eq!((door("seat-a"), door("seat-b")), (json!(1), json!(0)));
         *helpers.lock().unwrap() = Err("the pane host did not read".to_owned());
         assert_eq!(door("seat-a"), Value::Null);
+        r.stop();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // danger: revert: without it the memo writer's per-recount /proc pass returns unseen — the front's top read-rate lever.
+    #[test]
+    fn the_memo_writers_count_stands_on_an_older_process_pass_than_the_doors() {
+        let root = root();
+        // The door's window sits under any count's own duration, so every count past the first pays a pass on the
+        // old knobs; the memo's 30 s window reuses it. No sleeps: each old-knob count itself takes longer than the
+        // door's window, so the next count finds the pass stale.
+        let doc = json!({"subagent_cap.shell_snapshot_s": 0.0001, "stopguard.slots_shell_snapshot_s": 30});
+        fs::write(root.join("settings.json"), fleetd_infra::json::encode(&doc).unwrap()).unwrap();
+        let r = Resident::start(&root);
+        let session = format!("memo-pass-{}", std::process::id());
+        let transcript = root.join(format!("projects/p/{session}.jsonl"));
+        let payload = json!({"session_id": session, "transcript_path": transcript.to_string_lossy()});
+        let rchar = || -> u64 {
+            fs::read_to_string("/proc/thread-self/io")
+                .expect("/proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+        // The first count pays the cold walks (registry, resume index); the memo's recounts are the warm ones.
+        let _ = r.live_split(&payload);
+        let mut read = 0u64;
+        for _ in 0..8 {
+            let before = rchar();
+            let _ = r.live_split(&payload);
+            read += rchar().saturating_sub(before);
+        }
+        assert!(read < 32 * 1024, "eight memo-writer counts inside their window read {read} B — each took a fresh /proc pass");
+        // Control: the door's own count still takes a fresh pass inside the same gap, so a pass reads real bytes.
+        let before = rchar();
+        let _ = r.fact(facts::CENSUS, &json!({}), &payload);
+        let door = rchar().saturating_sub(before);
+        assert!(door > 4 * 1024, "control: one door count read only {door} B — the pass proves nothing");
         r.stop();
         let _ = fs::remove_dir_all(root);
     }
@@ -1140,5 +1207,67 @@ mod tests {
         assert!(names(&dirs, &sig("alpha.json")), "seat register record must wake resident");
         assert!(names(&dirs, &sig("seat_1-a.json")), "valid seat register record must wake resident");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: Stop capacity.read walks the full session transcript even though owing_stop only reads seats_room
+    #[test]
+    fn stop_capacity_read_skips_transcript_census_while_pretooluse_keeps_it() {
+        let root = root();
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::create_dir_all(root.join(".state")).unwrap();
+        fs::write(
+            root.join("seats/seat-q.json"),
+            fleetd_infra::json::encode(&json!({"seat": "seat-q", "family": "qwen4", "project": "fleet"})).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join(".state").join(format!("{MEMO_PREFIX}seat-q.json")),
+            fleetd_infra::json::encode(&json!({"v": 1, "at": now(), "seat": "seat-q", "family": "qwen4", "running": 1, "limit": 4})).unwrap(),
+        )
+        .unwrap();
+        let parent = root.join("chat/s-stop.jsonl");
+        let subs = root.join("chat/s-stop/subagents");
+        fs::create_dir_all(&subs).unwrap();
+        let pad = "x".repeat(2_200_000);
+        fs::write(&parent, format!("{}\n", json!({"type": "assistant", "message": {"content": pad}}))).unwrap();
+        fs::write(
+            subs.join("agent-a1.jsonl"),
+            format!("{}\n", json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": pad}})),
+        )
+        .unwrap();
+        let r = Resident::start(&root);
+        let rchar = || -> u64 {
+            fs::read_to_string("/proc/thread-self/io")
+                .expect("/proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+        let stop_payload = json!({
+            "hook_event_name": "Stop",
+            "session_id": "s-stop",
+            "transcript_path": parent.to_string_lossy(),
+        });
+        let b0 = rchar();
+        let stop_got = r.fact_for_capacity_note(&json!("seat-q"), &stop_payload).unwrap();
+        let stop_delta = rchar().saturating_sub(b0);
+
+        let pre_payload = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s-stop",
+            "transcript_path": parent.to_string_lossy(),
+        });
+        let pre_got = r.fact_for_capacity_note(&json!("seat-q"), &pre_payload).unwrap();
+        r.stop();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(stop_got["seats_room"], pre_got["seats_room"], "Stop must keep seats_room parity");
+        assert_eq!(stop_got["limit"], pre_got["limit"], "Stop must keep limit parity");
+        assert_eq!(stop_got["wall"], pre_got["wall"], "Stop must keep wall parity");
+        assert!(pre_got["running"]["count"].is_i64(), "PreToolUse must still run live census: {pre_got}");
+        assert!(
+            stop_delta < 64 * 1024,
+            "Stop capacity.read must not walk transcripts (read {stop_delta} B)"
+        );
     }
 }

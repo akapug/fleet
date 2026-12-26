@@ -17,8 +17,6 @@ pub struct Checkout {
     pub trunk_ref: String,
     /// The commit whose code runs: this release's own sha, else `trunk_ref`.
     pub present_ref: String,
-    /// `<repo state>/.state/landfast/lands.jsonl`: one row per land, its `cost`.
-    pub land_ledger: PathBuf,
     /// git in `repo` under `bones.read_timeout_s`: the answer (exit code, stdout, stderr), or why it could not run.
     pub git: GitRun,
 }

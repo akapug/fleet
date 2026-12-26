@@ -134,9 +134,14 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
         }
     };
     // Both folders are proven, the key's own checkout too: a seat can write its own .git to point into another repository.
-    if !linked(&root, &common, &root) || !linked(top, &common, &lane) {
-        return Err(no("the folder is not a worktree Git itself registered there. Next: fab work claim LANE in the project, and land from there".into()));
-    }
+    // A Git that itself failed is asked again with its own words, never read as the folder's verdict.
+    let proven = |link: Link| match link {
+        Link::Linked => Ok(()),
+        Link::ProvenNotLinked => Err(no("the folder is not a worktree Git itself registered there. Next: fab work claim LANE in the project, and land from there".into())),
+        Link::GitFailed(why) => Err(no(format!("Git itself could not answer ({why}). Next: ask again"))),
+    };
+    proven(linked(&root, &common, &root))?;
+    proven(linked(top, &common, &lane))?;
 
     // The key may; what is wrong from here on is the project's. Where the key lands helps only when that is another checkout.
     let no = |why: String| if elsewhere && !own_one { no(why) } else { format!("{}: {why}", folder.display()) };
@@ -144,7 +149,11 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
         let next = if e.contains("Next") { String::new() } else { format!(". Next: git -C {} config --local --get-regexp '^fab.trunk' shows what it declares", root.display()) };
         no(e + &next)
     })?;
-    let urls = git(&root, &["remote", "get-url", "--push", "--all", "--", &remote]).unwrap_or_default();
+    let urls = git_answer(&root, &["remote", "get-url", "--push", "--all", "--", &remote])
+        .map_err(|why| no(format!(
+            "Git itself could not answer ({why}). Next: ask again if temporary. For a missing remote, compare `git remote` in {} with the project's fab.trunk declaration.",
+            root.display()
+        )))?;
     let mut urls = urls.split(|b| *b == b'\n').filter_map(|u| std::str::from_utf8(u).ok()).filter(|u| !u.is_empty());
     let (Some(url), None) = (urls.next(), urls.next()) else {
         return Err(no(format!("remote {remote} has not exactly one push address. Next: git remote -v in {}", root.display())));
@@ -248,22 +257,63 @@ fn one_claim(all: Vec<(String, PathBuf)>, rows: &BTreeSet<String>) -> Result<Opt
     Ok(Some((of.iter().map(|(key, _)| key.clone()).collect(), root.clone())))
 }
 
+/// What Git's own answer makes of top being a checkout of common, found from inside folder.
+enum Link {
+    /// Git itself registered it there.
+    Linked,
+    /// Git answered and it is not — a verdict on the folder.
+    ProvenNotLinked,
+    /// Git itself errored: no verdict on the folder, only its own words and a retry.
+    GitFailed(String),
+}
+
 /// Is top a checkout of common as Git finds it from inside folder: the main one, or a worktree whose registration
-/// points back? A copied, linked or rewritten .git is neither.
-fn linked(top: &Path, common: &Path, folder: &Path) -> bool {
+/// points back? A copied, linked or rewritten .git is neither — and a Git that itself errored is no verdict at all.
+fn linked(top: &Path, common: &Path, folder: &Path) -> Link {
+    if let (Some(got_top), Some((got_admin, got_common))) = (
+        fleetd_infra::revlist_cache::show_toplevel_no_spawn(folder),
+        fleetd_infra::revlist_cache::gitdirs_no_spawn(folder),
+    ) {
+        if got_top == top && got_common == common {
+            if common == top.join(".git") {
+                if got_admin == common
+                    && std::fs::symlink_metadata(common).is_ok_and(|m| m.is_dir())
+                {
+                    return Link::Linked;
+                }
+            } else if got_admin.parent() == Some(common.join("worktrees").as_path()) {
+                if let Ok((back, _)) = fleetd_infra::fs::read_no_follow(&got_admin.join("gitdir"), 8192, false) {
+                    let dot = got_admin.join(OsStr::from_bytes(back.strip_suffix(b"\n").unwrap_or(&back)));
+                    if dot.file_name() == Some(OsStr::new(".git"))
+                        && dot.parent().and_then(|p| canonicalize(p).ok()).as_deref() == Some(top)
+                    {
+                        return Link::Linked;
+                    }
+                }
+            }
+        }
+    }
     let ask = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"];
-    let Some(out) = git(folder, &ask) else { return false };
+    let out = match git_answer(folder, &ask) {
+        Ok(out) => out,
+        Err(why) => return Link::GitFailed(why),
+    };
     let before = [top.as_os_str().as_bytes(), b"\n", common.as_os_str().as_bytes(), b"\n"].concat();
-    let Some(admin) = out.strip_prefix(before.as_slice()).and_then(|a| a.strip_suffix(b"\n")) else { return false };
+    let Some(admin) = out.strip_prefix(before.as_slice()).and_then(|a| a.strip_suffix(b"\n")) else { return Link::ProvenNotLinked };
     let admin = Path::new(OsStr::from_bytes(admin));
     if common == top.join(".git") {
-        return true;
+        return Link::Linked;
     }
-    let Ok((back, _)) = fleetd_infra::fs::read_no_follow(&admin.join("gitdir"), 8192, false) else { return false };
+    let Ok((back, _)) = fleetd_infra::fs::read_no_follow(&admin.join("gitdir"), 8192, false) else { return Link::ProvenNotLinked };
     let dot = admin.join(OsStr::from_bytes(back.strip_suffix(b"\n").unwrap_or(&back)));
-    admin.parent() == Some(common.join("worktrees").as_path())
+    if admin.parent() == Some(common.join("worktrees").as_path())
         && dot.file_name() == Some(OsStr::new(".git"))
         && dot.parent().and_then(|p| canonicalize(p).ok()).as_deref() == Some(top)
+    {
+        Link::Linked
+    } else {
+        Link::ProvenNotLinked
+    }
 }
 
 enum Reach {
@@ -428,12 +478,89 @@ fn reach(url: &str, facts: &Facts, settings: &Product) -> Reach {
     }
 }
 
-/// One bounded Git question about the repository dir is in, whatever repository the environment names.
-fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+#[cfg(test)]
+thread_local! {
+    static RIGHT_GIT_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One bounded Git question about the repository dir is in, whatever repository the environment names. Ok is Git's
+/// own zero answer; Err is its own failure words — a caller must never read them as a verdict on the folder.
+fn git_answer(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    RIGHT_GIT_EXECS.with(|c| c.set(c.get() + 1));
     let mut cmd = Command::new("git");
     cmd.args(QUIET_GIT).arg("-C").arg(dir).args(args);
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"] {
         cmd.env_remove(name);
     }
-    bounded(&mut cmd, None, GIT_TIMEOUT).ok().filter(|ran| ran.ok()).map(|ran| ran.out)
+    let ran = bounded(&mut cmd, None, GIT_TIMEOUT).map_err(|e| format!("git could not run: {e}"))?;
+    if !ran.finished() {
+        return Err(format!("git did not answer within {}s", GIT_TIMEOUT.as_secs()));
+    }
+    if !ran.ok() {
+        let err = String::from_utf8_lossy(&ran.err);
+        let why = err.lines().find(|l| !l.trim().is_empty()).map(str::trim).map(str::to_owned)
+            .or_else(|| ran.code().map(|c| format!("exit status {c}")))
+            .unwrap_or_else(|| "no answer".into());
+        return Err(why);
+    }
+    Ok(ran.out)
+}
+
+/// The same question's stdout when Git answered zero, else None.
+fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    git_answer(dir, args).ok()
+}
+
+#[cfg(test)]
+mod linked_nospawn_tests {
+    use super::*;
+
+    /// danger: stuck: live fleetd-front spawns 8-12 git rev-parse/min in fleetd-land/src/right.rs:438;
+    /// proving main checkout and valid linked worktree must spawn 0 git processes while still rejecting forged .git.
+    #[test]
+    fn linked_proves_main_and_worktree_without_spawning_git_and_rejects_forged() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-right-linked-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let top = canonicalize(&top).unwrap();
+        let repo = top.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        sh(&["add", "a.txt"]);
+        sh(&["commit", "-q", "-m", "init"]);
+        let wt = top.join("wt");
+        sh(&["worktree", "add", "-q", "-b", "lane/x", wt.to_str().unwrap()]);
+        let common = canonicalize(repo.join(".git")).unwrap();
+
+        let before = RIGHT_GIT_EXECS.with(std::cell::Cell::get);
+        assert!(matches!(linked(&repo, &common, &repo), Link::Linked));
+        assert!(matches!(linked(&wt, &common, &wt), Link::Linked));
+        let sub = wt.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(matches!(linked(&wt, &common, &sub), Link::Linked));
+        assert_eq!(RIGHT_GIT_EXECS.with(std::cell::Cell::get) - before, 0, "valid main/worktree linked() must spawn 0 git processes");
+
+        // Forged .git file pointing into common's worktrees admin dir without back-pointer must still be rejected.
+        let forged = top.join("forged");
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::write(forged.join(".git"), format!("gitdir: {}\n", common.join("worktrees/wt").display())).unwrap();
+        assert!(!matches!(linked(&forged, &common, &forged), Link::Linked), "forged .git without matching back-pointer must be rejected");
+
+        let _ = std::fs::remove_dir_all(&top);
+    }
 }

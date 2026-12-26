@@ -914,12 +914,12 @@ pub(crate) fn auto_close_why(from: &str, text: &str) -> Option<String> {
         .iter()
         .find_map(|(tag, _, body)| (tag == "say").then(|| body.as_deref().unwrap_or("").trim().to_string()))
         .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| "closed by meeting timer (waiting only on resting seat)".into());
+        .unwrap_or_else(|| "closed by meeting timer".into());
     Some(body)
 }
 
-/// Did the meeting timer close this epoch (lead posted an outcome, waiting only on resting seat(s)) with no subsequent
-/// marked party turn reviving it?
+/// Did the meeting timer close this epoch (lead posted an outcome; only resting seats owed, or nobody objected) with no
+/// subsequent marked party turn reviving it?
 fn auto_closed(spoken: &[Spoken], parties: &BTreeSet<String>) -> Option<String> {
     let idx = spoken.iter().rposition(|r| auto_close_why(&r.from, &r.text).is_some())?;
     if spoken[idx + 1..]

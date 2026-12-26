@@ -112,6 +112,7 @@ pub struct BackingStore {
     signing_entry: Option<SigningEntryReader>,
     fab_capacity: Option<FabCapacityReader>,
     signing_seats_cache: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
+    signing_seats_cold_lock: Arc<Mutex<()>>,
     signing_seats_refreshing: Arc<AtomicBool>,
     /// The front's map index behind `/map` and Home's Map tile (crate::map_page), bound by `Console::with_map`.
     map: Option<Arc<crate::map_page::MapReader>>,
@@ -248,6 +249,7 @@ impl BackingStore {
             signing_entry: None,
             fab_capacity: None,
             signing_seats_cache: Arc::new(Mutex::new(None)),
+            signing_seats_cold_lock: Arc::new(Mutex::new(())),
             signing_seats_refreshing: Arc::new(AtomicBool::new(false)),
             map: None,
             settings: ConsoleSettings::default(),
@@ -344,6 +346,10 @@ impl BackingStore {
                 doc
             }
             None => {
+                let _flight = self.signing_seats_cold_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, doc)) = self.signing_seats_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    return doc.clone();
+                }
                 let doc = (reader.0)();
                 *self.signing_seats_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), doc.clone()));
                 doc
@@ -796,6 +802,12 @@ impl BackingStore {
                 let mut facts = Map::new();
                 facts.insert("count".into(), Value::from(rows.len()));
                 facts.insert("compaction_check".into(), crate::seat_carry::daily_check(&self.root, self.limits.max_json_document_bytes));
+                // Three looks missed: the watch over these signs (fleetd_seats::seatdots) stands still.
+                if let Some((at, every)) = fleetd_seats::seatdots::looked(&self.global_dir()) {
+                    if fleetd_seats::record::now_epoch() - at > 3.0 * every {
+                        facts.insert("not_watched_since".into(), Value::from(at));
+                    }
+                }
                 if let Err(why) = lands {
                     facts.insert("lands_error".into(), Value::String(why));
                 }
@@ -845,9 +857,9 @@ impl BackingStore {
     pub(crate) fn agents(&self) -> Option<Vec<crate::sensors::Agent>> { crate::sensors::agents(&self.root, &self.limits) }
 
     /// The agents' newest words on the seat records (crate::sensors::enrich_said).
-    pub(crate) fn enrich_said(&self, data: &mut PageData, only: Option<&str>) {
+    pub(crate) fn enrich_said(&self, data: &mut PageData, only: Option<&str>, known: bool) {
         if let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) {
-            crate::sensors::enrich_said(records, &self.root, &self.global_dir(), &self.limits, only);
+            crate::sensors::enrich_said(records, &self.root, &self.global_dir(), &self.limits, only, known);
         }
     }
 
@@ -1280,6 +1292,42 @@ pub(crate) fn read_cached_bounded_bytes(path: &Path, max_bytes: usize) -> Result
         }
     }
     Ok(arc)
+}
+
+/// [`read_cached_bounded_bytes`] without its hold.
+pub(crate) fn read_bounded_unheld(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadError> {
+    read_bounded_file(open_read(path).map_err(map_io)?, max_bytes)
+}
+
+/// [`read_cached_append_tail_bytes`] without holding the raw bytes in `FILE_CACHE` — for callers
+/// that hold only a compact parsed summary keyed by `FileStamp` instead of pinning multi-MiB tails.
+pub(crate) fn read_tail_unheld(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, u64), ReadError> {
+    let mut file = open_read(path).map_err(map_io)?;
+    let meta = file.metadata().map_err(map_io)?;
+    if !meta.is_file() {
+        return Err(ReadError::Io("not a regular file".into()));
+    }
+    let len = meta.len();
+    let start = len.saturating_sub(max_bytes as u64);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).map_err(map_io)?;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(map_io)?;
+    if bytes.len() > max_bytes {
+        bytes.truncate(max_bytes);
+    }
+    Ok((bytes, start))
+}
+
+#[cfg(test)]
+pub(crate) fn file_cache_contains(path: &Path) -> bool {
+    FILE_CACHE
+        .get()
+        .and_then(|c| c.lock().ok())
+        .is_some_and(|st| st.entries.keys().any(|(p, _)| p == path))
 }
 
 struct TailAppendCandidate {
@@ -2215,6 +2263,63 @@ mod p3_read_rate_tests {
         symlink(&secret, &faces_path).unwrap();
         assert!(matches!(read_face_book(&root, 1 << 20), Faces::Broken(_)), "symlinked faces.json must fail closed");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // danger: stuck: concurrent cold read_signing_seats_if_bound callers stampede signing_seats_doc (7x 58 MiB = 403 MiB on startup)
+    #[test]
+    fn read_signing_seats_singleflights_concurrent_cold_callers() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        let root = std::env::temp_dir().join(format!("fleet-signing-sf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls_reader = Arc::clone(&calls);
+        let mut limits = ReadLimits::from_settings(&ConsoleSettings::default());
+        limits.signing_seats_ttl_ms = 60_000;
+        let store = BackingStore::new(&root, limits).with_signing_seats(Arc::new(move || {
+            let n = calls_reader.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            serde_json::json!({"state": "ok", "call": n})
+        }));
+
+        let s1 = store.clone();
+        let h1 = std::thread::spawn(move || s1.read_signing_seats_if_bound().expect("bound signing reader"));
+        entered_rx.recv_timeout(Duration::from_secs(30)).expect("first cold caller enters reader");
+
+        let (t2_done_tx, t2_done_rx) = mpsc::channel();
+        let s2 = store.clone();
+        let h2 = std::thread::spawn(move || {
+            let doc = s2.read_signing_seats_if_bound().expect("bound signing reader");
+            let _ = t2_done_tx.send(());
+            doc
+        });
+        // Without singleflight, h2 runs the reader immediately and finishes before release_tx fires.
+        // With singleflight, h2 waits on the cold-flight lock until h1 finishes and fills the cache.
+        let t2_blocked = t2_done_rx.recv_timeout(Duration::from_millis(80)).is_err();
+        let _ = release_tx.send(());
+
+        let d1 = h1.join().unwrap();
+        let d2 = h2.join().unwrap();
+        assert!(t2_blocked, "second concurrent cold caller bypassed singleflight while first was in flight");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "2 concurrent cold read_signing_seats_if_bound callers ran reader {} times (expected 1)",
+            calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(d1["state"], "ok");
+        assert_eq!(d1["call"], 1);
+        assert_eq!(d2["call"], 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

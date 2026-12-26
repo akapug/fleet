@@ -548,6 +548,42 @@ fn owed_of(doc: &Value) -> Option<Owed> {
     })
 }
 
+/// Parse a non-negative `state_age` span (`0s`, `45s`, `4m`, `3h12m`) into seconds.
+fn parse_state_age_s(text: &str) -> Option<f64> {
+    let mut left = text.trim();
+    if left.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    while !left.is_empty() {
+        let digits = left.find(|c: char| !c.is_ascii_digit()).unwrap_or(left.len());
+        if digits == 0 {
+            return None;
+        }
+        let n: f64 = left[..digits].parse().ok()?;
+        left = &left[digits..];
+        let unit = left.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(left.len());
+        total += n * match &left[..unit] {
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        left = left[unit..].trim_start();
+    }
+    total.is_finite().then_some(total)
+}
+
+fn pane_writing_after_wall(status: &str, detail: &str, wall_at: f64, now: f64) -> Option<f64> {
+    if status != "running" || !wall_at.is_finite() || !now.is_finite() || now < wall_at {
+        return None;
+    }
+    let age_str = detail.trim().strip_prefix("its pane wrote output ")?.strip_suffix(" ago")?;
+    let age_s = parse_state_age_s(age_str)?;
+    let wrote_at = now - age_s;
+    (wrote_at >= wall_at).then_some(wrote_at)
+}
+
 /// Close `entry`: its seat is back, by `did`; its lead is told once. -> the line.
 fn resumed(seams: &Seams<'_>, entry: &mut Map<String, Value>, seat: &str, did: &str, now: f64) -> String {
     entry.insert("resumed".into(), json!(now));
@@ -699,6 +735,8 @@ impl Door {
             && entry.get("watch_only").and_then(Value::as_bool) != Some(true)
             && entry.get("stopped").and_then(Value::as_bool) != Some(true)
             && entry.get("frozen").and_then(Value::as_bool) != Some(true)
+            // An asked seat was thawed to answer; a stop would end the process that is to answer.
+            && entry.get("login_asks").is_none()
             && end - since >= self.number(STOP_MIN_KEY, STOP_MIN_DEFAULT_S) && end - now >= self.number(MIN_KEY, 1800.0)
             && self.moved_off(seat, entry, sight) == Moved::No
             && matches!(read::rest_record(&self.global_dir, seat), Reader::Read(r) if r.by == BY && Some(r.at) == num(entry, "rest_at") && r.ended.is_none())
@@ -839,13 +877,54 @@ impl Door {
         LockGuard::exclusive_until(&lock, Instant::now() + LOCK_WAIT, Duration::from_millis(20)).map_err(|e| format!("its lock was not taken: {e}"))
     }
 
-    /// The door's record: `Some({})` when absent, `None` when it does not read.
-    pub fn held(&self) -> Option<Map<String, Value>> {
+    /// The door's record as an `Arc`-shared map through a bounded stat-keyed cache (2 s racy-write
+    /// settle guard, symlink-refusing, fail-closed on unreadable/corrupt): `Some({})` when absent,
+    /// `None` when it does not read. Zero disk reads and zero JSON parses while the settled stamp holds.
+    pub fn held_shared(&self) -> Option<std::sync::Arc<Map<String, Value>>> {
+        use fleetd_infra::filecache::FileStamp;
+        use std::sync::{Arc, Mutex, OnceLock};
+        const CACHE_CAP: usize = 16;
+        type Entry = (PathBuf, FileStamp, Arc<Map<String, Value>>);
+        static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+        static EMPTY: OnceLock<Arc<Map<String, Value>>> = OnceLock::new();
+
+        let before = fleetd_infra::filecache::settled_file(&self.path);
+        if let Some((stamp, true)) = before {
+            let mut held = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = held.iter().position(|(p, s, _)| p == &self.path && *s == stamp) {
+                let doc = Arc::clone(&held[pos].2);
+                fleetd_infra::filecache::touch(&mut held, pos);
+                return Some(doc);
+            }
+        }
         match read::read_regular(&self.path) {
-            Ok(Some(bytes)) => serde_json::from_slice::<Value>(&bytes).ok()?.as_object().cloned(),
-            Ok(None) => Some(Map::new()),
+            Ok(Some(bytes)) => {
+                let map = Arc::new(serde_json::from_slice::<Value>(&bytes).ok()?.as_object().cloned()?);
+                if let Some((stamp, true)) = before {
+                    if let Some((after_stamp, true)) = fleetd_infra::filecache::settled_file(&self.path) {
+                        if after_stamp == stamp {
+                            let mut held = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+                            fleetd_infra::filecache::hold_newest(
+                                &mut held,
+                                CACHE_CAP,
+                                (self.path.clone(), stamp, Arc::clone(&map)),
+                                |a, b| a.0 == b.0,
+                            );
+                        }
+                    }
+                }
+                Some(map)
+            }
+            Ok(None) => Some(Arc::clone(EMPTY.get_or_init(|| Arc::new(Map::new())))),
             Err(_) => None,
         }
+    }
+
+    /// The door's record: `Some({})` when absent, `None` when it does not read.
+    pub fn held(&self) -> Option<Map<String, Value>> {
+        #[cfg(test)]
+        HELD_CLONES.with(|c| c.set(c.get() + 1));
+        self.held_shared().map(|m| (*m).clone())
     }
 
     /// Canonical episode identifier for a `wall-door.json` entry (`walldoor:<seat>@<since>`).
@@ -866,18 +945,23 @@ impl Door {
         held.get(seat).and_then(Value::as_object).filter(|e| open(e))
     }
 
-    /// `(wall_end, hold_kind, episode_id)` if `seat` currently holds an open wall-door entry past `now`.
-    pub fn open_wall_at(&self, seat: &str, now: f64) -> Result<Option<(f64, String, String)>, String> {
-        let held = self.held().ok_or("wall-door: its record does not read")?;
-        let Some(entry) = Self::open_entry(&held, seat) else { return Ok(None) };
+    /// `(wall_end, hold_kind, episode_id)` if `seat` holds an open wall-door entry past `now` in a loaded `wall-door.json` map.
+    pub fn open_wall_in(held: &Map<String, Value>, seat: &str, now: f64) -> Option<(f64, String, String)> {
+        let entry = Self::open_entry(held, seat)?;
         let end = wall_end(entry);
         if !end.is_finite() || end <= now {
-            return Ok(None);
+            return None;
         }
         let hold = entry.get("hold").and_then(Value::as_str)
             .unwrap_or_else(|| if entry.get("frozen").and_then(Value::as_bool) == Some(true) { "freeze" } else if entry.get("stopped").and_then(Value::as_bool) == Some(true) { "stop" } else { "watch" })
             .to_owned();
-        Ok(Some((end, hold, Self::episode_id_of(seat, entry))))
+        Some((end, hold, Self::episode_id_of(seat, entry)))
+    }
+
+    /// `(wall_end, hold_kind, episode_id)` if `seat` currently holds an open wall-door entry past `now`.
+    pub fn open_wall_at(&self, seat: &str, now: f64) -> Result<Option<(f64, String, String)>, String> {
+        let held = self.held_shared().ok_or("wall-door: its record does not read")?;
+        Ok(Self::open_wall_in(&held, seat, now))
     }
 
     /// Launch/fold admission gate over `wall-door.json`: `Ok(None)` admits; `Ok(Some(why))` holds while an open wall
@@ -1184,7 +1268,7 @@ impl Door {
             return "the wall door received a non-finite timestamp, so nothing was rested".into();
         }
         let key = format!("bones/wall-door/{seat}@{}", since as i64);
-        let (until, source, moved, tasks, stopped, stop_said) = {
+        let (until, source, moved, lanes_why, tasks, stopped, stop_said) = {
             let _held_lock = match self.locked() { Ok(guard) => guard, Err(why) => return format!("the wall door: {why}, so nothing was rested") };
             let Some(mut held) = self.held() else {
                 return "the wall door's record does not read, so nothing was rested, rerouted or stopped".into();
@@ -1233,9 +1317,12 @@ impl Door {
             let quiet = seams.quiet.map_or_else(|| "no rest door is bound here".to_owned(), |q| q(seat, &because));
             let cover_after = self.number(COVER_AFTER_KEY, COVER_AFTER_DEFAULT_S);
             let cover_at = (cover_after > 0.0).then_some(now + cover_after);
-            let ((moved, lanes_why), tasks) = match cover_at {
-                None => (self.reroute(seams, seat, until, source, &key), self.post_rows(seat, stated, until, now)),
-                Some(at) => ((Vec::new(), None), format!("its work is offered to others from {} if no model has answered it by then", rest::epoch_ts(at))),
+            let (moved, lanes_why, tasks) = match cover_at {
+                None => {
+                    let (moved, lanes_why) = self.reroute(seams, seat, until, source, &key);
+                    (moved, lanes_why, self.post_rows(seat, stated, until, now))
+                }
+                Some(at) => (Vec::new(), None, format!("its work is offered to others from {} if no model has answered it by then", rest::epoch_ts(at))),
             };
             let (frozen, stopped, tickets, hold_kind, freeze_why, stop_said) = if told.is_some() {
                 (false, false, Vec::new(), "watch", None, "not stopped: a vendor CLI is never stopped by its wall, only watched".to_owned())
@@ -1260,9 +1347,16 @@ impl Door {
                 (seams.tell)(seat, &format!("[ACT] @{seat}: {said}."), &format!("{key}/failed"));
                 return said;
             }
-            (until, source, moved, tasks, stopped, stop_said)
+            (until, source, moved, lanes_why, tasks, stopped, stop_said)
         };
-        let lanes = if moved.is_empty() { "no in-flight lane to reroute".to_owned() } else { format!("{} in-flight lane(s) posted for reroute", moved.len()) };
+        let lanes = if !moved.is_empty() {
+            format!("{} in-flight lane(s) posted for reroute", moved.len())
+        } else {
+            match lanes_why {
+                Some(why) => format!("no lane was posted for reroute because its lanes did not read ({why})"),
+                None => "no in-flight lane to reroute".to_owned(),
+            }
+        };
         let stop = if stopped { "stopped, so its helpers cannot resume stale work".to_owned() } else { stop_said };
         let leases = lease_note(&self.global_dir, seat, now).map(|l| format!("; {l}")).unwrap_or_default();
         let said = format!(
@@ -1418,22 +1512,62 @@ impl Door {
         }
     }
 
+    /// The freeze this door took keeps its own line out and lets no turn run, so it is thawed for the ask — including a
+    /// wallfront refreeze taken after an earlier proof turn cleared `entry.frozen`. A freeze whose record names another
+    /// deadman than the door's freezer ([`crate::wallfront`]) is a hand's, and stays; reads `proxy.freeze_record_dir`.
+    fn thaw_to_ask(&self, seat: &str, entry: &mut Map<String, Value>, now: f64) -> Result<(), String> {
+        let entry_frozen = entry.get("frozen").and_then(Value::as_bool) == Some(true);
+        let settings = crate::duty::read_settings_cached(&self.global_dir)
+            .map_err(|why| format!("freeze dir settings did not read: {why}"))?;
+        let freeze_dir = settings.get("proxy.freeze_record_dir").and_then(Value::as_str).filter(|s| !s.is_empty())
+            .unwrap_or(crate::lifecycle::FREEZE_RECORD_DIR);
+        let (record, why) = crate::lifecycle::read_freeze(&self.global_dir, freeze_dir, seat);
+        if let Some(why) = why { return Err(why); }
+        let Some(rec) = record else {
+            return if entry_frozen { self.thaw_entry(seat, entry, now) } else { Ok(()) };
+        };
+        if !rec.rest.get("deadman").and_then(Value::as_str).is_some_and(|d| d.ends_with(":wallfront")) {
+            return Err("a freeze another hand wrote stands on it, which the door leaves".into());
+        }
+        match self.thaw_seat(seat, now) {
+            Ok(true) => {
+                entry.insert("frozen".into(), json!(false));
+                entry.insert("was_frozen".into(), json!(true));
+                Ok(())
+            }
+            Ok(false) => Err("the freeze did not read thawed".into()),
+            Err(err) => Err(format!("the freeze did not thaw: {err}")),
+        }
+    }
+
     /// Its home moved and its process may hold the old login, UNKNOWN because of `why`: the rest stands, and one line asks
-    /// ([`crate::wallturn::Waker::ask`]). The turn that line starts is the proof: a served one ends the rest, a refused one
-    /// leaves it. A line that did not go in is tried again at each look, `seats.wall_continue_max_misses` times.
+    /// ([`Waker::ask`]), through that rest and no other hold. The turn that line starts is the proof: a served one ends the
+    /// rest, a refused one leaves it. Each move of the home is asked anew. A line that did not go in is tried again at each
+    /// look, `seats.wall_continue_max_misses` times, and then the seat's lead is told once.
     fn ask_login(&self, seams: &Seams<'_>, entry: &mut Map<String, Value>, seat: &str, why: &str, now: f64) -> Option<String> {
+        let moved = entry.get("home").and_then(Value::as_str).and_then(|home| crate::served::home_moved(Path::new(home))).map_or(0, |at| at as i64);
+        if entry.get("login_moved").and_then(Value::as_i64) != Some(moved) {
+            entry.remove("login_asks");
+            entry.remove("login_said");
+            entry.insert("login_moved".into(), json!(moved));
+        }
         let asked = entry.get("login_asks").and_then(Value::as_i64).unwrap_or(0);
-        let last = entry.get("login_said").and_then(Value::as_str) == Some("sent") || asked >= self.number(MAX_MISSES_KEY, 5.0).max(1.0) as i64;
+        let max = self.number(MAX_MISSES_KEY, 5.0).max(1.0) as i64;
+        let last = entry.get("login_said").and_then(Value::as_str) == Some("sent") || asked >= max;
         let rest_at = num(entry, "rest_at").filter(|_| !last)?;
         let since = num(entry, "since").unwrap_or(now) as i64;
         let line = "[fleet wall door] Your last turn was refused at an account's limit, and your home has moved onto another account since. Go on with your work: your next answer shows fleet which account you run on.";
-        let (status, detail) = match seams.waker.map(|w| w.ask(seat, line, &format!("wall-door/{seat}@{since}/login"), rest_at)) {
-            Some(Ok(Some(said))) => said,
-            Some(Ok(None)) => ("no pane".into(), "it has none to type into".into()),
-            Some(Err(why)) => ("failed".into(), why),
-            None => ("unbound".into(), "no pane waker is bound here".into()),
+        let (status, detail) = match self.thaw_to_ask(seat, entry, now).map(|()| seams.waker.map(|w| w.ask(seat, line, &format!("wall-door/{seat}@{since}/login@{moved}"), rest_at))) {
+            Err(why) => ("frozen".into(), why),
+            Ok(Some(Ok(Some(said)))) => said,
+            Ok(Some(Ok(None))) => ("no pane".into(), "it has none to type into".into()),
+            Ok(Some(Err(why))) => ("failed".into(), why),
+            Ok(None) => ("unbound".into(), "no pane waker is bound here".into()),
         };
         let status = if status == "already" { "sent".to_owned() } else { status };
+        if status != "sent" && asked + 1 >= max {
+            (seams.tell)(seat, &format!("[ACT] @{seat}'s home moved off the account it was walled on, and fleet could not ask it to prove the new login in {max} looks (last: {status}: {detail}). Its wall rest stands until {}: once it runs on the new account, `fleet seat rest {seat} --end`.", rest::epoch_ts(wall_end(entry))), &format!("bones/wall-door/{seat}@{since}/login-unasked@{moved}"));
+        }
         let said = format!("{seat}: which login its process uses is UNKNOWN ({why}), so its rest stands; asked it to go on: {status} ({detail})");
         entry.insert("login_asks".into(), json!(asked + 1));
         entry.insert("login_unread".into(), json!(why));
@@ -1546,7 +1680,8 @@ impl Door {
             return None;
         }
         let excluded = self.excluded_homes()?;
-        if excluded.iter().any(|e| e.eq_ignore_ascii_case(was) || e.eq_ignore_ascii_case(&now)) {
+        // Only the account it names now counts: one it was walled on and left holds nothing.
+        if excluded.iter().any(|e| e.eq_ignore_ascii_case(&now)) {
             return None;
         }
         if now.eq_ignore_ascii_case(was) {
@@ -1783,9 +1918,16 @@ impl Door {
                     }
                     w.resume(seat, &line, &key)
                 });
+                let wall_at = num(entry, "resume_from").unwrap_or_else(|| wall_end(entry).min(now));
                 match typed {
                     Some(Ok(Some((status, detail)))) if status == "sent" => (format!("typed its first line ({detail})"), true, false),
                     Some(Ok(Some((status, detail)))) if status == "already" => (format!("found its first line already typed ({detail})"), true, false),
+                    Some(Ok(Some((status, detail)))) if pane_writing_after_wall(&status, &detail, wall_at, now).is_some() => {
+                        let wrote_at = pane_writing_after_wall(&status, &detail, wall_at, now).unwrap();
+                        let did = format!("it works again: its pane writes since {}", crate::health::clock_hm(wrote_at));
+                        lines.push(resumed(seams, entry, seat, &did, now));
+                        continue;
+                    }
                     Some(Ok(Some((status, detail)))) => {
                         let last = FINAL.contains(&status.as_str());
                         (format!("did not type: {status} ({detail})"), false, last)
@@ -2375,4 +2517,88 @@ mod wall_state_tests {
         assert!(wall_state(&Records::global(&global), "s3", 1.0).is_err(), "unreadable freeze holds as Err");
         let _ = std::fs::remove_dir_all(&global);
     }
+
+    /// danger: stuck: stack-fab tokens and comms read wall-door.json repeatedly; unchanged settled wall-door.json must read ~0 bytes and still invalidate on edit or symlink swap.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn door_held_caches_unchanged_settled_file_and_invalidates_on_edit() {
+        let global = state_home("held-cache");
+        let state = global.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let path = state.join("wall-door.json");
+        let make_doc = |until: f64| {
+            let mut map = serde_json::Map::new();
+            map.insert("s1".into(), json!({"since": 100.0, "until": until, "hold": "watch"}));
+            let pad = "p".repeat(200);
+            for i in 0..400 {
+                map.insert(format!("pad-{i:04}"), json!({"since": 100.0, "resumed": 200.0, "note": &pad}));
+            }
+            serde_json::to_vec(&Value::Object(map)).unwrap()
+        };
+        let bytes = make_doc(5000.0);
+        assert!(bytes.len() > 80 * 1024);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let door = Door::new(&global);
+        assert_eq!(door.held().unwrap()["s1"]["until"], json!(5000.0));
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..20 {
+            assert_eq!(door.held().unwrap()["s1"]["until"], json!(5000.0));
+        }
+        let warm_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(
+            warm_bytes < 16 * 1024,
+            "20 warm Door::held calls on unchanged settled wall-door.json must read < 16 KiB (read {warm_bytes} B)"
+        );
+
+        let stage = state.join("wall-door.json.tmp");
+        std::fs::write(&stage, make_doc(9000.0)).unwrap();
+        std::fs::rename(&stage, &path).unwrap();
+        assert_eq!(door.held().unwrap()["s1"]["until"], json!(9000.0));
+
+        let decoy = state.join("decoy.json");
+        std::fs::copy(&path, &decoy).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        assert!(door.held().is_none(), "symlinked wall-door.json must fail closed");
+
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    /// danger: stuck: enrich_roster checks open_wall_at for every seat; cloning the whole wall-door.json Map per seat wastes ~2.7 MiB per /seats build.
+    #[test]
+    fn open_wall_at_reads_shared_without_cloning_wall_door_map() {
+        let global = state_home("open-wall-no-clone");
+        let state = global.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let mut map = serde_json::Map::new();
+        map.insert("s-open".into(), json!({"since": 100.0, "until": 5000.0, "hold": "watch"}));
+        map.insert("s-expired".into(), json!({"since": 100.0, "until": 500.0, "hold": "watch"}));
+        map.insert("s-released".into(), json!({"since": 100.0, "until": 5000.0, "released": 200.0, "hold": "watch"}));
+        for i in 0..100 {
+            map.insert(format!("pad-{i:03}"), json!({"since": 100.0, "resumed": 200.0, "hold": "watch"}));
+        }
+        std::fs::write(state.join("wall-door.json"), serde_json::to_vec(&Value::Object(map)).unwrap()).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let door = Door::new(&global);
+
+        HELD_CLONES.with(|c| c.set(0));
+        for _ in 0..20 {
+            let hit = door.open_wall_at("s-open", 1000.0).unwrap().unwrap();
+            assert_eq!(hit, (5000.0, "watch".to_owned(), "walldoor:s-open@100".to_owned()));
+            assert!(door.open_wall_at("s-expired", 1000.0).unwrap().is_none());
+            assert!(door.open_wall_at("s-released", 1000.0).unwrap().is_none());
+            assert!(door.open_wall_at("s-absent", 1000.0).unwrap().is_none());
+        }
+        let clones = HELD_CLONES.with(|c| c.get());
+        assert_eq!(clones, 0, "open_wall_at must read held_shared without cloning wall-door.json (cloned {clones} times)");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static HELD_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

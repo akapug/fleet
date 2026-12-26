@@ -2111,7 +2111,7 @@ fn command_inner(tasks: &Tasks, st: &Settings, args: &[String], caller: Option<&
     }
     let mut held = match tasks.board.hold_within(st.board.warm_wait, &format!("fleet lanes for {}", caller.unwrap_or("a caller no seat holds"))) {
         Ok(held) => held,
-        Err(held_by) => return CliAnswer::refuse(1, crate::board::warming(st.board.warm_wait, &held_by)),
+        Err(held_by) => return CliAnswer::refuse(1, crate::board::warming(st.board.warm_wait, &held_by, Duration::ZERO)),
     };
     let resident = held.get_or_insert_with(|| crate::board::Resident::new(st));
     let mut source = Source { tasks, st, kept: resident.kept(st), lens: fleetd_store::ProjectLens::new(tasks.root()) };

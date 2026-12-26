@@ -1,6 +1,7 @@
 
 use crate::error::{ChatError, Result};
 use crate::read::{list_room_names, read_room_all, CheckedRead};
+use crate::settings::Settings;
 use crate::statkey::{self, Lru, Stamp};
 use fleetd_infra::duty::CliAnswer;
 use crate::store::{
@@ -378,6 +379,12 @@ pub fn row_line(row: &ChatRow, room: &str) -> Result<String> {
 
 fn marks_path(store: &ChatStore) -> PathBuf {
     store.journal_dir().join(FLUSH_MARKS_FILE)
+}
+
+/// The stamp before which a room may no longer hold a row: `chat.room_window_s` back from `now`, once a flush has marked rows as journaled (only those are cut).
+pub(crate) fn dropped_before(store: &ChatStore, settings: &Settings, now: i64) -> Option<i64> {
+    let window = settings.int("chat.room_window_s");
+    (window > 0 && marks_path(store).exists()).then(|| now - window)
 }
 
 pub fn load_flush_marks(store: &ChatStore) -> Result<BTreeMap<String, FlushMark>> {

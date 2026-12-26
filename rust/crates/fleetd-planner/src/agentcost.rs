@@ -83,28 +83,7 @@ const SHAPE: u32 = 2;
 /// How much of a helper's transcript is read for its brief: the first record or two.
 const BRIEF_BYTES: u64 = 512 << 10;
 
-/// The kind of work a brief states on its own `KIND: <kind>` line, as `seat.helper_kind_models` spells it (`Long build | two
-/// days` is `long-build`). The spawn rule reads the same line the same way (rules/fable_spawn.ts `statedKind`).
-fn stated_kind(brief: &str) -> Option<String> {
-    let blank = |c: char| c == ' ' || c == '\t';
-    let value = brief.split('\n').find_map(|line| {
-        let line = line.trim_start_matches(blank);
-        let line = line.strip_prefix(['-', '*']).filter(|l| l.starts_with(blank)).unwrap_or(line).trim_start_matches(blank);
-        let line = line.strip_prefix('`').unwrap_or(line).strip_prefix("KIND")?;
-        line.strip_prefix('`').unwrap_or(line).trim_start_matches(blank).strip_prefix(':')
-    })?;
-    // The word ends where a separator ends it: `|`, `,`, `;` and `(`, and a full stop followed by a blank or the line's end,
-    // so `KIND: build. CLASS: x` states build; a full stop inside a word (`v1.2`) is no separator.
-    let head = value.split(['|', ',', ';', '(']).next().unwrap_or("");
-    let word = head
-        .match_indices('.')
-        .find(|(i, _)| head[i + 1..].is_empty() || head[i + 1..].starts_with([' ', '\t']))
-        .map_or(head, |(i, _)| &head[..i])
-        .trim();
-    let word = word.trim_start_matches(['`', '\'', '"']).trim_end_matches(['`', '\'', '"', '.']);
-    let word = word.to_lowercase().split([' ', '\t', '_']).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
-    (!word.is_empty()).then(|| word.chars().take(40).collect())
-}
+pub use fleetd_infra::helperplaces::stated_kind;
 
 /// A transcript opened for reading: a plain file as always, and one a cold-file cleaner packed (`.jsonl.zst`) decoded to
 /// a nameless plain file the same seek-and-follow reader reads. Where the bytes do not decode this is an Err, counted as
@@ -145,6 +124,17 @@ struct Fold {
     meta: BTreeMap<String, (Option<String>, Option<String>)>,
     /// agent -> what its own calls and answers say it did, for `--by kind`.
     seen: BTreeMap<String, helperresults::Seen>,
+    /// Claude's tokens, every kind added up, by [`SLOT_S`] and the project folder of the transcript: what the loop test
+    /// holds a login's burn against (looptest.rs), finer than the hour buckets.
+    slots: BTreeMap<i64, BTreeMap<String, u64>>,
+}
+
+/// The length of one of [`Fold::slots`], a part of an hour.
+const SLOT_S: i64 = 300;
+
+/// The project folder a transcript stands in.
+fn place_of(path: &str) -> &str {
+    path.split_once("/projects/").map_or("", |(_, rest)| rest.split('/').next().unwrap_or_default())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -163,6 +153,8 @@ struct FoldWire {
     meta: Vec<(String, Option<String>, Option<String>)>,
     #[serde(default)]
     seen: BTreeMap<String, helperresults::Seen>,
+    #[serde(default)]
+    slots: BTreeMap<i64, BTreeMap<String, u64>>,
 }
 
 fn family(model: &str) -> &str {
@@ -190,6 +182,7 @@ impl Fold {
             agents: self.agents.clone(),
             meta: self.meta.iter().map(|(a, (k, s))| (a.clone(), k.clone(), s.clone())).collect(),
             seen: self.seen.clone(),
+            slots: self.slots.clone(),
         };
         fleetd_infra::json::encode(&w).map_err(|e| e.to_string())
     }
@@ -198,7 +191,7 @@ impl Fold {
         let w: FoldWire = fleetd_infra::json::decode(bytes).map_err(|_| "checkpoint payload is of another shape".to_owned())?;
         if w.shape != SHAPE { return Err("checkpoint is of another shape".into()); }
         if (w.retain_s - retain_s).abs() > 1e-6 { return Err("checkpoint retention (agentcost.retain_h moved) is of another shape".into()); }
-        let mut f = Self { retain_s, bytes_read: w.bytes_read, ids: w.ids, failures: w.failures, agents: w.agents, seen: w.seen, ..Self::default() };
+        let mut f = Self { retain_s, bytes_read: w.bytes_read, ids: w.ids, failures: w.failures, agents: w.agents, seen: w.seen, slots: w.slots, ..Self::default() };
         for (a, k, s) in w.meta { f.meta.insert(a, (k, s)); }
         // Collapse legacy symlink-aliased cursors (multiple homes symlinking `projects/` to the same dir)
         // onto each live inode's canonical path, keeping the furthest offset so upgrading never triggers a cold re-read.
@@ -227,7 +220,29 @@ impl Fold {
             f.cursors.insert(canon, (d, i, o, s, a));
         }
         for (h, m, s, a, v) in w.buckets { f.buckets.entry(h).or_default().insert((m, s, a), v); }
+        if f.slots.is_empty() { f.slots_from_hours(); }
         Ok(f)
+    }
+
+    /// A checkpoint from before the slots holds the hours alone: each hour's sum spread over it, so nothing is read again.
+    fn slots_from_hours(&mut self) {
+        let place: HashMap<(&str, &str), &str> = self.cursors.iter().map(|(p, c)| ((c.3.as_str(), c.4.as_str()), place_of(p))).collect();
+        let parts = 3600 / SLOT_S;
+        for (hour, rows) in &self.buckets {
+            for ((_, session, agent), sums) in rows.iter().filter(|((m, _, _), _)| m.starts_with("claude-")) {
+                let place = place.get(&(session.as_str(), agent.as_str())).copied().unwrap_or_default();
+                for i in 0..parts {
+                    let slot = self.slots.entry(hour + i * SLOT_S).or_default().entry(place.to_owned()).or_default();
+                    *slot = slot.saturating_add(sums[1].saturating_add(sums[6]) / parts as u64);
+                }
+            }
+        }
+    }
+
+    /// What this fold counted up to `now`, for the loop test.
+    fn spent(&self, now: f64) -> crate::looptest::Spent {
+        let slots = self.slots.iter().flat_map(|(at, m)| m.iter().map(|(p, n)| (*at as f64, SLOT_S as f64, p.clone(), *n as f64))).collect();
+        crate::looptest::Spent { from: now - self.retain_s, upto: now, slots }
     }
 
     /// Fold the appended whole lines of `list[from..]`, at most `budget` bytes of them; -> None when it caught up, else the
@@ -276,6 +291,11 @@ impl Fold {
                 let hr = ((req.at / HOUR).floor() as i64).saturating_mul(3600i64);
                 let e = self.buckets.entry(hr).or_default().entry((req.model.clone(), sess.clone(), agent.clone())).or_default();
                 for (d, v) in e.iter_mut().zip(sums) { *d = d.saturating_add(v); }
+                if req.model.starts_with("claude-") {
+                    let at = ((req.at / SLOT_S as f64).floor() as i64).saturating_mul(SLOT_S);
+                    let slot = self.slots.entry(at).or_default().entry(place_of(&key).to_owned()).or_default();
+                    *slot = slot.saturating_add(total_in.saturating_add(req.out));
+                }
                 if agent != LEAD { self.add_agent(&path, &agent, &sess, &req.model, req.at, sums); }
             }
             if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && off > start_off {
@@ -291,6 +311,7 @@ impl Fold {
             }
         }
         self.buckets.retain(|&h, _| (h as f64) + HOUR > floor);
+        self.slots.retain(|&at, _| (at + SLOT_S) as f64 > floor);
         if self.ids.len() > 1024 { self.ids.retain(|_, at| *at >= floor - HOUR); }
         self.agents.retain(|_, a| a.last_at >= floor);
         // Bounded by what exists: a pass that walked the whole listing drops the offsets of transcripts gone from it, and the
@@ -463,6 +484,9 @@ impl Reading {
         // whole backlog again.
         let finished_backlog = self.behind && caught_up;
         self.behind = !caught_up;
+        if caught_up {
+            crate::looptest::publish(root, "claude", fold.spent(now));
+        }
         let every = s.number("agentcost.checkpoint_every_s").unwrap_or(600.0);
         if every > 0.0 && (fold.bytes_read != self.saved_bytes || pruned_cursors) && (finished_backlog || pruned_cursors || self.saved_at.is_none_or(|t| now - t >= every)) {
             self.saved = Some(match fold.to_bytes().and_then(|p| checkpoint::save(&self.ckpt, "fleetd-planner::agentcost", &[], &p)) {
@@ -834,7 +858,7 @@ impl Reading {
             return Reading::new("planner.agentcost.fold", "agentcost.rs:Reading::fold", "agentcost retain_s");
         };
         let entries = f.cursors.len() + f.buckets.len() + f.ids.len() + f.agents.len() + f.meta.len();
-        let bytes = bytes_of(&f.cursors) + shallow_tree(&f.buckets) as u64 + bytes_of(&f.ids) + bytes_of(&f.failures) + shallow_tree(&f.agents) as u64 + bytes_of(&f.meta) + shallow_tree(&f.seen) as u64
+        let bytes = bytes_of(&f.cursors) + shallow_tree(&f.buckets) as u64 + bytes_of(&f.ids) + bytes_of(&f.failures) + shallow_tree(&f.agents) as u64 + bytes_of(&f.meta) + shallow_tree(&f.seen) as u64 + bytes_of(&f.slots)
             + bytes_of(&self.session_seat) + bytes_of(&self.delivered);
         Reading::new("planner.agentcost.fold", "agentcost.rs:Reading::fold", "agentcost retain_s").entries(entries).bytes(bytes)
     }

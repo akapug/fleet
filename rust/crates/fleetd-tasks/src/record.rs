@@ -1,7 +1,7 @@
 
 use crate::fence::{self, Doc, Fence, Point};
 pub use crate::ledger::Row;
-use crate::ledger::{Fault, Ledger};
+use crate::ledger::{Fault, Ledger, Stand};
 use crate::settings::Settings;
 use fleetd_infra::crypto::Sha256Running;
 use fleetd_infra::fs::open_no_follow;
@@ -9,6 +9,8 @@ use fleetd_infra::owner_wait::{self, Written};
 use fleetd_infra::peer::effective_uid as euid;
 use fleetd_infra::taskid::own_id;
 pub use fleetd_infra::taskid::{normalize_id, num_id, row_id};
+use fleetd_infra::checkpoint::{self, Cursor};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -50,8 +52,25 @@ pub(crate) fn answer_stamp(row: &Row) -> Option<&Row> {
 pub enum Expect<'a> { Absent, Row(&'a Row) }
 
 /// Compact byte-offset index for one history row in the append-only ledger (zero heap strings).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(into = "(u64, Option<f64>, u32)", from = "(u64, Option<f64>, u32)")]
 struct HistorySlot { offset: u64, at: f64, len: u32 }
+
+/// A row with no time is the same row again.
+impl PartialEq for HistorySlot {
+    fn eq(&self, other: &Self) -> bool {
+        (self.offset, self.len) == (other.offset, other.len) && (self.at == other.at || self.at.is_nan() && other.at.is_nan())
+    }
+}
+
+/// As it is written down: JSON has no NaN, so a row with no time writes null.
+impl From<HistorySlot> for (u64, Option<f64>, u32) {
+    fn from(s: HistorySlot) -> Self { (s.offset, Some(s.at).filter(|at| !at.is_nan()), s.len) }
+}
+
+impl From<(u64, Option<f64>, u32)> for HistorySlot {
+    fn from((offset, at, len): (u64, Option<f64>, u32)) -> Self { HistorySlot { offset, at: at.unwrap_or(f64::NAN), len } }
+}
 
 /// The estimated heap bytes one retained history slot accounts for in `Fold::history_bytes` (its
 /// `HistorySlot`; the VecDeque's capacity slack is estimate tolerance — the census's `HeapSize` walk
@@ -69,13 +88,86 @@ const HISTORY_EVICTED_BYTES: usize = std::mem::size_of::<String>() + 1;
 /// What bounds the fold's history index in its census reading: the two settings `bound_history` enforces.
 pub(crate) const HISTORY_CENSUS_BOUND: &str = "tasks.record_history_max_rows/tasks.record_history_max_bytes";
 
-#[derive(Default)]
+/// Fields kept hot in RAM for a closed (`done` / `abandoned`) native record row: everything bulk scans
+/// (`Record::records`, `Record::items`, `duetruth::offer`, `legacy::pick`, `union::current_with_native`,
+/// `verbs::list`, `never_ship::row_in`, `open_children`, `secondtime::all_matters`, `owner/findings`,
+/// console `/due-truth`, scoreboard `reask_days`) read without touching disk. Heavy prose (`comments`,
+/// `note`, `next`, `observed`, `closed.why`, `criteria`, `refs`, `placed`, etc.) stays on its ledger line
+/// and rehydrates via [`Record::full`].
+const CLOSED_HOT_FIELDS: &[&str] = &[
+    "id", "kind", "state", "status", "owner", "title",
+    "about", "project", "priority", "created", "at", "ts",
+    "intent", "criteria_goal", "continued_as", "continues", "parent",
+    "close_proposal", "closed_on_word", "labels", "p0_because", "scope",
+    "second_time", "reasks", "reask_days", "due_truth", "scale_task",
+    "review_finding_key", "after_freed", "after_begun",
+];
+
+fn has_friction_cause_ref(row: &Row) -> bool {
+    row.get("refs")
+        .and_then(Value::as_array)
+        .is_some_and(|refs| refs.iter().filter_map(Value::as_str).any(|r| r.starts_with("friction-cause:")))
+}
+
+/// Slim a closed native row down to its hot header fields. Nested `closed` is kept whole only for the small
+/// set of friction-cause rows (`fleetd-hooks` autopilot scans `refs` + `closed.why`), else only its numeric
+/// `at` when it differs from the flat `at` fallback; `landed` keeps only `{ts, due_truth}` when stamped.
+fn slim_closed_row(row: &Row) -> Row {
+    let mut out = Row::new();
+    for &key in CLOSED_HOT_FIELDS {
+        if let Some(val) = row.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.to_owned(), val.clone());
+        }
+    }
+    if has_friction_cause_ref(row) {
+        if let Some(refs) = row.get("refs") {
+            out.insert("refs".into(), refs.clone());
+        }
+        if let Some(closed_val) = row.get("closed").filter(|v| !v.is_null()) {
+            out.insert("closed".into(), closed_val.clone());
+        }
+    } else {
+        if row.get("second_time").is_some_and(|v| !v.is_null()) {
+            if let Some(refs) = row.get("refs") {
+                out.insert("refs".into(), refs.clone());
+            }
+        }
+        let row_at = f(row, "at");
+        let closed_at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64);
+        if let Some(cat) = closed_at.filter(|cat| row_at != Some(*cat)) {
+            let mut closed_min = Row::new();
+            closed_min.insert("at".into(), Value::from(cat));
+            out.insert("closed".into(), Value::Object(closed_min));
+        }
+    }
+    if let Some(landed) = row.get("landed").and_then(Value::as_object) {
+        if let Some(dt) = landed.get("due_truth").filter(|v| v.is_object()) {
+            let mut landed_min = Row::new();
+            if let Some(ts) = landed.get("ts") {
+                landed_min.insert("ts".into(), ts.clone());
+            }
+            landed_min.insert("due_truth".into(), dt.clone());
+            out.insert("landed".into(), Value::Object(landed_min));
+        }
+    }
+    out
+}
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 struct Fold {
     records: HashMap<String, Row>,
+    /// On-disk byte slice for closed rows slimmed in `records`; absent for open or un-slimmed rows.
+    #[serde(default)]
+    cold: HashMap<String, crate::union::ColdLoc>,
+    /// Pre-formatted 36-char `verbs::next_cell` display string for cold-slimmed closed rows whose
+    /// `next` was non-empty, so plain-text `fab task list --all` never rehydrates cold rows from disk.
+    #[serde(default)]
+    cold_next: HashMap<String, String>,
     /// Latest-first is never evicted; history slots are (oldest first per id), bounded by
     /// `tasks.record_history_max_rows`/`_max_bytes` — `bound_history` evicts oldest-offset first.
     history: HashMap<String, VecDeque<HistorySlot>>,
     /// The ids any row of which carried the door's claim record (`placed`): the rows the placement book follows.
+    #[serde(serialize_with = "in_order")]
     placed: HashSet<String>,
     claimed_at: HashMap<String, f64>,
     /// When each open row's words were written (`owner_wait::written`).
@@ -87,6 +179,7 @@ struct Fold {
     rest_handoffs: HashMap<String, (String, String)>,
     /// Ids whose history index lost slots to the record history bounds: their history can never be answered
     /// whole again, so `history`/`history_between` refuse them by name rather than serve a short one.
+    #[serde(serialize_with = "in_order")]
     history_evicted: HashSet<String>,
     /// The oldest retained slot of each id with history, keyed by its ledger offset: `bound_history`'s
     /// global oldest-first eviction order (offsets are unique — one row, one byte range).
@@ -95,7 +188,188 @@ struct Fold {
     /// (`bound_history`'s two running totals, so enforcement is O(log ids) per evicted slot, not a re-walk).
     history_slots: usize,
     history_bytes: usize,
+    #[serde(default)]
+    makers: HashMap<String, String>,
     unread: u64,
+}
+
+/// One fold is written one way, whichever process writes it ([`fold_code`] compares by it).
+fn in_order<S: serde::Serializer>(ids: &HashSet<String>, to: S) -> Result<S::Ok, S::Error> {
+    ids.iter().collect::<std::collections::BTreeSet<_>>().serialize(to)
+}
+
+/// `tasks.record_history_max_rows` and `tasks.record_history_max_bytes`.
+type Limits = (usize, usize);
+
+impl Fold {
+    /// One complete line: its row, or None where it is none.
+    fn take(&mut self, row: Option<Row>, offset: u64, size: usize, limits: Limits) {
+        match row {
+            Some(row) => self.fold_row(row, offset, size, limits),
+            None => self.unread += 1,
+        }
+    }
+
+    fn fold_row(&mut self, row: Row, offset: u64, size: usize, limits: Limits) {
+        let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else { self.unread += 1; return };
+        if !["task", "goal"].contains(&s(&row, "kind")) || !STATES.contains(&s(&row, "state")) { self.unread += 1; return }
+        if matches!(s(&row, "ev"), "report-add" | "report-count") {
+            let event = row.get("report_event");
+            let key = event.and_then(|e| e.get("key")).and_then(Value::as_str);
+            let request = event.and_then(|e| e.get("request")).and_then(Value::as_str)
+                .filter(|r| r.len() == 64 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            let (Some(key), Some(request)) = (key, request) else { self.unread += 1; return };
+            self.reports.insert(key.to_owned(), (id.clone(), request.to_owned()));
+        }
+        // The history index is bounded (tasks.record_history_max_rows/_bytes): once an id has been
+        // evicted, `history()`/`history_between()` permanently refuse it, so subsequent rows on it skip
+        // the history index completely rather than accumulating dead slots that starve healthy ids. The
+        // `records` map below is untouched (latest row per id is required, never evicted).
+        if !self.history_evicted.contains(&id) {
+            let slot = HistorySlot { offset, at: f(&row, "at").unwrap_or(f64::NAN), len: u32::try_from(size).unwrap_or(u32::MAX) };
+            if let Some(slots) = self.history.get_mut(&id) {
+                slots.push_back(slot);
+                self.history_slots += 1;
+                self.history_bytes += HISTORY_SLOT_BYTES;
+            } else {
+                let key = id.clone();
+                let front_id = id.clone();
+                let added = HISTORY_SLOT_BYTES + key.capacity() + HISTORY_ENTRY_BYTES + HISTORY_FRONT_BYTES + front_id.capacity();
+                let mut slots = VecDeque::with_capacity(1);
+                slots.push_back(slot);
+                self.history.insert(key, slots);
+                self.history_fronts.insert(slot.offset, front_id);
+                self.history_slots += 1;
+                self.history_bytes += added;
+            }
+            self.bound_history(limits);
+        }
+        if row.get("placed").is_some_and(Value::is_object) { self.placed.insert(id.clone()); }
+        if let Some(at) = claim_epoch(&row, self.records.get(&id)) { self.claimed_at.insert(id.clone(), at); }
+        if crate::handoff::is_custody_ev(s(&row, "ev")) {
+            if let Some((seat, lead)) = crate::handoff::sweep_rest_handoff(&row) {
+                self.rest_handoffs.insert(id.clone(), (seat.to_owned(), lead.to_owned()));
+            } else {
+                self.rest_handoffs.remove(&id);
+            }
+        }
+        if s(&row, "ev") == "add" || !self.makers.contains_key(&id) {
+            let by = s(&row, "by").trim();
+            if !by.is_empty() {
+                self.makers.insert(id.clone(), by.to_owned());
+            }
+        }
+        if closed(&row) {
+            self.words_at.remove(&id);
+            let status_open = status_word(&row).is_some_and(|w| OPEN_STATUSES.contains(&w));
+            let is_goal = s(&row, "kind") == "goal" || id.starts_with("goal/");
+            if !status_open && !is_goal {
+                if let Ok(len) = u32::try_from(size) {
+                    let slim = slim_closed_row(&row);
+                    let next = crate::verbs::next_cell(&row);
+                    if next != "-" {
+                        self.cold_next.insert(id.clone(), next);
+                    } else {
+                        self.cold_next.remove(&id);
+                    }
+                    self.cold.insert(id.clone(), crate::union::ColdLoc { offset, len });
+                    self.records.insert(id, slim);
+                    return;
+                }
+            }
+        } else {
+            let before = self.records.get(&id).zip(self.words_at.get(&id));
+            let words_at = owner_wait::written(&row, before);
+            self.words_at.insert(id.clone(), words_at);
+        }
+        self.cold.remove(&id);
+        self.cold_next.remove(&id);
+        self.records.insert(id, row);
+    }
+
+    /// Evict the oldest-offset history ids until the index is back under both bounds
+    /// (`tasks.record_history_max_rows` slots, `tasks.record_history_max_bytes` estimated heap bytes).
+    /// `history_fronts` holds each id's oldest retained slot, so the global oldest is one `pop_first`;
+    /// once an id is chosen for eviction, its history can never be answered whole again, so its entire
+    /// `VecDeque` is dropped from `history` immediately (releasing all of its dead slots and key/entry
+    /// bytes at once) and it joins `history_evicted` (accounting its evicted-id entry bytes).
+    fn bound_history(&mut self, limits: Limits) {
+        while self.history_slots > limits.0
+            || self.history_bytes > limits.1
+        {
+            let Some((offset, front_id)) = self.history_fronts.pop_first() else { break };
+            self.history_bytes = self.history_bytes.saturating_sub(HISTORY_FRONT_BYTES + front_id.capacity());
+            if self.history.get(&front_id).and_then(|slots| slots.front()).map(|slot| slot.offset) != Some(offset) {
+                // Stale front entry (cannot arise under the one-entry-per-id invariant); skip without double-evicting.
+                continue;
+            }
+            let Some((key, slots)) = self.history.remove_entry(&front_id) else { continue };
+            let dropped = slots.len();
+            self.history_slots = self.history_slots.saturating_sub(dropped);
+            self.history_bytes = self
+                .history_bytes
+                .saturating_sub(dropped.saturating_mul(HISTORY_SLOT_BYTES) + key.capacity() + HISTORY_ENTRY_BYTES);
+            let evicted_bytes = HISTORY_EVICTED_BYTES + key.capacity();
+            if self.history_evicted.insert(key) {
+                self.history_bytes += evicted_bytes;
+            }
+        }
+    }
+}
+
+/// What a start goes on from instead of reading the record whole: the fold, where it stands in its ledger, and what it was
+/// made under. A row's folded words, owners and secrets are the ledger's own, so the file is as private as it is (0600).
+#[derive(Serialize, Deserialize)]
+struct Kept<F, S> {
+    code: String,
+    limits: Limits,
+    stand: S,
+    fold: F,
+}
+
+/// The digest of the program that folds a record: the whole text of each file with a part in it, and what it makes of
+/// [`SAMPLE`]. Another program's fold is not gone on from; the record is read whole. A file missing here shows at the next
+/// [`crate::union::Proof`], which folds the record again.
+fn fold_code() -> &'static str {
+    static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        fleetd_infra::crypto::digest_of_each([
+            include_str!("record.rs"), include_str!("handoff.rs"), include_str!("../../fleetd-infra/src/owner_wait.rs"),
+            include_str!("../../fleetd-infra/src/json.rs"), &sample_fold(),
+        ])
+    });
+    &CODE
+}
+
+fn sample_fold() -> String {
+    let mut fold = Fold::default();
+    for (n, line) in SAMPLE.lines().enumerate() {
+        fold.take(fleetd_infra::json::decode::<Row>(line.as_bytes()).ok(), n as u64 * 1000, line.len(), (6, 1 << 20));
+    }
+    serde_json::to_value(&fold).ok().and_then(|v| fleetd_infra::json::encode_compact_sorted(&v).ok()).unwrap_or_default()
+}
+
+/// Rows of every kind the fold tells apart: words that change and stay, each owner's mark, a claim, an owner that is none, a
+/// swept hand-off and its end, a placement, a report, a goal, both closes, rows no fold takes, and more history than fits.
+const SAMPLE: &str = include_str!("record_sample.jsonl");
+
+/// Where the record's fold is kept between two starts, beside the union's (`crate::union::checkpoint_path`).
+pub(crate) fn checkpoint_path(root: &Path, ledger: &Path) -> PathBuf {
+    let digest = fleetd_infra::crypto::sha256_hex(ledger.to_string_lossy().as_bytes());
+    root.join(".state/folds").join(format!("task-record-{}.ckpt", &digest[..12]))
+}
+
+/// A record's fold as [`Record::kept`] hands it out, to be written with no lock held.
+pub(crate) struct Keep {
+    path: PathBuf,
+    cursor: Cursor,
+    payload: Vec<u8>,
+    at: (u64, u64),
+}
+
+impl Keep {
+    pub(crate) fn write(&self) -> Result<usize, String> {
+        checkpoint::save(&self.path, "fleetd-tasks", std::slice::from_ref(&self.cursor), &self.payload)
+    }
 }
 
 pub struct Record {
@@ -112,21 +386,111 @@ pub struct Record {
     /// Last checkpointed ledger offset (0 on a cold open without checkpoint); compared against
     /// `follow.fold_checkpoint_tail_bytes` on each tail fold.
     checkpoint_offset: u64,
+    /// When the ledger was last read whole, as the checkpoint on disk says it.
+    checkpoint_whole: Option<u64>,
+    /// How this record was opened: the seconds a whole read of it takes, spared, or why it was read whole.
+    pub(crate) stood: Result<f64, String>,
+    /// How long that took.
+    pub(crate) opened_s: f64,
     /// True once the folded tail past `checkpoint_offset` reaches `follow.fold_checkpoint_tail_bytes`.
     #[allow(dead_code)]
     checkpoint_due: bool,
 }
 
 impl Record {
+    /// A fold kept by an earlier process is gone on from where [`Stand`] and its program allow, and its fence then proves
+    /// it as it proves any read: one that does not hold, for whatever reason, leaves the record to be read whole.
     pub fn open(root: &Path, settings: Settings) -> Result<Record, String> {
+        let began = std::time::Instant::now();
+        let mut record = Self::opened(root, settings)?;
+        record.opened_s = began.elapsed().as_secs_f64();
+        Ok(record)
+    }
+
+    fn opened(root: &Path, settings: Settings) -> Result<Record, String> {
         let path = root.join(&settings.ledger_file);
+        let why = match Self::standing(root, &path, &settings) {
+            Ok(record) => return Ok(record),
+            Err(why) => why,
+        };
         let ledger = Ledger::open(path.clone(), settings.ledger).map_err(|f| said(&path, f))?;
+        Self::over(root, &path, settings, ledger, Fold::default(), Err(why))
+    }
+
+    fn over(root: &Path, path: &Path, settings: Settings, ledger: Ledger, fold: Fold, stood: Result<f64, String>) -> Result<Record, String> {
+        let kept = stood.is_ok();
         let mut record = Record {
-            root: root.to_path_buf(), fence: Fence::of(&path)?, proved_id: None, ledger, settings,
-            fold: Fold::default(), generation: 0, checkpoint_offset: 0, checkpoint_due: false,
+            root: root.to_path_buf(), fence: Fence::of(path)?, proved_id: None, fold, generation: 0,
+            checkpoint_offset: if kept { ledger.offset() } else { 0 },
+            checkpoint_whole: ledger.whole().filter(|_| kept).map(|w| w.at),
+            checkpoint_due: false, stood, opened_s: 0.0, ledger, settings,
         };
         record.refresh()?;
         Ok(record)
+    }
+
+    fn standing(root: &Path, path: &Path, settings: &Settings) -> Result<Record, String> {
+        let kept = checkpoint::load(&checkpoint_path(root, path))?;
+        let doc: Kept<Fold, Stand> = fleetd_infra::json::decode(&kept.payload).map_err(|e| format!("another shape: {e}"))?;
+        if doc.code != fold_code() { return Err("another program folded it".into()); }
+        if doc.limits != Self::limits_of(settings) { return Err("the history bounds changed".into()); }
+        let ledger = Ledger::open_standing(path.to_path_buf(), settings.ledger, doc.stand)?;
+        let whole_s = ledger.whole().map_or(0.0, |w| w.took_s);
+        Self::over(root, path, settings.clone(), ledger, doc.fold, Ok(whole_s))
+    }
+
+    fn limits_of(settings: &Settings) -> Limits { (settings.record_history_max_rows, settings.record_history_max_bytes) }
+    fn limits(&self) -> Limits { Self::limits_of(&self.settings) }
+
+    /// The fold for the next start, once it is worth writing: the ledger gained `follow.fold_checkpoint_tail_bytes`, or was
+    /// read whole again, or `at_stop` it moved at all. None for a record that does not read, or that no proof covers.
+    pub(crate) fn kept(&mut self, at_stop: bool) -> Option<Keep> {
+        let now = self.ledger.whole().map(|w| w.at);
+        let moved = self.ledger.offset() != self.checkpoint_offset;
+        if !(self.should_checkpoint(self.checkpoint_offset) || self.ledger.offset() > 0 && now != self.checkpoint_whole || at_stop && moved) { return None; }
+        // A record that never grew to one checkpoint's worth is read whole faster than one is kept.
+        if self.ledger.offset() < self.settings.follow_fold_checkpoint_tail_bytes { return None; }
+        self.refresh().ok()?;
+        let stand = self.ledger.stand().filter(|_| self.fold.unread == 0)?;
+        let path = self.ledger.path();
+        let cursor = Cursor {
+            path: path.to_string_lossy().into_owned(), identity: meta_id(path)?.to_vec(),
+            offset: stand.offset(), sha256: Some(self.ledger.digest_hex()),
+        };
+        let at = (stand.offset(), stand.whole().at);
+        let doc = Kept { code: fold_code().into(), limits: self.limits(), stand, fold: &self.fold };
+        Some(Keep { path: checkpoint_path(&self.root, path), cursor, payload: fleetd_infra::json::encode(&doc).ok()?, at })
+    }
+
+    /// `keep` is on disk.
+    pub(crate) fn written(&mut self, keep: &Keep) {
+        self.checkpoint_offset = keep.at.0;
+        self.checkpoint_whole = Some(keep.at.1);
+        self.checkpoint_due = self.should_checkpoint(self.checkpoint_offset);
+    }
+
+    /// The ledger to read whole again beside this reader, once its last whole read is `limit` old.
+    pub(crate) fn aged(&self, limit: std::time::Duration) -> Option<crate::union::Proof> { crate::union::Proof::of(&self.ledger, limit) }
+
+    /// Read and fold it whole again with no lock held, then judge the record of `slot` by it: its proof is new, or, for one
+    /// that does not prove or folds to other rows, it is let go. -> whether it was.
+    pub(crate) fn prove(slot: &std::sync::Mutex<Option<Record>>, proof: &crate::union::Proof, settings: &Settings) -> Result<bool, String> {
+        let (mut fold, limits) = (Fold::default(), Self::limits_of(settings));
+        let mut take = |row: Option<Row>, offset, size| fold.take(row, offset, size, limits);
+        let again = proof.again(settings.ledger, &mut take)?;
+        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(record) = held.as_mut().filter(|r| r.ledger.key() == Some(proof.key)) else { return Ok(false) };
+        if let Some((whole, mut run)) = again {
+            // Bounds that changed meanwhile make another history of the same rows: the next round asks again.
+            if limits != record.limits() || !proof.caught_up(&record.ledger, &mut run, &mut take) { return Ok(false); }
+            if fold == record.fold {
+                record.ledger.proved_again(proof.key, whole);
+                return Ok(false);
+            }
+            proof.say(crate::union::OTHER_FOLD);
+        }
+        *held = None;
+        Ok(true)
     }
 
     pub fn path(&self) -> &Path { self.ledger.path() }
@@ -135,7 +499,7 @@ impl Record {
         settings.ledger_file = std::mem::take(&mut self.settings.ledger_file);
         self.ledger.set_bounds(settings.ledger);
         self.settings = settings;
-        self.bound_history();
+        self.fold.bound_history(self.limits());
         self.checkpoint_due = self.should_checkpoint(self.checkpoint_offset);
     }
 
@@ -202,97 +566,12 @@ impl Record {
         let tail = self.ledger.read().map_err(|f| self.fault(f))?;
         if tail.reset { self.fold = Fold::default(); }
         if tail.reset || !tail.rows.is_empty() { self.generation += 1; }
+        let limits = self.limits();
         for ((row, offset), size) in tail.rows.into_iter().zip(tail.offsets).zip(tail.sizes) {
-            match row {
-                Some(row) => self.fold_row(row, offset, size),
-                None => self.fold.unread += 1,
-            }
+            self.fold.take(row, offset, size, limits);
         }
         self.checkpoint_due = self.should_checkpoint(self.checkpoint_offset);
         Ok(())
-    }
-
-    fn fold_row(&mut self, row: Row, offset: u64, size: usize) {
-        let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else { self.fold.unread += 1; return };
-        if !["task", "goal"].contains(&s(&row, "kind")) || !STATES.contains(&s(&row, "state")) { self.fold.unread += 1; return }
-        if matches!(s(&row, "ev"), "report-add" | "report-count") {
-            let event = row.get("report_event");
-            let key = event.and_then(|e| e.get("key")).and_then(Value::as_str);
-            let request = event.and_then(|e| e.get("request")).and_then(Value::as_str)
-                .filter(|r| r.len() == 64 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-            let (Some(key), Some(request)) = (key, request) else { self.fold.unread += 1; return };
-            self.fold.reports.insert(key.to_owned(), (id.clone(), request.to_owned()));
-        }
-        // The history index is bounded (tasks.record_history_max_rows/_bytes): once an id has been
-        // evicted, `history()`/`history_between()` permanently refuse it, so subsequent rows on it skip
-        // the history index completely rather than accumulating dead slots that starve healthy ids. The
-        // `records` map below is untouched (latest row per id is required, never evicted).
-        if !self.fold.history_evicted.contains(&id) {
-            let slot = HistorySlot { offset, at: f(&row, "at").unwrap_or(f64::NAN), len: u32::try_from(size).unwrap_or(u32::MAX) };
-            if let Some(slots) = self.fold.history.get_mut(&id) {
-                slots.push_back(slot);
-                self.fold.history_slots += 1;
-                self.fold.history_bytes += HISTORY_SLOT_BYTES;
-            } else {
-                let key = id.clone();
-                let front_id = id.clone();
-                let added = HISTORY_SLOT_BYTES + key.capacity() + HISTORY_ENTRY_BYTES + HISTORY_FRONT_BYTES + front_id.capacity();
-                let mut slots = VecDeque::with_capacity(1);
-                slots.push_back(slot);
-                self.fold.history.insert(key, slots);
-                self.fold.history_fronts.insert(slot.offset, front_id);
-                self.fold.history_slots += 1;
-                self.fold.history_bytes += added;
-            }
-            self.bound_history();
-        }
-        if row.get("placed").is_some_and(Value::is_object) { self.fold.placed.insert(id.clone()); }
-        if let Some(at) = claim_epoch(&row, self.fold.records.get(&id)) { self.fold.claimed_at.insert(id.clone(), at); }
-        if crate::handoff::is_custody_ev(s(&row, "ev")) {
-            if let Some((seat, lead)) = crate::handoff::sweep_rest_handoff(&row) {
-                self.fold.rest_handoffs.insert(id.clone(), (seat.to_owned(), lead.to_owned()));
-            } else {
-                self.fold.rest_handoffs.remove(&id);
-            }
-        }
-        if closed(&row) {
-            self.fold.words_at.remove(&id);
-        } else {
-            let before = self.fold.records.get(&id).zip(self.fold.words_at.get(&id));
-            let words_at = owner_wait::written(&row, before);
-            self.fold.words_at.insert(id.clone(), words_at);
-        }
-        self.fold.records.insert(id, row);
-    }
-
-    /// Evict the oldest-offset history ids until the index is back under both bounds
-    /// (`tasks.record_history_max_rows` slots, `tasks.record_history_max_bytes` estimated heap bytes).
-    /// `history_fronts` holds each id's oldest retained slot, so the global oldest is one `pop_first`;
-    /// once an id is chosen for eviction, its history can never be answered whole again, so its entire
-    /// `VecDeque` is dropped from `history` immediately (releasing all of its dead slots and key/entry
-    /// bytes at once) and it joins `history_evicted` (accounting its evicted-id entry bytes).
-    fn bound_history(&mut self) {
-        while self.fold.history_slots > self.settings.record_history_max_rows
-            || self.fold.history_bytes > self.settings.record_history_max_bytes
-        {
-            let Some((offset, front_id)) = self.fold.history_fronts.pop_first() else { break };
-            self.fold.history_bytes = self.fold.history_bytes.saturating_sub(HISTORY_FRONT_BYTES + front_id.capacity());
-            if self.fold.history.get(&front_id).and_then(|slots| slots.front()).map(|slot| slot.offset) != Some(offset) {
-                // Stale front entry (cannot arise under the one-entry-per-id invariant); skip without double-evicting.
-                continue;
-            }
-            let Some((key, slots)) = self.fold.history.remove_entry(&front_id) else { continue };
-            let dropped = slots.len();
-            self.fold.history_slots = self.fold.history_slots.saturating_sub(dropped);
-            self.fold.history_bytes = self
-                .fold
-                .history_bytes
-                .saturating_sub(dropped.saturating_mul(HISTORY_SLOT_BYTES) + key.capacity() + HISTORY_ENTRY_BYTES);
-            let evicted_bytes = HISTORY_EVICTED_BYTES + key.capacity();
-            if self.fold.history_evicted.insert(key) {
-                self.fold.history_bytes += evicted_bytes;
-            }
-        }
     }
 
     /// The refusal an evicted id's history readers answer with: names the bound setting and says the
@@ -302,6 +581,18 @@ impl Record {
     }
 
     pub fn get(&self, id: &str) -> Option<&Row> { self.fold.records.get(id) }
+    /// Whether `id`'s latest row is cold-slimmed on disk (closed row with prose kept on its ledger line).
+    pub fn is_cold(&self, id: &str) -> bool { self.fold.cold.contains_key(id) }
+    /// Pre-formatted `next` cell for a cold-slimmed closed row, or None when empty (`"-"`).
+    pub fn cold_next(&self, id: &str) -> Option<&str> { self.fold.cold_next.get(id).map(String::as_str) }
+    /// The complete latest row for `id`, rehydrating a cold-slimmed closed row from its ledger line on demand.
+    pub fn full(&self, id: &str) -> Result<Option<Row>, String> {
+        let Some(row) = self.fold.records.get(id) else { return Ok(None); };
+        if let Some(loc) = self.fold.cold.get(id).copied() {
+            return crate::union::read_cold_row(self.ledger.path(), loc, id).map(Some);
+        }
+        Ok(Some(row.clone()))
+    }
     pub fn ids(&self) -> impl Iterator<Item = &String> { self.fold.records.keys() }
     pub fn records(&self) -> impl Iterator<Item = &Row> { self.fold.records.values() }
 
@@ -318,6 +609,10 @@ impl Record {
         if let Some(at) = self.fold.words_at.get(s(row, "id")).filter(|at| at.iter().any(Option::is_some)) {
             row.insert(owner_wait::WRITTEN.into(), serde_json::json!(at));
         }
+    }
+
+    pub fn maker(&self, id: &str) -> Option<&str> {
+        self.fold.makers.get(id).map(String::as_str)
     }
 
     /// The report a replay key names: (the id it named, the request it carried).
@@ -401,14 +696,14 @@ impl Record {
 
     pub fn publish(&mut self, mut row: Row, expect: Expect) -> Result<Row, String> {
         let id = s(&row, "id").to_owned();
-        let current = self.fold.records.get(&id);
-        let admitted = match expect { Expect::Absent => current.is_none(), Expect::Row(expected) => current == Some(expected) };
+        let current = self.full(&id)?;
+        let admitted = match expect { Expect::Absent => current.is_none(), Expect::Row(expected) => current.as_ref() == Some(expected) };
         if !admitted { return Err(format!("{id} changed under this write; read it again")); }
         // Some writers (producer reports, placement, stamps, goals and the helper pool) only take the ledger
         // lock. Never acquire custody in reverse order here. An atomic read suffices: installing a prepared
         // receipt requires this ledger lock, held from the pre-row read through the custody replacement.
         let mut fitted = false;
-        if let Some(prev) = current {
+        if let Some(prev) = current.as_ref() {
             let doc = crate::custody::Store::open(self.root(), &self.settings).doc_summary()?;
             if let Some(rid) = crate::actuator::prepared_on(&doc, &id)? {
                 let rec = &doc["receipts"][rid];
@@ -597,12 +892,12 @@ fn said(path: &Path, fault: Fault) -> String {
 }
 
 fleetd_infra::heap_opaque!(HistorySlot);
-fleetd_infra::heap_size!(Fold; records, history, placed, claimed_at, words_at, reports, rest_handoffs, history_evicted, history_fronts);
+fleetd_infra::heap_size!(Fold; records, cold, cold_next, history, placed, claimed_at, words_at, reports, rest_handoffs, history_evicted, history_fronts);
 
 impl Record {
     /// The task record's fold split into two readings so the latest-row table and the bounded history
     /// index are measured apart:
-    /// - `records_owner`: `records`, `placed`, `claimed_at`, `words_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
+    /// - `records_owner`: `records`, `cold`, `cold_next`, `placed`, `claimed_at`, `words_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
     /// - `history_owner`: `history`, `history_fronts`, `history_evicted` under
     ///   `tasks.record_history_max_rows`/`tasks.record_history_max_bytes`.
     pub fn census(
@@ -618,6 +913,8 @@ impl Record {
             .fold
             .records
             .heap_bytes()
+            .saturating_add(self.fold.cold.heap_bytes())
+            .saturating_add(self.fold.cold_next.heap_bytes())
             .saturating_add(self.fold.placed.heap_bytes())
             .saturating_add(self.fold.claimed_at.heap_bytes())
             .saturating_add(self.fold.words_at.heap_bytes())
@@ -924,6 +1221,107 @@ mod tests {
             hist.bytes.unwrap_or(u64::MAX) < 5_000,
             "tasks.record.history must measure only the compact history index, apart from records: {hist:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: lost-data: a start that goes on from a kept fold must hold every row a whole read holds, and never bytes
+    /// that another program, another boot, an old proof or a changed file stands for.
+    #[test]
+    fn a_kept_fold_is_the_whole_fold_and_nothing_else_is_gone_on_from() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("fleetd-record-kept-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = Settings::from_values(serde_json::json!({"follow.fold_checkpoint_tail_bytes": 0}).as_object().unwrap()).unwrap();
+        let open = |st: &Settings| Record::open(&dir, st.clone());
+        let fold = |r: &Record| serde_json::to_value(&r.fold).unwrap();
+        let add = |r: &mut Record, line: &str| {
+            let row: Row = fleetd_infra::json::decode(line.as_bytes()).unwrap();
+            r.locked(|r| {
+                let prev = r.get(s(&row, "id")).cloned();
+                r.publish(row, prev.as_ref().map_or(Expect::Absent, Expect::Row))
+            }).unwrap();
+        };
+        // Another process hashes its sets another way, as each set here does: the program's own digest must not see it.
+        let (one, other) = (sample_fold(), sample_fold());
+        assert!(one == other && one.contains(r#""history_evicted":["task/1","task/2","task/3","task/4"]"#), "{one}");
+        let foldable: Vec<&str> = SAMPLE.lines().filter(|l| !["no digest", "note\",\"state", "nowhere"].iter().any(|w| l.contains(w)) && l.contains("\"id\"")).collect();
+        let (early, late) = foldable.split_at(9);
+        let mut live = open(&st).unwrap();
+        for line in early { add(&mut live, line); }
+        let keep = live.kept(false).expect("worth keeping");
+        keep.write().unwrap();
+        live.written(&keep);
+        assert!(live.kept(true).is_none(), "nothing moved since");
+        for line in late { add(&mut live, line); }
+
+        // Gone on from, with the rows since: the same fold, word for word, and it still takes a write.
+        let ckpt = checkpoint_path(&dir, live.path());
+        let mut stood = open(&st).unwrap();
+        assert!(stood.stood.is_ok(), "{:?}", stood.stood);
+        assert_eq!(stood.ledger.verified_bytes(), stood.ledger.offset() - keep.at.0, "only the rows since are read");
+        std::fs::remove_file(&ckpt).unwrap();
+        let whole = open(&st).unwrap();
+        assert!(whole.stood.is_err() && fold(&whole)["history_slots"].as_u64().unwrap() > 9);
+        assert_eq!((fold(&stood), fold(&live)), (fold(&whole), fold(&whole)));
+        add(&mut stood, r#"{"id":"task/20","kind":"task","state":"open","ev":"add","at":1700000100.5}"#);
+        assert_eq!(fold(&open(&st).unwrap()), fold(&stood));
+
+        // Every other hand, boot, age, bound or file is a whole read, and says why.
+        let keep = stood.kept(true).unwrap();
+        let doc: Value = serde_json::from_slice(&keep.payload).unwrap();
+        let write = |doc: &Value| checkpoint::save(&ckpt, "t", &[], &serde_json::to_vec(doc).unwrap()).unwrap();
+        for (at, value, why) in [
+            ("/code", serde_json::json!("x"), "another program folded"), ("/stand/code", serde_json::json!("x"), "another program text"),
+            ("/stand/boot", serde_json::json!("x"), "started again"), ("/stand/whole/at", serde_json::json!(1), "too old"),
+            ("/stand/whole/at", serde_json::json!(u32::MAX), "too old"), ("/stand/seal/ino", serde_json::json!(1), "another file"),
+            ("/stand/digest/2", serde_json::json!(0), "another shape"),
+        ] {
+            let mut doc = doc.clone();
+            *doc.pointer_mut(at).unwrap() = value;
+            write(&doc);
+            let got = open(&st).unwrap();
+            assert!(got.stood.as_ref().is_err_and(|e| e.contains(why)), "{at}: {:?}", got.stood);
+            assert_eq!(fold(&got), fold(&stood), "{at}");
+        }
+        write(&doc);
+        assert!(open(&st).unwrap().stood.is_ok());
+        let rows = std::mem::replace(&mut st.record_history_max_rows, 3);
+        assert!(open(&st).unwrap().stood.is_err_and(|e| e.contains("bounds")));
+        st.record_history_max_rows = rows;
+
+        // One byte of a row rewritten in place, the size as it was: the kept fold is not served over it, and the proof that
+        // runs beside a reader finds it too.
+        let path = stood.path().to_path_buf();
+        let proof = crate::union::Proof::of(&stood.ledger, std::time::Duration::ZERO).unwrap();
+        let again = || Ledger::prove_again(&proof.path, st.ledger, proof.offset, &proof.digest, proof.key).unwrap();
+        assert!(again().is_some());
+        // Beside the work: a record whose proof is old is proved again and stays; one that no longer proves is let go with
+        // what was kept of it, so its readers hear what is wrong.
+        let mut old = st.clone();
+        old.ledger.stand_for = std::time::Duration::from_millis(2);
+        let folds = crate::Folds::default();
+        let held = || folds.record.lock().unwrap().as_ref().map(|r| r.stood.is_ok());
+        write(&doc);
+        folds.with_record(&dir, st.clone(), |_| Ok(())).unwrap();
+        folds.prove_aged(&dir, &old);
+        assert!(held() == Some(true) && ckpt.exists());
+        // A fold that says other than the program makes of the same rows, whatever the digest of its text says, is let go too.
+        let mut other = doc.clone();
+        other["fold"]["claimed_at"]["task/none"] = serde_json::json!(1.5);
+        write(&other);
+        *folds.record.lock().unwrap() = None;
+        folds.with_record(&dir, st.clone(), |r| { assert!(r.stood.is_ok(), "{:?}", r.stood); Ok(()) }).unwrap();
+        folds.prove_aged(&dir, &old);
+        assert!(held().is_none() && !ckpt.exists(), "another program's fold outlived the proof");
+        folds.with_record(&dir, st.clone(), |_| Ok(())).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(5).position(|w| w == b"first").unwrap() as u64;
+        std::os::unix::fs::FileExt::write_all_at(&std::fs::OpenOptions::new().write(true).open(&path).unwrap(), b"F", at).unwrap();
+        assert!(again().is_none());
+        folds.prove_aged(&dir, &old);
+        assert!(held().is_none() && !ckpt.exists());
+        write(&doc);
+        assert!(open(&st).is_err(), "a changed record is UNKNOWN, never the kept one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -729,14 +729,59 @@ function edit(call: GitCall, to: Edits): void {
   } else if (["branch", "checkout", "switch"].includes(call.verb)) editBranch(call, to);
 }
 
-/** Raw-text check used only when `shell.parse().unread !== null` (same pattern as `credential_read.ts:908`). */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Raw-text check used only when `shell.parse().unread !== null` (same pattern as `force_push.ts`). */
 function couldBePushOrForge(command: string | null, forge: readonly string[]): boolean {
   if (command === null) return false;
   if (/\bpush\b/i.test(command)) return true;
   for (const cli of forge) {
-    if (cli !== "" && command.includes(cli)) return true;
+    if (cli !== "" && new RegExp("(?<![\\w-])" + escapeRegExp(cli) + "(?![\\w-])", "u").test(command)) return true;
   }
   return false;
+}
+
+function isTextOnlySink(c: ShellCommand): boolean {
+  if (c.args.length === 0 || c.args[0].dynamic) return false;
+  if (c.program === "fab") return c.args[0].text === "task";
+  if (c.program === "fleet") return c.args[0].text === "chat" || c.args[0].text === "dm";
+  return false;
+}
+
+/** True when `shell.unread === "heredoc"` came solely from an unclosed here-document fed into a known non-pushing text
+ *  command (`fab task`, `fleet chat`, `fleet dm`) with no other non-benign commands and no command substitution inside
+ *  an unquoted heredoc body: that body is text, not a command. */
+function isNonPushingHeredocText(shell: ShellRead): boolean {
+  if (shell.unread !== "heredoc" || shell.scripts.length > 0 || shell.commands.length === 0) return false;
+  let hasSink = false;
+  let hasBody = false;
+  const isCatToSink = (c: ShellCommand, idx: number): boolean =>
+    c.program === "cat" &&
+    c.redirects.every(([op, to]: readonly [string, ShellReadWord]) => op === "<" || (!to.dynamic && to.text === "/dev/null")) &&
+    shell.commands.some((dst: ShellCommand) => dst.piped_from === idx && isTextOnlySink(dst));
+  for (let i = 0; i < shell.commands.length; i += 1) {
+    const c = shell.commands[i];
+    if (c.origin !== "top" || c.program === "" || c.words.length === 0 || c.words[0].dynamic) return false;
+    const sink = isTextOnlySink(c);
+    const catToSink = !sink && isCatToSink(c, i);
+    const benignPipe = c.stdin_body === null && (c.program === "cd" || c.program === "head" || c.program === "tail");
+    if (!sink && !catToSink && !benignPipe) return false;
+    if (sink) hasSink = true;
+    if (c.stdin_body !== null) {
+      if (!sink && !catToSink) return false;
+      const [body, literal] = c.stdin_body;
+      if (!literal && (body.includes("$(") || body.includes("`"))) return false;
+      hasBody = true;
+    }
+  }
+  return hasSink && hasBody;
+}
+
+function unreadDetail(shell: ShellRead): string {
+  const why = shell.unread ?? "";
+  return typeof shell.unread_line === "number" ? why + ", line " + shell.unread_line : why;
 }
 
 /** A forge CLI's args with its verb and subverb first: `gh -R owner/repo release create` is `gh release create -R owner/repo` to gh. */
@@ -1941,9 +1986,9 @@ export function judge(facts: Facts, host: Host): Verdict {
     (c) => c.origin !== "remote" && c.program === "git" && c.args.some((w) => w.dynamic) &&
       c.args.some((w) => !w.dynamic && w.text === "push") && !wantsHelp(c.args),
   );
-  const unreadPush = shell.unread !== null && couldBePushOrForge(facts.command, forge);
+  const unreadPush = shell.unread !== null && !isNonPushingHeredocText(shell) && couldBePushOrForge(facts.command, forge);
   if (pushless && !hasDynamicPush) {
-    return unreadPush ? { kind: "cannot_decide", why: "public_push: shell unread (" + shell.unread + ")" } : ABSTAIN;
+    return unreadPush ? { kind: "cannot_decide", why: "public_push: shell unread (" + unreadDetail(shell) + ")" } : ABSTAIN;
   }
   // `_public_known(call.environ)`: the setting's slugs plus the fab keeper's cache, asked with the two settings read here
   // and the caller's cwd, which is where a relative fab home resolves.
@@ -2096,6 +2141,6 @@ export function judge(facts: Facts, host: Host): Verdict {
   }
   if (dark.length > 0) return dark[0];
   if (unsure) return { kind: "cannot_decide", why: "public_push: a remote the shell has yet to settle" };
-  if (unreadPush) return { kind: "cannot_decide", why: "public_push: shell unread (" + shell.unread + ")" };
+  if (unreadPush) return { kind: "cannot_decide", why: "public_push: shell unread (" + unreadDetail(shell) + ")" };
   return ABSTAIN;
 }

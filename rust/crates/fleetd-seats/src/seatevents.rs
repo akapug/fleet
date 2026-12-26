@@ -60,6 +60,14 @@ pub trait Seams {
     fn post(&self, room: &str, text: &str, key: &str) -> Result<bool, String>;
     /// One owner push of kind `seat-stall`; None when no owner channel is bound here.
     fn push(&self, body: &str, title: &str, reference: &str) -> Option<Result<bool, String>>;
+    /// The ask behind `seat`'s down reading, in words, when a restart WAS ASKED FOR and its promise still stands. The
+    /// front answers it through [`crate::relaunchqueue::promised`] and [`crate::relaunchqueue::phrase`], the one reader
+    /// of the queue's record; `None` here is no ask, which is what makes a seat's own death a crash.
+    fn restart_asked(&self, seat: &str) -> Option<String>;
+    /// When a restart WAS ASKED FOR but never came back: its promise has elapsed (TAKEN_BACK set) and the seat is still
+    /// down. The row then says "restart asked at ..., not back" instead of the plain CRASHED row. `None` when no restart
+    /// was asked for, or when its promise still stands (then [`restart_asked`] answers it).
+    fn restart_not_back(&self, seat: &str) -> Option<String>;
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +88,12 @@ pub struct Found {
     pub kind: String,
     pub reason: String,
     pub helpers: Option<usize>,
+    /// The ask behind a Crashed seat, in the queue's own words: who asked for its restart and when (and what it waits
+    /// on). `None` when no restart was asked for, so the seat went down on its own and the row says CRASHED.
+    pub asked: Option<String>,
+    /// When a restart was asked for but never came back: its promise elapsed (TAKEN_BACK set) and the seat is still
+    /// down. `None` when no restart was asked for, or when its promise still stands (then [`asked`] answers it).
+    pub not_back: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -150,6 +164,16 @@ pub fn row_text(f: &Found, lead: &str) -> String {
         let why = if f.reason.is_empty() { "no live waiter of this seat" } else { &f.reason };
         let then = if f.helpers == Some(0) { "then post to it or relaunch it".to_owned() } else { format!("then post to it and {}", keep_up(f.helpers)) };
         return format!("@{lead} SEAT DEAF IN ITS TURN: {seat} has read Working with no live listener since {}: rows outside its home room reach it late or not at all until it arms one ({why}). Fleet types the re-arm into a Claude Code seat's long turn itself; where this still stands, read its pane (fleet seat where {seat}), {then}", when(&f.since));
+    }
+    // A restart that was asked for is never told as a crash: the seat is down on a promise the queue already holds, so
+    // the row names the ask and leaves the relaunch to it (a lead who relaunches by hand starts a second one).
+    if let Some(asked) = &f.asked {
+        return format!("@{lead} SEAT RESTART ASKED FOR: {seat} is down while a restart stands ({asked}); the queue brings it back, so relaunch it by hand only if that standing ends without it");
+    }
+    // A restart that never comes back IS told after the promise: its word was taken back and the seat is still down, so
+    // the row names the ask and says it did not come back, instead of the plain CRASHED row.
+    if let Some(not_back) = &f.not_back {
+        return format!("@{lead} SEAT RESTART NOT BACK: {seat} is down on a restart asked for that never came back ({not_back}). Relaunch: {}", f.relaunch);
     }
     format!("@{lead} SEAT CRASHED: {seat} is {} since {} (its program is gone while it was expected to be awake). Relaunch: {}", f.state, when(&f.since), f.relaunch)
 }
@@ -249,7 +273,10 @@ impl<S: Seams> Owner<S> {
             };
             let record = self.seams.record(&seat).unwrap_or_default();
             let relaunch = if kind == crate::state::STUCK { v.at_once } else if v.saved_false { format!("fleet seat spawn {seat}") } else { format!("fleet seat resume {seat}") };
-            out.push((Found { seat, state: v.state, since, relaunch, lead: None, kind, reason: v.reason, helpers: v.helpers }, record));
+            // A restart that was asked for ends a seat on purpose: only a Crashed seat can be told that, never a stall.
+            let asked = (kind == crate::state::CRASHED).then(|| self.seams.restart_asked(&seat)).flatten();
+            let not_back = asked.is_none().then(|| self.seams.restart_not_back(&seat)).flatten();
+            out.push((Found { seat, state: v.state, since, relaunch, lead: None, kind, reason: v.reason, helpers: v.helpers, asked, not_back }, record));
         }
         watching.retain(|seat, _| deaf_now.contains(seat));
         down.retain(|episode, _| down_now.contains(episode));
@@ -339,6 +366,10 @@ mod tests {
         order: RefCell<Option<Vec<String>>>,
         posts: RefCell<Vec<(String, String, String)>>,
         pushes: RefCell<Vec<String>>,
+        /// The restarts asked for, seat -> the queue's words for the ask.
+        asked: BTreeMap<String, String>,
+        /// The restarts that never came back, seat -> the queue's words for the ask.
+        not_back: BTreeMap<String, String>,
     }
 
     impl Seams for &Fake {
@@ -350,6 +381,8 @@ mod tests {
         fn leads(&self, _seat: &str, _record: &Map<String, Value>) -> Vec<String> { self.order.borrow().clone().unwrap_or_else(|| self.lead.clone().into_iter().collect()) }
         fn post(&self, room: &str, text: &str, key: &str) -> Result<bool, String> { self.posts.borrow_mut().push((room.into(), text.into(), key.into())); Ok(true) }
         fn push(&self, body: &str, _title: &str, _r: &str) -> Option<Result<bool, String>> { self.pushes.borrow_mut().push(body.into()); Some(Ok(true)) }
+        fn restart_asked(&self, seat: &str) -> Option<String> { self.asked.get(seat).cloned() }
+        fn restart_not_back(&self, seat: &str) -> Option<String> { self.not_back.get(seat).cloned() }
     }
 
     fn dir() -> PathBuf {
@@ -379,6 +412,50 @@ mod tests {
         assert!(r.posted.is_empty() && r.crashed == vec!["s1"], "{r:?}");
         let off = Config { teammates: None, ..cfg };
         assert_eq!(Owner::new(&g, &fake).pass_once(1003.0, &off).unwrap().disabled.as_deref(), Some("alive.teammates is off"));
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// A restart that WAS ASKED FOR is never told as a crash. Relaunch: fleet seat resume <seat>" — a relaunch of one
+    /// already queued. The ask reads through [`Seams::restart_asked`]; a seat with no ask still reads as the row above.
+    #[test]
+    fn a_seat_down_on_an_asked_restart_is_told_as_that_restart_and_never_as_a_crash() {
+        let read = SeatRead { state: "Crashed".into(), saved_false: false, ..SeatRead::default() };
+        let rec = json!({"project": "p"}).as_object().cloned().unwrap();
+        let mut fake = Fake { lead: Some("boss".into()), ..Fake::default() };
+        fake.seats.insert("s1".into(), (read, rec));
+        fake.asked.insert("s1".into(), "queued at 2026-12-25T12:30:00Z by the operator: /exit typed into pane %1; it fires once its turn ends and its process is gone".into());
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 1800.0, teammates: Some(true) };
+        let g = dir();
+        Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        let row = fake.posts.borrow()[0].1.clone();
+        assert!(row.starts_with("@boss SEAT RESTART ASKED FOR: s1 is down while a restart stands (queued at 2026-12-25T12:30:00Z by the operator"), "{row}");
+        assert!(!row.contains("CRASHED") && !row.contains("its program is gone") && !row.contains("Relaunch:"), "{row}");
+        // The ask changes the WORDING only: the episode still keys and dedupes as the crash it is, and the seat still
+        // counts as down for the paging order (a row to a dead lead wakes nobody).
+        let r = Owner::new(&g, &fake).pass_once(1001.0, &cfg).unwrap();
+        assert!(r.posted.is_empty() && r.crashed == vec!["s1"], "{r:?}");
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// A restart that never comes back IS told after the promise: its word was taken back and the seat is still down, so
+    /// the row names the ask and says it did not come back, instead of the plain CRASHED row. The ask reads through
+    /// [`Seams::restart_not_back`]; a seat with no ask still reads as the CRASHED row.
+    #[test]
+    fn a_restart_that_never_comes_back_is_told_after_the_promise_with_not_back() {
+        let read = SeatRead { state: "Crashed".into(), saved_false: false, ..SeatRead::default() };
+        let rec = json!({"project": "p"}).as_object().cloned().unwrap();
+        let mut fake = Fake { lead: Some("boss".into()), ..Fake::default() };
+        fake.seats.insert("s1".into(), (read, rec));
+        fake.not_back.insert("s1".into(), "queued at 2026-12-25T12:30:00Z by the operator: /exit typed into pane %1; it did not come in time, so the seat was told to go on working".into());
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 1800.0, teammates: Some(true) };
+        let g = dir();
+        Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        let row = fake.posts.borrow()[0].1.clone();
+        assert!(row.starts_with("@boss SEAT RESTART NOT BACK: s1 is down on a restart asked for that never came back (queued at 2026-12-25T12:30:00Z by the operator"), "{row}");
+        assert!(row.contains("Relaunch:"), "{row}");
+        assert!(!row.contains("SEAT CRASHED") && !row.contains("its program is gone"), "{row}");
+        let r = Owner::new(&g, &fake).pass_once(1001.0, &cfg).unwrap();
+        assert!(r.posted.is_empty() && r.crashed == vec!["s1"], "{r:?}");
         let _ = std::fs::remove_dir_all(&g);
     }
 
@@ -460,7 +537,7 @@ mod tests {
     #[test]
     fn no_row_advises_a_restart_while_helpers_of_the_seat_run() {
         for kind in [crate::state::STUCK, DEAF] {
-            let f = Found { seat: "w".into(), state: "Working".into(), since: json!(null), relaunch: "fleet seat relaunch w --no-drain".into(), lead: None, kind: kind.into(), reason: String::new(), helpers: Some(2) };
+            let f = Found { seat: "w".into(), state: "Working".into(), since: json!(null), relaunch: "fleet seat relaunch w --no-drain".into(), lead: None, kind: kind.into(), reason: String::new(), helpers: Some(2), asked: None, not_back: None };
             let row = row_text(&f, "L");
             assert!(!row.contains("relaunch") && row.contains("2 helper(s) of it run") && row.contains("fleet seat where w"), "{row}");
             let unknown = Found { helpers: None, ..f };
@@ -471,7 +548,7 @@ mod tests {
 
     #[test]
     fn an_arrested_turn_names_the_one_thing_holding_it() {
-        let f = Found { seat: "d".into(), state: "Stuck".into(), since: json!(null), relaunch: String::new(), lead: None, kind: "Stuck".into(), reason: "Devin's turn is held by one open tool call: shell".into(), helpers: Some(0) };
+        let f = Found { seat: "d".into(), state: "Stuck".into(), since: json!(null), relaunch: String::new(), lead: None, kind: "Stuck".into(), reason: "Devin's turn is held by one open tool call: shell".into(), helpers: Some(0), asked: None, not_back: None };
         assert_eq!(row_text(&f, "L"), "@L SEAT ARRESTED: d has had one open tool call: shell");
         assert_eq!(incident_key("d", &json!(5.0), "Stuck"), "d@5.0#Stuck");
     }
@@ -493,6 +570,8 @@ mod hardening_w3_tests {
         fn leads(&self, _seat: &str, _record: &Map<String, Value>) -> Vec<String> { vec!["lead".into()] }
         fn post(&self, _room: &str, _text: &str, _key: &str) -> Result<bool, String> { Ok(true) }
         fn push(&self, _body: &str, _title: &str, _reference: &str) -> Option<Result<bool, String>> { None }
+        fn restart_asked(&self, _seat: &str) -> Option<String> { None }
+        fn restart_not_back(&self, _seat: &str) -> Option<String> { None }
     }
 
     #[test]

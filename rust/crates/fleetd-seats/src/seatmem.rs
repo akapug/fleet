@@ -153,7 +153,7 @@ pub(crate) fn devin_helpers(duty: &SeatsDuty, record: &Map<String, Value>, pids:
 /// stack board's reading, by the bound's own readers. Err when the register or the process census did not read.
 pub fn sizes(duty: &SeatsDuty, ceilings: &BTreeMap<String, i64>) -> Result<Vec<SeatMemory>, String> {
     let (live, records) = duty.live_seat_pids_and_shared_records()?.ok_or("the live seat census did not read complete")?;
-    let census = duty.walk_census_cached();
+    let census = duty.walk_census_cached_with_shared_records(&records);
     let proc = duty.proc_dir().to_string_lossy();
     let mut out: Vec<SeatMemory> = Vec::new();
     for seat in live.into_iter().filter(|(_, rows)| !rows.is_empty()).map(|(seat, _)| seat) {

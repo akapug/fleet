@@ -1,25 +1,7 @@
 
-.sheet .lead{margin:0 0 6px;font-size:var(--t-base)}
-.sheet .bad,.stuck .st{color:var(--bad)}
-#now{padding:8px 16px 6px}#now>.sub{margin:4px 0 0}#now>.sub small{font-size:inherit}
-.now{display:grid;grid-template-columns:1.3rem minmax(9rem,1.15fr) minmax(4.6rem,.55fr) minmax(10rem,1.6fr) minmax(16rem,3.2fr) max-content max-content max-content;column-gap:12px;font-size:var(--t-xs);line-height:1.2}
-/* Without the words the table is as wide as what it holds. */
-.now.plain{width:fit-content;max-width:100%;column-gap:20px;grid-template-columns:1.3rem fit-content(24rem) fit-content(36rem) max-content max-content max-content}
-.nowh,.nr{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:center;padding:1px 0;border-bottom:1px solid var(--line)}
-.nowh{color:var(--mut);border-color:var(--line2)}
-.nr:hover{background:var(--hover)}
-.nr>*{min-width:0;overflow-wrap:anywhere}
-.nr .do,.nr .wd,.nr .st{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.idle :is(.do,.wd,.st){-webkit-line-clamp:1}
-.nr .mf{font-size:var(--t-sm);text-align:center}
-.nr .n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:var(--t-sm)}
-.nr i,.pane i{font-style:normal;color:var(--mut);font-weight:400}
-.nr small,.nr .st,.nr .hp,.nr .lt{color:var(--mut);font-size:inherit}
-.nr .hp,.nr .lt{white-space:nowrap}
-.nr .hp{display:grid;grid-template-columns:auto 1fr;gap:0 6px;align-items:center}.nr .hp .pill{justify-self:start}
-.nr .fp{grid-area:2/1/auto/-1;width:12rem;white-space:normal}.nr .fp i{display:none}:is(.nr,.pane) .fp.warn{color:var(--warn)}
+.sheet .bad{color:var(--bad)}
+.pane i{font-style:normal;color:var(--mut);font-weight:400}.pane .fp.warn{color:var(--warn)}
 .none{color:var(--mut);font-style:italic}
-.nr .ag-act{margin:0;flex-wrap:nowrap;gap:4px}
 .ph{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px}
 .pane h2{margin:0}.pane .ag-act{margin:0}
 .pg{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:8px 32px}
@@ -28,74 +10,44 @@
 .pane form{margin-top:12px;max-width:80ch}.pane textarea{display:block;width:100%;min-height:5rem;max-height:40dvh;field-sizing:content;margin-bottom:6px;padding:8px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line2);border-radius:6px}
 .pane .button{background:none;font:inherit;cursor:pointer}
 .sheet .lane{margin:4px 0;font-size:var(--t-sm);white-space:pre-wrap;overflow-wrap:anywhere;max-height:7.5em;overflow:hidden}
-.setup p{overflow-wrap:anywhere}.now>.ask{grid-column:1/-1}
-/* All agents and Setup: compact 1-line rows on desktop, cards when narrow. The last column is the words or the dots. */
-.ag-said{--tail:minmax(10rem,2.4fr)}.ag-hid{--tail:0px}
-@media (min-width:1361px){.ag-said{--who:minmax(10.5rem,14rem) minmax(8rem,12.5rem);--tail:minmax(10rem,6fr)}}
-[data-view=seats] .stats{margin:1px 0 2px}
+.setup p{overflow-wrap:anywhere}
 .sheet .chips{margin-top:3px;gap:3px}
-.ag-nr,.ag-uniform{margin:1px 0 2px;font-size:var(--t-xs);color:var(--mut);max-width:none}
 .ag-bar{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:2px 0}
 .ag-bar .chips{margin:6px 0}
-.ag-filt{flex:1 1 0;min-width:0;margin:0}.ag-filt[open]{flex-basis:100%}
-.ag-filt summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:5px 2px;font-size:var(--t-sm);font-weight:500}
-.ag-dots :is(.y,.r){cursor:pointer}.ag-list .why{padding:2px 0 6px;font-size:var(--t-sm)}.pane .warn,.why .warn{color:var(--warn)}.why .bad{color:var(--bad)}
 .ag-find{display:flex;align-items:center;gap:4px;margin-left:auto}
 .ag-find input[name=q]{width:12rem;max-width:100%;padding:2px 7px;font-size:var(--t-xs)}
+.ag-find select{font:inherit;font-size:var(--t-xs);padding:3px 4px;color:inherit;background:var(--bg);border:1px solid var(--line2);border-radius:6px}
+.ag-bar .pill b{font-variant-numeric:tabular-nums}.ag-bar .pill{font-size:var(--t-sm);padding:3px 12px}
 .ag-find button{cursor:pointer;background:var(--card);font:inherit;font-size:var(--t-xs);padding:2px 8px}
-.ag-list{margin-top:2px}
-.agh,.ag-list>details>summary{display:grid;align-items:center;gap:0 6px;padding:1px 4px;border-bottom:1px solid var(--line);font-size:var(--t-xs);line-height:1.18}
-.agh{color:var(--mut);font-weight:500;border-bottom:1px solid var(--line2)}
-/* The columns every list has, and between them (--mid) those only some lists need: one width each. */
-.ag-list :is(.agh,details>summary){grid-template-columns:1.6rem var(--who,minmax(10.5rem,1.6fr) minmax(12.5rem,2fr)) 5.2rem 3.5rem var(--mid,) 5.6rem var(--tail,12.6rem)}
-.ag-c1{--mid:minmax(5.5rem,.75fr)}
-.ag-c2{--mid:minmax(5.5rem,.75fr) minmax(5.2rem,.68fr)}
-.ag-c3{--mid:minmax(5.5rem,.72fr) minmax(5.2rem,.65fr) minmax(4.6rem,.6fr)}
-.ag-c4{--mid:minmax(5.4rem,.72fr) minmax(5.1rem,.65fr) minmax(4.5rem,.58fr) minmax(3.2rem,.35fr)}
-.ag-list .mf{text-align:center;overflow:visible!important}
-.ag-list>details{margin:0}.ag-list>details>summary{list-style:none;font-weight:400}.ag-list>details>summary::-webkit-details-marker{display:none}
-.ag-list>details>summary:hover{background:var(--hover)}
-.ag-list>details>summary>span,.agh>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ag-list .s .st{color:var(--fg)}.ag-list .s .bad{color:var(--bad);font-weight:600}.ag-list .s .warn,.ag-list .warn{color:var(--warn)}.ag-list .s .muted{color:var(--mut)}
-.ag-list>details>summary .sp{font-family:var(--mono);font-size:11px;letter-spacing:-.04em;color:var(--accent)}
-/* A line names, in words, only what is not ok. The ok ones are hidden but still counted, so each keeps its own name. */
-@counter-style dots{system:fixed;symbols:hooks rules skills MCPs memory project face name sign-in waiter harness;suffix:""}
-.ag-dots{display:flex;flex-wrap:wrap;gap:0 10px;overflow:visible!important;counter-reset:dot}
-.ag-dots i{font-style:normal;line-height:1.3;counter-increment:dot;white-space:nowrap}
-.ag-dots i::after{content:counter(dot,dots);margin-left:3px}
-.ag-dots i:not([class]){position:absolute;visibility:hidden}
-.ag-dots:not(:has(i[class]))::after{content:"all ok";color:var(--ok)}
-.d.g{color:var(--ok)}.ag-dots .y,.d.y,.ag-list>details>div .y{color:var(--warn)}.ag-dots .r,.d.r,.ag-list>details>div .r{color:var(--bad);font-weight:700}.ag-dots .r{text-shadow:0 0 4px rgba(232,89,79,.45)}.ag-dots .u,.d.u{color:var(--mut);opacity:.45}
-.tkey{margin:2px 0;font-size:var(--t-xs);max-width:none;line-height:1.25}.tkey .d{width:auto;height:auto;background:none;margin:0 2px 0 8px}.tkey .d:first-child{margin-left:0}
-.ag-grp{padding:4px 4px 2px;font-size:var(--t-sm);font-weight:600;border-bottom:1px solid var(--line2);background:var(--elev)}
-.ag-list>details>div{padding:7px 10px 8px;background:var(--card);border-bottom:1px solid var(--line2);font-size:var(--t-xs);line-height:1.45}
-.ag-list>details>div p{margin:2px 0;max-width:none;overflow-wrap:anywhere}.ag-proc ul{margin:2px 0 0;padding-left:18px}
+/* One row an agent, all of one height. */
+.ag-list{margin-top:4px;font-size:var(--t-xs)}
+.agh,.ag-list summary{display:grid;align-items:center;gap:0 14px;padding:3px 6px;border-bottom:1px solid var(--line);line-height:1.35;grid-template-columns:3.6rem minmax(12rem,20rem) 9rem 4.6rem minmax(7rem,11rem) 5.4rem minmax(12rem,1fr)}
+.agh{color:var(--mut);border-color:var(--line2)}.sheet .agh a{color:inherit;text-decoration:none}.sheet .agh a:hover{color:var(--accent);text-decoration:underline}
+.agh a::after{content:" \2195";opacity:.35}.agh [aria-sort]{color:var(--fg);font-weight:600}.agh [aria-sort] a::after{opacity:1}
+.ag-list>details{margin:0}.ag-list summary{list-style:none;font-weight:400;cursor:pointer}.ag-list summary::-webkit-details-marker{display:none}
+.ag-list summary:hover{background:var(--hover)}
+.ag-list summary>span,.agh>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ag-list .n{font-size:var(--t-sm)}.ag-list i{font-style:normal;color:var(--mut)}
+.ag-list .mf small{display:inline}.ag-list .mf small,.ag-list :is(.hp,.pj,.lt,.wr){color:var(--mut)}.ag-list .on{color:var(--ok)}
+.ag-list :is(.warn,.hp.warn){color:var(--warn)}.ag-list .bad{color:var(--bad);font-weight:600}
+.ag-list>details>div{padding:7px 10px 10px;background:var(--card);border-bottom:1px solid var(--line2);font-size:var(--t-xs);line-height:1.5}
+.ag-list>details>div p{margin:3px 0;max-width:none;overflow-wrap:anywhere}.ag-list .n a{color:inherit!important;text-decoration:none!important}
+.pane .at{margin:6px 0 14px;font-size:var(--t-sm)}.pane .at p{margin:3px 0;max-width:none;overflow-wrap:anywhere}.at .warn{color:var(--warn)}.at :is(small,.sub){font-size:inherit;color:var(--mut)}.pane .at .ag-act>a:first-child{display:none}
+.sp{font-family:var(--mono);font-size:11px;letter-spacing:-.04em;color:var(--accent)}.ag-proc ul{margin:2px 0 0;padding-left:18px}
 .ag-act{margin-top:5px;display:flex;flex-wrap:wrap;gap:6px}.ag-act :is(a,button){background:none;font:inherit;cursor:pointer;display:inline-block;font-size:var(--t-xs);font-weight:500;padding:0 7px;border:1px solid var(--line2);border-radius:99px;color:var(--mut);white-space:nowrap}
-.ag-folded{margin:5px 0;font-size:var(--t-xs)}.ag-fl{margin:3px 0;max-width:none;line-height:1.45;overflow-wrap:anywhere}
-@media (max-width:1360px){
- .ag-list .m{display:none}
- .ag-list :is(.agh,details>summary){grid-template-columns:1.6rem minmax(9rem,1.45fr) minmax(10rem,1.75fr) 5.2rem 3.4rem var(--mid,) 5.4rem var(--tail,12rem)}
- .ag-m0{--mid:initial}.ag-m1{--mid:minmax(5rem,.75fr)}.ag-m2{--mid:minmax(4.6rem,.72fr) minmax(4.6rem,.65fr)}
-}
-/* A phone and a tablet: one card an agent, its words in a row the finger can hit. */
-@media (max-width:960px){
- .agh{display:none}
- .ag-list>details{margin:4px 0;background:var(--card);border:1px solid var(--line);border-radius:9px}
- .ag-list>details>summary{display:flex;flex-wrap:wrap;gap:2px 8px;padding:6px 10px 2px;border-bottom:0;font-size:var(--t-sm);line-height:1.35}
- .ag-list>details>summary>span{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
- .ag-list .mf{flex:0 0 auto}.ag-list .n{flex:1 1 auto;font-size:var(--t-base)}.ag-list .s{flex:0 1 auto}.ag-list :is(.sp,.m,.mf:empty){display:none}
- .ag-list .ag-dots,.ag-said summary>span:last-child{flex:1 1 100%}
- .ag-dots{margin-top:2px;border-top:1px solid var(--line)}
- .ag-list .ag-dots i{padding:7px 0 5px}
- .ag-list>details>div{border-bottom:0;border-top:1px solid var(--line);border-radius:0 0 9px 9px}
-}
-@media (max-width:760px){.ag-find input[name=q]{width:6.5rem}.ag-bar{gap:6px}}
-@media (max-width:1180px){.now{grid-template-columns:1.3rem minmax(8rem,1.1fr) minmax(4.4rem,.6fr) minmax(8rem,1.4fr) minmax(12rem,2.4fr) max-content max-content max-content;column-gap:8px}}
-@media (max-width:960px){
- .now,.now.plain{display:block;width:auto}.nowh{display:none}
- .nr{display:flex;flex-wrap:wrap;gap:2px 10px;padding:9px 0;font-size:var(--t-sm);line-height:1.4}
- .nr .n{flex:1 1 60%;font-size:var(--t-base)}.nr .wd{flex:1 1 100%;order:3;-webkit-line-clamp:3}.idle .wd{-webkit-line-clamp:2}.nr .do{flex:1 1 100%;order:4;color:var(--mut)}.nr.stuck .do{order:2}
- .nr .st{flex:0 1 auto;-webkit-line-clamp:3}.now:not(.plain) .lt,.mf:empty{display:none}.plain .hp::before{content:"helpers "}.plain .lt::before{content:"last turn "}.nr .ag-act{order:5;margin-top:4px;gap:8px}.nr .ag-act>*,.pane .ag-act>*{padding:4px 12px}
- .nr .hp{display:block;white-space:normal}.nr .fp i{display:inline}
- .pg{grid-template-columns:minmax(0,1fr)}.words{max-height:38vh}
+.ag-find .by,.ag-list .w1{display:none}.ag-list>details>div small{font-size:inherit}.ag-list summary .n{white-space:normal;overflow-wrap:anywhere}
+/* From here down a fault wraps rather than is cut, and one stands for all: "+2" counts the others. */
+@media (max-width:1100px){.agh,.ag-list summary{gap:0 10px;grid-template-columns:3.4rem minmax(10rem,1.4fr) 5.6rem 4.4rem minmax(5rem,.7fr) 4.6rem minmax(9rem,1.3fr)}.ag-list .w2{display:none}.ag-list .w1{display:inline}.ag-list summary .wr{white-space:normal}}
+/* A tablet: the project stands in the opened row and in the list over the table. */
+@media (max-width:960px){.agh,.ag-list summary{grid-template-columns:3.4rem minmax(10rem,1.2fr) 5.2rem 4.4rem 4.6rem minmax(9rem,1fr)}.ag-list :is(.pj,.project){display:none}.ag-find .by{display:block}.ag-bar .chips .pill{gap:.35em}
+ .pg{grid-template-columns:minmax(0,1fr)}.words{max-height:38vh}.pane .ag-act>*{padding:4px 12px}}
+/* A phone: the presses in one line and what finds and sorts under them; two lines an agent, its name and state first, then
+   what is not all right and its last turn. */
+@media (max-width:760px){
+ .agh{display:none}.ag-bar{gap:6px}.sheet .ag-bar .chips{flex:1 1 100%;flex-wrap:nowrap;gap:5px;margin:0}.ag-bar .chips .pill{flex:1 1 auto;justify-content:center;padding:3px 6px}
+ .ag-find{flex:1 1 100%;margin:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}.ag-find input[name=q]{grid-area:2/1/auto/3;width:auto}.ag-find button{grid-column:3}.ag-find select.by{grid-column:2/-1}
+ .ag-list summary{grid-template-columns:3.4rem minmax(0,1fr) auto;gap:1px 8px;padding:7px 2px;min-height:44px}
+ .ag-list .hp{display:none}.ag-list .n{font-size:var(--t-base)}
+ .ag-list .s{grid-area:1/3}.ag-list .lt{grid-area:2/1}.ag-list .wr{grid-area:2/2/auto/-1}
+ .ag-list .ag-act>*{padding:6px 12px}
 }

@@ -1,10 +1,13 @@
 
 use crate::backing::{PageData, SourceReport};
 use crate::settings::ConsoleSettings;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub type LocalOp = Arc<dyn Fn(&str, Map<String, Value>) -> Result<Value, String> + Send + Sync>;
@@ -48,6 +51,10 @@ impl BoardColdFlight {
 
 /// How long a held board still tells what an agent's helper places do now.
 const BOARD_TOLD_S: f64 = 300.0;
+/// How many of the ask's own ttl windows a held board may age past before it is no longer told as fresh: a draw asking for
+/// a board fresher than `ttl_s` is refused a board older than twice that ask. Twice, not once, because the ask's window is
+/// already spent when the board is a second older than it; one would refuse a board the ask itself still allows.
+const BOARD_STALE_TIMES: f64 = 2.0;
 const BEING_READ: &str = "they are being read now";
 
 /// Each agent's `free_places` on a board (fleetd-planner board.rs), under its name.
@@ -97,7 +104,7 @@ impl BoardCache {
         let Some(op) = op else { return Err("the list that shares out helpers is not bound to this console".into()) };
         if ttl_s <= 0.0 || self.state.lock().unwrap_or_else(|p| p.into_inner()).cached.is_some() {
             let read = self.get_or_refresh(op, ttl_s)?;
-            return if read.held_age.is_some_and(|age| age.as_secs_f64() > BOARD_TOLD_S.max(ttl_s * 2.0)) { Err(BEING_READ.into()) } else { Ok(read.doc) };
+            return if read.held_age.is_some_and(|age| age.as_secs_f64() > BOARD_TOLD_S.max(ttl_s * BOARD_STALE_TIMES)) { Err(BEING_READ.into()) } else { Ok(read.doc) };
         }
         let failed = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -338,6 +345,7 @@ pub fn work(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<Strin
     }).collect();
     let facts = json_map(json!({
         "total": rows.len(), "matched": current.len(), "gate": crate::home_work::gate_open(&rows, settings),
+        "gate_projects": settings.ledger_projects,
         "gate_why": Value::Null,
         "lineage_on": lineage_on, "q": q_raw, "label": wanted, "lineage_n": lineage.len(),
         "exceptions": exceptions.iter().take(cap).collect::<Vec<_>>(), "exception_n": exceptions.len(),
@@ -366,7 +374,9 @@ fn dead_parts_facts(op: &LocalOp) -> Value {
     }
     let count = doc.get("count").and_then(Value::as_u64).unwrap_or(0);
     let largest = doc.get("largest").and_then(Value::as_array).cloned().unwrap_or_default();
-    json!({"state": "ok", "count": count, "largest": largest.iter().take(5).collect::<Vec<_>>()})
+    let head = doc.get("head").and_then(Value::as_str);
+    let lines = doc.get("lines").and_then(Value::as_u64);
+    json!({"state": "ok", "count": count, "lines": lines, "head": head, "largest": largest.iter().take(5).collect::<Vec<_>>()})
 }
 
 /// The fire log's rows with each check line (`kind: check`, fleetd-hooks settle/firelog.rs) folded onto the one
@@ -544,8 +554,9 @@ fn summarize_board_lanes(doc: &Value) -> Value {
             }
         }
     }
-    let (free_lanes, _, _) = board_free_lanes(doc);
+    let (free_lanes, seats_read, _) = board_free_lanes(doc);
     json!({
+        "seats_read": seats_read,
         "state": "ok",
         "seats": seats,
         "free_seats": free_seats,
@@ -565,7 +576,239 @@ pub(crate) fn capacity_supply(quota: PageData) -> PageData {
     PageData::ready(quota.sources, facts)
 }
 
-pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, ttl_s: f64) -> PageData {
+const FREE_BESIDE_TAIL_CAP: usize = 4 << 20;
+const FREE_BESIDE_CACHE_MAX_PATHS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct FreeBesideMinute {
+    at: f64,
+    /// `Some(true)` = a project had a free place beside its own waiting rows; `Some(false)` = not; `None` = waiting unread.
+    free_beside: Option<bool>,
+}
+
+struct FreeBesideCacheEntry {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_s: i64,
+    mtime_ns: i64,
+    /// File byte offset right after the last newline already folded into `rows`.
+    parsed_end: u64,
+    rows: Vec<FreeBesideMinute>,
+    /// Trailing partial/unterminated line bytes (if any) parsed for the current draw without advancing `parsed_end`.
+    tail_row: Option<FreeBesideMinute>,
+    touched: Instant,
+}
+
+#[derive(Deserialize)]
+struct FreeBesideRow {
+    #[serde(default)]
+    at: Option<f64>,
+    #[serde(default)]
+    seats: Option<Value>,
+    #[serde(default)]
+    waiting: Option<Value>,
+}
+
+fn parse_free_beside_line(line: &[u8]) -> Option<FreeBesideMinute> {
+    if line.is_empty() {
+        return None;
+    }
+    let row: FreeBesideRow = serde_json::from_slice(line).ok()?;
+    let at = row.at.filter(|v| v.is_finite())?;
+    let mut free_per_project: BTreeMap<&str, i64> = BTreeMap::new();
+    for s in row.seats.as_ref().and_then(Value::as_array).into_iter().flatten() {
+        if s[3].as_i64().is_some_and(|run| run < s[4].as_i64().unwrap_or(i64::MAX)) {
+            if let Some(name) = s.get(1).and_then(Value::as_str) {
+                *free_per_project.entry(name).or_insert(0) += 1;
+            }
+        }
+    }
+    let free_beside = row.waiting.as_ref().and_then(Value::as_object).map(|m| {
+        free_per_project
+            .keys()
+            .any(|name| m.get(*name).and_then(Value::as_i64).unwrap_or(0) > 0)
+    });
+    Some(FreeBesideMinute { at, free_beside })
+}
+
+fn free_beside_cache() -> &'static Mutex<HashMap<PathBuf, FreeBesideCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, FreeBesideCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn parse_complete_and_tail(bytes: &[u8], skip_first_partial: bool) -> (Vec<FreeBesideMinute>, usize, Option<FreeBesideMinute>) {
+    let first = if skip_first_partial {
+        bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1)
+    } else {
+        0
+    };
+    let last_nl = bytes[first..].iter().rposition(|b| *b == b'\n').map(|i| first + i + 1);
+    let complete_end = last_nl.unwrap_or(first);
+    let mut out = Vec::new();
+    for line in bytes[first..complete_end].split(|b| *b == b'\n') {
+        if let Some(m) = parse_free_beside_line(line) {
+            out.push(m);
+        }
+    }
+    let tail_row = if complete_end < bytes.len() {
+        parse_free_beside_line(&bytes[complete_end..])
+    } else {
+        None
+    };
+    (out, complete_end, tail_row)
+}
+
+fn read_free_beside_minutes(ledger: &Path, now: f64) -> std::io::Result<Vec<FreeBesideMinute>> {
+    let meta = match std::fs::symlink_metadata(ledger) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            if let Ok(mut map) = free_beside_cache().lock() {
+                map.remove(ledger);
+            }
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        Err(e) => {
+            if let Ok(mut map) = free_beside_cache().lock() {
+                map.remove(ledger);
+            }
+            return Err(e);
+        }
+    };
+    let (dev, ino, len, mtime_s, mtime_ns) = (meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+    let key = ledger.to_path_buf();
+
+    // 1. Fast path: unchanged file stat -> 0 bytes read, 0 JSON parsed.
+    let delta_from = {
+        let mut map = free_beside_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = map.get_mut(&key) {
+            if entry.dev == dev && entry.ino == ino && entry.len == len && entry.mtime_s == mtime_s && entry.mtime_ns == mtime_ns {
+                entry.touched = Instant::now();
+                let mut rows = entry.rows.clone();
+                if let Some(t) = entry.tail_row {
+                    rows.push(t);
+                }
+                return Ok(rows);
+            }
+            if entry.dev == dev && entry.ino == ino && len > entry.parsed_end && (len - entry.parsed_end) <= FREE_BESIDE_TAIL_CAP as u64 {
+                Some(entry.parsed_end)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    // 2. Open with O_NOFOLLOW outside the cache lock so disk I/O never blocks other draws.
+    let mut file = fleetd_infra::fs::open_no_follow(ledger, std::fs::OpenOptions::new().read(true), false)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let (fdev, fino, flen, fmtime_s, fmtime_ns) = (fmeta.dev(), fmeta.ino(), fmeta.len(), fmeta.mtime(), fmeta.mtime_nsec());
+
+    if let Some(offset) = delta_from.filter(|&off| fdev == dev && fino == ino && flen >= off && (flen - off) <= FREE_BESIDE_TAIL_CAP as u64) {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut delta = Vec::with_capacity((flen - offset) as usize);
+        Read::by_ref(&mut file).take(flen - offset).read_to_end(&mut delta)?;
+        let (new_rows, complete_end, tail_row) = parse_complete_and_tail(&delta, false);
+        let mut map = free_beside_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = map.get_mut(&key) {
+            if entry.dev == fdev && entry.ino == fino && entry.parsed_end == offset {
+                entry.rows.extend(new_rows);
+                let keep_from = now - 15.0 * 3600.0;
+                entry.rows.retain(|m| m.at >= keep_from);
+                entry.len = flen;
+                entry.mtime_s = fmtime_s;
+                entry.mtime_ns = fmtime_ns;
+                entry.parsed_end = offset + complete_end as u64;
+                entry.tail_row = tail_row;
+                entry.touched = Instant::now();
+                let mut rows = entry.rows.clone();
+                if let Some(t) = entry.tail_row {
+                    rows.push(t);
+                }
+                return Ok(rows);
+            }
+        }
+    }
+
+    // 3. Cold miss or rotation/rewrite: read bounded 4 MiB tail once and populate cache.
+    let start = flen.saturating_sub(FREE_BESIDE_TAIL_CAP as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((flen - start) as usize);
+    Read::by_ref(&mut file).take(flen - start).read_to_end(&mut bytes)?;
+    let (rows, complete_end, tail_row) = parse_complete_and_tail(&bytes, start > 0);
+    let mut out = rows.clone();
+    if let Some(t) = tail_row {
+        out.push(t);
+    }
+    let mut map = free_beside_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= FREE_BESIDE_CACHE_MAX_PATHS && !map.contains_key(&key) {
+        if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.touched).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, FreeBesideCacheEntry {
+        dev: fdev,
+        ino: fino,
+        len: flen,
+        mtime_s: fmtime_s,
+        mtime_ns: fmtime_ns,
+        parsed_end: start + complete_end as u64,
+        rows,
+        tail_row,
+        touched: Instant::now(),
+    });
+    Ok(out)
+}
+
+pub fn free_beside_facts(global_dir: &Path, settings: &ConsoleSettings) -> Value {
+    let zone = crate::render::display_zone(settings);
+    let ledger = global_dir.join(".state").join(fleetd_bones::lanecap_sample::LEDGER);
+    let now = fleetd_infra::time::now_epoch();
+    let Ok(minutes) = read_free_beside_minutes(&ledger, now) else {
+        return json!({"hours": [], "why": "the lane-capacity ledger did not read"});
+    };
+    let from = now - 12.0 * 3600.0;
+    let mut out: Vec<fleetd_bones::lanecap_sample::Hour> = Vec::new();
+    for m in minutes {
+        if !(from..now).contains(&m.at) {
+            continue;
+        }
+        let at_i = m.at as i64;
+        let at = zone.wall_to_utc((at_i + zone.offset_at(at_i)).div_euclid(3600) * 3600) as f64;
+        let idx = out.iter().position(|h| h.at == at).unwrap_or_else(|| {
+            out.push(fleetd_bones::lanecap_sample::Hour { at, ..Default::default() });
+            out.len() - 1
+        });
+        let hour = &mut out[idx];
+        hour.minutes += 1;
+        if hour.when.is_empty() {
+            hour.when = zone.clock_12h(at as i64);
+        }
+        match m.free_beside {
+            Some(true) => hour.count += 1,
+            Some(false) => {}
+            None => {
+                hour.unknown += 1;
+                if hour.why.is_empty() {
+                    hour.why = "the waiting rows did not read on these minutes".into();
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+    let hours: Vec<Value> = out
+        .iter()
+        .map(|h| json!({"at": h.at, "when": h.when, "count": h.count, "minutes": h.minutes, "unknown": h.unknown}))
+        .collect();
+    let why = hours.iter().find_map(|h| h["unknown"].as_u64().filter(|n| *n > 0).map(|_| "some minutes did not read".to_owned()));
+    json!({"hours": hours, "why": why})
+}
+
+pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, ttl_s: f64, global_dir: &Path, settings: &ConsoleSettings) -> PageData {
     const NAME: &str = "capacity board";
     let what = format!("fleet {}", CAPACITY_WORDS.join(" "));
     let read = match sources.op.as_ref() {
@@ -609,6 +852,7 @@ pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, t
             base.sources.push(SourceReport::unknown(NAME, Path::new(&what), true, why));
         }
     }
+    base.facts.insert("free_beside".into(), free_beside_facts(global_dir, settings));
     // Half a page is a page: each half that did not read says so in its own place.
     base.state = "ok".into();
     base
@@ -788,6 +1032,26 @@ fn gemini_room(p: &Value) -> bool {
     (p["family"] == "antigravity" && group("quota_group")) || group("burst_of")
 }
 
+/// The pools as budgets, without a board: the rooms [`replace_weekly`] folds into one card are one budget, each other
+/// pool its own.
+pub(crate) fn budgets(pools: &[Value]) -> Vec<Vec<&Value>> {
+    let (week, mut all): (Vec<&Value>, Vec<&Value>) = pools.iter().partition(|p| gemini_room(p));
+    let mut out: Vec<Vec<&Value>> = all.drain(..).map(|p| vec![p]).collect();
+    if !week.is_empty() { out.push(week); }
+    out
+}
+
+/// Each seat's helper limit as the board that shares out helpers has it, put on the Agents page's records: the one limit
+/// /capacity lists. A seat the board gives none keeps its record's.
+pub(crate) fn with_limits(mut data: PageData, board: &Value) -> PageData {
+    let limits: BTreeMap<&str, u64> = board["projects"].as_object().into_iter().flatten().flat_map(|(_, p)| p["seats"].as_array().into_iter().flatten())
+        .filter_map(|r| Some((r["seat"].as_str()?, r["cap"].as_u64()?))).collect();
+    for r in data.facts.get_mut("records").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(cap) = r["seat"].as_str().and_then(|s| limits.get(s)) { r["cap"] = json!(cap); }
+    }
+    data
+}
+
 /// Only the board decides the joint balance, burn and sustainable rate. In particular, the
 /// pane's own left_pct/reset_h can describe a different window than its weekly meter.
 fn weekly_card(read: &BoardRead) -> Option<Value> {
@@ -850,6 +1114,12 @@ fn weekly_card(read: &BoardRead) -> Option<Value> {
     Some(card)
 }
 
+/// [`replace_weekly`] over a board document somebody already holds.
+pub(crate) fn fold_week(pools: &mut Vec<Value>, board: Result<Arc<Value>, String>) {
+    let read = board.map(|doc| BoardRead { doc, held_age: None });
+    replace_weekly(pools, read.as_ref().map_err(String::as_str));
+}
+
 fn replace_weekly(rooms: &mut Vec<Value>, read: Result<&BoardRead, &str>) {
     let card = read.ok().and_then(weekly_card).or_else(|| {
         // A failed board read must not resurrect the two even-pace cards as decisions.
@@ -904,11 +1174,14 @@ pub fn pulse(mut base: PageData, sources: &LiveSources, board_cache: &BoardCache
             let mut lanes = summarize_board_lanes(&read.doc);
             if let Some(age) = read.held_age { lanes["board_age_s"] = json!(age.as_secs()); }
             snap["lanes"] = lanes;
-            if let Some(cap) = snap.get_mut("capacity").filter(|v| v.is_object()) {
-                if let Some(rooms) = read.doc["pools"]["rooms"].as_array().filter(|a| !a.is_empty()) {
-                    cap["pools"] = json!({"rooms":rooms});
+            // Which budgets there are is the account record's, as /capacity lists them. The board's rooms are its meters, more
+            // than those; the room of the same name only says more about its budget.
+            if let Some(pools) = snap.pointer_mut("/capacity/pools/rooms").and_then(Value::as_array_mut) {
+                let rooms = read.doc["pools"]["rooms"].as_array();
+                for pool in pools.iter_mut() {
+                    if let Some(room) = rooms.into_iter().flatten().find(|r| r["name"] == pool["name"]) { *pool = room.clone(); }
                 }
-                if let Some(rooms) = cap["pools"]["rooms"].as_array_mut() { replace_weekly(rooms, Ok(&read)); }
+                replace_weekly(pools, Ok(&read));
             }
             base.sources.push(SourceReport::ready("capacity board", path, true, 0));
         }
@@ -1016,5 +1289,75 @@ pub fn read(key: &str, sources: &LiveSources, settings: &ConsoleSettings, query:
         "settings" if sources.settings.is_some() => Some(settings_page(sources, settings, query)),
         "trace" if sources.op.is_some() => Some(trace(sources, query)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod free_beside_cache_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // danger: stuck: uncached 4 MiB lane-capacity.jsonl re-parse stalls warm /capacity draws past hub bar
+    #[test]
+    fn free_beside_facts_caches_warm_draws_and_handles_incremental_appends_and_rotation() {
+        let rchar = || {
+            std::fs::read_to_string("/proc/thread-self/io").unwrap()
+                .lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok()).unwrap()
+        };
+        let row = |at: f64, waiting: Option<Value>, free: bool| {
+            let seats: Vec<Value> = (0..24)
+                .map(|i| json!([format!("s{i}"), "alpha", "claude", if i == 0 && free { 0 } else { 4 }, 4, "turn 1 + 0 subagents", 4]))
+                .collect();
+            let mut m = Map::from_iter([
+                ("at".into(), json!(at)),
+                ("seats".into(), Value::Array(seats)),
+                ("families".into(), json!({"pad": "x".repeat(2048)})),
+            ]);
+            if let Some(w) = waiting { m.insert("waiting".into(), w); }
+            serde_json::to_string(&Value::Object(m)).unwrap()
+        };
+        let uniq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-free-beside-{}-{uniq}", std::process::id()));
+        let state = dir.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let ledger = state.join(fleetd_bones::lanecap_sample::LEDGER);
+        let now = fleetd_infra::time::now_epoch();
+        let base_h = ((now as i64) / 3600) * 3600 - 4 * 3600;
+        let (mut buf, mut parsed) = (String::new(), Vec::new());
+        for i in 0..600 {
+            let w = match i % 5 { 0 => None, 1 => Some(json!({"alpha": 2})), 2 => Some(json!({"beta": 3})), _ => Some(json!({})) };
+            let line = row((base_h + i * 20) as f64, w, i % 2 == 0);
+            parsed.push(serde_json::from_str::<Value>(&line).unwrap());
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        std::fs::write(&ledger, &buf).unwrap();
+        let settings = ConsoleSettings::default();
+        let cold = free_beside_facts(&dir, &settings);
+        let zone = crate::render::display_zone(&settings);
+        let refs: Vec<&Value> = parsed.iter().collect();
+        let expected: Vec<Value> = fleetd_bones::lanecap_sample::free_beside(&refs, None, now - 12.0 * 3600.0, 12.0 * 3600.0, &zone)
+            .iter().map(|h| json!({"at": h.at, "when": h.when, "count": h.count, "minutes": h.minutes, "unknown": h.unknown})).collect();
+        assert_eq!(cold["hours"], Value::Array(expected));
+        let r0 = rchar();
+        for _ in 0..15 { assert_eq!(free_beside_facts(&dir, &settings)["hours"], cold["hours"]); }
+        let warm_rchar = rchar().saturating_sub(r0);
+        assert!(warm_rchar < 64_000, "15 warm reads cost {warm_rchar} B (expected < 64 KiB)");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&ledger).unwrap();
+        writeln!(f, "{}", row(now - 30.0, Some(json!({"alpha": 1})), true)).unwrap();
+        drop(f);
+        let r1 = rchar();
+        let after = free_beside_facts(&dir, &settings);
+        assert!(rchar().saturating_sub(r1) < 64_000, "1-line append must read O(delta)");
+        let sum = |v: &Value, k: &str| -> u64 { v["hours"].as_array().unwrap().iter().filter_map(|h| h[k].as_u64()).sum() };
+        assert_eq!(sum(&after, "count"), sum(&cold, "count") + 1);
+        let tmp = state.join("lane-capacity.tmp");
+        std::fs::write(&tmp, format!("{}\n", row(now - 10.0, Some(json!({"alpha": 1})), true))).unwrap();
+        std::fs::rename(&tmp, &ledger).unwrap();
+        assert_eq!(sum(&free_beside_facts(&dir, &settings), "minutes"), 1);
+        std::fs::remove_file(&ledger).unwrap();
+        assert_eq!(free_beside_facts(&dir, &settings), json!({"hours": [], "why": "the lane-capacity ledger did not read"}));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

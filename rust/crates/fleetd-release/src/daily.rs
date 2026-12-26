@@ -72,7 +72,7 @@ pub fn pass(settings: &ReleaseSettings, now_secs: u64) -> Result<Said, String> {
     let made = ran(Command::new("python3").arg(&script).arg("--repo").arg(&repo).arg("--state").arg(global.join(STATE)).arg("--cut").arg(global.join(CUT))
         .arg("--settings").arg(global.join("settings.json")).arg("--seats").arg(global.join("fleetd-front/seats")).arg("--live").arg(&live)
         .args(["candidate", &tag, sha, "--no-day", NO_DAY]));
-    let news = new_since(global, sha, &git);
+    let news = [Some(new_since(global, sha, &git)), source.held()].into_iter().flatten().collect::<Vec<_>>().join("\n");
     Ok(match made {
         Ok(out) => Said { ok: true, text: format!("Fleet {tag} is prepared and not published, from {short}, the newest commit that may go out.\n{out}\n{news}\n\
             Next, by a seat: the docs pass, the change list, the checks and the press. What is missing: scripts/public-release status {tag}") },

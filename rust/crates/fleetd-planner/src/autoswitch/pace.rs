@@ -30,9 +30,22 @@ pub fn codex(p: &mut Pass) -> Vec<String> {
     if !p.s.flag("autoswitch.codex_pace_enabled") {
         return vec!["codex pace: off (autoswitch.codex_pace_enabled)".into()];
     }
+    let has_codex_state = p.root.join(".state").join(crate::codexbudget::BUDGET_NAME).exists()
+        || p.root.join(".state/codex").exists();
     let modes = match p.pass_switch_modes() {
         Ok(m) => m,
-        Err(e) => return vec![format!("codex pace UNKNOWN (the modes did not read: {e}): nothing rested or cut")],
+        Err(e) => {
+            let mut lines = vec![format!("codex pace UNKNOWN (the modes did not read: {e}): nothing rested or cut")];
+            if has_codex_state {
+                super::rehearse::note_codex(p, &[]);
+                if super::rehearse::should_rehearse(p, "codex") {
+                    let rlines = super::rehearse::codex(p, &[]);
+                    super::rehearse::record_rehearsal(p, "codex", &rlines);
+                    lines.extend(rlines);
+                }
+            }
+            return lines;
+        }
     };
     let mut lines = Vec::new();
     let shares = draw_shares(&p.root, p.bytes("autoswitch.state_max_bytes"), CODEX, p.now).unwrap_or_else(|e| {
@@ -41,6 +54,9 @@ pub fn codex(p: &mut Pass) -> Vec<String> {
     });
     let paces: Vec<MainPace> = modes.values().filter(|m| m.family == CODEX).flat_map(|m| m.paces.iter().cloned())
         .map(|mp| MainPace { shares: shares.clone(), ..mp }).collect();
+    if has_codex_state || !paces.is_empty() {
+        super::rehearse::note_codex(p, &paces);
+    }
     if paces.is_empty() {
         lines.push("codex pace UNKNOWN: no codex pool was judged: nothing rested or cut".into());
     }
@@ -58,6 +74,11 @@ pub fn codex(p: &mut Pass) -> Vec<String> {
         for name in &seats {
             lines.extend(seat(p, CODEX, name, mp, None));
         }
+    }
+    if (!paces.is_empty() || has_codex_state) && super::rehearse::should_rehearse(p, "codex") {
+        let rlines = super::rehearse::codex(p, &paces);
+        super::rehearse::record_rehearsal(p, "codex", &rlines);
+        lines.extend(rlines);
     }
     lines
 }

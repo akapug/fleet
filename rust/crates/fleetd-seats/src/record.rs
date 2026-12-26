@@ -101,6 +101,30 @@ pub fn test_mark_value(for_what: Option<&str>, until: f64) -> serde_json::Value 
     serde_json::Value::Object(t)
 }
 
+fn has_test_word(s: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "TEST")
+}
+
+/// Whether `record` marks a TEST seat/stand-in — either via its structured `test` mark (`fleet seat start --test`), `role: "test"`, or a standalone `TEST` word in its name/title/purpose line (`title`, `name`, `purpose`, `note`, `fold_recipe.topic`).
+pub fn is_test_seat(record: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if test_mark(record).is_some()
+        || record.get("test").is_some_and(|v| v.as_bool() == Some(true) || v.is_object())
+        || record.get("role").and_then(serde_json::Value::as_str).is_some_and(|r| r.trim().eq_ignore_ascii_case("test"))
+    {
+        return true;
+    }
+    for key in ["title", "name", "purpose", "note"] {
+        if record.get(key).and_then(serde_json::Value::as_str).is_some_and(has_test_word) {
+            return true;
+        }
+    }
+    record
+        .get("fold_recipe")
+        .and_then(|r| r.get("topic"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(has_test_word)
+}
+
 // -------------------------------------------------------------------------------------------------
 // JSON map helpers — the register speaks Python dicts, so this module speaks `serde_json::Map`
 // -------------------------------------------------------------------------------------------------
@@ -464,6 +488,16 @@ pub fn record_read(
         return Ok(None);
     }
     read_json_file(&record_path(state_root, seat))
+}
+
+pub fn record_read_in_dir(
+    records_dir: &Path,
+    seat: &str,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Error> {
+    if seat.is_empty() || seat.contains('/') {
+        return Ok(None);
+    }
+    read_json_file(&records_dir.join(format!("{seat}.json")))
 }
 
 /// Is anything at a seat's record path? `true` when a file (or a link, dangling or not) is there.

@@ -1,8 +1,8 @@
 //! Pure shared land helpers: checkout/git identity, trunk declaration, settings override reads,
 //! stat-keyed config caches, state directory resolution, rung line classifiers, and live lane holder.
 
-use super::git::{self, is_oid};
-use fleetd_infra::fs::read_regular;
+use super::git;
+use fleetd_infra::fs::{read_regular, rename_in_dir_noreplace, replace_atomic, ReplaceError, ReplaceOptions};
 use fleetd_infra::tail::StatKey;
 use fleetd_infra::text::repr as py_repr;
 use serde_json::{Map, Value};
@@ -98,21 +98,6 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 // ------------------------------------------------------------------------------------------- the checkout, from its files
-
-/// posixpath.normpath of an absolute path.
-pub fn normpath(p: &Path) -> PathBuf {
-    let mut out = PathBuf::from("/");
-    for c in p.components() {
-        match c {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::Normal(n) => out.push(n),
-            _ => {}
-        }
-    }
-    out
-}
 
 /// os.path.realpath: links resolved as far as the path exists, the rest kept as spelled.
 pub fn realpath(p: &Path) -> PathBuf {
@@ -370,10 +355,10 @@ fn ref_exists(where_: &Path, name: &str) -> bool {
             }
         }
     }
-    let found = read_regular(&packed)
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).lines().any(|l| l.split_once(' ').is_some_and(|(oid, r)| is_oid(oid) && r == name)))
-        .unwrap_or(false);
+    let found = matches!(
+        fleetd_infra::revlist_cache::lookup_packed_ref_status(&common, name),
+        fleetd_infra::revlist_cache::PackedRefStatus::Resolved(_)
+    );
     let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let reset = cache.get(&packed).is_some_and(|(k, _)| *k != key);
     if reset {
@@ -659,4 +644,23 @@ pub(in crate::land) fn live_claim_holder(where_: &Path, bare: &str, book: Result
 /// Whose lane this branch is now, by its live claim.
 pub(in crate::land) fn lane_holder(where_: &Path, branch: &str, book: Result<PathBuf, String>) -> Result<Option<String>, String> {
     Ok(live_claim_holder(where_, branch.strip_prefix("lane/").unwrap_or(branch), book)?.map(|(holder, _)| holder))
+}
+
+/// Fleet's own state, private as every other ledger of the estate (traintickets' PRIVATE, the gate ledger's rows).
+const STATE_MODE: ReplaceOptions = ReplaceOptions { mode: 0o600 };
+
+/// Publish `bytes` at `path`, whole or not at all, and durable: the staged file is synced before it is renamed over
+/// `path`, and the folder that names it is synced after. A hand-rolled `fs::write` beside `fs::rename` is atomic to a
+/// reader of a living system and says nothing to the disk, so a power loss leaves the name pointing at an empty file.
+/// This is the one place the estate's state is published, so that no writer can forget the sync again.
+pub(super) fn publish_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_atomic(path, bytes, STATE_MODE).map_err(|e| match e {
+        ReplaceError::NotPublished(e) | ReplaceError::PublishedButNotSynced(e) => e,
+    })
+}
+
+/// Move a folder that was filled beside `rounds` into its own name, and sync `rounds` so the name itself survives a
+/// power loss. The files within it are synced by [`publish_state`] before this.
+pub(super) fn publish_dir(rounds: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    rename_in_dir_noreplace(rounds, from.as_ref(), to.as_ref())
 }

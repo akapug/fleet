@@ -208,8 +208,11 @@ pub enum JournalConfirm {
 
 fn follower_selected_release(estate: &Path) -> Option<(PathBuf, String)> {
     let estate_canon = fs::canonicalize(estate).ok()?;
-    let follower_root = estate_canon.join("runtime");
-    let follower_releases = fs::canonicalize(estate.join("runtime").join("releases"))
+    // The channel folder may be a link to a folder beside it; one that leads out of the estate is refused.
+    let follower_root = fs::canonicalize(estate.join("runtime"))
+        .ok()
+        .filter(|p| p.parent() == Some(estate_canon.as_path()))?;
+    let follower_releases = fs::canonicalize(follower_root.join("releases"))
         .ok()
         .filter(|p| p.is_dir() && p.parent() == Some(follower_root.as_path()))?;
     let legacy_releases = fs::canonicalize(estate.join("releases"))

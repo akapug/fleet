@@ -1,18 +1,18 @@
 
 use crate::backing::{
-    read_cached_append_tail_bytes, read_cached_bounded_bytes, read_json_document, PageData,
-    ReadError, ReadLimits, SourceReport,
+    read_cached_append_tail_bytes, read_cached_bounded_bytes, read_json_document,
+    FileStamp, PageData, ReadError, ReadLimits, SourceReport,
 };
 use crate::owner_reads::mask_identity;
 use fleetd_infra::fs::read_no_follow;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HOOK_ORDER: &[&str] = &[
     "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
@@ -378,7 +378,36 @@ fn elide_hook_command(text: &str) -> Option<(String, String, usize)> {
     }
 }
 
+/// Where an agent's transcript was last found: for which session, and when it was looked for.
+struct Place { session: String, path: Option<PathBuf>, looked: Instant }
+/// By the agent's home and its name, so a new session takes the place of the one before it.
+static PLACES: Mutex<BTreeMap<(String, String), Place>> = Mutex::new(BTreeMap::new());
+/// How long "it is nowhere" stands before a page looks again.
+const NOWHERE_STANDS: Duration = Duration::from_secs(30);
+const NOWHERE: &str = "no readable regular transcript found for session";
+
+/// [`find_transcript`] for a page that shows many agents: the place it was found at last, while it stands there. A
+/// look is two stats in every folder of the home's `projects`, and one home held 924 of them for 36 agents. The
+/// Agents page's read looks anew for all of them, behind the draw, so a session that went on in another folder is
+/// found there.
+fn known_transcript(entry: &SeatEntry) -> (Option<PathBuf>, Option<String>) {
+    if let (Some(home), Some(session)) = (&entry.config_home, &entry.session) {
+        let places = PLACES.lock().unwrap_or_else(|p| p.into_inner());
+        match places.get(&(home.clone(), entry.seat.clone())).filter(|p| p.session == *session) {
+            Some(Place { path: Some(path), .. }) if regular_meta(path).is_some() => return (Some(path.clone()), None),
+            Some(Place { path: None, looked, .. }) if looked.elapsed() < NOWHERE_STANDS => return (None, Some(NOWHERE.into())),
+            _ => {}
+        }
+    }
+    find_transcript(entry)
+}
+
+#[cfg(test)]
+thread_local! { static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn find_transcript(entry: &SeatEntry) -> (Option<PathBuf>, Option<String>) {
+    #[cfg(test)]
+    LOOKS.with(|n| n.set(n.get() + 1));
     let Some(session) = entry.session.as_deref() else { return (None, Some("seat session UNKNOWN".into())) };
     if !session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) { return (None, Some("seat session id is invalid".into())); }
     let Some(home) = entry.config_home.as_deref().map(Path::new).filter(|p| p.is_absolute()) else {
@@ -391,7 +420,11 @@ fn find_transcript(entry: &SeatEntry) -> (Option<PathBuf>, Option<String>) {
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         if best.as_ref().is_none_or(|(t, _)| mtime > *t) { best = Some((mtime, cand)); }
     }
-    match best { Some((_, p)) => (Some(p), None), None => (None, Some("no readable regular transcript found for session".into())) }
+    let path = best.map(|(_, p)| p);
+    let place = Place { session: session.to_owned(), path: path.clone(), looked: Instant::now() };
+    PLACES.lock().unwrap_or_else(|p| p.into_inner()).insert((home.display().to_string(), entry.seat.clone()), place);
+    let why = path.is_none().then(|| NOWHERE.to_owned());
+    (path, why)
 }
 
 /// How much of an agent's newest message a seat record carries.
@@ -547,21 +580,27 @@ fn newest_said(bytes: &[u8], cut: bool, scope: &Scope) -> Option<Value> {
     Some(json!({"text": text, "at": at, "cut": over}))
 }
 
-/// The end of one agent's own transcript, and whether an earlier part is not here; or why there is none to show. A closed
-/// seat reads nothing.
-fn own_tail(entry: &SeatEntry, program: &str, scope: &Scope, tail: u64) -> Result<(Arc<[u8]>, bool), String> {
+/// [`find_transcript`], or [`known_transcript`].
+type Find = fn(&SeatEntry) -> (Option<PathBuf>, Option<String>);
+
+/// One agent's own transcript, or why there is none to show. A closed seat's is not looked for.
+fn own_transcript(entry: &SeatEntry, program: &str, scope: &Scope, find: Find) -> Result<PathBuf, String> {
     if scope.is_seat_closed(&entry.seat) { return Err("sealed: it belongs to a project outside this page's".into()); }
-    let path = match find_transcript(entry) {
-        (Some(path), _) => path,
-        (None, _) if !program.starts_with("claude") => return Err(format!("{program} keeps no transcript this page can read")),
-        (None, why) => return Err(match why.as_deref() {
+    match find(entry) {
+        (Some(path), _) => Ok(path),
+        (None, _) if !program.starts_with("claude") => Err(format!("{program} keeps no transcript this page can read")),
+        (None, why) => Err(match why.as_deref() {
             Some("seat session UNKNOWN") => "its record names no session to read",
             Some("seat config home UNKNOWN") => "its record names no home to read from",
             Some(why) => why,
             None => "no transcript",
         }.to_owned()),
-    };
-    match read_opt(&path, tail, true) {
+    }
+}
+
+/// The end of a transcript, and whether an earlier part is not here.
+fn tail_of(path: &Path, tail: u64) -> Result<(Arc<[u8]>, bool), String> {
+    match read_opt(path, tail, true) {
         Ok(Some(read)) => Ok(read),
         Ok(None) => Err("its transcript vanished before it was read".into()),
         Err(why) => Err(format!("its transcript did not read: {why}")),
@@ -576,22 +615,128 @@ fn page_tail(limits: &ReadLimits) -> u64 { TAIL_BYTES.min(limits.max_log_read_by
 const SAID_TAIL_INITIAL: u64 = 64 << 10;
 /// How much wider each next look is, so that a quiet seat's whole page tail is reached in a few reads.
 const SAID_TAIL_GROWTH: u64 = 4;
+const SAID_CACHE_MAX_ENTRIES: usize = 256;
 
-/// `said` for one seat: `{text, at, cut}`, its newest words, or `{why}` when there are none to show. The same transcript, the
-/// same tail bound and the same sealing as the seat's /sensors page: a closed seat reads nothing, and an open seat's
-/// words pass `Scope::screen` whole, before they are shortened.
-fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits) -> Value {
-    let cap = page_tail(limits);
-    let mut step = SAID_TAIL_INITIAL.min(cap);
-    loop {
-        let (bytes, cut) = match own_tail(entry, program, scope, step) {
-            Ok(read) => read,
-            Err(why) => return json!({"why": why}),
-        };
-        if let Some(said) = newest_said(&bytes, cut, scope) { return said; }
-        if !cut || step >= cap { return no_words(bytes.len()); }
-        step = (step.saturating_mul(SAID_TAIL_GROWTH)).min(cap);
+#[derive(Default)]
+struct SaidCache {
+    tick: u64,
+    entries: HashMap<(PathBuf, u64, u64), (u64, FileStamp, Value)>,
+}
+
+static SAID_CACHE: OnceLock<Mutex<SaidCache>> = OnceLock::new();
+
+fn said_cache() -> &'static Mutex<SaidCache> {
+    SAID_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "console.sensors.said_cache",
+                "sensors.rs:SAID_CACHE",
+                "stat-keyed newest-said summary cache for /seats",
+            )
+            .bound(SAID_CACHE_MAX_ENTRIES);
+            let Some(held) = SAID_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c
+                    .entries
+                    .iter()
+                    .map(|((p, _, _), (_, _, v))| {
+                        let txt = v.get("text").or_else(|| v.get("why")).and_then(Value::as_str).map_or(0, str::len);
+                        (p.as_os_str().len() + txt + 160) as u64
+                    })
+                    .sum();
+                r.entries(c.entries.len()).bytes(bytes).estimate()
+            })])
+        });
+        Mutex::new(SaidCache::default())
+    })
+}
+
+fn scope_fingerprint(scope: &Scope) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for s in &scope.closed_seats {
+        mix(s.as_bytes());
     }
+    mix(b"|");
+    for s in &scope.open_names {
+        mix(s.as_bytes());
+    }
+    mix(b"|");
+    for s in &scope.roots {
+        mix(s.as_bytes());
+    }
+    h
+}
+
+/// `said` for one seat: `{text, at, cut}`, its newest words, or `{why}` when there are none to show.
+fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits, find: Find) -> Value {
+    let path = match own_transcript(entry, program, scope, find) {
+        Ok(path) => path,
+        Err(why) => return json!({"why": why}),
+    };
+    let cap = page_tail(limits);
+    let sfp = scope_fingerprint(scope);
+    let key = (path.clone(), cap, sfp);
+    let stamp = FileStamp::of_file(&path);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = said_cache().lock() {
+            if c.entries.get(&key).is_some_and(|(_, s, _)| *s == st) {
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                if let Some(e) = c.entries.get_mut(&key) {
+                    e.0 = tick;
+                    return e.2.clone();
+                }
+            }
+        }
+    }
+
+    let mut step = SAID_TAIL_INITIAL.min(cap);
+    let out = loop {
+        let (bytes, cut) = match read_no_follow(&path, step, true) {
+            Ok(read) => read,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                break json!({"why": "its transcript vanished before it was read"});
+            }
+            Err(why) => break json!({"why": format!("its transcript did not read: {why}")}),
+        };
+        if let Some(said) = newest_said(&bytes, cut, scope) {
+            break said;
+        }
+        if !cut || step >= cap {
+            break no_words(bytes.len());
+        }
+        step = (step.saturating_mul(SAID_TAIL_GROWTH)).min(cap);
+    };
+
+    if let Some(st) = stamp {
+        if FileStamp::of_file(&path) == Some(st) {
+            if let Ok(mut c) = said_cache().lock() {
+                if !c.entries.contains_key(&key) {
+                    while c.entries.len() >= SAID_CACHE_MAX_ENTRIES {
+                        let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
+                            break;
+                        };
+                        c.entries.remove(&oldest);
+                    }
+                }
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                c.entries.insert(key, (tick, st, out.clone()));
+            }
+        }
+    }
+    out
 }
 
 fn no_words(read: usize) -> Value { json!({"why": format!("it wrote no words in the newest {} KB of its transcript", read.div_ceil(1024))}) }
@@ -602,11 +747,12 @@ pub(crate) fn lane_said(seat: &str, root: &Path, global: &Path, limits: &ReadLim
     let members = match read_seat_records(root, limits) { Ok((members, _)) => members, Err(why) => return json!({"why": format!("seat records: {why}")}) };
     let scope = build_scope(root, global, limits, &members);
     let Some(entry) = members.get(seat) else { return json!({"why": "it has no seat record to find its transcript by"}) };
+    let path = match own_transcript(entry, "its program", &scope, find_transcript) { Ok(path) => path, Err(why) => return json!({"why": why}) };
     // Taken before the read: what is written in between is told twice, never missed.
-    let read_to = find_transcript(entry).0.filter(|p| plain(p)).and_then(|p| regular_meta(&p)).map(|m| m.len());
+    let read_to = Some(&path).filter(|p| plain(p)).and_then(|p| regular_meta(p)).map(|m| m.len());
     let mut step = page_tail(limits);
     loop {
-        let (bytes, cut) = match own_tail(entry, "its program", &scope, step) {
+        let (bytes, cut) = match tail_of(&path, step) {
             Ok(read) => read,
             Err(why) => return json!({"why": why}),
         };
@@ -693,6 +839,7 @@ pub(crate) fn statuses(seats: &[(&str, &str, &str)], root: &Path, global: &Path,
     seats.iter().map(|(seat, program, face)| {
         let said = read.as_ref().map_err(|why| format!("seat records: {why}")).and_then(|(scope, members)| {
             let entry = members.get(*seat).ok_or("it has no seat record to find its transcript by")?;
+            let path = own_transcript(entry, program, scope, known_transcript)?;
             // Progressive tail: try 64 KiB first, then page_tail, then TAIL_BYTES only when no status line was found yet.
             let mut fallback = None;
             let mut last_cut = false;
@@ -700,7 +847,7 @@ pub(crate) fn statuses(seats: &[(&str, &str, &str)], root: &Path, global: &Path,
             for step in [SAID_TAIL_INITIAL.min(near_cap), near_cap, TAIL_BYTES] {
                 if step <= prev_step { continue; }
                 prev_step = step;
-                let (bytes, cut) = own_tail(entry, program, scope, step)?;
+                let (bytes, cut) = tail_of(&path, step)?;
                 last_cut = cut;
                 let found = newest_status(&bytes, cut, face, scope);
                 if found.as_ref().is_some_and(|said| said["status"].is_string()) {
@@ -727,7 +874,8 @@ pub(crate) fn agents(root: &Path, limits: &ReadLimits) -> Option<Vec<Agent>> {
 
 /// Put `said` on the seat records of the Agents page. Without `only`, on every seat whose state read and that is not
 /// archived, gone or retired; with it, on that one seat whatever its state, for its own page.
-pub(crate) fn enrich_said(records: &mut [Value], root: &Path, global: &Path, limits: &ReadLimits, only: Option<&str>) {
+/// `known` reads each transcript where it was found last ([`known_transcript`]), for a draw that cannot wait for a look.
+pub(crate) fn enrich_said(records: &mut [Value], root: &Path, global: &Path, limits: &ReadLimits, only: Option<&str>, known: bool) {
     let wanted = |rec: &Value| {
         let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
         rec.get("said").is_none() && match only {
@@ -746,7 +894,7 @@ pub(crate) fn enrich_said(records: &mut [Value], root: &Path, global: &Path, lim
             Ok((members, scope)) => match members.get(seat) {
                 Some(entry) => {
                     let program = str_field(rec, "program").or_else(|| str_field(rec, "harness")).unwrap_or_else(|| "its program".into());
-                    said_of(entry, &program, scope, limits)
+                    said_of(entry, &program, scope, limits, if known { known_transcript } else { find_transcript })
                 }
                 None => json!({"why": "it has no seat record to find its transcript by"}),
             },
@@ -1426,10 +1574,178 @@ mod asked_speaker_tests {
         let limits = ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
         let mut recs = vec![json!({"seat": "beta", "state": "Working", "program": "claude-code"})];
         let mark = fleetd_infra::proc::thread_read_mark();
-        enrich_said(&mut recs, &root, &global, &limits, None);
+        enrich_said(&mut recs, &root, &global, &limits, None, false);
         let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
         let _ = fs::remove_dir_all(&root);
         assert_eq!(recs[0]["said"]["text"], "recent turn 9");
         assert!(delta < 96 * 1024, "enrich_said should stop at 64 KiB when its newest words fit (< 96 KiB, got {delta} B)");
+    }
+
+    /// danger: reached-people: every signed-in draw of Chat looked through 924 folders for each of 36 agents, and he waited 379 ms
+    #[test]
+    fn a_draw_looks_for_a_transcript_once_and_still_reads_its_newest_words() {
+        let root = std::env::temp_dir().join(format!("fleet-console-place-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        for dir in ["seats", "projects/a", "projects/b"] { fs::create_dir_all(root.join(dir)).unwrap(); }
+        let limits = ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
+        let session = |id: &str| fs::write(root.join("seats/beta.json"), json!({"seat": "beta", "session": id, "config_home": root}).to_string()).unwrap();
+        let say = |at: &str, text: &str| fs::write(root.join(at), json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}).to_string() + "\n").unwrap();
+        let draw = |known: bool| {
+            let (before, mut recs) = (LOOKS.get(), vec![json!({"seat": "beta", "state": "listed"})]);
+            enrich_said(&mut recs, &root, &root, &limits, None, known);
+            (recs[0]["said"]["text"].as_str().map(str::to_owned), LOOKS.get() - before)
+        };
+        let words = |text: &str, looks: usize| (Some(text.to_owned()), looks);
+        session("s-1");
+        say("projects/a/s-1.jsonl", "one");
+        assert_eq!(draw(true), words("one", 1));
+        say("projects/a/s-1.jsonl", "one and two");
+        assert_eq!(draw(true), words("one and two", 0), "the newest words, with no look");
+        say("projects/b/s-1.jsonl", "three");
+        fs::File::options().append(true).open(root.join("projects/a/s-1.jsonl")).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        assert_eq!((draw(false), draw(true)), (words("three", 1), words("three", 0)), "the Agents page's read finds it in its new folder");
+        session("s-2");
+        say("projects/a/s-2.jsonl", "a new session");
+        assert_eq!(draw(true), words("a new session", 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: enrich_said pins 64K+256K raw tails (including raw .jsonl.zst bytes of asleep seats) into FILE_CACHE and reparses every unchanged seat on every /seats build
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enrich_said_caches_settled_results_without_pinning_file_cache_and_invalidates_on_append() {
+        use std::io::Write;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-console-said-cache-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let cfg = root.join("cfg");
+        let proj = cfg.join("projects/p");
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let pad = json!({"type": "user", "timestamp": "2026-12-24T01:00:00Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "Z".repeat(4000)}]}}).to_string() + "\n";
+        let mut base_recs = Vec::new();
+        for i in 0..6usize {
+            let sid = format!("33333333-0000-4000-8000-0000000000{i:02}");
+            let seat = format!("plain-{i}");
+            fs::write(
+                root.join(format!("seats/{seat}.json")),
+                json!({"seat": seat, "project": "demo", "session": sid, "config_home": cfg.to_string_lossy()}).to_string(),
+            ).unwrap();
+            // Words sit past 64 KiB (so progressive tail escalates to 256 KiB).
+            let mut body = json!({"type": "assistant", "timestamp": "2026-12-24T02:00:00Z", "message": {"content": [{"type": "text", "text": format!("hello from {seat}")}]}}).to_string() + "\n";
+            body.push_str(&pad.repeat(24));
+            fs::write(proj.join(format!("{sid}.jsonl")), body.as_bytes()).unwrap();
+            base_recs.push(json!({"seat": seat, "state": "Working", "program": "claude-code"}));
+        }
+        // 6 asleep seats with 300 KiB .jsonl.zst blobs (previously pinned 64K + 256K = 320 KiB each = ~1.9 MiB in FILE_CACHE).
+        let zst_blob = vec![0x28u8; 300 * 1024];
+        for i in 0..6usize {
+            let sid = format!("44444444-0000-4000-8000-0000000000{i:02}");
+            let seat = format!("asleep-{i}");
+            fs::write(
+                root.join(format!("seats/{seat}.json")),
+                json!({"seat": seat, "project": "demo", "session": sid, "config_home": cfg.to_string_lossy()}).to_string(),
+            ).unwrap();
+            fs::write(proj.join(format!("{sid}.jsonl.zst")), &zst_blob).unwrap();
+            base_recs.push(json!({"seat": seat, "state": "Asleep", "program": "claude-proxy"}));
+        }
+
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let limits = ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
+        let mut cold = base_recs.clone();
+        enrich_said(&mut cold, &root, &global, &limits, None, false);
+        assert_eq!(cold[0]["said"]["text"], "hello from plain-0");
+        assert!(cold[6]["said"]["why"].is_string(), "asleep raw zst keeps its existing why: {}", cold[6]["said"]);
+        let t0 = proj.join("33333333-0000-4000-8000-000000000000.jsonl");
+        let z0 = proj.join("44444444-0000-4000-8000-000000000000.jsonl.zst");
+        assert!(!crate::backing::file_cache_contains(&t0), "enrich_said must not pin plain transcript tails into FILE_CACHE");
+        assert!(!crate::backing::file_cache_contains(&z0), "enrich_said must not pin raw .jsonl.zst blobs into FILE_CACHE");
+        assert!(
+            fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.sensors.said_cache"),
+            "console.sensors.said_cache must be registered in fleetd_infra::heap::registered()"
+        );
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..16 {
+            let mut warm = base_recs.clone();
+            enrich_said(&mut warm, &root, &global, &limits, None, false);
+            assert_eq!(warm[0]["said"], cold[0]["said"]);
+            assert_eq!(warm[6]["said"], cold[6]["said"]);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        assert!(warm_rchar < 64 * 1024, "16 warm enrich_said passes over 12 settled seats read {warm_rchar} B (expected < 64 KiB)");
+
+        // Appending a new assistant turn invalidates immediately.
+        let mut f = fs::OpenOptions::new().append(true).open(&t0).unwrap();
+        writeln!(f, "{}", json!({"type": "assistant", "timestamp": "2026-12-24T03:00:00Z", "message": {"content": [{"type": "text", "text": "updated words"}]}})).unwrap();
+        drop(f);
+        let mut after = base_recs.clone();
+        enrich_said(&mut after, &root, &global, &limits, None, false);
+        assert_eq!(after[0]["said"]["text"], "updated words");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // danger: revert: without it the per-fill transcript tail re-read returns unseen — the seats/capacity fill's read-rate lever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enrich_said_holds_an_unsettled_transcript_by_stamp() {
+        use std::io::Write;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-console-said-unsettled-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let cfg = root.join("cfg");
+        let proj = cfg.join("projects/p");
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let sid = "55555555-0000-4000-8000-0000000000aa";
+        fs::write(
+            root.join("seats/gamma.json"),
+            json!({"seat": "gamma", "project": "demo", "session": sid, "config_home": cfg.to_string_lossy()}).to_string(),
+        ).unwrap();
+        // Words ~200 KiB from the end, past the first 64 KiB step but inside the 256 KiB page tail, then
+        // ~100 KiB more tool-result lines: one uncached said_of pays 64K + 256K — plain to see in rchar.
+        let pad = json!({"type": "user", "timestamp": "2026-12-24T01:00:00Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "Z".repeat(4000)}]}}).to_string() + "\n";
+        let mut body = pad.repeat(50);
+        body.push_str(&json!({"type": "assistant", "timestamp": "2026-12-24T02:00:00Z", "message": {"content": [{"type": "text", "text": "hello from gamma"}]}}).to_string());
+        body.push('\n');
+        body.push_str(&pad.repeat(25));
+        let tpath = proj.join(format!("{sid}.jsonl"));
+        fs::write(&tpath, body.as_bytes()).unwrap();
+        let size = fs::metadata(&tpath).unwrap().len();
+        assert!(size > 256 * 1024, "the fixture transcript is {size} B");
+
+        let limits = ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
+        let recs = || vec![json!({"seat": "gamma", "state": "Working", "program": "claude-code"})];
+        // Seconds old, inside the racy window — the state every live transcript is in on a fill.
+        let mut first = recs();
+        enrich_said(&mut first, &root, &global, &limits, None, false);
+        assert_eq!(first[0]["said"]["text"], "hello from gamma", "{:?}", first[0]["said"]);
+
+        // The next fill on the unchanged file pays no transcript read at all.
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..3 {
+            let mut warm = recs();
+            enrich_said(&mut warm, &root, &global, &limits, None, false);
+            assert_eq!(warm[0]["said"], first[0]["said"]);
+        }
+        let held = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(u64::MAX);
+        assert!(held < 48 * 1024, "repeat fills on an unchanged {size} B transcript read {held} B");
+
+        // Control: an append moves the stamp and is read again — real input, not a dead hold.
+        let mut f = fs::OpenOptions::new().append(true).open(&tpath).unwrap();
+        writeln!(f, "{}", json!({"type": "assistant", "timestamp": "2026-12-24T03:00:00Z", "message": {"content": [{"type": "text", "text": "updated words"}]}})).unwrap();
+        drop(f);
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let mut after = recs();
+        enrich_said(&mut after, &root, &global, &limits, None, false);
+        let reread = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(reread > 16 * 1024, "control: an appended transcript read only {reread} B");
+        assert_eq!(after[0]["said"]["text"], "updated words", "{:?}", after[0]["said"]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

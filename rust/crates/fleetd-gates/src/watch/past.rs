@@ -6,7 +6,7 @@
 //! `fleet q lands` say so.
 
 use super::stand::Watch;
-use fleetd_land::log::{Entry, Event};
+use fleetd_land::heads::PastPush;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -15,50 +15,27 @@ const FIRST_LOOK_MS: u64 = 3_600_000;
 const COMMITS: usize = 12;
 const PATHS: usize = 8;
 
-#[derive(Debug, Clone)]
-pub(super) struct Push {
-    at_ms: u64,
-    commit: String,
-    author: String,
-    paths: Vec<String>,
-}
+type MarksRead = (BTreeMap<String, u64>, Option<Vec<u8>>);
 
-/// The pushes past one engine, oldest first.
-#[derive(Debug, Default)]
-pub(super) struct Pushes {
-    begun: bool,
-    pub(super) of: Vec<Push>,
-}
-
-impl Pushes {
-    pub(super) fn read(&mut self, rows: &[Entry]) {
-        for row in rows {
-            let Event::Landed(l) = &row.event else { continue };
-            // The first landing of a log is the main the engine began on.
-            if std::mem::replace(&mut self.begun, true) && l.undoes.is_none() && l.change.0 == l.place.commit.as_str() {
-                let paths = l.touched.paths.iter().map(ToString::to_string).collect();
-                self.of.push(Push { at_ms: row.at_ms, commit: l.place.commit.to_string(), author: l.author.clone(), paths });
-            }
-        }
-    }
-}
-
-/// By project: the time of the newest row that was told. One that does not read is never taken for none.
-fn marks(at: &Path) -> Result<BTreeMap<String, u64>, String> {
+/// By project: the time of the newest row that was told, plus the raw bytes read so unchanged ticks skip re-reading.
+fn marks(at: &Path) -> Result<MarksRead, String> {
     match std::fs::read(at) { // fail-open-allow: every error but "not there" goes out
-        Ok(text) => serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", at.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Ok(text) => {
+            let parsed = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", at.display()))?;
+            Ok((parsed, Some(text)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((BTreeMap::new(), None)),
         Err(e) => Err(format!("{}: {e}", at.display())),
     }
 }
 
 /// Tells what is newer than each project's mark and moves the mark once the room has it.
-pub(super) fn tell(at: &Path, all: &[(String, Vec<Push>)], seats: &[(String, String)], now_ms: u64, post: &dyn Fn(&str, &str, &str) -> Result<(), String>) -> Result<(), String> {
-    let mut marks = marks(at).map_err(|e| format!("pushes past the landing systems UNKNOWN: {e}"))?;
+pub(super) fn tell(at: &Path, all: &[(String, Vec<PastPush>)], seats: &[(String, String)], now_ms: u64, post: &dyn Fn(&str, &str, &str) -> Result<(), String>) -> Result<(), String> {
+    let (mut marks, existing_bytes) = marks(at).map_err(|e| format!("pushes past the landing systems UNKNOWN: {e}"))?;
     let mut failed = Vec::new();
     for (project, pushes) in all {
         let mark = *marks.entry(project.clone()).or_insert(now_ms.saturating_sub(FIRST_LOOK_MS));
-        let new: Vec<&Push> = pushes.iter().filter(|p| p.at_ms > mark).collect();
+        let new: Vec<&PastPush> = pushes.iter().filter(|p| p.at_ms > mark).collect();
         let (Some(first), Some(last)) = (new.first(), new.last()) else { continue };
         let mut text: String = owners_of(new.iter().flat_map(|p| &p.paths), seats).iter().map(|seat| format!("@{seat} ")).collect();
         text += &format!("UNKNOWN: {} commit(s) on main of {project} came past fleet land enter:", new.len());
@@ -72,14 +49,14 @@ pub(super) fn tell(at: &Path, all: &[(String, Vec<Push>)], seats: &[(String, Str
         }
     }
     let text = serde_json::to_vec(&marks).map_err(|e| e.to_string())?;
-    if std::fs::read(at).ok().as_ref() != Some(&text) { // fail-open-allow: one that does not read is written again
+    if existing_bytes.as_ref() != Some(&text) {
         fleetd_infra::fs::replace_atomic(at, &text, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", at.display()))?;
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("nobody was told of a push past the landing system: {}", failed.join("; "))) }
 }
 
 impl Watch {
-    pub(super) fn tell_past(&self, all: &[(String, Vec<Push>)], now_ms: u64) -> Result<(), String> {
+    pub(super) fn tell_past(&self, all: &[(String, Vec<PastPush>)], now_ms: u64) -> Result<(), String> {
         let conf = self.conf.now();
         if !conf.main_watch_enabled {
             return Ok(());
@@ -144,6 +121,7 @@ fn owners_of<'a>(paths: impl Iterator<Item = &'a String> + Clone, seat_paths: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleetd_land::log::{Entry, Event};
     use serde_json::json;
     use std::cell::RefCell;
 
@@ -152,6 +130,18 @@ mod tests {
         let landed = json!({"landed": {"change": change.unwrap_or(&commit), "author": "ann@x", "place": {"commit": commit, "tree": commit, "parent": commit},
             "touched": {"paths": ["rust/crates/front/src/a.rs"], "parts": []}, "asked_at_ms": 0, "undoes": undoes}});
         Entry::new(seq, 10_000_000 + seq, serde_json::from_value(landed).unwrap())
+    }
+
+    fn pushes_from(rows: &[Entry]) -> Vec<PastPush> {
+        let (mut begun, mut out) = (false, Vec::new());
+        for row in rows {
+            let Event::Landed(l) = &row.event else { continue };
+            if std::mem::replace(&mut begun, true) && l.undoes.is_none() && l.change.0 == l.place.commit.as_str() {
+                let paths = l.touched.paths.iter().map(ToString::to_string).collect();
+                out.push(PastPush { at_ms: row.at_ms, commit: l.place.commit.to_string(), author: l.author.clone(), paths });
+            }
+        }
+        out
     }
 
     /// danger
@@ -171,11 +161,7 @@ mod tests {
         let mut rows = vec![row(1, None, None)];
         rows.extend((2..12).map(|n| row(n, Some("lane/x"), None)));
         rows.push(row(12, Some("lane/x~2"), Some("lane/x")));
-        let look = |rows: &[Entry]| {
-            let mut pushes = Pushes::default();
-            pushes.read(rows);
-            tell(&at, &[("other".to_owned(), pushes.of)], &seats, 10_000_100, &post)
-        };
+        let look = |rows: &[Entry]| tell(&at, &[("other".to_owned(), pushes_from(rows))], &seats, 10_000_100, &post);
         look(&rows).unwrap();
         rows.push(row(13, None, None));
         assert!(look(&rows).unwrap_err().contains("room down"));

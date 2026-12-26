@@ -25,7 +25,7 @@ pub(crate) fn op(global: PathBuf, owner: String) -> fleetd_console::LocalOp {
         let word = |k: &str| request.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
         let (sha, reason) = (word("sha"), word("reason"));
         if op != "press" || reason.is_empty() { return Err("say in one line why".to_owned()); }
-        Ok(json!({"said": ask(&s, &mut host, BreakGlassRequest { sha, actor: owner.clone(), reason, ttl_secs: None }, now)?.1}))
+        Ok(json!({"said": ask(&s, &mut host, BreakGlassRequest { sha, actor: owner.clone(), reason, ttl_secs: None, now: false }, now)?.1}))
     })
 }
 
@@ -41,21 +41,39 @@ fn ask(s: &ReleaseFollowerSettings, host: &mut dyn Host, req: BreakGlassRequest,
         if !ahead(&newer(s, host)?.1) { return Err("that commit is live already, was tried and taken back, or is not on main".to_owned()); }
     }
     let name = req.sha[..12].to_owned();
-    let asked = follower::open_intents(s, now)?.into_iter().find(|i| i.sha == req.sha);
+    // An earlier ask that waits for a voice call does not answer one that says now.
+    let asked = follower::open_intents(s, now)?.into_iter().find(|i| i.sha == req.sha && (!req.now || i.extra.get("now").is_some_and(|v| v == true)));
     let already = if asked.is_some() { ", asked for before; nothing was added" } else { "" };
     let row = match asked { Some(row) => row, None => follower::record_break_glass(s, &req, now)? };
     let (zone, tick) = (fleetd_infra::time::Zone::local(), follower::TICK_S / 60);
     let until = i64::try_from(row.expires_at).unwrap_or(i64::MAX);
     let until = format!("{} {}", zone.day_clock(until, zone.date_at(i64::try_from(now).unwrap_or(i64::MAX))), zone.abbr_at(until));
     let recorded = format!("{name} is recorded until {until}{already}");
-    let start = ["systemctl", "--user", "start", "--no-block", &format!("{}.service", follower::UNIT_BASE)].map(str::to_owned);
-    match host.run(&start, &s.estate_root) {
-        (0, _) => Ok((true, format!("{recorded}. Start requested, not confirmed: fleet takes it now, or within {tick} minutes of the end of a release it is already making. It is built, put live and checked for {} minutes, and taken back if the check fails. How it ended will stand on the console's Landed page.", s.canary_s.div_ceil(60)))),
-        (code, why) => {
-            let why = why.lines().map(str::trim).find(|l| !l.is_empty()).map_or_else(|| format!("systemctl ended with {code} and said nothing"), str::to_owned);
-            Ok((false, format!("{recorded}; start failed: {why}. The release follower's timer, every {tick} minutes, may still take it; see that it runs.")))
-        }
+    match start_unit(s, host) {
+        Ok(()) => Ok((true, format!("{recorded}. Start requested, not confirmed: fleet takes it now, or within {tick} minutes of the end of a release it is already making. It is built, put live and checked for {} minutes, and taken back if the check fails. How it ended will stand on the console's Landed page.", s.canary_s.div_ceil(60)))),
+        Err(why) => Ok((false, format!("{recorded}; start failed: {why}. The release follower's timer, every {tick} minutes, may still take it; see that it runs."))),
     }
+}
+
+/// Ask systemd to start the follower's own unit, whose journal is the record of what goes live. -> why it did not.
+fn start_unit(s: &ReleaseFollowerSettings, host: &mut dyn Host) -> Result<(), String> {
+    let start = ["systemctl", "--user", "start", "--no-block", &format!("{}.service", follower::unit_base(&s.channel))].map(str::to_owned);
+    match host.run(&start, &s.estate_root) {
+        (0, _) => Ok(()),
+        (code, why) => Err(why.lines().map(str::trim).find(|l| !l.is_empty()).map_or_else(|| format!("systemctl ended with {code} and said nothing"), str::to_owned)),
+    }
+}
+
+/// `fleetd tick release follow --take-back SHA --actor NAME --reason TEXT`: a row for the follower, whose own unit takes the live
+/// release back. -> whether systemd took the start, and what to tell the caller.
+pub(crate) fn take_back(global: &Path, s: &ReleaseFollowerSettings, host: &mut dyn Host, [sha, actor, reason]: [&str; 3], now: u64) -> Result<(bool, String), String> {
+    if let Some(why) = fleetd_release::follow::typed_owner(global, actor) { return Err(why); }
+    let asked = follower::ask_take_back(s, sha, actor, reason, now)?;
+    let tick = follower::TICK_S / 60;
+    Ok(match start_unit(s, host) {
+        Ok(()) => (true, format!("{asked}: its start is requested, not confirmed; where a pass runs already, the next one takes it within {tick} minutes of its end")),
+        Err(why) => (false, format!("{asked}; start failed: {why}. The release follower's timer, every {tick} minutes, may still take it; see that it runs.")),
+    })
 }
 
 /// `fab release follow` in the follower's own words: its status, and a commit asked for by name. A caller who names no
@@ -146,13 +164,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("front-ask-{}", std::process::id()));
         let now = 1_798_000_000;
         // A lifetime set under two ticks is two ticks.
-        let s = ReleaseFollowerSettings { enabled: true, estate_root: dir.join("estate"), repo: dir.clone(), unit_dir: dir.join("units"), breakglass_ttl_s: 60, ..crate::tick::follower_settings(&dir.join("_global"), now) };
+        let s = ReleaseFollowerSettings { enabled: true, estate_root: dir.join("estate"), repo: dir.clone(), channel: fleetd_release::release_follower::CHANNEL_DEFAULT.into(), unit_dir: dir.join("units"), breakglass_ttl_s: 60, ..crate::tick::follower_settings(&dir.join("_global"), now) };
         let drop_in = s.unit_dir.join(format!("{}.d", s.front_unit));
         std::fs::create_dir_all(&drop_in).expect("units");
         std::fs::create_dir_all(&s.estate_root).expect("estate");
         std::fs::write(drop_in.join("30-front.conf"), format!("[Service]\nExecStart=\nExecStart=/x/releases/{LIVE}/bin/fleetd\n")).expect("drop-in");
         let asked = |code: i32, at: u64| {
-            let req = BreakGlassRequest { sha: CURE.to_owned(), actor: "seat".to_owned(), reason: "a cure".to_owned(), ttl_secs: None };
+            let req = BreakGlassRequest { sha: CURE.to_owned(), actor: "seat".to_owned(), reason: "a cure".to_owned(), ttl_secs: None, now: false };
             ask(&s, &mut Systemd(code), req, at).expect("recorded")
         };
         let (first, again, taken) = (asked(1, now), asked(1, now + 120), asked(0, now + 180));

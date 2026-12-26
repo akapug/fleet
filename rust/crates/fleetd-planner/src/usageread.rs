@@ -1024,7 +1024,9 @@ impl Pass {
                 episode = json!({"onset": onset, "paged": false, "seat": null, "why": null});
             }
             if episode["paged"] != json!(true) && now >= onset + s.number("stack.wake_min").unwrap_or(10.0) * 60.0 {
-                match wake_seat(s) {
+                // The reader's keeper; else the stack wake's own lead.
+                let lead = || fleetd_bones::stack_pass::wake::WakeSettings::load(&self.root).seat().map(str::to_owned);
+                match fleetd_seats::realms::keeper_of(&self.root, None, &[fleetd_seats::here!()]).or_else(lead) {
                     None => episode["why"] = json!("no seat to wake: stack.lead_seat, seats.integrator_seat and \
                         tasks.trunk_keeper.escalation_seat are empty"),
                     Some(seat) => {
@@ -1147,11 +1149,6 @@ pub fn run_bounded(start: &Start) -> Result<Ended, String> {
         None => Ok(Ended::TimedOut),
         Some(status) => Ok(Ended::Code(status.code().or_else(|| status.signal().map(|g| -g)).unwrap_or(-1), got.err_text())),
     }
-}
-
-fn wake_seat(s: &Settings) -> Option<String> {
-    ["stack.lead_seat", "seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"].iter()
-        .map(|k| s.text(k).trim().to_owned()).find(|seat| !seat.is_empty())
 }
 
 pub const FRESH: &str = "fresh";

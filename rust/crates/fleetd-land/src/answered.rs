@@ -5,13 +5,16 @@ use crate::enter::parts;
 use crate::fold::YOUNG_MS;
 use crate::joined::Builds;
 use crate::kinds::{Answer, Check, Fault, Oid, Place, Project, Proof, TestId};
-use crate::log::{Entry, Event, Tail};
+use crate::log::{self, Catalog, Entry, Event, IncrementalCache, Strange, Tail, SCAN_BUF_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// The tests a commit was listed with, and those of them that keep it in.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stand {
     pub tests: usize,
     /// A test, or another check of that commit, that failed without a qualifying recovery.
@@ -133,134 +136,329 @@ pub fn on(log: &Path, commits: &[String], now_ms: u64) -> Result<BTreeMap<String
     on_with_checks(log, commits, now_ms, RequiredChecks::default(), &[]).map(|said| said.stands)
 }
 
+/// Bounded LRU cache of incrementally folded landing-log answer state shared across `on` and `on_with_checks`.
+const ANSWERED_CACHE_CAP: usize = 8;
+const NO_INPUT: u32 = u32::MAX;
+const NA_TYPES: u8 = 0;
+const NA_LINTS: u8 = 1;
+const NA_SECRETS: u8 = 2;
+
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+enum CheckKey {
+    Test(u32),
+    Types,
+    Lints,
+    Secrets,
+}
+
+struct ListedDelta {
+    at_ms: u64,
+    commit: u32,
+    tree: u32,
+    parent: u32,
+    reads: Vec<(u32, u32)>,
+    gone: Vec<u32>,
+}
+
+#[derive(Default)]
+struct AnsweredState {
+    passed: Strange,
+    catalog: Catalog,
+    oids: Vec<Oid>,
+    oid_idx: HashMap<Oid, u32>,
+    tests: Vec<TestId>,
+    test_idx: HashMap<TestId, u32>,
+    inputs: Vec<String>,
+    input_idx: HashMap<String, u32>,
+    builds: Builds,
+    landed: HashSet<u32>,
+    landed_not_built: HashSet<u32>,
+    listed_deltas: Vec<ListedDelta>,
+    listed_last: HashMap<u32, usize>,
+    here: HashMap<(u32, CheckKey), History>,
+    same: HashMap<(u32, u32), History>,
+    not_answered: HashSet<(u32, u8)>,
+    secrets_by_place: HashMap<(u32, u32), History>,
+}
+
+impl AnsweredState {
+    fn intern_oid(&mut self, oid: &Oid) -> u32 {
+        if let Some(&idx) = self.oid_idx.get(oid) {
+            return idx;
+        }
+        let idx = self.oids.len() as u32;
+        self.oids.push(oid.clone());
+        self.oid_idx.insert(oid.clone(), idx);
+        idx
+    }
+
+    fn intern_test(&mut self, test: &TestId) -> u32 {
+        if let Some(&idx) = self.test_idx.get(test) {
+            return idx;
+        }
+        let idx = self.tests.len() as u32;
+        self.tests.push(test.clone());
+        self.test_idx.insert(test.clone(), idx);
+        idx
+    }
+
+    fn intern_input(&mut self, input: Option<&str>) -> u32 {
+        let Some(inp) = input.filter(|s| !s.is_empty()) else {
+            return NO_INPUT;
+        };
+        if let Some(&idx) = self.input_idx.get(inp) {
+            return idx;
+        }
+        let idx = self.inputs.len() as u32;
+        let owned = inp.to_owned();
+        self.inputs.push(owned.clone());
+        self.input_idx.insert(owned, idx);
+        idx
+    }
+
+    fn record_answer(&mut self, commit: u32, check: CheckKey, test_input: Option<(u32, u32)>, passed: bool, at_ms: u64) {
+        self.here.entry((commit, check)).or_default().record(passed, at_ms);
+        if let Some((t, inp)) = test_input {
+            if inp != NO_INPUT {
+                self.same.entry((t, inp)).or_default().record(passed, at_ms);
+            }
+        }
+    }
+
+    fn take(&mut self, row: &Entry) {
+        if matches!(&row.event, Event::Landed(_) | Event::Answered(Proof { check: Check::Types(_), .. })) {
+            self.builds.read(std::slice::from_ref(row));
+        }
+        match &row.event {
+            Event::Landed(l) => {
+                let c = self.intern_oid(&l.place.commit);
+                self.landed.insert(c);
+                if !parts::built(&l.touched.parts) {
+                    self.landed_not_built.insert(c);
+                }
+            }
+            Event::Listed { place, reads, gone, .. } => {
+                let commit = self.intern_oid(&place.commit);
+                let tree = self.intern_oid(&place.tree);
+                let parent = self.intern_oid(&place.parent);
+                let mut d_reads = Vec::with_capacity(reads.len());
+                for (t, inp) in reads {
+                    let ti = self.intern_test(t);
+                    let ii = self.intern_input(inp.as_deref());
+                    d_reads.push((ti, ii));
+                }
+                let mut d_gone = Vec::with_capacity(gone.len());
+                for t in gone {
+                    d_gone.push(self.intern_test(t));
+                }
+                let idx = self.listed_deltas.len();
+                self.listed_deltas.push(ListedDelta {
+                    at_ms: row.at_ms,
+                    commit,
+                    tree,
+                    parent,
+                    reads: d_reads,
+                    gone: d_gone,
+                });
+                self.listed_last.insert(commit, idx);
+            }
+            Event::Answered(Proof { check, place, answer: Answer::NotAnswered(_), .. }) => {
+                let c = self.intern_oid(&place.commit);
+                match check {
+                    Check::Types(_) => drop(self.not_answered.insert((c, NA_TYPES))),
+                    Check::Lints => drop(self.not_answered.insert((c, NA_LINTS))),
+                    Check::Secrets => drop(self.not_answered.insert((c, NA_SECRETS))),
+                    Check::Test(_) => {}
+                }
+            }
+            Event::Answered(p) => {
+                let c = self.intern_oid(&p.place.commit);
+                let passed = p.answer == Answer::Passed;
+                match &p.check {
+                    Check::Test(t) => {
+                        let ti = self.intern_test(t);
+                        let ii = self.intern_input(p.inputs.as_deref());
+                        self.record_answer(c, CheckKey::Test(ti), Some((ti, ii)), passed, row.at_ms);
+                    }
+                    Check::Types(_) => self.record_answer(c, CheckKey::Types, None, passed, row.at_ms),
+                    Check::Lints => self.record_answer(c, CheckKey::Lints, None, passed, row.at_ms),
+                    Check::Secrets => {
+                        let tree = self.intern_oid(&p.place.tree);
+                        let parent = self.intern_oid(&p.place.parent);
+                        self.secrets_by_place.entry((tree, parent)).or_default().record(passed, row.at_ms);
+                        self.record_answer(c, CheckKey::Secrets, None, passed, row.at_ms);
+                    }
+                }
+            }
+            Event::PassedBatch(b) => {
+                let c = self.intern_oid(&b.place.commit);
+                for item in &b.tests {
+                    let ti = self.intern_test(&item.test);
+                    let ii = self.intern_input(item.inputs.as_deref());
+                    self.record_answer(c, CheckKey::Test(ti), Some((ti, ii)), true, row.at_ms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn approx_bytes(&self) -> u64 {
+        let delta_entries: usize = self.listed_deltas.iter().map(|d| d.reads.capacity() * 8 + d.gone.capacity() * 4).sum();
+        let str_bytes: usize = self.inputs.iter().map(String::capacity).sum();
+        (std::mem::size_of::<Self>()
+            + self.oids.capacity() * (std::mem::size_of::<Oid>() + 40)
+            + self.oid_idx.capacity() * (std::mem::size_of::<(Oid, u32)>() + 40)
+            + self.tests.capacity() * (std::mem::size_of::<TestId>() + 64)
+            + self.test_idx.capacity() * (std::mem::size_of::<(TestId, u32)>() + 64)
+            + self.inputs.capacity() * std::mem::size_of::<String>()
+            + str_bytes * 2
+            + self.builds.line.capacity() * std::mem::size_of::<crate::log::LandedRef>()
+            + self.landed.capacity() * std::mem::size_of::<u32>()
+            + self.landed_not_built.capacity() * std::mem::size_of::<u32>()
+            + self.listed_deltas.capacity() * std::mem::size_of::<ListedDelta>()
+            + delta_entries
+            + self.listed_last.capacity() * std::mem::size_of::<(u32, usize)>()
+            + self.here.capacity() * std::mem::size_of::<((u32, CheckKey), History)>()
+            + self.same.capacity() * std::mem::size_of::<((u32, u32), History)>()
+            + self.not_answered.capacity() * std::mem::size_of::<(u32, u8)>()
+            + self.secrets_by_place.capacity() * std::mem::size_of::<((u32, u32), History)>()) as u64
+            + self.catalog.approx_bytes()
+    }
+}
+
+fn answered_cache() -> &'static IncrementalCache<AnsweredState> {
+    static CACHE: OnceLock<IncrementalCache<AnsweredState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        IncrementalCache::new(
+            ANSWERED_CACHE_CAP,
+            "land.answered.cache",
+            "answered.rs:ANSWERED_CACHE",
+            "answered.rs:ANSWERED_CACHE_CAP",
+            AnsweredState::approx_bytes,
+        )
+    })
+}
+
+fn scan_answered_delta(path: &Path, file: &mut File, read_to: &mut u64, state: &mut AnsweredState) -> Result<(), Fault> {
+    let fault = |e: String| Fault(format!("{}: {e}", path.display()));
+    file.seek(SeekFrom::Start(*read_to)).map_err(|e| fault(e.to_string()))?;
+    let mut from = BufReader::with_capacity(SCAN_BUF_BYTES, file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = from.read_until(b'\n', &mut line).map_err(|e| fault(e.to_string()))?;
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        let decoded = log::whole(&line, &state.catalog, &mut |kind| log::pass(&mut state.passed, kind))
+            .map_err(|e| fault(format!("the line at byte {}: {e}", *read_to)))?
+            .1;
+        if let Some(entry) = decoded {
+            if let Event::Listed { reads, gone, .. } = &entry.event {
+                state.catalog.observe_listed(reads, gone);
+            }
+            state.take(&entry);
+        }
+        *read_to += read as u64;
+    }
+    Ok(())
+}
+
 /// Like [`on`], and also enforces every project check enabled in `required`. A commit of main that no round listed is judged by
 /// its [`OwnRun`], by the same rule: each answer of it follows what the log says of that commit, and a red there still wants two
 /// greens after it.
 pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: RequiredChecks, own: &[OwnRun]) -> Result<Said, Fault> {
-    let (mut listing, mut listed) = (Reads::new(), BTreeMap::<&String, (u64, Place, Reads)>::new());
-    // By commit and check, and by test and non-empty inputs: chronological answer history.
-    let mut here: HashMap<(&String, String), History> = HashMap::new();
-    let mut same: HashMap<(TestId, String), History> = HashMap::new();
-    let mut not_answered: HashSet<(&String, &'static str)> = HashSet::new();
-    let mut secrets_by_place: HashMap<(Oid, Oid), History> = HashMap::new();
-    let mut builds = Builds::default();
-    let mut landed_not_built: HashSet<&String> = HashSet::new();
-    let mut landed = BTreeSet::new();
-    let asked: HashMap<&str, &String> = commits.iter().map(|c| (c.as_str(), c)).collect();
-    let wanted = |commit: &str| asked.get(commit).copied();
-    let mut tail = Tail::default();
-    tail.fold(log, |row| {
-        if matches!(&row.event, Event::Landed(_) | Event::Answered(Proof { check: Check::Types(_), .. })) {
-            builds.read(std::slice::from_ref(&row));
-        }
-        let mut answered = |check: String, commit: &str, test: Option<(&TestId, &Option<String>)>, passed: bool| {
-            if let Some(c) = wanted(commit) {
-                here.entry((c, check)).or_default().record(passed, row.at_ms);
-            }
-            if let Some((test, Some(inputs))) = test {
-                if !inputs.is_empty() {
-                    same.entry((test.clone(), inputs.clone())).or_default().record(passed, row.at_ms);
-                }
-            }
-        };
-        match &row.event {
-            Event::Landed(l) => {
-                if let Some(c) = wanted(l.place.commit.as_str()) {
-                    landed.insert(c.clone());
-                    if !parts::built(&l.touched.parts) {
-                        landed_not_built.insert(c);
-                    }
-                }
-            }
-            Event::Listed { place, reads, gone, .. } => {
-                listing.extend(reads.iter().cloned());
-                gone.iter().for_each(|t| drop(listing.remove(t)));
-                if let Some(c) = wanted(place.commit.as_str()) {
-                    listed.insert(c, (row.at_ms, place.clone(), listing.clone()));
-                }
-            }
-            Event::Answered(Proof { check, place, answer: Answer::NotAnswered(_), .. }) => {
-                if let Some(c) = wanted(place.commit.as_str()) {
-                    match check {
-                        Check::Types(_) => drop(not_answered.insert((c, CHECK_TYPES))),
-                        Check::Lints => drop(not_answered.insert((c, CHECK_LINTS))),
-                        Check::Secrets => drop(not_answered.insert((c, CHECK_SECRETS))),
-                        Check::Test(_) => {}
-                    }
-                }
-            }
-            Event::Answered(p) => {
-                let passed = p.answer == Answer::Passed;
-                let (name, test) = match &p.check {
-                    Check::Test(t) => (t.to_string(), Some((t, &p.inputs))),
-                    Check::Types(_) => (CHECK_TYPES.to_owned(), None),
-                    Check::Lints => (CHECK_LINTS.to_owned(), None),
-                    Check::Secrets => {
-                        secrets_by_place.entry((p.place.tree.clone(), p.place.parent.clone())).or_default().record(passed, row.at_ms);
-                        (CHECK_SECRETS.to_owned(), None)
-                    }
-                };
-                answered(name, p.place.commit.as_str(), test, passed);
-            }
-            Event::PassedBatch(b) => b.tests.iter().for_each(|t| answered(t.test.to_string(), b.place.commit.as_str(), Some((&t.test, &t.inputs)), true)),
-            _ => {}
-        }
-    })?;
-    if let Some(said) = tail.strange() {
+    answered_cache().read(
+        log,
+        |file, read_to, state| scan_answered_delta(log, file, read_to, state),
+        |state| render_answered(log, state, commits, required, own),
+    )?
+}
+
+fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], required: RequiredChecks, own: &[OwnRun]) -> Result<Said, Fault> {
+    if let Some(said) = log::say(&state.passed) {
         return Err(Fault(format!("{}: {said}", log.display())));
     }
+    let asked: HashMap<&str, &String> = commits.iter().map(|c| (c.as_str(), c)).collect();
+    let mut landed = BTreeSet::new();
+    let mut wanted_oids: HashMap<u32, &String> = HashMap::new();
+    let mut wanted_listed_idxs: HashMap<usize, (&String, u32)> = HashMap::new();
+    for &c in asked.values() {
+        let Ok(oid) = Oid::try_from(c.clone()) else { continue };
+        let Some(&cid) = state.oid_idx.get(&oid) else { continue };
+        wanted_oids.insert(cid, c);
+        if state.landed.contains(&cid) {
+            landed.insert(c.clone());
+        }
+        if let Some(&delta_idx) = state.listed_last.get(&cid) {
+            wanted_listed_idxs.insert(delta_idx, (c, cid));
+        }
+    }
+
+    // Asked after the log was read: one closed meanwhile only leaves more out. None: never folded, so all rows are intact.
+    let whole_from = closed_ms(log)?.map_or(0, |at| at.saturating_sub(YOUNG_MS));
+
+    // Overlay `own` runs without mutating cached log state.
+    let mut own_listed: BTreeMap<&String, (Option<u32>, Place, Reads)> = BTreeMap::new();
+    let mut own_here: HashMap<(&String, TestId), History> = HashMap::new();
+    let mut own_same: HashMap<(TestId, String), History> = HashMap::new();
     for w in own {
-        let Some(c) = wanted(w.place.commit.as_str()).filter(|c| landed.contains(*c) && !listed.contains_key(c)) else { continue };
-        // One that said nothing has no answer, also where it passed elsewhere on the same files.
+        let Some(&c) = asked.get(w.place.commit.as_str()) else { continue };
+        let cid = state.oid_idx.get(&w.place.commit).copied();
+        if !landed.contains(c) || cid.is_some_and(|id| state.listed_last.contains_key(&id)) {
+            continue;
+        }
         let reads = w.tests.iter().map(|(t, inputs, passed)| (t.clone(), inputs.clone().filter(|_| passed.is_some()))).collect();
-        listed.insert(c, (u64::MAX, w.place.clone(), reads));
+        own_listed.insert(c, (cid, w.place.clone(), reads));
         for (t, inputs, passed) in &w.tests {
             let Some(passed) = *passed else { continue };
-            here.entry((c, t.to_string())).or_default().record_after(passed, w.at_ms);
-            if let Some(inputs) = inputs.clone().filter(|i| !i.is_empty()) {
-                same.entry((t.clone(), inputs)).or_default().record_after(passed, w.at_ms);
+            let base_here = cid
+                .and_then(|id| state.test_idx.get(t).and_then(|&ti| state.here.get(&(id, CheckKey::Test(ti))).copied()))
+                .unwrap_or_default();
+            own_here.entry((c, t.clone())).or_insert(base_here).record_after(passed, w.at_ms);
+            if let Some(inp) = inputs.as_ref().filter(|i| !i.is_empty()) {
+                let base_same = state
+                    .test_idx
+                    .get(t)
+                    .and_then(|&ti| state.input_idx.get(inp.as_str()).and_then(|&ii| state.same.get(&(ti, ii)).copied()))
+                    .unwrap_or_default();
+                own_same.entry((t.clone(), inp.clone())).or_insert(base_same).record_after(passed, w.at_ms);
             }
         }
     }
-    // Asked after the log was read: one closed meanwhile only leaves more out. None: never folded, so all rows are intact.
-    let whole_from = closed_ms(log)?.map_or(0, |at| at.saturating_sub(YOUNG_MS));
+
     let mut stands = BTreeMap::new();
-    for (c, (_, place, reads)) in listed.into_iter().filter(|(_, (at, _, reads))| *at >= whole_from && !reads.is_empty()) {
-        let mut stand = Stand { tests: reads.len(), ..Stand::default() };
-        for (test, inputs) in reads {
-            let name = test.to_string();
-            let there = here.remove(&(c, name.clone())).unwrap_or_default();
-            let on_same = inputs.filter(|i| !i.is_empty()).and_then(|i| same.get(&(test, i)).copied()).unwrap_or_default();
-            match (there.verdict(), on_same.verdict()) {
-                (Verdict::Red, _) | (_, Verdict::Red) => {
-                    stand.red_at_ms = stand.red_at_ms.max(there.red_at_ms).max(on_same.red_at_ms);
-                    stand.red.push(name);
-                }
-                (Verdict::Green, _) | (_, Verdict::Green) => {}
-                (Verdict::Open, Verdict::Open) => stand.open.push(name),
-            }
-        }
-        let not_built = landed_not_built.contains(c);
-        for (check, is_required) in [(CHECK_TYPES, required.types), (CHECK_LINTS, required.lints), (CHECK_SECRETS, required.secrets)] {
-            let told = here.get(&(c, check.to_owned())).copied().unwrap_or_default();
+    let finish_required = |c_oid: Option<u32>, place: &Place, stand: &mut Stand| {
+        let not_built = c_oid.is_some_and(|id| state.landed_not_built.contains(&id));
+        for (check_name, key, na_tag, is_required) in [
+            (CHECK_TYPES, CheckKey::Types, NA_TYPES, required.types),
+            (CHECK_LINTS, CheckKey::Lints, NA_LINTS, required.lints),
+            (CHECK_SECRETS, CheckKey::Secrets, NA_SECRETS, required.secrets),
+        ] {
+            let told = c_oid.and_then(|id| state.here.get(&(id, key)).copied()).unwrap_or_default();
             match told.verdict() {
                 Verdict::Red => {
                     stand.red_at_ms = stand.red_at_ms.max(told.red_at_ms);
-                    stand.red.push(check.to_owned());
+                    stand.red.push(check_name.to_owned());
                 }
                 Verdict::Green => {}
                 Verdict::Open if is_required => {
-                    let satisfied = !not_answered.contains(&(c, check))
-                        && match check {
-                            CHECK_TYPES => not_built && builds.built_through(&place.commit),
+                    let satisfied = !c_oid.is_some_and(|id| state.not_answered.contains(&(id, na_tag)))
+                        && match check_name {
+                            CHECK_TYPES => not_built && state.builds.built_through(&place.commit),
                             CHECK_SECRETS => {
-                                secrets_by_place.get(&(place.tree.clone(), place.parent.clone())).copied().unwrap_or_default().verdict()
-                                    == Verdict::Green
+                                let pair = state
+                                    .oid_idx
+                                    .get(&place.tree)
+                                    .zip(state.oid_idx.get(&place.parent))
+                                    .and_then(|(&tr, &pa)| state.secrets_by_place.get(&(tr, pa)).copied())
+                                    .unwrap_or_default();
+                                pair.verdict() == Verdict::Green
                             }
                             _ => false,
                         };
                     if !satisfied {
-                        stand.open.push(check.to_owned());
+                        stand.open.push(check_name.to_owned());
                     }
                 }
                 Verdict::Open => {}
@@ -268,8 +466,100 @@ pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: Re
         }
         stand.red.sort();
         stand.open.sort();
+    };
+
+    if let Some(&max_idx) = wanted_listed_idxs.keys().max() {
+        let mut cur: HashMap<u32, u32> = HashMap::new();
+        for (idx, delta) in state.listed_deltas[..=max_idx].iter().enumerate() {
+            for &(ti, ii) in &delta.reads {
+                cur.insert(ti, ii);
+            }
+            for &ti in &delta.gone {
+                cur.remove(&ti);
+            }
+            let Some(&(c, cid)) = wanted_listed_idxs.get(&idx) else { continue };
+            if delta.at_ms < whole_from || cur.is_empty() {
+                continue;
+            }
+            let place = Place {
+                commit: state.oids[delta.commit as usize].clone(),
+                tree: state.oids[delta.tree as usize].clone(),
+                parent: state.oids[delta.parent as usize].clone(),
+            };
+            let mut stand = Stand { tests: cur.len(), ..Stand::default() };
+            for (&ti, &ii) in &cur {
+                let test = &state.tests[ti as usize];
+                let there = own_here
+                    .get(&(c, test.clone()))
+                    .copied()
+                    .or_else(|| state.here.get(&(cid, CheckKey::Test(ti))).copied())
+                    .unwrap_or_default();
+                let on_same = if ii != NO_INPUT {
+                    if !own_same.is_empty() {
+                        own_same
+                            .get(&(test.clone(), state.inputs[ii as usize].clone()))
+                            .copied()
+                            .or_else(|| state.same.get(&(ti, ii)).copied())
+                            .unwrap_or_default()
+                    } else {
+                        state.same.get(&(ti, ii)).copied().unwrap_or_default()
+                    }
+                } else {
+                    History::default()
+                };
+                match (there.verdict(), on_same.verdict()) {
+                    (Verdict::Red, _) | (_, Verdict::Red) => {
+                        stand.red_at_ms = stand.red_at_ms.max(there.red_at_ms).max(on_same.red_at_ms);
+                        stand.red.push(test.to_string());
+                    }
+                    (Verdict::Green, _) | (_, Verdict::Green) => {}
+                    (Verdict::Open, Verdict::Open) => stand.open.push(test.to_string()),
+                }
+            }
+            finish_required(Some(cid), &place, &mut stand);
+            stands.insert(c.clone(), stand);
+        }
+    }
+
+    for (c, (cid, place, reads)) in own_listed {
+        if reads.is_empty() {
+            continue;
+        }
+        let mut stand = Stand { tests: reads.len(), ..Stand::default() };
+        for (test, inputs) in reads {
+            let ti = state.test_idx.get(&test).copied();
+            let there = own_here
+                .get(&(c, test.clone()))
+                .copied()
+                .or_else(|| cid.zip(ti).and_then(|(id, t)| state.here.get(&(id, CheckKey::Test(t))).copied()))
+                .unwrap_or_default();
+            let on_same = inputs
+                .filter(|i| !i.is_empty())
+                .map(|inp| {
+                    own_same
+                        .get(&(test.clone(), inp.clone()))
+                        .copied()
+                        .or_else(|| {
+                            ti.zip(state.input_idx.get(&inp).copied())
+                                .and_then(|(t, ii)| state.same.get(&(t, ii)).copied())
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            match (there.verdict(), on_same.verdict()) {
+                (Verdict::Red, _) | (_, Verdict::Red) => {
+                    stand.red_at_ms = stand.red_at_ms.max(there.red_at_ms).max(on_same.red_at_ms);
+                    stand.red.push(test.to_string());
+                }
+                (Verdict::Green, _) | (_, Verdict::Green) => {}
+                (Verdict::Open, Verdict::Open) => stand.open.push(test.to_string()),
+            }
+        }
+        finish_required(cid, &place, &mut stand);
         stands.insert(c.clone(), stand);
     }
+
+    let _ = wanted_oids;
     Ok(Said { stands, landed })
 }
 
@@ -382,6 +672,16 @@ impl Now {
         }
     }
 
+    pub(crate) fn approx_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>()
+            + self.landed.capacity() * std::mem::size_of::<Oid>()
+            + self.reads.capacity() * std::mem::size_of::<(TestId, Option<String>)>()
+            + self.same.capacity() * std::mem::size_of::<((TestId, String), History)>()
+            + self.here.capacity() * std::mem::size_of::<(TestId, History)>()
+            + self.early.capacity() * std::mem::size_of::<(Oid, Vec<(TestId, bool)>)>()
+            + self.early_order.capacity() * std::mem::size_of::<Oid>()) as u64
+    }
+
     /// The newest commit that landed, undo landings too: the head of main the log is at.
     pub fn commit(&self) -> Option<&Oid> {
         self.head.as_ref()
@@ -415,7 +715,7 @@ impl Now {
         Some(stand)
     }
 
-    fn take(&mut self, row: &Entry) {
+    pub(crate) fn take(&mut self, row: &Entry) {
         match &row.event {
             // Older logs name a landing again for each change that was in it already: the first row
             // is the head's, a repeat says nothing new.
@@ -710,6 +1010,73 @@ mod tests {
         now.read(&rows[9..]);
         let stand = now.stand().unwrap();
         assert_eq!((stand.tests, stand.red, stand.open), (4, vec!["p s one".to_owned()], vec!["p s four".to_owned()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: `fab release proofs` calls `answered::on_with_checks` on the landing log (237 MiB live);
+    /// repeated calls and small appends must reuse an incremental cache rather than re-reading the whole log from byte 0.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_with_checks_warm_reads_do_not_rescan_entire_log() {
+        let (a, b, p) = ("1".repeat(40), "2".repeat(40), "f".repeat(40));
+        let mut rows: Vec<(u64, Value)> = Vec::new();
+        let mut reads = Vec::new();
+        for i in 0..800 {
+            reads.push(json!([test_id(&format!("t_{i:04}")), format!("digest_{i:04}_padding_0123456789abcdef0123456789abcdef")]));
+        }
+        rows.push((1, json!({"landed": {"change": "lane/a", "author": "a", "place": place_of(&a, &p),
+            "touched": {"paths": [], "parts": ["rust/crates/a"], "dangers": []}, "chosen": [], "asked_at_ms": 1, "waited": []}})));
+        rows.push((2, json!({"listed": {"place": place_of(&a, &p), "reads": reads, "gone": []}})));
+        for round in 0..10u64 {
+            for i in 0..800 {
+                let name = format!("t_{i:04}");
+                let digest = format!("digest_{i:04}_padding_0123456789abcdef0123456789abcdef");
+                if i == 799 {
+                    continue;
+                }
+                rows.push((10 + round * 1000 + i as u64, proof_row(&a, &p, json!({"test": test_id(&name)}), json!("passed"), Some(&digest))));
+            }
+        }
+        let (dir, log) = write_log("warm-rchar", &rows, None);
+        let file_len = std::fs::metadata(&log).unwrap().len();
+        assert!(file_len > 1_500_000, "fixture log should exceed 1.5 MiB, got {file_len}");
+
+        let req = RequiredChecks::default();
+        let cold = on_with_checks(&log, std::slice::from_ref(&a), 100_000, req, &[]).unwrap();
+        assert_eq!(cold.stands.get(&a), Some(&Stand { tests: 800, red: vec![], open: vec!["p s t_0799".into()], red_at_ms: 0 }));
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..5 {
+            let warm = on_with_checks(&log, std::slice::from_ref(&a), 100_000, req, &[]).unwrap();
+            assert_eq!(warm.stands, cold.stands);
+        }
+        // Append one new passing row for t_0799 and verify incremental delta closes the open test without rescanning.
+        let next_seq = rows.len() + 1;
+        let tail_row = json!({"seq": next_seq, "at_ms": 50_000, "event": proof_row(
+            &a, &p, json!({"test": test_id("t_0799")}), json!("passed"), Some("digest_0799_padding_0123456789abcdef0123456789abcdef")
+        )}).to_string() + "\n";
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(tail_row.as_bytes()).unwrap();
+        let after_append = on_with_checks(&log, std::slice::from_ref(&a), 100_000, req, &[]).unwrap();
+        let warm_and_delta_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert_eq!(after_append.stands.get(&a), Some(&Stand { tests: 800, red: vec![], open: vec![], red_at_ms: 0 }));
+        assert!(
+            warm_and_delta_bytes < 256 * 1024,
+            "5 warm calls + 1 small append on a {file_len} B log must read < 256 KiB (read {warm_and_delta_bytes} B)"
+        );
+
+        // Rewrite / replace the log with a different commit and confirm full invalidation.
+        let rewritten = format!(
+            "{}\n{}\n",
+            json!({"seq": 1, "at_ms": 1, "event": {"listed": {"place": place_of(&b, &p), "reads": [[test_id("solo"), "d1"]], "gone": []}}}),
+            json!({"seq": 2, "at_ms": 2, "event": proof_row(&b, &p, json!({"test": test_id("solo")}), json!("failed"), Some("d1"))})
+        );
+        let tmp = dir.join("toy.jsonl.tmp");
+        std::fs::write(&tmp, rewritten).unwrap();
+        std::fs::rename(&tmp, &log).unwrap();
+        let after_swap = on_with_checks(&log, &[a.clone(), b.clone()], 100_000, req, &[]).unwrap();
+        assert!(!after_swap.stands.contains_key(&a));
+        assert_eq!(after_swap.stands.get(&b), Some(&Stand { tests: 1, red: vec!["p s solo".into()], open: vec![], red_at_ms: 2 }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

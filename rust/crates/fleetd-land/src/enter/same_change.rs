@@ -10,7 +10,7 @@
 //! Two diffs are not compared line by line, for git may begin the same block one line earlier once main has written beside it.
 //! Whatever git does not say is another change.
 
-use crate::enter_merge::{oid, unquoted, Merger};
+use crate::enter_merge::{oid, unquoted, Asked, Merger};
 use crate::kinds::Oid;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -20,7 +20,8 @@ type Said<T> = Result<T, String>;
 
 /// The newest commit under `tip` that main has not and that `wanted` knows.
 pub fn under(git: &Merger, main: &Oid, tip: &Oid, wanted: impl Fn(&Oid) -> bool) -> Said<Option<Oid>> {
-    for line in git.git(&["rev-list", "--topo-order", tip.as_str(), &format!("^{main}")])?.lines() {
+    let ask = || git.git(&["rev-list", "--topo-order", tip.as_str(), &format!("^{main}")]);
+    for line in git.remembered(Asked::Above, tip, main, ask)?.lines() {
         let at = oid(line)?;
         if at != *tip && wanted(&at) {
             return Ok(Some(at));

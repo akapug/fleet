@@ -323,14 +323,16 @@ pub fn render_html_with_meta(
     if !settings.notice.is_empty() { let _ = write!(html, "<aside class=\"notice\">{}</aside>", esc(&settings.notice)); }
     let _ = write!(html, "<main data-page=\"{}\">", esc(page.key));
     // A page that draws its own strip but was given nothing to draw still has the way out of it.
+    let mut tabs = String::new();
     if opts.main.is_none() || !crate::navplan::draws_own_strip(page.key) {
-        html.push_str(&crate::navplan::strip(page.key, page.path, &serde_json::Map::new(), board));
+        tabs = crate::navplan::strip(page.key, page.path, &serde_json::Map::new(), board);
+        html.push_str(&tabs);
     }
     if let Some((device, until)) = meta.approved_window { html.push_str(&window_line(device, until, &zone)); }
     if let Some(main) = opts.main {
         // A page that draws its own strip draws its own frame (crate::look::sheet); every other page but Chat gets the same one.
         let framed = page.key != "chat" && !crate::navplan::draws_own_strip(page.key);
-        if framed { html.push_str("<div class=\"sheet\">"); }
+        if framed { html.push_str(if said_twice(main, &tabs) { "<div class=\"sheet again\">" } else { "<div class=\"sheet\">" }); }
         html.push_str(&label_cells(main));
         if framed { html.push_str("</div>"); }
         close_page(page, opts, &foot, &mut html);
@@ -345,6 +347,12 @@ pub fn render_html_with_meta(
     facts_into(data, settings.compact_fact_chars, &mut html);
     close_page(page, opts, &foot, &mut html);
     html
+}
+
+/// Whether a page's heading only repeats the tab it stands under. It stays the page's h1, and its name is not shown twice.
+fn said_twice(main: &str, tabs: &str) -> bool {
+    let on = tabs.split_once("aria-current=\"page\"").and_then(|(_, rest)| rest.split_once('>')).and_then(|(_, rest)| rest.split_once("</a>"));
+    on.is_some_and(|(name, _)| [" <", "</h1>"].iter().any(|after| main.contains(&format!("<h1>{name}{after}"))))
 }
 
 /// Every cell after a row's first carries its column's name (`data-l`), which the sheet draws where a table is folded into

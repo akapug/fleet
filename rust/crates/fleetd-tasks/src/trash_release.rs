@@ -534,6 +534,21 @@ pub(crate) fn outputs_in(settings: &Settings, global: &Path, within: &Path, work
     Ok(outputs)
 }
 
+/// [`outputs_in`]'s files counted by job, for a removal's receipt: `[{job, files, bytes, copy}]`. `copy` is the folder of
+/// fabd's store that holds them; `bytes` is null when a copy no longer reads.
+pub(crate) fn outputs_by_job(outputs: &BTreeMap<String, String>) -> Value {
+    let mut jobs: BTreeMap<(&str, &str), (u64, Option<u64>)> = BTreeMap::new();
+    for (shown, copy) in outputs {
+        let inside = shown.split_once(OUTPUTS).map_or(shown.as_str(), |(_, rest)| rest.trim_start_matches('/'));
+        let (job, rest) = inside.split_once('/').unwrap_or((inside, ""));
+        let kept = copy.strip_suffix(rest).map_or(copy.as_str(), |dir| dir.trim_end_matches('/'));
+        let (files, bytes) = jobs.entry((job, kept)).or_insert((0, Some(0)));
+        *files += 1;
+        *bytes = bytes.zip(std::fs::metadata(copy).ok()).map(|(sum, m)| sum + m.len());
+    }
+    jobs.into_iter().map(|((job, copy), (files, bytes))| json!({"job": job, "files": files, "bytes": bytes, "copy": copy})).collect()
+}
+
 /// The pins under the entry's prefix now, `{ref: oid}`.
 fn pins_now(timeout: Duration, p: &Proof) -> Result<BTreeMap<String, String>, String> {
     let env = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_DIR", p.common.as_str())];

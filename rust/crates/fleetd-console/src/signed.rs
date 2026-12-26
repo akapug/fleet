@@ -19,7 +19,7 @@ const SAFE: &[&str] = &[
 
 /// Safe names that hold somebody's words in the rows of one list: a helper's task and title are its brief, a chosen option's label is
 /// the owner's answer, a map region is named by the first line of what it holds, and one entry of a signed record is a command whole.
-const WORDS_IN: &[(&str, &str)] = &[("agents", "task"), ("agents", "title"), ("options", "label"), ("record", "line"), ("record", "values"), ("regions", "name"), ("sent", "label"), ("verdict", "label")];
+const WORDS_IN: &[(&str, &str)] = &[("agents", "task"), ("agents", "title"), ("options", "label"), ("parts", "host"), ("record", "line"), ("record", "values"), ("regions", "name"), ("rows", "home"), ("rows", "path"), ("projects", "home"), ("projects", "path"), ("sent", "label"), ("verdict", "label")];
 
 /// State lines the console makes itself, under a name that holds somebody's words elsewhere.
 const STATES: &[(&str, &str)] = &[("bar", "text"), ("can_work", "text"), ("lands", "text"), ("record", "command"), ("signals", "signal")];
@@ -33,6 +33,10 @@ const WORDS: &[&str] = &[
     "snippet", "spoke", "stderr", "stdout", "summary", "text", "words",
     // A command and what it is started with.
     "agent_cmd", "argv", "cmd", "cmdline", "command", "commands", "launch_args", "launch_env", "post_cmd", "require_cmd",
+    // What runs on a card, by name and number, and the folder a session ran in.
+    "cwd", "procs",
+    // A trace row's raw record: tool ids, token counts, rooms and session ids, never drawn for a visitor.
+    "args",
 ];
 
 /// Whether a value is text: more than one word, or a word in no ASCII. An id, a time, a path or a one-word state is none.
@@ -89,9 +93,27 @@ fn without_quotes(s: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// Whether a setting's value names a place: a web address, a file, or where a key is kept.
+fn names_a_place(v: &Value) -> bool {
+    const ENDS: [&str; 10] = [".env", ".json", ".jsonl", ".key", ".md", ".pem", ".sh", ".toml", ".txt", ".yaml"];
+    match v {
+        Value::String(s) => s.contains('/') || s.ends_with(".yml") || ENDS.iter().any(|end| s.ends_with(end)),
+        Value::Array(a) => a.iter().any(names_a_place),
+        Value::Object(o) => o.iter().any(|(k, v)| names_a_place(&Value::from(k.as_str())) || names_a_place(v)),
+        _ => false,
+    }
+}
+
+/// A row of the settings whose value is such a place. A key that says it holds one counts whatever the value looks like.
+fn setting_of_a_place(o: &Map<String, Value>) -> bool {
+    let (Some(key), Some(value), true) = (o.get("key").and_then(Value::as_str), o.get("value"), o.contains_key("doc")) else { return false };
+    names_a_place(value) || ["_dir", "_file", "_path", "_url"].iter().any(|end| key.ends_with(end)) && value.as_str().is_some_and(|s| !s.is_empty())
+}
+
 /// Judge every field by its own name, and by the list it is a row of only to hide more. True when something went.
 fn pass(o: &mut Map<String, Value>, parent: &str) -> bool {
     let before = o.len();
+    if setting_of_a_place(o) { o.remove("value"); }
     o.retain(|key, v| !hidden(parent, key, v));
     let mut hid = o.len() < before;
     for (key, v) in o.iter_mut() { hid |= inside(v, key); }
@@ -383,10 +405,45 @@ fn unname(data: &mut PageData) -> bool {
 /// A title stays for a visitor, and a title can hold a mail address, or half of one.
 fn no_address(s: &mut String) -> bool {
     if !s.contains('@') { return false; }
-    let without = crate::sensors::each_email(s, |_| "a mail address".to_owned());
+    let mut without = crate::sensors::each_email(s, |_| "a mail address".to_owned());
+    // "from your ann@ account" reads "from your mail address account", not "your a mail address".
+    for before in ["your", "the", "a", "an", "his", "her", "my", "our", "their"] {
+        without = without.replace(&format!(" {before} a mail address"), &format!(" {before} mail address"));
+    }
     let changed = without != *s;
     *s = without;
     changed
+}
+
+/// A drive's mount that is a home folder is a place: a visitor reads the disk's own name (`source`) instead, and a
+/// mount with no device name is gone. Only /drives' disk rows carry `mount`, so this touches nothing else.
+fn home_mounts(o: &mut Map<String, Value>) -> bool {
+    let mut hid = false;
+    if let Some(mount) = o.get("mount").and_then(Value::as_str) {
+        if mount.starts_with("~/") || mount.starts_with("/home/") || mount.starts_with("/Users/") {
+            match o.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned) {
+                Some(src) => { o.insert("mount".into(), Value::from(src)); }
+                None => { o.remove("mount"); }
+            }
+            hid = true;
+        }
+    }
+    for v in o.values_mut() {
+        hid |= match v {
+            Value::Object(inner) => home_mounts(inner),
+            Value::Array(a) => a.iter_mut().fold(false, |h, v| home_mounts_value(v) | h),
+            _ => false,
+        };
+    }
+    hid
+}
+
+fn home_mounts_value(v: &mut Value) -> bool {
+    match v {
+        Value::Object(o) => home_mounts(o),
+        Value::Array(a) => a.iter_mut().fold(false, |h, v| home_mounts_value(v) | h),
+        _ => false,
+    }
 }
 
 /// Take the words off a page's data: its facts, and what the reason a source did not read quotes of it. The page then says
@@ -410,6 +467,7 @@ pub(crate) fn hide(data: &mut PageData) -> bool {
         }
     }
     hid |= pass(&mut data.facts, "");
+    hid |= home_mounts(&mut data.facts);
     if let Some(n) = reasons.filter(|_| !data.facts.contains_key("reasons")) {
         data.facts.insert("reasons".into(), vec![Value::from(""); n].into());
     }
@@ -484,7 +542,7 @@ impl<'h> Column<'h> {
 /// The one line that says why, where something was hidden.
 pub(crate) fn line(data: &PageData) -> Option<&'static str> {
     withheld(data)
-        .then_some(r#"<p class="sub">What was said, run and written is hidden here until you sign in: it can name private work.</p>"#)
+        .then_some(r#"<p class="sub">What was said, run and written is hidden here until you sign in. Titles, names and counts stay.</p>"#)
 }
 
 /// What a request without a session gets where nothing may be told: every JSON answer, the change streams, the door's reads.
@@ -527,7 +585,7 @@ mod tests {
     fn titles_states_counts_and_ages_stay_and_every_other_text_goes() {
         let got = left(json!({"rows": [{"id": "task/1", "title": "Fix the door", "state": "not read", "last_used": "2m ago", "n": 3, "at": "2026-12-22T13:00:00Z", "path": "/srv/x", "up": true,
             "why": "somebody wrote this", "came_later": "in words", "list": ["one", "two words"], "other": "\u{65e5}\u{672c}", "note": "one", "comments": 4, "a name in words": 1}]}));
-        assert_eq!(got["rows"], json!([{"id": "task/1", "title": "Fix the door", "state": "not read", "last_used": "2m ago", "n": 3, "at": "2026-12-22T13:00:00Z", "path": "/srv/x", "up": true, "comments": 4}]));
+        assert_eq!(got["rows"], json!([{"id": "task/1", "title": "Fix the door", "state": "not read", "last_used": "2m ago", "n": 3, "at": "2026-12-22T13:00:00Z", "up": true, "comments": 4}]));
         assert_eq!(got["hidden"], json!(true));
         assert_eq!(left(json!({"records": [{"op": "create", "attest_by": "sam"}]}))["records"], json!([{"op": "create"}]), "who signed is a person's name");
         assert_eq!(left(json!({"rows": [{"host": "n", "note": "", "text": null}]})), json!({"rows": [{"host": "n", "note": "", "text": null}]}), "nothing hidden, nothing said");
@@ -547,13 +605,34 @@ mod tests {
         assert_eq!(got["regions"], json!([{"count": 2}, {}]));
     }
 
+    /// danger: secret: a process, a folder, a machine's window and a setting's address or key file were drawn for a visitor.
+    #[test]
+    fn a_visitor_reads_no_process_folder_window_or_place_in_a_setting() {
+        let got = left(json!({"cards": [{"procs": ["shell[4280]"]}], "rows": [{"cwd": "/work/kit/repo"},
+                // /trace keeps its rows under `rows` too: the raw record goes, the row's own words stay.
+                {"ph": "X", "name": "Bash", "seat": "kit-seat", "cat": "tool", "dur": 1200, "args": {"tool_use_id": "toolu_kit", "model": "kit-model", "output": 40}}],
+            "parts": [{"host": "kit-laptop", "role": "client"}],
+            "settings": [{"key": "a.rpc_url", "value": "https://h.example/rpc", "doc": "d"}, {"key": "a.key_file", "value": "kit-key", "doc": "d"},
+                {"key": "a.runs", "value": ["p:staging.yml"], "doc": "d"}, {"key": "a.mode", "value": "auto", "doc": "d"}],
+            // /projects: the folder goes, the project's name stays.
+            "projects": [{"name": "kit", "home": "~/dev/kit", "path": "~/.fleet/kit", "status": "active"}],
+            // /drives: a mount that is a home folder reads as the disk's own name; one with no name goes.
+            "disks": [{"mount": "~/fabd-rb/hot", "source": "nvme0n1p2", "used_pct": 40}, {"mount": "/home/op/data", "source": "", "used_pct": 10}, {"mount": "/mnt/big", "source": "sda1", "used_pct": 5}]}));
+        let drawn = got.to_string();
+        for word in ["shell[", "/work/kit", "kit-laptop", "h.example", "kit-key", "staging.yml", "dev/kit", ".fleet/kit", "toolu_kit", "kit-model", "fabd-rb", "/home/op"] { assert!(!drawn.contains(word), "{word}: {drawn}"); }
+        assert_eq!(got["settings"][3]["value"], json!("auto"), "a state stays: {drawn}");
+        assert_eq!(got["projects"], json!([{"name": "kit", "status": "active"}]), "the project's name stays: {drawn}");
+        assert_eq!(got["rows"][1], json!({"ph": "X", "name": "Bash", "seat": "kit-seat", "cat": "tool", "dur": 1200}), "tool, seat, kind and seconds stay: {drawn}");
+        assert_eq!(got["disks"], json!([{"mount": "nvme0n1p2", "source": "nvme0n1p2", "used_pct": 40}, {"source": "", "used_pct": 10}, {"mount": "/mnt/big", "source": "sda1", "used_pct": 5}]), "the disk's name stays, a mount that is no home folder too: {drawn}");
+    }
+
     /// danger: secret: a task's title is kept for a visitor, and somebody had written a mail address into one.
     #[test]
     fn a_title_keeps_its_words_and_no_mail_address() {
         let got = left(json!({"rows": [{"title": "Clean the inbox of kit.person@example.invalid. Today"}, {"title": "Ask @builder at 5"}]}));
         assert_eq!(got["rows"], json!([{"title": "Clean the inbox of a mail address. Today"}, {"title": "Ask @builder at 5"}]));
         // Half an address: a title said "your NAME@ account". The end of a cut title too, and why a source did not read.
-        for (title, want) in [("Chats from your kit.person@ account move", "Chats from your a mail address account move"), ("The same way kit@ was done, by kit@", "The same way a mail address was done, by a mail address"),
+        for (title, want) in [("Chats from your kit.person@ account move", "Chats from your mail address account move"), ("The same way kit@ was done, by kit@", "The same way a mail address was done, by a mail address"),
             ("Mail to kit@exam\u{2026}", "Mail to a mail address\u{2026}"), ("Is it (kit@)?", "Is it (a mail address)?")] {
             assert_eq!(left(json!({"rows": [{"title": title}]}))["rows"], json!([{"title": want}]));
         }
@@ -577,7 +656,7 @@ mod tests {
     /// danger: secret: a family somebody made up and an account's folder can each be named for a person, as a value or a key.
     #[test]
     fn a_made_up_family_and_an_account_folder_are_named_neither_as_value_nor_as_key() {
-        const MADE: &str = "ocgo-keyperson-ds41f";
+        const MADE: &str = "ocgo-demoperson-ds41f";
         const FOLDER: &str = "~/.claude-homes/keyperson-example-invalid";
         let got = left(json!({"families": {MADE: {"left": 1}}, "homes": {FOLDER: {"n": 2}}, "seats": [{"seat": MADE, "family": MADE}],
             "rows": [{"id": format!("/x?family={MADE}"), "path": format!("{FOLDER}/settings.json"), "real": "/u/.codex-homes/.archive/keyperson2", "name": "claude"}]}));
@@ -585,7 +664,7 @@ mod tests {
         let homes: Vec<&String> = got["homes"].as_object().unwrap().keys().collect();
         assert!(homes.len() == 1 && homes[0].starts_with("an account's folder "), "{homes:?}");
         assert_eq!(got["seats"], json!([{"seat": MADE, "family": "other"}]), "a seat keeps its name");
-        assert!(got["rows"][0]["path"].as_str().unwrap().ends_with("/settings.json"), "{got}");
+        assert!(got["rows"][0].get("path").is_none(), "{got}");
         assert!(!got["rows"].to_string().contains("keyperson-example") && !got["rows"].to_string().contains("keyperson2"), "{got}");
         let got = left(json!({"rows": [{"id": format!("/x?family={MADE}"), "family": MADE}]}));
         assert_eq!(got["rows"], json!([{"id": "/x?family=other", "family": "other"}]), "also in a link, where no seat has that name");

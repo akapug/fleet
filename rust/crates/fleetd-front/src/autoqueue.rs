@@ -51,7 +51,7 @@ pub(crate) fn mount(bones: &fleetd_bones::Bones, global: &Path, land: &Arc<LandD
         }),
         asked: Arc::new(move |project, tips| asked.asked_of(project, tips).map_err(|e| e.0)),
         wrote: Arc::new(move |seat, words| {
-            let (rows, notes, _) = fleetd_chat::search::search_answer(&chat, &chat.settings(), words, None, None, Some(seat), Some("7d"), true, true, None);
+            let (rows, notes, _) = fleetd_chat::search::search_answer(&chat, &chat.settings(), words, None, None, Some(seat), Some("7d"), None, true, true, None, None);
             match notes.into_iter().find(|n| n.contains("search: stopped at")) {
                 Some(why) => Err(why),
                 None => Ok(rows),

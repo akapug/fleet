@@ -35,26 +35,34 @@ fn named_in(words: &Value, seat: &str) -> Option<(String, u32)> {
     })
 }
 
-/// The guest's own gate file under the fleet home (`<fleet home>/remote-seat/gates/<seat>.json`), the one the wake
-/// command named by `seats.guest_wake_argv` writes and reads. Its `run.node` is the ssh name of the computer the guest
-/// runs on, the name the fleet already keeps for it. Nothing here writes it.
-const GATE_REL: &str = "remote-seat/gates";
+/// Whether `seat` is a guest: the setting names it, with its sessions a day, or its gate file stands (`fleet seat guest join`
+/// writes it, leave removes it). A guest the setting does not name has no session a day: the person there starts them.
+pub(crate) fn guest_of(words: Option<&Value>, global_dir: &Path, seat: &str) -> Option<(String, u32)> {
+    words.and_then(|w| named_in(w, seat)).or_else(|| {
+        let name = seat.to_ascii_lowercase();
+        crate::lifecycle::valid_seat_name(&name).then_some(())?;
+        crate::guest::gate_file(global_dir, &name).is_file().then_some((name, 0))
+    })
+}
 
-/// The computer `names` run on, read off the first of their gate files whose `run.node` reads: `Ok(None)` when no gate
-/// of theirs stands or names none, `Err` naming why one that stands would not read. The seat's own record is never
-/// consulted and none is written: the gate is the guest's own record of where it runs.
+/// The computer `names` run on, by the ssh name the fleet keeps for it, read off the first of their gate files whose
+/// `run.node` reads: `Ok(None)` when no gate of theirs stands or names none (a gate without a `run` does not), `Err` naming
+/// why one that stands would not read. The seat's own record is never consulted and none is written: the gate is the
+/// guest's own record of where it runs.
 pub(crate) fn gate_node(global_dir: &Path, names: &[&str]) -> Result<Option<String>, String> {
-    let home = (global_dir.file_name().and_then(|n| n.to_str()) == Some("_global"))
-        .then(|| global_dir.parent()).flatten().unwrap_or(global_dir);
     let mut unread = String::new();
     for name in names {
-        let path = home.join(GATE_REL).join(format!("{name}.json"));
+        let path = crate::guest::gate_file(global_dir, name);
         let bytes = match fleetd_infra::fs::read_regular(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => { unread = format!("{} unreadable ({e})", path.display()); continue; }
         };
-        let node = serde_json::from_slice::<Value>(&bytes).ok()
+        let doc = serde_json::from_slice::<Value>(&bytes).ok();
+        if doc.as_ref().is_some_and(|doc| doc.is_object() && doc.get("run").is_none()) {
+            continue;
+        }
+        let node = doc
             .and_then(|doc| doc.get("run").and_then(Value::as_object)
                 .and_then(|run| run.get("node")).and_then(Value::as_str).map(str::to_owned))
             .filter(|n| !n.trim().is_empty());
@@ -70,9 +78,7 @@ pub(crate) fn gate_node(global_dir: &Path, names: &[&str]) -> Result<Option<Stri
 /// from (its chat presence beat: a post or a call of its own). `names` are the seat's own and the one its record is
 /// bound to; `last_heard` is read for a guest only.
 pub(crate) fn elsewhere(facts: &mut crate::state::Facts, words: Option<Value>, names: &[&str], global_dir: &Path, now: f64, last_heard: impl FnOnce() -> Result<Option<f64>, String>) {
-    if !words.is_some_and(|w| names.iter().any(|seat| named_in(&w, seat).is_some())) {
-        return;
-    }
+    let Some((_, day)) = names.iter().find_map(|seat| guest_of(words.as_ref(), global_dir, seat)) else { return };
     let heard = match last_heard() {
         Ok(Some(at)) => format!("last heard from {} ago", fleetd_infra::time::age_m_hm(now - at)),
         Ok(None) => "when it was last heard from is not known (no chat beat of it is recorded)".to_owned(),
@@ -85,8 +91,17 @@ pub(crate) fn elsewhere(facts: &mut crate::state::Facts, words: Option<Value>, n
         Ok(None) => "runs on another computer".to_owned(),
         Err(why) => format!("runs on another computer (its gate file would not say which: {why})"),
     };
+    let how = if day == 0 {
+        "its sessions are started there, never here, and it reads its messages itself"
+    } else {
+        "it has no window there: a session of it starts only when a message comes for it"
+    };
+    let says = names.iter().find_map(|seat| match crate::told::read(global_dir, seat, now) {
+        Ok(told) => told.map(|t| format!("; it says: {}", t.note())),
+        Err(why) => Some(format!("; {why}")),
+    }).unwrap_or_default();
     facts.elsewhere = crate::Fact::Bool(true);
-    facts.details.insert("elsewhere".into(), format!("{on}; it has no window there: a session of it starts only when a message comes for it; {heard}"));
+    facts.details.insert("elsewhere".into(), format!("{on}; {how}; {heard}{says}"));
 }
 
 /// When each guest's door last said no, and its words.
@@ -99,10 +114,10 @@ impl SeatsDuty {
     }
 
     fn guest_entry(&self, seat: &str) -> Option<(String, u32)> {
-        named_in(&self.guest_setting(SESSIONS_KEY)?, seat)
+        guest_of(self.guest_setting(SESSIONS_KEY).as_ref(), &self.global_dir, seat)
     }
 
-    /// How many sessions a day a waiting row may start for `seat`; None when it is no guest (or its word names no number).
+    /// How many sessions a day a waiting row may start for `seat`; None when it is no guest. 0: its person starts them there.
     pub fn guest_sessions(&self, seat: &str) -> Option<u32> {
         self.guest_entry(seat).map(|(_, day)| day)
     }
@@ -124,6 +139,9 @@ impl SeatsDuty {
         let Some((canon, day)) = self.guest_entry(seat) else {
             return TypeAs::Refused(format!("{seat} is no guest seat ({SESSIONS_KEY} does not name it)"));
         };
+        if day == 0 {
+            return TypeAs::Refused(format!("{canon} runs on another computer and reads its messages itself; nothing here starts a session of it"));
+        }
         let register = self.register();
         match (DutyHolds { duty: self, register: &register, now: None, asking: None }).hold_episode(&canon) {
             Ok((None, _)) => {}

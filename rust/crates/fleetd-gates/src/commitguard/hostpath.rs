@@ -7,6 +7,9 @@ use fleetd_infra::regex::Regex;
 use super::git::Repo;
 
 pub const SKIP_ENV: &str = "FAB_HOSTPATH_SKIP";
+pub(super) const PUSH_PROBE_HEADER: &str = "# ls-remote-ok ";
+pub(super) const PUSH_PROBE_PRIVATE: &str = "# visibility PRIVATE";
+const PUSH_PROBE_FLAG: &str = "--push-probe=";
 const TAG: &str = "[fab hostpath]";
 const HIT_CLIP: usize = 72;
 const NAMED_N: usize = 3;
@@ -368,61 +371,206 @@ fn ssh_config_of(repo: Option<&Repo>, args: &[String]) -> Option<String> {
     ssh_config_of_with(repo, args, &super::history::push_argv, &roots, &home)
 }
 
-/// One `gh repo view github.com/<slug> --json isPrivate`: Ok(private) or why not.
+const GH_REST_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One `gh repo view github.com/<slug> --json isPrivate,nameWithOwner`: Ok(private) or why not.
+/// Rejects renamed/redirected repos when `nameWithOwner` does not match `slug` case-insensitively.
 fn gh_private(repo: Option<&Repo>, slug: &str) -> Result<bool, String> {
     let mut cmd = std::process::Command::new("gh");
-    cmd.args(["repo", "view", &format!("github.com/{slug}"), "--json", "isPrivate"]);
+    cmd.args(["repo", "view", &format!("github.com/{slug}"), "--json", "isPrivate,nameWithOwner"]);
     if let Some(r) = repo {
         for (k, v) in &r.env {
             cmd.env(k, v);
         }
     }
     match fleetd_infra::child::bounded(&mut cmd, None, GH_TIMEOUT) {
-        Ok(b) if b.ok() => serde_json::from_slice::<serde_json::Value>(&b.out)
-            .ok()
-            .and_then(|v| v.get("isPrivate").and_then(serde_json::Value::as_bool))
-            .ok_or_else(|| "gh repo view gave no isPrivate true/false".to_owned()),
+        Ok(b) if b.ok() => {
+            let v = serde_json::from_slice::<serde_json::Value>(&b.out)
+                .map_err(|_| "gh repo view gave invalid JSON".to_owned())?;
+            let is_private = v
+                .get("isPrivate")
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| "gh repo view gave no isPrivate true/false".to_owned())?;
+            let returned = v
+                .get("nameWithOwner")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "gh repo view gave no nameWithOwner".to_owned())?;
+            if !returned.eq_ignore_ascii_case(slug) {
+                return Err("gh repo view gave mismatched nameWithOwner".to_owned());
+            }
+            Ok(is_private)
+        }
         Ok(b) if !b.finished() => Err("gh repo view timed out after 30s".into()),
         Ok(b) => Err(format!("gh repo view exited {}", b.code().unwrap_or(-1))),
         Err(e) => Err(format!("cannot run gh ({})", e.kind())),
     }
 }
 
+/// Bounded live exact-slug REST fallback via `fleetd_store::registry_publish::visibility::live_exact_slug`.
+fn gh_rest_private(repo: Option<&Repo>, slug: &str) -> Result<bool, String> {
+    let env: &[(String, String)] = repo.map(|r| r.env.as_slice()).unwrap_or(&[]);
+    fleetd_store::registry_publish::visibility::live_exact_slug(slug, env, GH_REST_FALLBACK_TIMEOUT)
+}
+
+/// Where a destination visibility verdict came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisibilitySource {
+    Cache,
+    Live,
+    None,
+}
+
+/// Consult `judge.public_repos` and the shared host-authority visibility cache
+/// (`<fab_home>/_global/.state/<judge.visibility_cache>`) ONLY for an immediate `PUBLIC` veto.
+/// Public entries never expire; cached `private` is advisory only and NEVER lets a push pass
+/// without a live check.
+fn cached_public_veto(repo: Option<&Repo>, slug: &str) -> bool {
+    use fleetd_store::registry_publish::visibility;
+    use fleetd_store::settings::{catalog::Catalog, products::Product, val};
+    use std::path::{Path, PathBuf};
+
+    let env = |key: &str| -> Option<String> {
+        if let Some(r) = repo {
+            if let Some((_, v)) = r.env.iter().rev().find(|(k, _)| k == key) {
+                return Some(v.clone());
+            }
+        }
+        std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+    };
+    let Some(fab_home) = fleetd_infra::fabhome::fab_home_in(&env) else { return false };
+    let home = env("HOME");
+    let cwd = std::env::current_dir().ok();
+    let fleet_home = env("FLEET_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|v| fleetd_infra::fabhome::absolute(&v, home.as_deref(), cwd.as_deref()))
+        .or_else(|| home.as_deref().filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".fleet")))
+        .unwrap_or_else(|| fab_home.clone());
+    let global = fleet_home.join("_global");
+
+    let settings = Product::fleet(&global, Some(&fab_home), Catalog::shipped_fleet_arc());
+    if settings
+        .lookup("judge.public_repos", None)
+        .map(|(v, _)| v)
+        .as_ref()
+        .and_then(val::as_list)
+        .is_some_and(|list| list.iter().any(|w| w.as_str().is_some_and(|s| s.eq_ignore_ascii_case(slug))))
+    {
+        return true;
+    }
+
+    let Some(cache_name) = settings
+        .lookup_host_authority("judge.visibility_cache")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty() && Path::new(s).file_name() == Some(s.as_ref()))
+    else {
+        return false;
+    };
+    let path = fab_home.join("_global/.state").join(cache_name);
+    let Ok(Some((_, doc))) = visibility::read(&path) else { return false };
+    if doc["version"] != 1 {
+        return false;
+    }
+    let Some(repos) = doc["repos"].as_object() else { return false };
+    repos
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(slug))
+        .any(|(_, r)| r["visibility"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("public")))
+}
+
+/// Whether this host already knows the world reads the repository at `url`. Asks nobody, so false is no proof of private.
+pub(super) fn known_public(repo: &Repo, url: &str) -> bool {
+    github_any(url).is_ok_and(|slug| cached_public_veto(Some(repo), &slug))
+}
+
 pub fn visibility(url: Option<&str>) -> (&'static str, String) {
-    visibility_with(url, Some(&|args| ssh_config_of(None, args)), &|slug| gh_private(None, slug))
+    let (state, why, _) = visibility_with_live(
+        url,
+        Some(&|args| ssh_config_of(None, args)),
+        &|slug| cached_public_veto(None, slug),
+        &|slug| gh_private(None, slug),
+        &|slug| gh_rest_private(None, slug),
+    );
+    (state, why)
 }
 
-/// `visibility` evaluated against `repo`'s git config and environment overlay.
+/// `visibility` evaluated against `repo`'s git config and environment overlay (public cache veto then live `gh` / REST fallback).
 pub fn visibility_in(repo: &Repo, url: Option<&str>) -> (&'static str, String) {
-    visibility_with(url, Some(&|args| ssh_config_of(Some(repo), args)), &|slug| gh_private(Some(repo), slug))
+    let (state, why, _) = visibility_in_source(repo, url);
+    (state, why)
 }
 
-/// `visibility` with its two outside reads injected: `ssh_g` (checks plain GitHub SSH transport) and `gh` (`isPrivate`).
-pub fn visibility_with(url: Option<&str>, ssh_g: Option<&SshG<'_>>, gh: &dyn Fn(&str) -> Result<bool, String>) -> (&'static str, String) {
-    let Some(url) = url else { return ("UNKNOWN", "no remote URL".into()) };
+/// `visibility_in` also reporting whether the proof came from the public cache veto or a live check.
+pub(crate) fn visibility_in_source(repo: &Repo, url: Option<&str>) -> (&'static str, String, VisibilitySource) {
+    visibility_with_live(
+        url,
+        Some(&|args| ssh_config_of(Some(repo), args)),
+        &|slug| cached_public_veto(Some(repo), slug),
+        &|slug| gh_private(Some(repo), slug),
+        &|slug| gh_rest_private(Some(repo), slug),
+    )
+}
+
+/// `visibility` with its two outside reads injected (`ssh_g` and live `gh`, no ambient cache or REST fallback).
+#[cfg(test)]
+fn visibility_with(url: Option<&str>, ssh_g: Option<&SshG<'_>>, gh: &dyn Fn(&str) -> Result<bool, String>) -> (&'static str, String) {
+    let (state, why, _) = visibility_with_live(url, ssh_g, &|_| false, gh, &|_| Err("rest disabled in unit test".into()));
+    (state, why)
+}
+
+/// `visibility` with SSH transport proof, public cache veto, live `gh repo view`, and live exact-slug REST fallback injected.
+fn visibility_with_live(
+    url: Option<&str>,
+    ssh_g: Option<&SshG<'_>>,
+    public_veto: &dyn Fn(&str) -> bool,
+    gh_view: &dyn Fn(&str) -> Result<bool, String>,
+    gh_rest: &dyn Fn(&str) -> Result<bool, String>,
+) -> (&'static str, String, VisibilitySource) {
+    let Some(url) = url else { return ("UNKNOWN", "no remote URL".into(), VisibilitySource::None) };
     let any = match github_any(url) {
         Ok(s) => s,
-        Err(why) => return ("UNKNOWN", why.into()),
+        Err(why) => return ("UNKNOWN", why.into(), VisibilitySource::None),
     };
-    let Some(slug) = github_slug(url).filter(|s| *s == any) else { return ("UNKNOWN", NOT_PLAIN.into()) };
+    let Some(slug) = github_slug(url).filter(|s| *s == any) else {
+        return ("UNKNOWN", NOT_PLAIN.into(), VisibilitySource::None);
+    };
     if let Some(ssh_args) = ssh_github_args(url) {
         if !ssh_g.and_then(|f| f(&ssh_args)).is_some_and(|cfg| ssh_config_is_plain_github(&cfg)) {
-            return ("UNKNOWN", SSH_UNPROVEN.into());
+            return ("UNKNOWN", SSH_UNPROVEN.into(), VisibilitySource::None);
         }
+    }
+    if public_veto(&slug) {
+        return ("PUBLIC", String::new(), VisibilitySource::Cache);
     }
     let mut whys = Vec::new();
     for attempt in 0..2 {
         if attempt == 1 {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        match gh(&slug) {
-            Ok(true) => return ("PRIVATE", String::new()),
-            Ok(false) => return ("PUBLIC", String::new()),
-            Err(why) => whys.push(why),
+        match gh_view(&slug) {
+            Ok(true) => return ("PRIVATE", String::new(), VisibilitySource::Live),
+            Ok(false) => return ("PUBLIC", String::new(), VisibilitySource::Live),
+            Err(why) => {
+                let redirected = why.contains("mismatched nameWithOwner");
+                whys.push(why);
+                if redirected {
+                    return ("UNKNOWN", whys.pop().unwrap_or_default(), VisibilitySource::None);
+                }
+            }
         }
     }
-    let why = if whys[0] == whys[1] { format!("{}, twice", whys[0]) } else { whys.join(", then ") };
-    ("UNKNOWN", why)
+    match gh_rest(&slug) {
+        Ok(true) => ("PRIVATE", String::new(), VisibilitySource::Live),
+        Ok(false) => ("PUBLIC", String::new(), VisibilitySource::Live),
+        Err(rest_why) => {
+            let view_why = if whys[0] == whys[1] {
+                format!("{}, twice", whys[0])
+            } else {
+                whys.join(", then ")
+            };
+            ("UNKNOWN", format!("{view_why}; {rest_why}"), VisibilitySource::None)
+        }
+    }
 }
 
 /// Resolve the single push URL for `remote` (honouring `pushurl`, `pushInsteadOf`, and `insteadOf`).
@@ -442,8 +590,56 @@ pub fn remote_push_url(repo: &Repo, remote: &str) -> Option<String> {
     (urls.len() == 1).then(|| urls[0].to_owned())
 }
 
+/// Reads a live `ls-remote` snapshot written by `shared-history` earlier in the same `pre-push` hook,
+/// verifying exact URL match and valid `<sha>\t<refname>` lines. Returns `None` on any mismatch or error (fail-closed).
+fn read_push_probe(path: &str, url: Option<&str>) -> Option<(BTreeSet<String>, bool)> {
+    let url = url.filter(|u| !u.is_empty() && !u.contains(['\r', '\n']))?;
+    if path.is_empty() {
+        return None;
+    }
+    let bytes = fleetd_infra::fs::read_regular(std::path::Path::new(path)).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    if header.strip_prefix(PUSH_PROBE_HEADER) != Some(url) {
+        return None;
+    }
+    let mut shas = BTreeSet::new();
+    let mut private_seen = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line == PUSH_PROBE_PRIVATE {
+            private_seen = true;
+            continue;
+        }
+        if line.starts_with("# ") {
+            continue;
+        }
+        let (sha, refname) = line.split_once('\t')?;
+        if !is_sha(sha) || refname.is_empty() {
+            return None;
+        }
+        shas.insert(sha.to_owned());
+    }
+    Some((shas, private_seen))
+}
+
+fn held_from_shas(repo: &Repo, shas: &BTreeSet<String>) -> Vec<String> {
+    if shas.is_empty() {
+        return Vec::new();
+    }
+    let feed: String = shas.iter().map(|s| format!("{s}\n")).collect();
+    let o = repo.git_in(&["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(feed.as_bytes()));
+    o.text().lines().filter_map(|l| l.split_once(' ')).filter(|(_, t)| *t == "commit").map(|(s, _)| s.to_owned()).collect()
+}
+
 /// The tips the destination advertises that this repository holds, or why none were read.
-fn advertised_base(repo: &Repo, url: Option<&str>) -> (Vec<String>, Option<String>) {
+fn advertised_base(repo: &Repo, url: Option<&str>, probe: Option<&BTreeSet<String>>) -> (Vec<String>, Option<String>) {
+    if let Some(shas) = probe {
+        return (held_from_shas(repo, shas), None);
+    }
     let Some(url) = url else { return (Vec::new(), Some("no destination URL to read".into())) };
     let mut ls = None;
     for _ in 0..2 {
@@ -455,13 +651,7 @@ fn advertised_base(repo: &Repo, url: Option<&str>) -> (Vec<String>, Option<Strin
     }
     let Some(ls) = ls else { return (Vec::new(), Some("ls-remote failed".into())) };
     let shas: BTreeSet<String> = ls.lines().filter_map(|l| l.split('\t').next()).filter(|s| is_sha(s)).map(str::to_owned).collect();
-    if shas.is_empty() {
-        return (Vec::new(), None);
-    }
-    let feed: String = shas.iter().map(|s| format!("{s}\n")).collect();
-    let o = repo.git_in(&["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(feed.as_bytes()));
-    let held = o.text().lines().filter_map(|l| l.split_once(' ')).filter(|(_, t)| *t == "commit").map(|(s, _)| s.to_owned()).collect();
-    (held, None)
+    (held_from_shas(repo, &shas), None)
 }
 
 /// (sha, path, size) of each blob reachable from `new` and not from `base`.
@@ -656,24 +846,54 @@ fn clip(s: &str) -> String {
 
 /// The address a push goes to, and who can read it. The remote's name is not given back: in a push by address it is the
 /// address, which can hold a name or a login, and what this rung says is pasted into rooms.
-fn readers(args: &[String], repo: &Repo) -> (Option<String>, &'static str, String) {
-    let remote = args.get(1).cloned().or_else(|| repo.var("FAB_HOSTPATH_REMOTE")).unwrap_or_else(|| "origin".into());
-    let url = args.get(2).cloned().or_else(|| remote_push_url(repo, &remote));
+fn readers(rest: &[String], repo: &Repo, probe_path: &str) -> (Option<String>, &'static str, String, Option<BTreeSet<String>>) {
+    let remote = rest.first().cloned().or_else(|| repo.var("FAB_HOSTPATH_REMOTE")).unwrap_or_else(|| "origin".into());
+    let url = rest.get(1).cloned().or_else(|| remote_push_url(repo, &remote));
+    let probe = read_push_probe(probe_path, url.as_deref());
+    if probe.as_ref().is_some_and(|(_, private_seen)| *private_seen) {
+        if let Some(slug) = url.as_deref().and_then(github_slug) {
+            if !cached_public_veto(Some(repo), &slug) {
+                return (url, "PRIVATE", String::new(), probe.map(|(s, _)| s));
+            }
+        }
+    }
     let (state, why) = visibility_in(repo, url.as_deref());
-    (url, state, why)
+    (url, state, why, probe.map(|(s, _)| s))
 }
 
-/// `fleetd commit-guard hostpath --pre-push [remote [url]]`, the pre-push ref lines on stdin. `--readers [remote [url]]` says
-/// this rung's answer alone, for the push's other scan (hooks.rs PUSH): PRIVATE, PUBLIC, or "UNKNOWN: why".
+/// `fleetd commit-guard hostpath --pre-push [--push-probe=PATH] [remote [url]]`, the pre-push ref lines on stdin.
+/// `--readers [--push-probe=PATH] [remote [url]]` says this rung's answer alone, for the push's other scan (hooks.rs PUSH):
+/// PRIVATE, PUBLIC, or "UNKNOWN: why".
 pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
     let repo = &repo.original_objects();
-    if args.first().map(String::as_str) == Some("--readers") && args.len() <= 3 {
-        let (_, state, why) = readers(args, repo);
+    let Some((mode, rest)) = args.split_first() else {
+        let _ = writeln!(err, "usage: fleetd commit-guard hostpath --pre-push|--readers [{PUSH_PROBE_FLAG}PATH] [remote [url]]  (run by the fab pre-push guard; stdin = git pre-push ref lines)");
+        return 2;
+    };
+    let mut probe_path = "";
+    let mut positional: Vec<String> = Vec::with_capacity(rest.len());
+    let mut after_sep = false;
+    for arg in rest {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            continue;
+        }
+        if !after_sep {
+            if let Some(p) = arg.strip_prefix(PUSH_PROBE_FLAG) {
+                probe_path = p;
+                continue;
+            }
+        }
+        positional.push(arg.clone());
+    }
+    let rest = positional.as_slice();
+    if mode == "--readers" && rest.len() <= 2 {
+        let (_, state, why, _) = readers(rest, repo, probe_path);
         let _ = if why.is_empty() { writeln!(err, "{state}") } else { writeln!(err, "{state}: {why}") };
         return 0;
     }
-    if args.first().map(String::as_str) != Some("--pre-push") || args.len() > 3 {
-        let _ = writeln!(err, "usage: fleetd commit-guard hostpath --pre-push|--readers [remote [url]]  (run by the fab pre-push guard; stdin = git pre-push ref lines)");
+    if mode != "--pre-push" || rest.len() > 2 {
+        let _ = writeln!(err, "usage: fleetd commit-guard hostpath --pre-push|--readers [{PUSH_PROBE_FLAG}PATH] [remote [url]]  (run by the fab pre-push guard; stdin = git pre-push ref lines)");
         return 2;
     }
     let mut raw = String::new();
@@ -705,14 +925,14 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
     if tips.is_empty() {
         return 0;
     }
-    let (url, state, why) = readers(args, repo);
+    let (url, state, why, probe_shas) = readers(rest, repo, probe_path);
     let evidence = format!("the remote you named: visibility {state}");
     if state == "PRIVATE" {
         let _ = writeln!(err, "{TAG} the remote you named is private — host-path scan skipped");
         let _ = writeln!(err, "{TAG} {evidence}");
         return 0;
     }
-    let (base, base_why) = advertised_base(repo, url.as_deref());
+    let (base, base_why) = advertised_base(repo, url.as_deref(), probe_shas.as_ref());
     let mut hits: Vec<Hit> = Vec::new();
     let mut from_tip = None;
     let mut scanned = 0;

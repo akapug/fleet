@@ -2,10 +2,20 @@ use super::*;
 use crate::meld::door;
 use crate::render::launder;
 use fleetd_infra::duty::{Call, CliAnswer};
-use fleetd_seats::{duty::SeatReading, identity::store::shared::project_repos_ro, SeatsDuty};
+use fleetd_seats::{duty::SeatReading, SeatsDuty};
 
 fn field<'a>(reading: &'a SeatReading, name: &str) -> Option<&'a str> {
     reading.read.as_ref().ok()?.0.get(name)?.as_str().filter(|s| !s.is_empty())
+}
+
+/// The project a seat's one readable record names.
+fn team_of<'a>(readings: &'a [SeatReading], seat: &str) -> Result<Option<&'a str>, String> {
+    let mut matches = readings.iter().filter(|r| key(&r.seat).as_deref() == Some(seat));
+    let record = matches.next();
+    if matches.next().is_some() || record.is_some_and(|r| r.read.is_err()) {
+        return Err(format!("the seat record of {seat} is ambiguous or unreadable"));
+    }
+    Ok(record.and_then(|r| field(r, "project")))
 }
 
 /// A row wins over the named meld's convener or the bare tip's recent conveners. The callback returns only
@@ -41,23 +51,26 @@ fn snapshot(mut bench: Bench<'_>, asked: &str, readings: &[SeatReading], read: &
         let author = key(&author).ok_or("review author is unknown")?;
         (tip.to_owned(), author.clone(), source, Some(BTreeSet::from([author])))
     };
-    bench.asker = author;
-    let mut matches = readings.iter().filter(|r| key(&r.seat).as_ref() == Some(&bench.asker));
-    let record = matches.next();
-    if matches.next().is_some() || record.is_some_and(|r| r.read.is_err()) {
-        return Err("the review author's seat record is ambiguous or unreadable".into());
+    // The bench is the caller's project: a change of another project, or of none, gets no seat offered for it.
+    let caller = key(&bench.asker).ok_or("your seat name is unknown")?;
+    let mine = team_of(readings, &caller)?.ok_or("your own seat record names no project")?;
+    let theirs = team_of(readings, &author)?.ok_or_else(||
+        format!("{id} is of no known project: the seat record of its author {author} names none"))?;
+    if theirs != mine {
+        return Err(format!("{id} is of project {theirs}, not yours ({mine})"));
     }
-    let team = record.and_then(|r| field(r, "project"));
+    bench.asker = author;
+    let family = readings.iter().find(|r| key(&r.seat).as_ref() == Some(&bench.asker)).and_then(|r| field(r, "family"));
     let loose = bench.loose();
     let mut available = BTreeMap::new();
     for r in readings {
         let Some(k) = key(&r.seat) else { continue };
-        if !on_bench(team, field(r, "project"), loose) { continue; }
+        if !on_bench(Some(mine), field(r, "project"), loose) { continue; }
         let mut facts = r.read.as_ref().map(|(_, verdict, facts)| from_facts(facts, verdict)).unwrap_or_default();
         if evidence.held.contains(&k) { facts.busy = Some(true); }
         available.entry(k).and_modify(|v| *v = Availability::default()).or_insert(facts);
     }
-    let mut context = bench.context(&id, record.and_then(|r| field(r, "family")), available);
+    let mut context = bench.context(&id, family, available);
     context.contributors = contributors;
     if let Err(why) = &context.blocking { return Err(why.clone()); }
     Ok((context, source))
@@ -74,18 +87,20 @@ pub(crate) fn view(store: &ChatStore, settings: &Settings, duty: &SeatsDuty, cal
     let Ok(readings) = duty.seat_reads() else {
         return CliAnswer::refuse(1, "fleet chat seats: review eligibility UNKNOWN: the register did not read".into());
     };
-    // The estate join is valid only for the caller's one signed project. No registry bindings are composed here.
-    let estate = project_repos_ro(&store.global_dir).ok().flatten()
-        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|(id, _)| id == project_id));
-    let result = if estate { snapshot(bench, asked, &readings, read) }
-        else { Err("the store does not prove a single signed project for this review".into()) };
-    let (context, source) = match result {
-        Ok((context, source)) => (context, Some(source)),
-        Err(why) => (Context { row_id: asked.into(), project_id: None, author: None, author_family: None,
-            contributors: None, availability: BTreeMap::new(), blocking: Err(why) }, None),
+    let (context, source) = match snapshot(bench, asked, &readings, read) {
+        Ok(found) => found,
+        // Nothing to judge a seat by: the reason once, never a row per seat.
+        Err(why) => {
+            let line = if json {
+                json!({"for":asked, "author":null, "author_from":null, "seats":[], "outside_project":0,
+                    "review_tree":null, "next":null, "blocking":null, "why":why}).to_string()
+            } else {
+                launder(&format!("review of {asked}: who can take it is UNKNOWN: {why}; a fresh-context reader (a subagent briefed with the diff alone) takes the read")).replace('\t', "")
+            };
+            return CliAnswer::out(0, vec![line]);
+        }
     };
-    let rows: Vec<Value> = readings.iter().filter(|r| context.availability.is_empty()
-        || key(&r.seat).is_some_and(|k| context.availability.contains_key(&k))).map(|r| {
+    let rows: Vec<Value> = readings.iter().filter(|r| key(&r.seat).is_some_and(|k| context.availability.contains_key(&k))).map(|r| {
             let family = field(r, "family");
             json!({"seat":r.seat, "family":family, "review":project(&r.seat, family, &context, asked)})
         }).collect();
@@ -100,15 +115,13 @@ pub(crate) fn view(store: &ChatStore, settings: &Settings, duty: &SeatsDuty, cal
         return CliAnswer::out(0, vec![json!({"for":asked, "author":context.author, "author_from":source,
             "seats":rows, "outside_project":outside, "review_tree":tree, "next":next, "blocking":blocks}).to_string()]);
     }
-    let source = match source.as_deref() {
-        Some("asker") => " (you: no review row or meld names this tip yet)".into(),
-        Some(s) => format!(" (from the {s})"),
-        None => String::new(),
+    let source = match source.as_str() {
+        "asker" => " (you: no review row or meld names this tip yet)".into(),
+        s => format!(" (from the {s})"),
     };
     let blocks = match blocks {
-        None => "UNKNOWN, no review context".into(),
-        Some(b) if b.is_empty() => "none".into(),
-        Some(b) => b.iter().cloned().collect::<Vec<_>>().join(", "),
+        Some(b) if !b.is_empty() => b.iter().cloned().collect::<Vec<_>>().join(", "),
+        _ => "none".into(),
     };
     let author = context.author.as_deref().unwrap_or("UNKNOWN");
     let wide = rows.iter().filter_map(|r| r["seat"].as_str()).map(str::len).max().unwrap_or(0).max(4);

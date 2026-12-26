@@ -54,9 +54,13 @@ fn model_id(s: &str) -> bool {
         && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'))
 }
 
+fn session_and_harness(repo: &Repo) -> Option<(String, &'static str)> {
+    let (value, harness) = SESSION_ENV.iter().find_map(|(k, h)| Some((repo.var(k)?, *h)))?;
+    (value != "UNKNOWN" && valid_session(&value)).then_some((value, harness))
+}
+
 fn session_of(repo: &Repo) -> Option<String> {
-    let value = SESSION_ENV.iter().find_map(|(k, _)| repo.var(k))?;
-    (value != "UNKNOWN" && valid_session(&value)).then_some(value)
+    session_and_harness(repo).map(|(s, _)| s)
 }
 
 fn boolean(repo: &Repo, key: &str) -> Result<Option<bool>, String> {
@@ -213,6 +217,7 @@ pub type Canonical = (Vec<(String, String)>, Option<String>);
 enum RequestedSource {
     SeatRecord,
     ProxyDefault,
+    LaunchFlag,
 }
 
 impl RequestedSource {
@@ -220,6 +225,7 @@ impl RequestedSource {
         match self {
             Self::SeatRecord => "seat-record",
             Self::ProxyDefault => "proxy-default",
+            Self::LaunchFlag => "launch-flag",
         }
     }
 }
@@ -229,6 +235,7 @@ enum ModelSource {
     SessionTranscript,
     SeatRecord,
     ProxyDefault,
+    LaunchFlag,
     AuthoredFallback,
     Unknown,
 }
@@ -239,6 +246,7 @@ impl ModelSource {
             Self::SessionTranscript => "session-transcript",
             Self::SeatRecord => "seat-record",
             Self::ProxyDefault => "proxy-default",
+            Self::LaunchFlag => "launch-flag",
             Self::AuthoredFallback => "authored-fallback",
             Self::Unknown => "unknown",
         }
@@ -320,7 +328,14 @@ fn canonical_evidence(repo: &Repo, global: &Path) -> Result<CanonicalEvidence, S
     }
     let proxy = record.get("harness").and_then(Value::as_str) == Some("claude-proxy");
     let key = if proxy { "upstream_model" } else { "model" };
-    let (provider, recorded, requested_source) = match (record.get("provider"), record.get(key)) {
+    let (session, session_harness) = match session_and_harness(repo) {
+        Some((s, h)) => (Some(s), Some(h)),
+        None => (None, None),
+    };
+    let is_agy = session_harness == Some("antigravity")
+        || record.get("cli").and_then(Value::as_str) == Some("agy")
+        || record.get("family").and_then(Value::as_str) == Some("gemini-agy");
+    let (mut provider, mut recorded, mut requested_source) = match (record.get("provider"), record.get(key)) {
         (None, None) if proxy => {
             let (p, m) = fleetd_store::proxyconfig::owned_upstream_identity(&record).unzip();
             let src = m.as_ref().map(|_| RequestedSource::ProxyDefault);
@@ -333,10 +348,39 @@ fn canonical_evidence(repo: &Repo, global: &Path) -> Result<CanonicalEvidence, S
             (p, m, src)
         }
     };
-    let session = session_of(repo);
+    if provider.is_none() && record.get("provider").is_none_or(Value::is_null) && is_agy {
+        provider = Some("antigravity".to_owned());
+    }
+    if !proxy {
+        if let Some(launched) = repo.var("FLEET_LAUNCH_MODEL").filter(|m| model_id(m)) {
+            recorded = Some(launched);
+            requested_source = Some(RequestedSource::LaunchFlag);
+        }
+    }
     let here = record.get("node").is_none_or(Value::is_null);
-    let served = match (here, record.get("config_home").and_then(Value::as_str), session.as_deref()) {
-        (true, Some(home), Some(s)) => transcript::served_model_matching(home, s, transcript::TAIL_BYTES, model_id),
+    let served = match (here, session.as_deref()) {
+        (true, Some(s)) => {
+            let claude = record
+                .get("config_home")
+                .and_then(Value::as_str)
+                .and_then(|home| transcript::served_model_matching(home, s, transcript::TAIL_BYTES, model_id));
+            claude.or_else(|| {
+                if !is_agy {
+                    return None;
+                }
+                let mut homes: Vec<String> = Vec::new();
+                if let Some(h) = repo.var("HOME").filter(|h| !h.is_empty()) {
+                    homes.push(h);
+                }
+                if let Some(ch) = record.get("config_home").and_then(Value::as_str).filter(|h| !h.is_empty()) {
+                    homes.push(ch.to_owned());
+                    if let Some(parent) = Path::new(ch).parent().and_then(Path::to_str).filter(|p| !p.is_empty()) {
+                        homes.push(parent.to_owned());
+                    }
+                }
+                homes.into_iter().find_map(|h| transcript::served_model_matching_agy(&h, s, transcript::TAIL_BYTES, model_id))
+            })
+        }
         _ => None,
     };
     let format_claim = |m: &str| provider.as_deref().map_or_else(|| m.to_owned(), |p| format_fleet_model(p, m));
@@ -350,6 +394,7 @@ fn canonical_evidence(repo: &Repo, global: &Path) -> Result<CanonicalEvidence, S
     let (model, source) = match (served, recorded, requested_source) {
         (Some(s), _, _) => (Some(s), if provider.is_some() { ModelSource::SessionTranscript } else { ModelSource::Unknown }),
         (None, Some(r), Some(RequestedSource::ProxyDefault)) => (Some(r), if provider.is_some() { ModelSource::ProxyDefault } else { ModelSource::Unknown }),
+        (None, Some(r), Some(RequestedSource::LaunchFlag)) => (Some(r), if provider.is_some() { ModelSource::LaunchFlag } else { ModelSource::Unknown }),
         (None, Some(r), _) => (Some(r), if provider.is_some() { ModelSource::SeatRecord } else { ModelSource::Unknown }),
         (None, None, _) => (None, ModelSource::Unknown),
     };

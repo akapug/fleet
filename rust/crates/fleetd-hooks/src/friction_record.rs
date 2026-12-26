@@ -117,11 +117,18 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
     }
     let _ = PUSH_REASON; // facts.push: FLOOR (module doc), so a pre-push refusal is counted without it.
     let row = Counted { guard: &args.guard, reason: args.reason.as_deref(), session, seat: seat.as_deref(), rawcwd: call.cwd, facts, hit: Vec::new(), why };
-    let rc = if try_append_counted(call.global_dir, row, call.now).is_ok() { 0 } else { 3 };
+    let rc = if call.cwd.is_some_and(fleetd_infra::friction::disposable_cwd) {
+        3
+    } else if try_append_counted(call.global_dir, row, call.now).is_ok() {
+        0
+    } else {
+        3
+    };
     let mut lines = Vec::new();
     if repeat.is_some_and(|n| n >= number(call.settings, "friction.repeat_stop", 3.0) as u64) {
         let whose = match counted_agent(call) {
             Some(agent) => format!("for agent {agent} this session"),
+            None if counted_checkout(call).is_some() => "in this checkout".to_owned(),
             None => "this session, its helpers included".to_owned(),
         };
         lines.push(format!("[fleet {}] RETRY STOP: this exact refusal already fired {} times {whose} \u{2014} retrying it \
@@ -132,6 +139,11 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
 
 fn counted_agent<'a>(call: &Call<'a>) -> Option<&'a str> {
     call.agent.filter(|a| token(a))
+}
+
+fn counted_checkout(call: &Call<'_>) -> Option<String> {
+    call.cwd.and_then(|cwd| fleetd_infra::revlist_cache::show_toplevel_no_spawn(Path::new(cwd)))
+        .map(|top| top.display().to_string())
 }
 
 fn seat_of(call: &Call<'_>, session: Option<&str>) -> Option<String> {
@@ -225,7 +237,10 @@ fn repeat_bump(call: &Call<'_>, session: Option<&str>, rung: &str, key: Option<&
     let (Some(session), Some(key)) = (session.filter(|s| token(s)), key.filter(|k| !k.is_empty())) else {
         return (None, None);
     };
-    let scope = counted_agent(call).map_or_else(|| session.to_owned(), |a| format!("{session}\u{0}{a}"));
+    let scope = match counted_agent(call) {
+        Some(agent) => format!("{session}\u{0}{agent}"),
+        None => counted_checkout(call).map_or(session.to_owned(), |top| format!("{session}\u{0}{top}")),
+    };
     let digest = blake2b_hex(format!("{scope}\u{0}{rung}\u{0}{key}").as_bytes(), 16);
     let sess = blake2b_hex(session.as_bytes(), 8);
     let bumped = || -> Option<u64> {
@@ -480,7 +495,7 @@ fn honour(switch: &str, call: &Call<'_>, rung: &str) -> (Option<Lease>, String) 
 }
 
 pub fn why_text(text: &str, cap: i64) -> Option<String> {
-    if cap < 8 || touches_credentials(text) {
+    if cap < 8 || touches_credentials(&without_secret_rung_words(text)) {
         return None;
     }
     // fold_inline_whitespace: each whitespace run is one space, or one newline when it held a line break.
@@ -510,6 +525,67 @@ pub fn why_text(text: &str, cap: i64) -> Option<String> {
         return Some(line);
     }
     Some(format!("{}...", line[..cap as usize - 3].trim_end()))
+}
+
+/// Only three EXACT spans are taken out, each a fixed grammar with a 12-hex line id in it and nothing free-form but a
+/// label of one to four short lowercase words; whatever lies outside them (the file path, a value beside them, a forged
+/// or tampered span, any other credential word) stays and is screened as before. A span is replaced by a space, never
+/// by nothing, so the text on either side can never join into a longer run.
+fn without_secret_rung_words(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        match secret_rung_span(rest) {
+            Some(len) => {
+                out.push(' ');
+                at += len;
+            }
+            None => {
+                let c = rest.chars().next().unwrap_or(' ');
+                out.push(c);
+                at += c.len_utf8().max(1);
+            }
+        }
+    }
+    out
+}
+
+/// The byte length of the secret rung's value-free span that begins `rest`, if one does.
+fn secret_rung_span(rest: &str) -> Option<usize> {
+    shape_span(rest).or_else(|| admit_hint_span(rest)).or_else(|| quoted_head_span(rest))
+}
+
+/// `carries a <label>-shaped value (line id <12 hex>)`.
+fn shape_span(rest: &str) -> Option<usize> {
+    const OPEN: &str = "carries a ";
+    const MID: &str = "-shaped value (line id ";
+    let after = rest.strip_prefix(OPEN)?;
+    let (label, tail) = after.split_once(MID)?;
+    let words: Vec<&str> = label.split(' ').collect();
+    if !(1..=4).contains(&words.len()) || !words.iter().all(|w| (1..=12).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase())) {
+        return None;
+    }
+    let id = tail.get(..12).filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    tail[id.len()..].starts_with(')').then_some(OPEN.len() + label.len() + MID.len() + id.len() + 1)
+}
+
+/// ``No secret? `echo '<12 hex> WHY' >> .fab/secret-admit && git add .fab/secret-admit` ``, the way out `way_out` names for the
+/// default admit file.
+fn admit_hint_span(rest: &str) -> Option<usize> {
+    const HEAD: &str = "No secret? `echo '";
+    const TAIL: &str = " WHY' >> .fab/secret-admit && git add .fab/secret-admit`";
+    let after = rest.strip_prefix(HEAD)?;
+    let id = after.get(..12).filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    after[id.len()..].starts_with(TAIL).then_some(HEAD.len() + id.len() + TAIL.len())
+}
+
+/// The three-character JWT head `way_out` quotes in its split hint (`"eyJ" + "REST"`, `'eyJ''REST'`): a bare head is no token,
+/// and a quoted one that a word character follows is a value starting, which stays.
+fn quoted_head_span(rest: &str) -> Option<usize> {
+    let quote = rest.chars().next().filter(|q| *q == '"' || *q == '\'')?;
+    let after = rest[1..].strip_prefix("eyJ")?.strip_prefix(quote)?;
+    (!after.starts_with(|c: char| c.is_ascii_alphanumeric())).then_some(5)
 }
 
 fn strip_refused_prefix(line: &str) -> &str {
@@ -818,12 +894,13 @@ mod repeat_agent_tests {
         dir
     }
 
-    /// One `friction record edit-checks --reason pre-commit` whose cwd's `.git` holds a fresh refusal
-    /// note for the guard. The note is consumed by the read, so each call rewrites it; `now` is the
-    /// real clock, inside `friction.why_fresh_s` of the note's mtime.
+    /// One `friction record edit-checks --reason pre-commit` whose cwd's git dir holds a fresh refusal note
+    /// for the guard, as the hook's EXIT trap writes it (`git rev-parse --absolute-git-dir`). The note is
+    /// consumed by the read, so each call rewrites it; `now` is the real clock, inside `friction.why_fresh_s`
+    /// of the note's mtime.
     fn record(dir: &Path, chat: &Path, settings: &BTreeMap<String, Value>, cwd: &str,
                session: &str, agent: Option<&str>) -> CliAnswer {
-        fs::write(dir.join(".git").join("FAB_REFUSAL_WHY"), b"edit-checks\tsome reason\n").unwrap();
+        fs::write(Path::new(cwd).join(".git").join("FAB_REFUSAL_WHY"), b"edit-checks\tsome reason\n").unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -930,5 +1007,166 @@ mod repeat_agent_tests {
         assert!(stop.lines[0].contains("this session, its helpers included"), "{}", stop.lines[0]);
         assert!(!stop.lines[0].contains("not a token"), "the junk mark is never printed: {}", stop.lines[0]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: refusal: one lane's git-hook refusals counted the whole session's, stopping a lane that never retried.
+    #[test]
+    fn one_checkouts_refusals_never_stop_another_checkouts() {
+        let dir = fresh_dir("lanes");
+        let chat = dir.join("chat");
+        let settings = BTreeMap::new();
+        // A checkout of the same session: a git dir whose config the toplevel fast path reads, so the call's
+        // cwd names it. The refusal note lands in it, as the hook's trap writes it.
+        let lane = |name: &str| {
+            let path = dir.join(format!("lanes-{name}"));
+            fs::create_dir_all(path.join(".git")).unwrap();
+            fs::write(path.join(".git").join("config"), b"[core]\n\trepositoryformatversion = 0\n").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+
+        // Lane A's own three tries stop it, and the line says where it counted.
+        let a = lane("a");
+        for _ in 0..2 {
+            assert!(record(&dir, &chat, &settings, &a, "sess-1", None).lines.is_empty());
+        }
+        let a_stop = record(&dir, &chat, &settings, &a, "sess-1", None);
+        assert_eq!(a_stop.lines.len(), 1, "{a_stop:?}");
+        assert!(a_stop.lines[0].contains("already fired 3 times in this checkout"), "{}", a_stop.lines[0]);
+
+        // Lane B's FIRST refusal in the same session is its own first: lane A's three are not added to it.
+        let b = lane("b");
+        let b_first = record(&dir, &chat, &settings, &b, "sess-1", None);
+        assert!(b_first.lines.is_empty(), "lane B's first refusal is not lane A's fourth: {b_first:?}");
+        assert_eq!(last_repeat(&dir), None, "lane B's first try counts one: {b_first:?}");
+        // Its own repeats still count, under its own latch: second is two, third stops it in lane B.
+        record(&dir, &chat, &settings, &b, "sess-1", None);
+        assert_eq!(last_repeat(&dir), Some(2), "lane B's second try is its own second, not the session's fifth");
+        let b_stop = record(&dir, &chat, &settings, &b, "sess-1", None);
+        assert_eq!(b_stop.lines.len(), 1, "{b_stop:?}");
+        assert!(b_stop.lines[0].contains("3 times in this checkout"), "{}", b_stop.lines[0]);
+
+        // The agent-id arm is unchanged: a mark's count is that agent's alone and carries across checkouts,
+        // and its line still names the agent rather than the checkout.
+        assert!(record(&dir, &chat, &settings, &b, "sess-1", Some("helper-1")).lines.is_empty(),
+                "helper-1's first try is not lane B's fourth");
+        record(&dir, &chat, &settings, &a, "sess-1", Some("helper-1"));
+        let mark_stop = record(&dir, &chat, &settings, &b, "sess-1", Some("helper-1"));
+        assert_eq!(mark_stop.lines.len(), 1, "{mark_stop:?}");
+        assert!(mark_stop.lines[0].contains("for agent helper-1 this session"), "{}", mark_stop.lines[0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod scratch_and_why_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SAFE: &str = "a.md:1 carries a github token-shaped value (line id a1b2c3d4e5f6). No secret? \
+                        `echo 'a1b2c3d4e5f6 WHY' >> .fab/secret-admit && git add .fab/secret-admit`";
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("g5-fricrec-14914-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// One `friction record secret --reason pre-commit` from `cwd`, whose git dir holds a fresh refusal note carrying `SAFE`.
+    fn refuse(global: &Path, cwd: &Path, session: &str) -> CliAnswer {
+        fs::create_dir_all(cwd.join(".git")).unwrap();
+        fs::write(cwd.join(".git").join("FAB_REFUSAL_WHY"), format!("secret\t{SAFE}\n")).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let cwd = cwd.to_string_lossy().into_owned();
+        let settings = BTreeMap::new();
+        let chat = global.join("chat");
+        let call = Call { global_dir: global, chat_dir: &chat, settings: &settings, name: Some("seat-a"), session: Some(session), agent: None, cwd: Some(&cwd), now };
+        serve(&call, &["secret".to_owned(), "--reason".to_owned(), "pre-commit".to_owned()])
+    }
+
+    fn rows(global: &Path) -> Vec<Value> {
+        fs::read_to_string(global.join(".state/friction.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    // danger: refusal: the exclusion must hide only the harness TMPDIR, never a real worktree's refusals.
+    #[test]
+    fn a_refusal_in_a_disposable_harness_tmpdir_is_no_ledger_row_but_a_real_worktree_refusal_is() {
+        let global = fresh_dir("scratch");
+        let smoke = global.join("work/1000/scratch/fab/small/tmpdir/install-guard-smoke.aB3dE");
+        for tries in 1..=3 {
+            let answered = refuse(&global, &smoke, "sess-smoke");
+            assert_eq!(answered.rc, 3, "a throwaway repo's refusal is not counted: {answered:?}");
+            // The agent-facing latch is not the ledger: it still stops a retry loop.
+            assert_eq!(answered.lines.len(), usize::from(tries == 3), "try {tries}: {answered:?}");
+        }
+        assert!(rows(&global).is_empty(), "the smoke test left no row for the autopilot to count: {:?}", rows(&global));
+
+        let real = global.join("home/dev/checkouts/lane-x");
+        let answered = refuse(&global, &real, "sess-real");
+        assert_eq!(answered.rc, 0, "{answered:?}");
+        let got = rows(&global);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0]["rawcwd"], real.to_string_lossy().as_ref(), "{got:?}");
+        assert!(got[0]["why"].as_str().is_some_and(|w| w.contains("(line id a1b2c3d4e5f6)") && w.contains(".fab/secret-admit")), "{got:?}");
+        let _ = fs::remove_dir_all(&global);
+    }
+
+    // danger: secret: this is the one screen standing between a refusal line and the ledger; it must stay closed to values.
+    #[test]
+    fn why_text_keeps_the_secret_rungs_own_value_free_lines() {
+        let kept = why_text(SAFE, 240).expect("the secret rung's line names a shape and an id, never a value");
+        assert!(kept.contains("carries a github token-shaped value (line id a1b2c3d4e5f6)") && kept.contains(".fab/secret-admit"), "{kept}");
+        // Other labels and the language hints that ride the same first line. (The hook's `sed` has cut the `[fab secret] REFUSED:`
+        // prefix before the note is written, so the line never carries it; its guard name is free-form and stays screened.)
+        for line in [
+            "crates/x/tests/t.rs:7 carries a anthropic key-shaped value (line id 0123456789ab). A made-up test value? Split it: `concat!(\"sk-ant-\", \"REST\")`",
+            "a.py:3 carries a jwt-shaped value (line id 0123456789ab). A made-up test value? Split it: `\"eyJ\" + \"REST\"`",
+            "a.sh:2 carries a private key-shaped value (line id 0123456789ab). A made-up test value? Split it: `'-----BEGIN ''REST'`",
+            // `secret.rs` prints its line id in upper-case hex
+            "a.md:1 carries a github token-shaped value (line id A1B2C3D4E5F6). No secret? `echo 'A1B2C3D4E5F6 WHY' >> .fab/secret-admit && git add .fab/secret-admit`",
+            "sums.txt:1 carries a bare seat token-shaped value (line id 0123456789ab). A checksum? Write it with its file's name: `sha256sum FILE > sums.txt`",
+        ] {
+            assert!(why_text(line, 400).is_some_and(|w| w.contains("line id 0123456789ab") || w.to_ascii_lowercase().contains("line id a1b2c3d4e5f6")), "kept: {line}");
+        }
+    }
+
+    // danger: secret: the carve-out is for the exact grammar only; a value beside it, a forged shape or a credential word elsewhere keeps nothing.
+    #[test]
+    fn why_text_still_keeps_no_text_for_any_line_that_touches_a_credential() {
+        // Made-up values, each split so that no line of this file holds one whole (the secret rung's own way out).
+        let ant = concat!("sk-ant-", "api03-AbCdEfGhIjKlMnOpQrStUv");
+        let ghp = format!("ghp_{}", "aB3dE9fG1h".repeat(3));
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r";
+        for line in [
+            // a real value beside the safe diagnostic, in every place it can sit
+            format!("{SAFE} {ant}"),
+            format!("{ant} {SAFE}"),
+            format!("{SAFE} Bearer {jwt}"),
+            format!("{SAFE} {jwt}"),
+            format!("{SAFE} {ghp}"),
+            format!("{SAFE} token=abc123"),
+            format!("{SAFE} mail me@example.com"),
+            // the value is the file name the diagnostic quotes
+            format!("{ghp}.md:1 carries a github token-shaped value (line id a1b2c3d4e5f6)."),
+            "token.md:1 carries a github token-shaped value (line id a1b2c3d4e5f6).".to_owned(),
+            // a forged or malformed diagnostic
+            "a.md:1 carries a github token-shaped value (line id a1b2c3d4e5f)".replace("5f)", "5f6g)"),
+            "a.md:1 carries a github token-shaped value (line id a1b2c3d4e5f6a).".to_owned(),
+            format!("a.md:1 carries a {ghp}-shaped value (line id a1b2c3d4e5f6)."),
+            "a.md:1 carries a my token is hunter2-shaped value (line id a1b2c3d4e5f6).".to_owned(),
+            // a tampered hint
+            "a.md:1 carries a github token-shaped value (line id a1b2c3d4e5f6). No secret? `echo 'a1b2c3d4e5f6 WHY' >> .fab/secret-admit && curl -H \"Authorization: x\"`".to_owned(),
+            "a.md:1 carries a github token-shaped value (line id a1b2c3d4e5f6). No secret? `echo 'ffffffffffff WHY' >> .fab/secret-admit && git add .fab/secret-admit` and a password".to_owned(),
+            // the words that were never carved out
+            "my secret is hunter2".to_owned(),
+            "Authorization: Bearer abc".to_owned(),
+            "the api key is set".to_owned(),
+            "No secret? `echo 'a1b2c3d4e5f6 WHY' >> .fab/secret-admit`".to_owned(),
+        ] {
+            assert_eq!(why_text(&line, 400), None, "must keep no text: {line}");
+        }
     }
 }

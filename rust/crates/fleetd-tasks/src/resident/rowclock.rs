@@ -103,19 +103,32 @@ impl Knobs {
     }
 }
 
-/// `P1=120` words to {priority: window seconds}; a word that does not read, or a window not above zero, is no window.
-pub fn parse_windows(words: &[String]) -> BTreeMap<String, f64> {
+/// `P1=120` words to {priority: value in seconds}, each scaled by `unit_s`; a word that does not read, or a value
+/// not above zero, is no entry. One reader for every `P<n>=<number>` word setting in the crate: the first-commit
+/// clock's minutes (`parse_windows`) and `tasks.due_max_h`'s hours (`parse_hours`) differ only in the scale.
+pub fn parse_words(words: &[String], unit_s: f64) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
     for w in words {
         let Some((p, m)) = w.trim().split_once('=') else { continue };
         let (p, m) = (p.trim().to_ascii_uppercase(), m.trim().parse::<f64>().ok());
         if let Some(m) = m.filter(|m| m.is_finite() && *m > 0.0) {
             if !p.is_empty() {
-                out.insert(p, m * 60.0);
+                out.insert(p, m * unit_s);
             }
         }
     }
     out
+}
+
+/// `P1=120` words to {priority: window seconds}; a word that does not read, or a window not above zero, is no window.
+pub fn parse_windows(words: &[String]) -> BTreeMap<String, f64> {
+    parse_words(words, 60.0)
+}
+
+/// `P1=6` words to {priority: hours in seconds}; the reader of `tasks.due_max_h`. A word that does not read, or a
+/// limit not above zero, names no limit, so a priority left out has no furthest date.
+pub fn parse_hours(words: &[String]) -> BTreeMap<String, f64> {
+    parse_words(words, 3600.0)
 }
 
 /// One owned row on the clock.
@@ -454,7 +467,7 @@ fn cited_commits(repo: &Path, since: f64, max: usize, ids: &BTreeSet<String>) ->
 /// The row ids a lane is bound to in the checkout's config (`branch.lane/<name>.fabTask`).
 fn bound_rows(repo: &Path) -> BTreeSet<String> {
     let Some((_, common)) = crate::vcs::common_of(repo) else { return BTreeSet::new() };
-    crate::paused::lane_bindings(&common).into_iter().map(|(_, task)| task).collect()
+    crate::paused::lane_bindings(&common).iter().map(|(_, task)| task.clone()).collect()
 }
 
 /// Before when a "began" mark no longer holds a row for its owner (`runnext.began_stale_h`); None: it always holds (the
@@ -475,15 +488,29 @@ pub enum Began {
 /// With no `cutoff` any of it, of any age, stands. With one ([`began_cutoff`]) only a live lease on the row's lane or a
 /// commit made since does; the rest is named and left.
 pub fn started(root: &Path, bound: Option<&Path>, row: &Map<String, Value>, cutoff: Option<f64>) -> Result<Began, String> {
+    started_with_grants(root, bound, row, cutoff, None)
+}
+
+pub fn started_with_grants(
+    root: &Path,
+    bound: Option<&Path>,
+    row: &Map<String, Value>,
+    cutoff: Option<f64>,
+    grants: Option<&Map<String, Value>>,
+) -> Result<Began, String> {
     let id = s(row, "id");
     if !id.is_empty() {
-        let rows = crate::custody::read_grants_raw(root)?;
+        let owned;
+        let rows = match grants {
+            Some(g) => g,
+            None => { owned = crate::custody::read_grants_raw(root)?; &owned }
+        };
         let now = crate::clock::now();
         let mut cache = super::lanefill::StandingLaneCache::default();
-        let mut live = super::lanefill::blocking_lanes_for_row(root, &rows, now, id, None, &mut cache);
+        let mut live = super::lanefill::blocking_lanes_for_row(root, rows, now, id, None, &mut cache);
         let owner = s(row, "owner");
         if live.is_empty() && !owner.is_empty() {
-            live = super::lanefill::blocking_lanes_for_row(root, &rows, now, id, Some(owner), &mut cache);
+            live = super::lanefill::blocking_lanes_for_row(root, rows, now, id, Some(owner), &mut cache);
         }
         if !live.is_empty() {
             let noun = if live.len() == 1 { "lane" } else { "lanes" };
@@ -521,7 +548,7 @@ pub fn started(root: &Path, bound: Option<&Path>, row: &Map<String, Value>, cuto
     let mut left = BTreeSet::new();
     for repo in &repos {
         let of_row: Vec<String> = crate::vcs::common_of(repo).map_or_else(Vec::new, |(_, common)| {
-            crate::paused::lane_bindings(&common).into_iter().filter(|(_, task)| task == id).map(|(lane, _)| lane).collect()
+            crate::paused::lane_bindings(&common).iter().filter(|(_, task)| task == id).map(|(lane, _)| lane.clone()).collect()
         });
         if cutoff.is_none() && !of_row.is_empty() {
             return Ok(Began::Stands("a lane is bound to it (fab work claim)".to_owned()));
@@ -671,6 +698,8 @@ impl Body for Look {
         };
         // One union pass collects clocked rows and the oldest unstarted clock start git must cover.
         let mut next = clocked(&rows, &[], &BTreeSet::new(), now, &k);
+        let finished = crate::finished::Finished::of(&self.root, rows.values().map(|r| &**r), now, Duration::from_secs(30), None);
+        next.retain(|id, _| rows.get(id).is_none_or(|row| !finished.row(row)));
         weigh_named_shas(&mut next, &rows, &self.root, settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or(""), self.repo.as_deref());
         let oldest = next.values().filter(|c| c.started.is_none()).map(|c| c.start).fold(f64::INFINITY, f64::min);
         if let (Some(repo), true) = (&self.repo, oldest.is_finite()) {
@@ -864,6 +893,7 @@ fn offer(tell: &Tell, seats: &Seats, headroom: &Headroom, lead_of: &LeadOf, b: &
         Err(why) => Answer::Done(format!("offer undelivered: {why}")),
     }
 }
+
 
 /// Mount the tick and its three remedies.
 pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {

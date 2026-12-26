@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -242,6 +243,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab task place":         serveTaskRead("place"),
 	"fab task update":        serveTaskRead("update"),
 	"fab task report":        serveTaskRead("report"),
+	"fab task reopen":        serveTaskRead("reopen"),
 	"fab task mirror":        serveCLI("task", "mirror"),
 	"fleet seat":             serveCLI("seat"),
 	"fleet seat where":       serveCLI("seat", "where"),
@@ -277,6 +279,9 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet seat mood kudos":  serveCLI("seat", "mood", "kudos"),
 	"fleet seat face":        serveCLI("seat", "face"),
 	"fleet seat faces":       serveCLI("seat", "faces"),
+	"fleet seat guest":       serveCLI("seat", "guest"),
+	"fleet seat best":        serveCLI("seat", "best"),
+	"fleet seat settled":     serveCLI("seat", "settled"),
 	"fleet seat agent-mint":   serveCLI("seat", "agent-mint"),
 	"fleet seat lead-handoff": serveCLI("seat", "lead-handoff"),
 
@@ -347,7 +352,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet session experts":       serveCLI("session", "experts"),
 	"fleet session ask":           serveCLI("session", "ask"),
 	"fleet expert":                serveCLI("expert"),
-	"fleet expert ask":            serveCLI("expert", "ask"),
+	"fleet expert ask":            serveExpertAsk,
 	"fleet expert open":           serveCLI("expert", "open"),
 	"fleet expert list":           serveCLI("expert", "list"),
 	"fleet expert build":          serveCLI("expert", "build"),
@@ -1003,13 +1008,14 @@ func runRouted(product string, args []string) {
 		}
 		if row.Successor != "" {
 			followPin(release, table, product, args)
-			_, fabcErr := os.Stat(filepath.Join(release, fabcBinary))
+			binary, label := fabClientBinary(release, args[:1])
+			_, fabcErr := os.Stat(binary)
 			if table.nativeReadHelp(product, args) && fabcErr == nil {
 				// Keep the bundled parser's useful help and unsupported-child
 				// refusals. Only the retired group itself needs the pointer.
 				if len(args) == len(strings.Fields(verb)) {
 					if route == routeRetired {
-						fmt.Println(retiredAnswer(verb, row.Successor))
+						execFabcHelp(release, args, binary, label, retiredAnswer(verb, row.Successor))
 					} else {
 						fmt.Println(notYetAnswer(verb, row.Successor))
 					}
@@ -1450,6 +1456,25 @@ func execFabc(release string, rest, args []string) {
 	routeFail("cannot exec %s: %v", binary, err)
 }
 
+func execFabcHelp(release string, args []string, binary, label, after string) {
+	if _, err := os.Stat(binary); err != nil {
+		routeFail("this release routes fab %s and carries no %s", strings.Join(args, " "), label)
+	}
+	argv := append([]string{args[0]}, args[1:]...)
+	cmd := exec.Command(binary, argv...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	code := 0
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			routeFail("cannot run %s: %v", binary, err)
+		}
+		code = exit.ExitCode()
+	}
+	fmt.Println(after)
+	os.Exit(code)
+}
+
 // wrapOf is the hop a fab dispatch line takes, or "": the longest wraps entry made of the argv's leading words, else the
 // host form's (hostWrap).
 func (t *routeTable) wrapOf(product string, args []string) string {
@@ -1542,11 +1567,16 @@ func serveChatWait(args []string, call routeCall) routeOutcome {
 }
 
 // serveChatSearch serves `chat search <pattern> [--room R] [--seat S]
-// [--since DUR|ISO] [--full] [--no-discharge]`. Any other spelling (a second positional,
-// an unknown flag, --help) is declined: not in fleet 0.1 yet.
+// [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full] [--no-discharge]`. Any other spelling (a
+// second positional, an unknown flag, --help) is declined: not in fleet 0.1 yet.
+//
+// --until and --count are the daemon's: --until drops every row at or after that instant, and --count seat,day answers
+// one line per seat and day plus a total over ALL matching rows, past the read budget. --limit is this client's own:
+// it prints the first N hit lines and a note when more stayed back, and never drops the total.
 func serveChatSearch(args []string, call routeCall) routeOutcome {
 	fields := map[string]any{}
 	pattern := ""
+	limit := -1
 	for i := 0; i < len(args); i++ {
 		word := args[i]
 		if word == "--" && pattern == "" && i+1 < len(args) {
@@ -1557,7 +1587,7 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 		}
 		name, value, joined := strings.Cut(word, "=")
 		switch name {
-		case "--room", "--seat", "--since":
+		case "--room", "--seat", "--since", "--until", "--count":
 			if !joined {
 				if i+1 >= len(args) {
 					return routeOutcome{}
@@ -1566,6 +1596,19 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 				value = args[i]
 			}
 			fields[strings.TrimPrefix(name, "--")] = value
+		case "--limit":
+			if !joined {
+				if i+1 >= len(args) {
+					return routeOutcome{}
+				}
+				i++
+				value = args[i]
+			}
+			n, perr := strconv.Atoi(value)
+			if perr != nil || n < 0 {
+				return routeOutcome{}
+			}
+			limit = n
 		case "--full":
 			if joined {
 				return routeOutcome{}
@@ -1598,8 +1641,26 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 	if err != nil {
 		return routeOutcome{miss: err}
 	}
-	chatPrint(data)
+	chatPrint(chatCappedBy(data, limit))
 	return routeOutcome{served: true, exit: data.RC}
+}
+
+// chatCappedBy keeps the first n of a search's lines and says how many stayed back. A counted search's trailing
+// `total N` (or `at least total N`) is always kept: it is the answer, not one of the lines it counts.
+func chatCappedBy(data chatAnswer, limit int) chatAnswer {
+	if limit < 0 || len(data.Lines) <= limit {
+		return data
+	}
+	totals, hits := []string{}, data.Lines[:limit]
+	for _, line := range data.Lines[limit:] {
+		if strings.HasPrefix(line, "total ") || strings.HasPrefix(line, "at least total ") {
+			totals = append(totals, line)
+		}
+	}
+	dropped := len(data.Lines) - limit - len(totals)
+	data.Lines = append(hits, totals...)
+	data.Notes = append(data.Notes, fmt.Sprintf("fleet chat search: %d more line(s) not printed (--limit %d); the total counts every match.", dropped, limit))
+	return data
 }
 
 func serveChatVerify(args []string, call routeCall) routeOutcome {

@@ -2,6 +2,7 @@ package fabd
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -171,6 +172,92 @@ func gNum(v any) string {
 	return strconv.FormatFloat(f, 'g', 6, 64)
 }
 
+func silentJobEvery(b *Binding) time.Duration {
+	var gw *Door
+	if b != nil {
+		gw = b.Gateway
+	}
+	if n := doorSetting(gw, "job_silent_min"); n > 0 {
+		return time.Duration(n) * time.Minute
+	}
+	return 0
+}
+
+// numFloat reads a maybe-float reply field: job.wait's busy.cores is a json.Number on the wire and a float64 in
+// tests that build docs by hand.
+func numFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	}
+	return 0, false
+}
+
+// busyCores is the job doc's busy.cores: what a live job uses now, over its busy window (server.rs's
+// job_doc_with_snapshot). Absent before two readings — never a zero nobody measured.
+func busyCores(job map[string]any) (float64, bool) {
+	busy, ok := job["busy"].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	return numFloat(busy["cores"])
+}
+
+// silentSays is a follow's "no news" voice: once per every it says one line with the core-seconds the job's
+// busy readings counted since the last word (a state line, a note, or the silent line itself), so a job that is
+// slow and one that is stuck differ while neither says anything.
+type silentSays struct {
+	every  time.Duration
+	newsAt time.Time
+	coreS  float64 // core-seconds counted over every doc the follow read
+	atWord float64 // coreS the last time a word was said
+	read   bool    // a busy reading was counted since the last word
+	prevAt time.Time
+	seen   bool
+}
+
+func newSilentSays(every time.Duration) *silentSays {
+	return &silentSays{every: every, newsAt: time.Now()}
+}
+
+// observe counts this doc's busy reading over the interval since the previous doc and marks news: a changed
+// state line or a printed note means the job is not silent.
+func (s *silentSays) observe(job map[string]any, now time.Time, news bool) {
+	if s.seen {
+		if cores, ok := busyCores(job); ok {
+			s.coreS += cores * now.Sub(s.prevAt).Seconds()
+			s.read = true
+		}
+	}
+	s.prevAt, s.seen = now, true
+	if news {
+		s.newsAt, s.atWord, s.read = now, s.coreS, false
+	}
+}
+
+// due reports whether the job has had no news for every.
+func (s *silentSays) due(now time.Time) bool {
+	return s.every > 0 && now.Sub(s.newsAt) >= s.every
+}
+
+// word says the silent line once and re-arms: the next one comes another every later. It speaks of fab's state
+// lines, not of the job's log, which it never reads, and with no reading its CPU is not known, never 0.
+func (s *silentSays) word(jobID string, now time.Time) {
+	used := "its CPU use is not known"
+	if s.read {
+		used = fmt.Sprintf("%.1f core-s used since the last word", s.coreS-s.atWord)
+	}
+	errLine("job %s: still running, no change of state for %s; %s", jobID, s.every, used)
+	s.newsAt, s.atWord, s.read = now, s.coreS, false
+}
+
 // Follow is client.py's follow(): the job.wait long-poll loop — waits are
 // events on the socket, never a get+sleep. It returns the terminal (or
 // UNKNOWN) job doc; stderr gets one line per state/revision change unless
@@ -212,8 +299,13 @@ func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map
 }
 
 func followVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, proto.Request) (map[string]any, error), deadline time.Time) (map[string]any, error) {
+	return followViaEvery(b, project, jobID, quiet, see, wait, deadline, silentJobEvery(b))
+}
+
+func followViaEvery(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, proto.Request) (map[string]any, error), deadline time.Time, every time.Duration) (map[string]any, error) {
 	b, end := FollowScope(b, project)
 	defer end()
+	silent := newSilentSays(every)
 	var seen any // nil sends "seen_revision":null, as client.py does
 	var lastLine, saidNote, saidOverrun string
 	for {
@@ -279,17 +371,21 @@ func followVia(b *Binding, project, jobID string, quiet bool, see func(map[strin
 		// before the state line that names the node, so the first line naming a node is the one saying it is not the
 		// pin (client.py's follow).
 		// fabd moved it off a node it overran (engine.Engine._overrun_move): one line, quiet or not (client.py's follow).
+		noteNews := false
 		if note := Str(job["overrun_note"]); note != "" && note != saidOverrun {
 			errLine("job %s: %s", jobID, note)
 			saidOverrun = note
+			noteNews = true
 		}
 		if note := Str(job["placement_note"]); note != "" && note != saidNote {
 			errLine("job %s: %s", jobID, note)
 			saidNote = note
+			noteNews = true
 		}
-		if !quiet && line != lastLine {
+		changed := line != lastLine
+		lastLine = line
+		if !quiet && changed {
 			errLine("job %s: %s", jobID, line)
-			lastLine = line
 		}
 		if see != nil {
 			see(job)
@@ -305,6 +401,11 @@ func followVia(b *Binding, project, jobID string, quiet bool, see func(map[strin
 		// A job that ends first still returns above; the deadline ends a follow whose job still runs.
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			return job, &WaitDeadline{Job: job}
+		}
+		now := time.Now()
+		silent.observe(job, now, changed || noteNews)
+		if silent.due(now) {
+			silent.word(jobID, now)
 		}
 	}
 }
@@ -450,7 +551,8 @@ func pageLog(b *Binding, project, jobID string, first map[string]any, out io.Wri
 }
 
 // ExitFor is client.py's exit_for: the job's own exit code is the client's.
-// FAILED with a null or 0 exit_code exits 1; anything non-terminal is 94.
+// FAILED with a null or 0 exit_code exits 1; anything non-terminal is 94, and
+// so is a job the infrastructure failed before its command had an exit.
 func ExitFor(job map[string]any) int {
 	switch Str(job["state"]) {
 	case "SUCCEEDED":
@@ -458,6 +560,8 @@ func ExitFor(job map[string]any) int {
 	case "FAILED":
 		if code, ok := NumIntOK(job["exit_code"]); ok && code != 0 {
 			return int(code)
+		} else if !ok && Str(job["failure_class"]) == "infra" {
+			return UnknownExit()
 		}
 		return 1
 	case "CANCELLED":

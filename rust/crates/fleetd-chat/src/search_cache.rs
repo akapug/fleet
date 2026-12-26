@@ -705,6 +705,7 @@ fn scan_row_range(
     lowered: &str,
     want_seat: Option<u16>,
     cutoff: Option<i64>,
+    stop: Option<i64>,
     deadline: Instant,
     hits: &mut NewestHits,
     room_stopped: &mut bool,
@@ -719,6 +720,10 @@ fn scan_row_range(
         }
         let row = &rows[idx];
         if cutoff.is_some_and(|cut| row.ts_epoch == TS_NONE || row.ts_epoch < cut) {
+            continue;
+        }
+        // A row at or after `stop` is out, the same law the uncached stream keeps.
+        if stop.is_some_and(|up| row.ts_epoch == TS_NONE || row.ts_epoch >= up) {
             continue;
         }
         let text_start = if idx == row_start {
@@ -746,6 +751,7 @@ pub(crate) fn search_room_cached(
     lowered: &str,
     seat: Option<&str>,
     cutoff: Option<i64>,
+    stop: Option<i64>,
     line_cap: u64,
     spill_dir: Option<&Path>,
     deadline: Instant,
@@ -917,7 +923,9 @@ pub(crate) fn search_room_cached(
         if let Some(t) = &tail.row {
             let matches_seat = seat.is_none_or(|s| t.from == s);
             let matches_since = cutoff.is_none_or(|cut| t.ts_epoch.is_some_and(|ep| ep >= cut));
-            if matches_seat && matches_since && t.text_lower.contains(lowered) {
+            // A row with no timestamp is out under `stop`, as the uncached stream keeps it out.
+            let matches_stop = stop.is_none_or(|up| t.ts_epoch.is_some_and(|ep| ep < up));
+            if matches_seat && matches_since && matches_stop && t.text_lower.contains(lowered) {
                 hits.offer_span(t.ts_epoch, t.at, t.len);
             }
         }
@@ -941,6 +949,7 @@ pub(crate) fn search_room_cached(
                         lowered,
                         want_seat,
                         cutoff,
+                        stop,
                         deadline,
                         hits,
                         &mut room_stopped,
@@ -958,6 +967,8 @@ pub(crate) fn search_room_cached(
                 if cutoff.is_some_and(|cut| chunk.max_ts == TS_NONE || chunk.max_ts < cut) {
                     continue;
                 }
+                // No chunk-level skip for `stop`: a chunk's newest being at or after `stop` says nothing about its
+                // older rows, which `scan_row_range` drops one at a time.
                 if let Some(w) = want_seat {
                     if !h.from_idxs[chunk.row_start..chunk.row_end].contains(&w) {
                         continue;
@@ -997,6 +1008,7 @@ pub(crate) fn search_room_cached(
                     lowered,
                     want_seat,
                     cutoff,
+                    stop,
                     deadline,
                     hits,
                     &mut room_stopped,
@@ -1179,6 +1191,7 @@ mod tests {
                 &pat.to_lowercase(),
                 seat,
                 cutoff,
+                None,
                 1 << 20,
                 Some(&spill_dir),
                 Instant::now() + Duration::from_secs(60),
@@ -1380,6 +1393,7 @@ mod tests {
                 &pat.to_lowercase(),
                 seat,
                 cutoff,
+                None,
                 1 << 20,
                 Some(&spill_dir),
                 Instant::now() + Duration::from_secs(120),

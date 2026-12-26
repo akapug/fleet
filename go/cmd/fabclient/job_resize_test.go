@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/akapug/fleet/go/fabclient"
 )
@@ -167,5 +168,32 @@ func TestJobVerbsCoverFabcUsage(t *testing.T) {
 		if code != 0 || !strings.Contains(out, "usage:") {
 			t.Fatalf("fab job %s (client serves it): exit=%d out=%q err=%q", verb, code, out, errOut)
 		}
+	}
+}
+
+// A release has another client beside this one. It took --timeout, this one refused it, and which of the two a
+// call runs depends on whether the job's project is known here. The release follower waits in looks of --timeout
+// 60: it got a usage text for an answer, and gave a build up that ran on.
+func TestJobWaitEndsOnItsTimeoutWhileTheJobRuns(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	startFakeServer(t, rootDir, "project-p", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		job := map[string]any{"job_id": req["job"], "revision": 1, "state": "RUNNING", "node": "n", "terminal": false}
+		if req["job"] == "job_done" {
+			job["state"], job["terminal"], job["exit_code"] = "SUCCEEDED", true, 0
+		} else if req["seen_revision"] != nil {
+			time.Sleep(time.Duration(fabclient.NumInt(req["timeout_ms"])) * time.Millisecond)
+		}
+		return map[string]any{"ok": true, "job": job}, true
+	})
+	wait := func(more ...string) (int, string, string) {
+		return captureRun(append([]string{"job", "wait", "--project", "project-p", "--client-root", rootDir}, more...))
+	}
+	began := time.Now()
+	code, out, errOut := wait("job_a", "--timeout", "1")
+	if code != 124 || out != "" || !strings.Contains(errOut, "job_a still runs: the wait ended on its --timeout 1") || time.Since(began) > 20*time.Second {
+		t.Fatalf("a running job: code=%d out=%q err=%q after %s", code, out, errOut, time.Since(began))
+	}
+	if code, out, errOut = wait("job_done", "--timeout", "60"); code != 0 || !strings.Contains(out, "SUCCEEDED") {
+		t.Fatalf("a job that ended: code=%d out=%q err=%q", code, out, errOut)
 	}
 }

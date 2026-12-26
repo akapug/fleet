@@ -63,7 +63,7 @@ func chatFiltered() string {
 		}
 		fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || procEnded(pid) {
 				continue
 			}
 			return "its stdout could not be examined (" + err.Error() + ")"
@@ -96,6 +96,17 @@ func procSession(pid int) (int, bool) {
 		return 0, false
 	}
 	return sess, true
+}
+
+// procEnded says that pid is gone or is ending: one that has given up its memory (field 23, vsize, reads 0) holds no
+// pipe for anybody, and the kernel gives its fd folder to root, so the look into it is refused.
+func procEnded(pid int) bool {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+	}
+	rest := strings.Fields(string(raw[bytes.LastIndexByte(raw, ')')+1:]))
+	return len(rest) > 20 && rest[20] == "0"
 }
 
 // procStat reads (ppid, session) from a stat line; the command name may hold spaces and parentheses, so the fields are

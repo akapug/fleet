@@ -51,7 +51,7 @@ pub(crate) fn hours_words(h: f64) -> String {
 }
 
 /// A page that draws its own tab strip and did not read: the strip stays, so the way out does too, and the reason is said.
-pub(crate) fn unread_page(key: &str, route: &str, data: &crate::backing::PageData, query: &serde_json::Map<String, serde_json::Value>) -> String {
+pub(crate) fn unread_page(key: &str, route: &str, above: &str, data: &crate::backing::PageData, query: &serde_json::Map<String, serde_json::Value>) -> String {
     let why = data.sources.iter().find_map(|s| s.why.as_deref()).unwrap_or("source unreadable");
-    format!(r#"<section class="panel" data-view="{key}">{}<p class="notice warn"><span class="pill warn">UNKNOWN</span> {}</p></section>"#, crate::navplan::strip(key, route, query, true), esc(why))
+    format!(r#"<section class="panel" data-view="{key}">{}{above}<p class="notice warn"><span class="pill warn">UNKNOWN</span> {}</p></section>"#, crate::navplan::strip(key, route, query, true), esc(why))
 }

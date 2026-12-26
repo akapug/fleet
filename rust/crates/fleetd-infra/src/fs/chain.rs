@@ -427,6 +427,11 @@ fn verify_inner(
     })
 }
 
+/// Whether nothing moved since `seal`: the ledger is the file it witnessed, and its chain the one it read, or none still.
+pub fn unmoved(seal: &Seal, ledger: &Metadata, chain_path: &Path) -> Result<bool, String> {
+    Ok(open_chain(chain_path)?.map(|(_, meta)| identity(&meta)) == seal.chain_stamp && seal.holds(ledger))
+}
+
 pub fn extend(seal: &mut Seal, ledger: &File, chain_path: &Path, size: u64) -> Result<bool, String> {
     let ledger_meta = ledger.metadata().map_err(|e| format!("ledger stat: {e}"))?;
     let ledger_stamp = identity(&ledger_meta);

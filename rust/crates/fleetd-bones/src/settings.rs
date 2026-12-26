@@ -113,6 +113,14 @@ const SPECS: &[Spec] = &[
             max: 3600.0,
         },
     },
+    Spec {
+        key: "clock.offload_slow_s",
+        kind: Kind::Number {
+            default: 2.0,
+            min: 0.0,
+            max: 3600.0,
+        },
+    },
     // One read of the inotify queue.
     Spec {
         key: "bones.inotify_buffer_bytes",
@@ -396,6 +404,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "sensors.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "stack.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "stack.tokens.wall_route_grace_s", kind: Kind::Number { default: 600.0, min: 0.0, max: 86_400.0 } },
+    Spec { key: "stack.tokens.wall_short_s", kind: Kind::Number { default: 3600.0, min: 0.0, max: 86_400.0 } },
     Spec { key: "stack.tokens.owner", kind: Kind::Text { default: "" } },
     Spec { key: "stack.comms.unanswered_max_s", kind: Kind::Number { default: 1800.0, min: 0.0, max: 604_800.0 } },
     Spec { key: "stack.comms.owner", kind: Kind::Text { default: "" } },
@@ -419,6 +428,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "bones.desktop_wake.echo_timeout_s", kind: Kind::Number { default: 2.0, min: 0.1, max: 60.0 } },
     Spec { key: "bones.desktop_wake.echo_ready_s", kind: Kind::Number { default: 60.0, min: 1.0, max: 600.0 } },
     Spec { key: "bones.desktop_wake.orca_runtime_file", kind: Kind::Text { default: "~/.config/orca/orca-runtime.json" } },
+    Spec { key: "bones.desktop_wake.pane_folder", kind: Kind::Text { default: "" } },
     Spec { key: "bones.desktop_wake.max_runs_kept", kind: Kind::Count { default: 64, min: 4, max: 1000 } },
     // Route rollout counter (`fleet q rollout`, `timer:kernel:tick:routes`): the pulse's old-route count and its counter status.
     Spec { key: "bones.read_timeout_s", kind: Kind::Count { default: 60, min: 5, max: 600 } },
@@ -608,6 +618,8 @@ pub struct Settings {
     pub event_data_chars: usize,
     pub ledger_read_max_bytes: u64,
     pub job_budget: Duration,
+    /// Wall-time threshold past which a bones-clock pass automatically offloads onto a worker thread (`clock.offload_slow_s`).
+    pub offload_slow: Duration,
     pub inotify_buffer_bytes: usize,
     pub units_read_timeout: Duration,
     pub outcomes_file: String,
@@ -671,6 +683,7 @@ impl Settings {
             event_data_chars: count("bones.event_data_chars")? as usize,
             ledger_read_max_bytes: count("bones.ledger_read_max_bytes")?,
             job_budget: secs("bones.job_budget_s")?,
+            offload_slow: secs("clock.offload_slow_s")?,
             inotify_buffer_bytes: count("bones.inotify_buffer_bytes")? as usize,
             units_read_timeout: secs("bones.units_read_timeout_s")?,
             outcomes_file: get("bones.outcomes_file")?
@@ -812,7 +825,10 @@ mod tests {
         let s = Settings::defaults();
         assert_eq!(s.ring_events, 2000);
         assert_eq!(s.rest_cpu_budget_pct, 1.0);
+        assert_eq!(s.offload_slow, Duration::from_secs(2));
         let with = |v: Value| Settings::from_values(v.as_object().unwrap().clone());
+        assert_eq!(with(json!({"clock.offload_slow_s": 0})).unwrap().offload_slow, Duration::ZERO);
+        assert!(with(json!({"clock.offload_slow_s": -1})).is_err());
         assert!(with(json!({"bones.ring_events": 1})).is_err());
         assert!(with(json!({"bones.outcomes_file": "../x"})).is_err());
         assert!(s.heal_enabled && s.heal_window == Duration::from_secs(7 * 86_400));

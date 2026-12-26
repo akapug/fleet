@@ -159,7 +159,7 @@ mod tests {
     /// danger: false-green: a push past the door that nobody has looked at, or that gave no answer, reads as clean on the page
     #[test]
     fn a_push_past_the_door_stays_on_the_page_until_its_look_has_passed() {
-        let landed = |c: char, name: &str, undoes: Option<&str>| Event::Landed(Landed { change: ChangeId(name.into()), author: "ann".into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: undoes.map(|u| ChangeId(u.into())), unread: false });
+        let landed = |c: char, name: &str, undoes: Option<&str>| Event::Landed(Landed { change: ChangeId(name.into()), author: "ann".into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: undoes.map(|u| ChangeId(u.into())), unread: false, none_owed: None });
         let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Secrets, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0 });
         let mut scans = Scans::default();
         let mut seq = 0;

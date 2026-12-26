@@ -91,8 +91,8 @@ fn read_culture_settings_with_doc(
     read_file_shared(&resolve_culture_part_with_doc(global, name, "settings", release_root, Some(own_doc))?).0
 }
 
-pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
-pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
 
 /// Which layer of the 4-layer lookup (`default -> culture -> override -> project`) supplied a resolved value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,6 +705,9 @@ impl Product {
             Some(_) => "  fabd alone reads it, from its own settings; a value in this host's override does nothing".to_string(),
             None => format!("  this host reads {} ({})", val::repr_py(&val), self.source_said(canon, None, &src)),
         });
+        if self.cat.read_at_start(canon) {
+            lines.push("  read at start: changes take effect on the next restart".to_string());
+        }
         lines.extend(self.row_lines(canon, &val));
         if let Some(bind_line) = hostbinding::line(entry, host) {
             lines.push(format!("  {bind_line}"));
@@ -745,6 +748,25 @@ impl Product {
         doc.as_deref()
             .and_then(val::as_map)
             .is_some_and(|pairs| pairs.iter().any(|(k, _)| k.as_str() == key))
+    }
+
+    /// Hint appended when `key` sits in an override file unread (`holds_dead_key`): names the exact
+    /// revert command (including `--project` when set) and notes that ending an uncatalogued/retired
+    /// override requires `settings.revert`, so callers holding only `settings.scoped_set` are not sent
+    /// to a command that will be refused.
+    pub(super) fn dead_key_note(&self, key: &str, project: Option<&str>) -> Option<String> {
+        if !self.holds_dead_key(key, project) {
+            return None;
+        }
+        let where_s = match project {
+            Some(p) => format!("project {p}'s override"),
+            None => format!("{}'s host override", self.name),
+        };
+        let proj_flag = project.map(|p| format!(" --project {p}")).unwrap_or_default();
+        Some(format!(
+            "; it sits in {where_s} unread — `{} settings revert {key}{proj_flag} --because TEXT` ends it (needs settings.revert)",
+            self.name
+        ))
     }
 
     /// `settings diff`: list keys in own override that differ from default, plus retired/unknown/refused.
@@ -813,7 +835,7 @@ impl Product {
                 };
                 let tag = if sibling.resolve_key(k).is_some() { "REFUSED" } else { "DEAD" };
                 lines.push(format!(
-                    "{k}: {tag} ({}); `{} settings revert {k} --because TEXT` ends it",
+                    "{k}: {tag} ({}); `{} settings revert {k} --because TEXT` ends it (needs settings.revert)",
                     self.not_a_key(k),
                     self.name
                 ));
@@ -828,13 +850,21 @@ impl Product {
         lines
     }
 
-    /// `settings history [KEY] [--last N]`: read `settings-changes.jsonl` from own + sibling ledgers.
+    /// `settings history [KEY] [--last N] [--json]`: read `settings-changes.jsonl` from own + sibling ledgers.
     pub fn history_lines(&self, key: Option<&str>, last: Option<usize>) -> Vec<String> {
+        self.history_lines_impl(key, last, false)
+    }
+
+    pub fn history_lines_json(&self, key: Option<&str>, last: Option<usize>) -> Vec<String> {
+        self.history_lines_impl(key, last, true)
+    }
+
+    fn history_lines_impl(&self, key: Option<&str>, last: Option<usize>, json: bool) -> Vec<String> {
         let key = key.map(|k| k.trim_end_matches(['.', '*'])).filter(|k| !k.is_empty());
         let under = key.map(|k| format!("{k}."));
-        // (ts, line, a read back): a `readback` row is written when a watched dial starts a trial
+        // (ts, text_line, json_row, a read back): a `readback` row is written when a watched dial starts a trial
         // and when it is read back, beside the change it measures; it is shown and counted, never as a write.
-        let mut rows: Vec<(String, String, bool)> = Vec::new();
+        let mut rows: Vec<(String, Option<String>, Option<Value>, bool)> = Vec::new();
         let mut read_ledger = |path: &Path, default_prod: &str| {
             match super::changes_cache::load(path) {
                 Ok(super::changes_cache::LedgerRead::Cached(cached)) => {
@@ -844,7 +874,11 @@ impl Product {
                                 continue;
                             }
                         }
-                        rows.push((item.ts.clone(), item.format_line(default_prod), item.readback));
+                        if json {
+                            rows.push((item.ts.clone(), None, Some(item.to_json(default_prod)), item.readback));
+                        } else {
+                            rows.push((item.ts.clone(), Some(item.format_line(default_prod)), None, item.readback));
+                        }
                     }
                     return;
                 }
@@ -887,18 +921,34 @@ impl Product {
                 let who = str_of("who", "by").unwrap_or("unknown");
                 let why = str_of("why", "because").unwrap_or("");
                 let until = super::changes_cache::format_until(obj.get("until"));
-                let change_str = match obj.get("change").and_then(val::as_list) {
-                    Some([old_v, new_v]) => {
-                        format!("{} -> {}", val::repr_py(old_v), val::repr_py(new_v))
-                    }
-                    _ => String::new(),
+                let project = obj.get("project").and_then(Value::as_str).filter(|p| !p.is_empty());
+                let change_pair = obj.get("change").and_then(val::as_list).and_then(|pair| match pair {
+                    [old_v, new_v] => Some((old_v.clone(), new_v.clone())),
+                    _ => None,
+                });
+                let (change_from, change_to) = match &change_pair {
+                    Some((old_v, new_v)) => (val::repr_py(old_v), val::repr_py(new_v)),
+                    None => (String::new(), String::new()),
                 };
-                let formatted = if change_str.is_empty() {
-                    format!("{ts}  {prod}  {op} {rkey}{until} by {who}: {why}")
+                let item = super::changes_cache::HistoryItem {
+                    key: rkey.to_string(),
+                    ts: ts.clone(),
+                    product: Some(prod.to_string()),
+                    op,
+                    readback,
+                    who: who.to_string(),
+                    why: why.to_string(),
+                    until,
+                    change_from,
+                    change_to,
+                    project: project.map(str::to_string),
+                    change: change_pair,
+                };
+                if json {
+                    read.push((ts, None, Some(item.to_json(prod)), readback));
                 } else {
-                    format!("{ts}  {prod}  {op} {rkey}: {change_str}{until} by {who}: {why}")
-                };
-                read.push((ts, formatted, readback));
+                    read.push((ts, Some(item.format_line(prod)), None, readback));
+                }
             }
             rows.append(&mut read);
         };
@@ -907,12 +957,21 @@ impl Product {
             read_ledger(&opath, self.other_name.unwrap_or("other"));
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
+        if json {
+            let start = match last {
+                Some(n) if n < rows.len() => rows.len() - n,
+                _ => 0,
+            };
+            let items: Vec<Value> = rows.into_iter().skip(start).filter_map(|r| r.2).collect();
+            return vec![val::dumps_compact(&Value::Array(items))];
+        }
         let total = rows.len();
-        let readbacks = rows.iter().filter(|r| r.2).count();
-        let shown: Vec<String> = match last {
-            Some(n) if n < rows.len() => rows[rows.len() - n..].iter().map(|r| r.1.clone()).collect(),
-            _ => rows.into_iter().map(|r| r.1).collect(),
+        let readbacks = rows.iter().filter(|r| r.3).count();
+        let start = match last {
+            Some(n) if n < rows.len() => rows.len() - n,
+            _ => 0,
         };
+        let shown: Vec<String> = rows.into_iter().skip(start).filter_map(|r| r.1).collect();
         let suffix = match key {
             Some(k) => format!(" for {k}"),
             None => String::new(),
@@ -981,22 +1040,10 @@ impl Product {
     }
 }
 
-/// The one key the store's commands read that the shipped catalog does not declare.
-const STORE_KEYS: &str = r#"{"keys":{"store.resolve_prompt_cap": {"type":"int", "default":4, "min":1, "max":64}}}"#;
-
-/// The store's catalog: the shipped fleet catalog's one cached parse, plus the store's own declared key.
+/// The store's catalog: the shipped fleet catalog's one cached parse (which includes `store.resolve_prompt_cap`
+/// via `fleetd_infra::settings_spec`).
 pub fn store_catalog() -> Arc<Catalog> {
-    static CATALOG: OnceLock<Arc<Catalog>> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| {
-            // One clone per process, not one per lookup: the store's own key rides on the shipped catalog, so
-            // the derived catalog is built once here and shared by the OnceLock from then on.
-            let mut cat = Catalog::shipped_fleet_arc().as_ref().clone();
-            let extra = Catalog::from_json_str(STORE_KEYS).expect("the store's declared key loads");
-            cat.merge_from(&extra);
-            Arc::new(cat)
-        })
-        .clone()
+    Catalog::shipped_fleet_arc()
 }
 
 /// The engine the store's own commands read through: every key `fleet store` may read, over the store's catalog.
@@ -1251,6 +1298,40 @@ pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
         guard.entries.remove(path);
     }
     got
+}
+
+/// Seed `MEMO` immediately after a resident atomic replace (`replace_atomic`) to `path` while the writer holds the settings lock.
+pub(crate) fn seed_own_write(path: &Path, doc: Value, len: u64) {
+    let memo = MEMO.get_or_init(Default::default);
+    let keep = stat_sig(path)
+        .ok()
+        .filter(|sig| sig.2 == len && len <= doc_budget(&doc));
+    let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sig) = keep {
+        let tick = guard.clock.wrapping_add(1);
+        guard.clock = tick;
+        if guard.entries.len() >= SETTINGS_MEMO_MAX && !guard.entries.contains_key(path) {
+            let drop_n = (SETTINGS_MEMO_MAX / 4).max(1);
+            let mut by_age: Vec<(u64, PathBuf)> =
+                guard.entries.iter().map(|(k, (u, _))| (*u, k.clone())).collect();
+            by_age.sort_unstable_by_key(|(u, _)| *u);
+            for (_, old_key) in by_age.into_iter().take(drop_n) {
+                guard.entries.remove(&old_key);
+            }
+        }
+        guard
+            .entries
+            .insert(path.to_path_buf(), (tick, (sig, false, (Some(Arc::new(doc)), None))));
+    } else {
+        guard.entries.remove(path);
+    }
+}
+
+/// Drop any cached `MEMO` entry for `path` (e.g. after a raw-byte rollback).
+pub(crate) fn invalidate_memo(path: &Path) {
+    if let Some(memo) = MEMO.get() {
+        memo.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(path);
+    }
 }
 
 pub fn read_file_fresh(path: &Path) -> (Option<Value>, Option<String>) {

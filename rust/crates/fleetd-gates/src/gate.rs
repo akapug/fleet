@@ -452,28 +452,6 @@ pub struct MintOutput {
     pub stderr_tail_meta: Option<TailMeta>,
 }
 
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-        } else {
-            let ch = s[i..].chars().next().expect("valid utf8");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 fn parse_count_after(detail: &str, key: &str) -> Option<u64> {
     let idx = detail.find(key)?;
     let rest = &detail[idx + key.len()..];
@@ -493,7 +471,7 @@ fn parse_ran_line(line: &str) -> Option<(u64, f64)> {
 }
 
 pub fn parse_unittest_output(raw: &str) -> UnittestResult {
-    let out = strip_ansi(raw);
+    let out = fleetd_land::strip_ansi(raw);
     let mut verdict = Verdict::Unknown(String::new());
     let mut ran = None;
     let mut elapsed = None;

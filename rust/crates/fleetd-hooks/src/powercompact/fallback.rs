@@ -290,14 +290,15 @@ pub fn write_whole(path: &Path, text: &str) -> std::io::Result<Option<bool>> {
     super::write_text_checked(path, text).map(Some)
 }
 
-/// `carry` under `head` (super::attach::standing_head) in place of the head it opens with, if any. The short mark stays first
-/// (super::held_of).
+/// `carry` under `head` (super::attach::standing_head + seat's SETTLED list) in place of the head it opens with, if any.
+/// The short mark stays first (super::held_of).
 fn headed(head: &str, carry: &str) -> String {
     let (mark, body) = match carry.split_once('\n') {
         Some((mark, body)) if mark.starts_with(super::lineage::SHORT_MARK) => (format!("{mark}\n"), body),
         _ => (String::new(), carry),
     };
     let body = fleetd_store::grants::without_head(body);
+    let body = fleetd_seats::settled::without_block(body);
     if head.is_empty() { format!("{mark}{body}") } else { format!("{mark}{head}\n\n{body}") }
 }
 
@@ -313,7 +314,9 @@ impl HeadTurn {
     }
 
     fn head(&self, global_dir: &Path, state_root: Option<&Path>, settings: &BTreeMap<String, Value>, seat: Option<&str>) -> String {
-        super::attach::standing_head(global_dir, state_root, settings, seat)
+        let standing = super::attach::standing_head(global_dir, state_root, settings, seat);
+        let settled = seat.map_or_else(String::new, |s| super::attach::settled(global_dir, state_root, settings, s));
+        [standing, settled].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n")
     }
 
     /// Both files on disk under `head`, their words untouched. An absent or blank (OWED) file stays as it is.
@@ -337,6 +340,48 @@ impl HeadTurn {
 pub(super) fn refresh_head(state_root: Option<&Path>, global_dir: &Path, settings: &BTreeMap<String, Value>, session: &str, seat: Option<&str>) {
     let turn = HeadTurn::take();
     turn.refresh(state_root, global_dir, session, &turn.head(global_dir, state_root, settings, seat));
+}
+
+/// Refresh every published carry file of `seat`'s active session(s) in place after a `fleet seat settled` write, so
+/// even a precomputed compaction that skips `PreCompact` reads the updated list on disk.
+pub fn refresh_head_for_seat(
+    state_root: Option<&Path>,
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    seat: &str,
+    session_hint: Option<&str>,
+) {
+    let seat = seat.trim();
+    if seat.is_empty() {
+        return;
+    }
+    let mut sessions: Vec<String> = Vec::new();
+    let mut push = |s: &str| {
+        if valid_session(s) && !sessions.iter().any(|x| x == s) {
+            sessions.push(s.to_owned());
+        }
+    };
+    if let Some(s) = session_hint {
+        push(s);
+    }
+    if let Ok(Some(rec)) = fleetd_seats::best::record(global_dir, state_root.unwrap_or(global_dir), seat) {
+        if let Some(s) = rec.get("session").and_then(Value::as_str) {
+            push(s);
+        }
+    }
+    if let Some(doc) = super::attach::cached_resumeturn(global_dir) {
+        if let Some(s) = doc.get(seat).and_then(|v| v.get("precompact")).and_then(|v| v.get("session")).and_then(Value::as_str) {
+            push(s);
+        }
+    }
+    if sessions.is_empty() {
+        return;
+    }
+    let turn = HeadTurn::take();
+    let head = turn.head(global_dir, state_root, settings, Some(seat));
+    for sid in &sessions {
+        turn.refresh(state_root, global_dir, sid, &head);
+    }
 }
 
 /// Another session's published file older than [`KEEP`] goes when a publish writes.
@@ -397,6 +442,25 @@ pub fn after_prompt(state_root: &Path, global_dir: &Path, settings: &BTreeMap<St
     }
     let power = Knobs::new(global_dir, settings).with_state_root(state_root).enabled(&BTreeMap::new(), seat);
     publish(state_root, global_dir, settings, text("session_id"), text("transcript_path"), seat, power, Some(scan_bytes(settings)), None)
+}
+
+pub fn after_stop(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>, seat: Option<&str>) -> Published {
+    let text = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("");
+    let session = text("session_id");
+    if !inject_enabled(settings) || !text("transcript_path").ends_with(".jsonl") || payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.is_empty()) {
+        return Published::default();
+    }
+    let marks = Knobs::new(global_dir, settings).with_state_root(state_root).reply_marks();
+    let has_open = marks > 0
+        && owners::cached_opt(global_dir, session).is_some_and(|rows| {
+            rows.iter()
+                .take(marks)
+                .any(|w| matches!(w.reply, super::replies::Reply::Awaiting { .. } | super::replies::Reply::Short { open: true, .. }))
+        });
+    if !has_open {
+        return Published::default();
+    }
+    after_prompt(state_root, global_dir, settings, payload, seat)
 }
 
 /// The person's own words for a compaction whose answer injects nothing else (`inject.enabled` off, the public

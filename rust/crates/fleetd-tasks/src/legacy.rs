@@ -171,6 +171,7 @@ pub(crate) struct Write {
     /// task/6062: `standdown`'s ask. `--until` as it was written (None for `--end WHY`, which takes the hold off), the
     /// deadline once parsed, and the first words of an ended hold's reason.
     until_asked: Option<String>,
+    ends: String,
     end: bool,
     until: Option<f64>,
     was: Option<String>,
@@ -237,6 +238,7 @@ impl Write {
             because: crate::update::because(got),
             moved: None,
             until_asked: (verb == "standdown" && !end).then(|| flag(&got.opts, "until").unwrap_or("").to_owned()),
+            ends: if verb == "standdown" && !end { flag(&got.opts, "ends").unwrap_or("").trim().to_owned() } else { String::new() },
             end,
             until: None,
             was: None,
@@ -313,13 +315,18 @@ impl Write {
                 crate::update::end_hold(&mut row, &by, &self.note, now)?;
                 return Ok(Some(row));
             }
-            let until = crate::update::until_of(self.until_asked.as_deref().unwrap_or_default(), now)?;
-            let hold = Value::Object(crate::update::hold_over(prev, &self.note, &by, until, now));
+            let until = self.until_asked.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                .map(|word| crate::update::until_of(word, now)).transpose()?;
+            let ends = {
+                let trimmed = self.ends.trim();
+                if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+            };
+            let hold = Value::Object(crate::update::hold_over(prev, &self.note, &by, until, ends.as_deref(), now));
             let same = |key: &str| prev.get("standdown").and_then(|h| h.get(key)) == hold.get(key);
-            if same("reason") && same("until") && same("by") {
+            if same("reason") && same("until") && same("by") && same("ends") {
                 return Ok(None);
             }
-            self.until = Some(until);
+            self.until = until;
             row.insert("standdown".into(), hold);
             return Ok(Some(row));
         }
@@ -333,6 +340,7 @@ impl Write {
         // was on the lead's word; `confirms` is the same fact already carried here.
         let on_word = self.closing
             && self.confirms
+            && self.proof.is_some()
             && !crate::commitproof::has_close_scope(prev)
             && self.verb == "close";
         if on_word {
@@ -356,7 +364,7 @@ impl Write {
             if labels.iter().any(|l| l.as_str() == Some(self.qa.as_str())) && asked.and_then(|a| a.get("reason")).and_then(Value::as_str) == Some(note.as_str()) {
                 return Ok(None);
             }
-            self.held = Some(format!("{id} is {}, NOT closed: {why}; record a check with fab task observed {id} --evidence TEXT --close", self.qa));
+            self.held = Some(format!("{id} is {}, NOT closed: {why}; record a check with fab task observed {id} --evidence TEXT --close{}", self.qa, super::verbs::owed_verdict_flags(prev)));
             if !labels.iter().any(|l| l.as_str() == Some(self.qa.as_str())) {
                 labels.push(Value::from(self.qa.as_str()));
             }
@@ -464,7 +472,11 @@ impl Write {
         match self.verb.as_str() {
             "claim" => format!("{id} is yours ({CLAIM_REF}{})", self.by),
             "standdown" if self.end => format!("stand-down ended {id} (was: {})", self.was.as_deref().unwrap_or("")),
-            "standdown" => format!("stood down {id} until {}", crate::clock::iso(self.until.unwrap_or(self.now))),
+            "standdown" => match self.until {
+                Some(until) => format!("stood down {id} until {}", crate::clock::iso(until)),
+                None if !self.ends.trim().is_empty() => format!("stood down {id}; what ends it: {}", self.ends.trim()),
+                None => format!("stood down {id} with no end; what ends it? Say it in the same words: `fab task standdown {id} --ends TEXT` (or renew it with `--until WHEN`, and end it with `--end WHY`)."),
+            },
             "observed" if self.observed_close => format!("observed and closed {id}"),
             "observed" => format!("observed {id}"),
             "comment" => format!("commented on {id}"),

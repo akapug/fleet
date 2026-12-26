@@ -535,6 +535,48 @@ pub fn tool_process_of(proc_root: &Path, pids: &[i64]) -> Result<Option<(i64, St
     Ok(pids.iter().find_map(|pid| tool_process(proc_root, *pid)))
 }
 
+/// The background tasks of Claude Code whose output file (`tasks/<id>.output`, a background shell's stdout) a process in
+/// or below `pids` holds open, and whether some working tool tree there holds none, so that it cannot be told whose it is.
+pub(crate) fn held_tasks(proc_root: &Path, pids: &[i64]) -> (BTreeSet<String>, bool) {
+    let held = |pid: i64| -> Vec<String> {
+        let Ok(fds) = std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")) else { return Vec::new() };
+        fds.flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .filter(|to| to.parent().and_then(Path::file_name).is_some_and(|d| d == "tasks"))
+            .filter_map(|to| {
+                let name = to.file_name()?.to_string_lossy();
+                let clean = fleetd_infra::proc::strip_deleted(&name);
+                clean.strip_suffix(".output").filter(|s| !s.is_empty()).map(str::to_owned)
+            })
+            .collect()
+    };
+    let (mut ids, mut unmatched) = (BTreeSet::new(), false);
+    ids.extend(pids.iter().copied().flat_map(held));
+    let mut todo: Vec<(i64, usize)> = pids.iter().map(|p| (*p, 0)).collect();
+    let mut seen: BTreeSet<i64> = pids.iter().copied().collect();
+    while let Some((at, depth)) = todo.pop() {
+        if depth >= TREE_HOPS || seen.len() > TREE_MAX {
+            return (ids, true);
+        }
+        for child in children(proc_root, at) {
+            if !seen.insert(child) { continue; }
+            let words = argv(proc_root, child);
+            if tool_shell(&words.join(" ")) {
+                if working_tree(proc_root, child, words).is_some() {
+                    let below_it = below(proc_root, child, &|_| false).into_iter().map(|(pid, _, _)| i64::from(pid));
+                    let own: Vec<String> = std::iter::once(child).chain(below_it).flat_map(held).collect();
+                    unmatched |= own.is_empty();
+                    ids.extend(own);
+                }
+                continue;
+            }
+            ids.extend(held(child));
+            todo.push((child, depth + 1));
+        }
+    }
+    (ids, unmatched)
+}
+
 fn proc_exists(proc_root: &Path, pid: i64) -> bool {
     #[cfg(target_os = "macos")]
     if proc_root == Path::new("/proc") {

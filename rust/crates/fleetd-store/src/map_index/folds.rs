@@ -308,7 +308,11 @@ impl RoomsFold {
                 continue;
             };
             if let Some(stem) = name.strip_suffix(".jsonl") {
-                if pk_slug(stem) == stem {
+                if !stem.is_empty()
+                    && !stem.starts_with("dm-")
+                    && pk_slug(stem) == stem
+                    && entry.file_type().is_ok_and(|t| t.is_file())
+                {
                     out.push(stem.to_string());
                 }
             }
@@ -575,6 +579,24 @@ pub(super) fn task_stamp(row: &TaskValue) -> Option<f64> {
     None
 }
 
+pub(super) fn resolve_task_row(urow: &super::MapTaskRow) -> std::borrow::Cow<'_, TaskValue> {
+    use std::io::{Read, Seek, SeekFrom};
+    if let Some((path, offset, len)) = &urow.cold {
+        // fail-open-allow: map_index falls back to the hot header row if the cold ledger line moved mid-scan.
+        if let Ok(mut file) = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
+            if file.seek(SeekFrom::Start(*offset)).is_ok() {
+                let mut buf = vec![0u8; *len as usize];
+                if file.read_exact(&mut buf).is_ok() {
+                    if let Ok(full) = fleetd_infra::json::decode::<TaskValue>(&buf) {
+                        return std::borrow::Cow::Owned(full);
+                    }
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(&*urow.whole)
+}
+
 pub(super) fn task_text(rid: &str, row: &TaskValue) -> String {
     let mut parts = vec![
         rid.to_string(),
@@ -644,7 +666,8 @@ impl TasksFold {
                     continue;
                 }
             }
-            let text = task_text(&rid, row);
+            let full = resolve_task_row(urow);
+            let text = task_text(&rid, &full);
             let status_cmp = if status.is_empty() { "?" } else { status.as_str() };
             let mut doc = TaskDoc {
                 rev,

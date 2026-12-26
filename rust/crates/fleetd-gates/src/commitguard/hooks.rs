@@ -81,6 +81,7 @@ fab_refusal_counted() {
     fi
   fi
   [ -n "$fab_err" ] && rm -f "$fab_err"
+  [ -n "${fab_push_probe:-}" ] && rm -f "$fab_push_probe"
 }
 trap fab_refusal_counted EXIT
 "#;
@@ -178,7 +179,7 @@ if [ "$FAB_SECRET_SKIP" != "1" ]; then
   fab_rung=
 fi
 # The edit-checks rung: the registry's edit-local checks (the same set the edit-time hook runs: checks --files with no --only)
-# over every rust/, go/, scripts/ and checks/ file and the divergence ledger this commit stages, never the lane's earlier ones: with
+# over every rust/, go/, rules/, scripts/ and checks/ file and the divergence ledger this commit stages, never the lane's earlier ones: with
 # those the cost of a commit grew with the branch until the hub stopped it. A merge stages every file its other parents bring; its own
 # are those that differ from every parent, and from the published trunk as last fetched: a file staged as main holds it passed there.
 # The land preflight runs checks/run over the whole tree.
@@ -191,7 +192,7 @@ else
   fab_top=$(git rev-parse --show-toplevel 2>/dev/null)
   fab_checks=$(dirname "$native_fleetd")/checks
   if [ -n "$fab_top" ] && [ -f "$fab_top/checks/settings.json" ]; then
-    fab_list=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR -- rust go scripts checks ledger/divergences.jsonl 2>/dev/null)
+    fab_list=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR -- rust go rules scripts checks ledger/divergences.jsonl 2>/dev/null)
     if [ -n "$fab_list" ]; then
       fab_held=$(cat "$(git rev-parse --git-path MERGE_HEAD 2>/dev/null)" 2>/dev/null
         git rev-parse --verify --quiet 'refs/remotes/origin/HEAD^{commit}' || git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}')
@@ -217,7 +218,11 @@ FAB_EDIT_FILES
         fab_edit_rc=127
       fi
       case "$fab_edit_rc" in
-        0) fab_rung=;;
+        0)
+          fab_rung=
+          case "$fab_edit_out" in
+            *note:\ *) printf '%s\n' "$fab_edit_out" | sed -n '/^note: /p' >&2;;
+          esac;;
         1)
           fab_edit_remedy=$(printf '%s\n' "$fab_edit_out" | sed -n 's/^remedy //p' | head -1)
           if [ -n "$fab_edit_remedy" ]; then
@@ -285,22 +290,32 @@ const PUSH_CHECKS: &str = r#"fab_push_checks() {
   fab_out_rc=127
   fab_out=
   if [ -x "$fab_checks" ]; then
-    fab_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --pushed --root "$fab_top" --remote "$1" --url "$fab_url" --tip "$2" --old "$3" 2>&1)
+    fab_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --pushed --root "$fab_top" --remote "$1" --url "$fab_url" --tip "$2" --old "$3" --remote-refs "$fab_push_probe" 2>&1)
     fab_out_rc=$?
   fi
   fab_way="push again; fleet owns it. A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung"
   case "$fab_out_rc" in
-    0|1) ;;
+    0) ;;
+    1)
+      case "$fab_out" in
+        *"its remote is not proven private"*) ;;
+        *"noted, not refused:"*|*"audience not declared:"*)
+          [ -n "$fab_readers" ] || fab_readers=$("$native_fleetd" commit-guard hostpath --readers "$1" "$fab_url" "--push-probe=$fab_push_probe" 2>&1)
+          if [ "$fab_readers" != PRIVATE ]; then
+            fab_out="$fab_out
+who can read the remote: ${fab_readers:-UNKNOWN}; its remote is not proven private"
+          fi;;
+      esac;;
     3)
       # Found, and only words marked as projects or this host's own paths, in a project held to fleet's defaults (checks/pushed.go notedKinds).
-      [ -n "$fab_readers" ] || fab_readers=$("$native_fleetd" commit-guard hostpath --readers "$1" "$fab_url" 2>&1)
+      [ -n "$fab_readers" ] || fab_readers=$("$native_fleetd" commit-guard hostpath --readers "$1" "$fab_url" "--push-probe=$fab_push_probe" 2>&1)
       if [ "$fab_readers" = PRIVATE ]; then
         printf '%s\n' "$fab_out" | sed '/^failed checks: /d; /^[0-9a-f]*: EXPORT_PRIVATE_NAMES: /d; s/^/[fab push-checks] /' >&2
         echo "[fab push-checks] named, not refused: the remote is private, and nothing was found but words marked as projects or this host's own paths" >&2
         return 0
       fi
-      fab_out="$fab_out
-who can read the remote: ${fab_readers:-UNKNOWN}; only on a proven private one are words marked as projects and this host's own paths not refused"
+      fab_out="REFUSED by: push-checks, who can read the remote: ${fab_readers:-UNKNOWN}, its remote is not proven private; only on a proven private one are words marked as projects, own names and this host's own paths not refused
+$fab_out"
       fab_out_rc=1;;
     124) fab_out="${fab_out:+$fab_out
 }not checked: the scan ran past @EDIT_TIMEOUT@ s";;
@@ -349,14 +364,15 @@ fab_push_stdin=${fab_push_stdin%x}
 if [ -x "$user_hook" ]; then
   printf '%s' "$fab_push_stdin" | "$user_hook" "$@" || exit $?
 fi
+fab_push_probe=$(mktemp 2>/dev/null) || fab_push_probe=
 fab_rung=shared-history
-printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "$@" || exit $?
+printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "--write-push-probe=$fab_push_probe" "$@" || exit $?
 fab_rung=
 @PUSH_CHECKS@if [ "$FAB_HOSTPATH_SKIP" = "1" ] && fab_skip_leased FAB_HOSTPATH_SKIP hostpath; then
   exit 0
 fi
 fab_rung=hostpath
-printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard hostpath --pre-push "$@" || exit $?
+printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard hostpath --pre-push "$@" "--push-probe=$fab_push_probe" || exit $?
 exit 0
 "#;
 
@@ -569,8 +585,9 @@ fab_push_refs() { printf '%s' "$fab_push_stdin"; }
 if [ -x "$user_hook" ]; then
   fab_push_refs | "$user_hook" "$@" || exit $?
 fi
+fab_push_probe=$(mktemp 2>/dev/null) || fab_push_probe=
 fab_rung=shared-history
-fab_push_refs | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "$@" || exit $?
+fab_push_refs | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "--write-push-probe=$fab_push_probe" "$@" || exit $?
 fab_rung=
 @PUSH_CHECKS@fab_rung=push-land
 fab_push_refs | "$native_fleetd" commit-guard push-land "$@" || exit $?
@@ -583,7 +600,7 @@ if [ "$FAB_HOSTPATH_SKIP" = "1" ] && fab_skip_leased FAB_HOSTPATH_SKIP hostpath;
   exit 0
 fi
 fab_rung=hostpath
-fab_push_refs | "$native_fleetd" commit-guard hostpath --pre-push "$@" || exit $?
+fab_push_refs | "$native_fleetd" commit-guard hostpath --pre-push "$@" "--push-probe=$fab_push_probe" || exit $?
 exit 0
 "#;
 

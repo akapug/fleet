@@ -3,11 +3,120 @@ use crate::owner::py;
 use crate::record::{owner_of, s, status, Record, Row};
 use crate::settings::Settings;
 use crate::verbs::CLAIM_REF;
+use fleetd_infra::filecache::{hold_newest, touch, FileStamp};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
-pub const FAMILY_UNREAD: &str = "seat families and family dry-mode status are not wired into this command in fleet 0.1 yet, so no holder is called dry and no idle seat is offered";
+const LANE_CONFIG_MAX_BYTES: u64 = 1 << 20;
+const PACKED_REFS_MAX_BYTES: u64 = 16 << 20;
+const LANE_BINDINGS_CACHE_CAP: usize = 256;
+const PACKED_LANE_REFS_CACHE_CAP: usize = 32;
+
+struct ConfigMeta {
+    bindings: Arc<Vec<(String, String)>>,
+    has_include: bool,
+    truncated: bool,
+}
+
+struct LaneBindingsEntry {
+    path: PathBuf,
+    stamp: FileStamp,
+    meta: Arc<ConfigMeta>,
+    bytes: usize,
+}
+
+struct PackedLaneRefsEntry {
+    path: PathBuf,
+    stamp: FileStamp,
+    refs: Arc<BTreeMap<String, String>>,
+    bytes: usize,
+}
+
+static LANE_BINDINGS_CACHE: OnceLock<Mutex<Vec<LaneBindingsEntry>>> = OnceLock::new();
+static PACKED_LANE_REFS_CACHE: OnceLock<Mutex<Vec<PackedLaneRefsEntry>>> = OnceLock::new();
+
+fn lane_bindings_cache() -> &'static Mutex<Vec<LaneBindingsEntry>> {
+    LANE_BINDINGS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.paused.lane_bindings",
+                "paused.rs:LANE_BINDINGS_CACHE",
+                "settled .git/config lane-binding and [include probe cache",
+            )
+            .bound(LANE_BINDINGS_CACHE_CAP);
+            let Some(held) = LANE_BINDINGS_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: usize = c.iter().map(|e| e.bytes).sum();
+                r.entries(c.len()).bytes(bytes as u64)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn packed_lane_refs_cache() -> &'static Mutex<Vec<PackedLaneRefsEntry>> {
+    PACKED_LANE_REFS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.paused.packed_lane_refs",
+                "paused.rs:PACKED_LANE_REFS_CACHE",
+                "settled packed-refs lane-only cache",
+            )
+            .bound(PACKED_LANE_REFS_CACHE_CAP);
+            let Some(held) = PACKED_LANE_REFS_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: usize = c.iter().map(|e| e.bytes).sum();
+                r.entries(c.len()).bytes(bytes as u64)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn seat_family(state_root: &Path, global: &Path, seat: &str) -> Option<String> {
+    let register = fleetd_seats::record::Register::new(state_root.join("seats"), state_root.join("seats"));
+    let from_memo = |root: &Path| {
+        crate::custodyserve::slots_memo(root, seat, fleetd_infra::time::now_epoch(), 300.0)
+            .0
+            .and_then(|m| m.get("family").and_then(Value::as_str).map(str::to_owned))
+    };
+    match register.get_map(seat) {
+        Ok(Some(map)) => {
+            let record = Value::Object(map);
+            fleetd_seats::identity::family_of(&record).or_else(|| from_memo(state_root).or_else(|| from_memo(global)))
+        }
+        // Unreadable or absent record: the slots memo is the only reader left, else UNKNOWN (None).
+        _ => from_memo(state_root).or_else(|| from_memo(global)),
+    }
+}
+
+fn family_dry(global: &Path, now: f64, family: &str) -> (bool, String, String) {
+    let (pools, pools_why) = crate::custodyserve::pools_reading(global, now, "even-pace.json");
+    let walled = pools.iter().any(|p| {
+        p.get("family").and_then(Value::as_str) == Some(family) && p.get("wall").and_then(Value::as_str) == Some("WALL")
+    });
+    let zero = pools.iter().any(|p| {
+        p.get("family").and_then(Value::as_str) == Some(family) && p.get("remaining_pct").and_then(Value::as_f64) == Some(0.0)
+    });
+    if walled || zero {
+        return (true, if walled { "WALLED".into() } else { "zero supply".into() }, String::new());
+    }
+    if let Some(why) = pools_why {
+        return (false, String::new(), why);
+    }
+    (false, String::new(), String::new())
+}
+
+pub const FAMILY_UNREAD: &str = "a seat whose family did not read is left UNKNOWN, never called dry";
 
 const REMOTE: &str = "refs/remotes/origin/";
 
@@ -403,18 +512,79 @@ fn common_of_checkout(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn packed_refs(common: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let bytes = read_bounded_no_follow(&common.join("packed-refs"), 16 << 20).unwrap_or_default();
-    for line in String::from_utf8_lossy(&bytes).lines() {
-        if let Some((sha, name)) = line.split_once(' ') {
-            if sha_like(sha) {
-                out.entry(name.trim().to_owned())
-                    .or_insert_with(|| sha.to_owned());
+fn packed_refs(common: &Path) -> Arc<BTreeMap<String, String>> {
+    let path = common.join("packed-refs");
+    let Some(stamp) = FileStamp::of_file(&path) else {
+        if let Ok(mut held) = packed_lane_refs_cache().lock() {
+            held.retain(|e| e.path != path);
+        }
+        return Arc::new(BTreeMap::new());
+    };
+    if stamp.settled() {
+        if let Ok(mut held) = packed_lane_refs_cache().lock() {
+            if let Some(pos) = held.iter().position(|e| e.path == path && e.stamp == stamp) {
+                let hit = Arc::clone(&held[pos].refs);
+                touch(&mut held, pos);
+                return hit;
             }
         }
     }
-    out
+    // fail-open-allow: best-effort git metadata probe (.git/packed-refs); absent or unreadable file returns empty map
+    let Ok(file) = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true) else {
+        return Arc::new(BTreeMap::new());
+    };
+    let Ok(meta) = file.metadata() else {
+        return Arc::new(BTreeMap::new());
+    };
+    if !meta.file_type().is_file() {
+        return Arc::new(BTreeMap::new());
+    }
+    let mut out = BTreeMap::new();
+    let mut reader = BufReader::new(file.take(PACKED_REFS_MAX_BYTES));
+    let mut buf = Vec::with_capacity(256);
+    let mut read_ok = true;
+    loop {
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(_) => {
+                read_ok = false;
+                break;
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some((sha, name)) = line.split_once(' ') {
+            let name = name.trim();
+            if (name.starts_with("refs/heads/lane/") || name.starts_with("refs/remotes/origin/lane/"))
+                && sha_like(sha)
+            {
+                out.entry(name.to_owned()).or_insert_with(|| sha.to_owned());
+            }
+        }
+    }
+    let file = reader.into_inner().into_inner();
+    let refs = Arc::new(out);
+    if read_ok
+        && stamp.settled()
+        && file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == stamp)
+    {
+        let bytes = path.as_os_str().len()
+            + refs.iter().map(|(k, v)| k.len() + v.len() + 64).sum::<usize>()
+            + 128;
+        if let Ok(mut held) = packed_lane_refs_cache().lock() {
+            hold_newest(
+                &mut held,
+                PACKED_LANE_REFS_CACHE_CAP,
+                PackedLaneRefsEntry { path, stamp, refs: Arc::clone(&refs), bytes },
+                |a, b| a.path == b.path,
+            );
+        }
+    }
+    refs
 }
 
 fn sha_like(s: &str) -> bool {
@@ -437,8 +607,8 @@ fn ref_sha(common: &Path, packed: &BTreeMap<String, String>, name: &str) -> Opti
 fn tip_index(common: &Path) -> BTreeMap<String, String> {
     let packed = packed_refs(common);
     let mut bound: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (lane, task) in lane_bindings(common) {
-        bound.entry(task).or_default().push(lane);
+    for (lane, task) in lane_bindings(common).iter() {
+        bound.entry(task.clone()).or_default().push(lane.clone());
     }
     let mut literal: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut branches: Vec<String> = std::fs::read_dir(common.join("refs/heads/lane"))
@@ -480,9 +650,38 @@ fn tip_index(common: &Path) -> BTreeMap<String, String> {
     out
 }
 
-pub(crate) fn lane_bindings(common: &Path) -> Vec<(String, String)> {
-    let text = read_bounded_no_follow(&common.join("config"), 1 << 20).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
+fn load_config_meta(common: &Path) -> Option<Arc<ConfigMeta>> {
+    let path = common.join("config");
+    let Some(stamp) = FileStamp::of_file(&path) else {
+        if let Ok(mut held) = lane_bindings_cache().lock() {
+            held.retain(|e| e.path != path);
+        }
+        return None;
+    };
+    if stamp.settled() {
+        if let Ok(mut held) = lane_bindings_cache().lock() {
+            if let Some(pos) = held.iter().position(|e| e.path == path && e.stamp == stamp) {
+                let hit = Arc::clone(&held[pos].meta);
+                touch(&mut held, pos);
+                return Some(hit);
+            }
+        }
+    }
+    // fail-open-allow: best-effort git metadata probe (.git/config); absent or unreadable file returns None
+    let file = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let truncated = meta.len() > LANE_CONFIG_MAX_BYTES;
+    let mut raw_bytes = Vec::new();
+    let mut limited = file.take(LANE_CONFIG_MAX_BYTES);
+    limited.read_to_end(&mut raw_bytes).ok()?;
+    let file = limited.into_inner();
+    let has_include = raw_bytes
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"[include"));
+    let text = String::from_utf8_lossy(&raw_bytes);
     let (mut out, mut lane): (Vec<(String, String)>, Option<String>) = (Vec::new(), None);
     for raw in text.lines() {
         let line = raw.trim();
@@ -514,7 +713,45 @@ pub(crate) fn lane_bindings(common: &Path) -> Vec<(String, String)> {
             out.push((name.clone(), value.trim().to_owned()));
         }
     }
-    out
+    let parsed = Arc::new(ConfigMeta {
+        bindings: Arc::new(out),
+        has_include,
+        truncated,
+    });
+    if stamp.settled()
+        && file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == stamp)
+    {
+        let bytes = path.as_os_str().len()
+            + parsed
+                .bindings
+                .iter()
+                .map(|(l, t)| l.len() + t.len() + 48)
+                .sum::<usize>()
+            + 128;
+        if let Ok(mut held) = lane_bindings_cache().lock() {
+            hold_newest(
+                &mut held,
+                LANE_BINDINGS_CACHE_CAP,
+                LaneBindingsEntry { path, stamp, meta: Arc::clone(&parsed), bytes },
+                |a, b| a.path == b.path,
+            );
+        }
+    }
+    Some(parsed)
+}
+
+/// Whether `<common>/config` carries an `[include` section, served from the settled `LANE_BINDINGS_CACHE`
+/// without re-reading `.git/config`. Returns `None` (fail-closed) when absent, unreadable, non-regular,
+/// or larger than `LANE_CONFIG_MAX_BYTES`.
+pub(crate) fn config_has_include(common: &Path) -> Option<bool> {
+    let meta = load_config_meta(common)?;
+    (!meta.truncated).then_some(meta.has_include)
+}
+
+pub(crate) fn lane_bindings(common: &Path) -> Arc<Vec<(String, String)>> {
+    load_config_meta(common)
+        .map(|m| Arc::clone(&m.bindings))
+        .unwrap_or_else(|| Arc::new(Vec::new()))
 }
 
 fn literal_task(lane: &str) -> Option<String> {
@@ -555,8 +792,8 @@ fn digit_runs(s: &str) -> Vec<&str> {
 
 /// `fleet q paused-work`: the dry holders' and the unpushed claims' [ACT] lines as the lane-capacity tick would page them,
 /// then every UNKNOWN with its why.
-pub fn book(rec: &Record, st: &Settings, root: &Path, now: f64) -> Vec<String> {
-    book_with_union(rec, None, st, root, now)
+pub fn book(rec: &Record, st: &Settings, root: &Path, state_root: &Path, now: f64) -> Vec<String> {
+    book_with_union(rec, None, st, root, state_root, now)
 }
 
 pub(crate) fn book_with_union(
@@ -564,12 +801,13 @@ pub(crate) fn book_with_union(
     union: Option<&crate::union::Rows>,
     st: &Settings,
     root: &Path,
+    state_root: &Path,
     now: f64,
 ) -> Vec<String> {
     let owned = merged_open_owned(rec, union);
     let open: Vec<(&Row, String)> = owned.iter().map(|(r, h)| (r, h.clone())).collect();
     let (holders, family_unread) =
-        dry_holders(&open, |_| None, |_| (false, String::new(), String::new()), Some(now));
+        dry_holders(&open, |seat| seat_family(state_root, root, seat), |family| family_dry(root, now, family), Some(now));
     let tips = Tips::of_registry(root);
     let (stalled, tip_unread) =
         stalled_claims(rec, &open, now, st.lanecap_claim_tip_after_s as f64, &tips);
@@ -705,6 +943,64 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].1, "claude-seat", "claimed row must group under claimant, not walled owner");
         assert!(!dry.contains_key("walled-seat"), "walled owner must not be paged for a row another seat claimed");
+    }
+
+    #[test]
+    fn book_with_union_names_a_dry_holder_and_keeps_unread_seats_unknown() {
+        let dir = std::env::temp_dir().join(format!("g5-paused-wire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        let state_root = global.join("fleetd-front");
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+
+        // The capacity snapshot: the `claude` family is WALLED, the `codex` family is fine.
+        let now = fleetd_infra::time::now_epoch();
+        let snapshot = serde_json::json!({
+            "ts": now,
+            "fresh_until": now + 3600.0,
+            "pools": [
+                {"name": "claude pool", "family": "claude", "state": "AHEAD", "wall": "WALL", "remaining_pct": 50.0},
+                {"name": "codex pool", "family": "codex", "state": "AHEAD", "wall": "OK", "remaining_pct": 80.0}
+            ]
+        });
+        std::fs::write(global.join(".state").join("even-pace.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        // The seat records: `claude-seat` names family `claude` (dry), `codex-seat` names `codex` (not dry).
+        std::fs::write(
+            state_root.join("seats").join("claude-seat.json"),
+            serde_json::to_vec(&serde_json::json!({"seat": "claude-seat", "family": "claude"})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            state_root.join("seats").join("codex-seat.json"),
+            serde_json::to_vec(&serde_json::json!({"seat": "codex-seat", "family": "codex"})).unwrap(),
+        )
+        .unwrap();
+
+        // One open row each: the dry seat holds it, the fine seat does not.
+        let row = serde_json::json!({
+            "id": "demo/201", "kind": "task", "state": "open", "title": "a row",
+            "owner": "claude-seat", "next": "do it", "due": 1_800_000_000.0, "created": 1.0,
+            "rev": 1, "ev": "add", "by": "claude-seat", "at": 100.0
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+
+        let st = Settings::load(&dir).unwrap();
+        let rec = Record::open(&dir, st.clone()).unwrap();
+        let lines = book_with_union(&rec, None, &st, &global, &state_root, now);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The dry holder is named: the seat's family read, the family dry, the row paged.
+        let holder = lines
+            .iter()
+            .find(|l| l.contains("claude-seat"))
+            .unwrap_or_else(|| panic!("the dry holder must be named, lines: {lines:?}"));
+        assert!(holder.contains("claude"), "the holder's family must be read, got {holder:?}");
+        assert!(holder.contains("WALLED"), "the holder's dry mode must be WALLED, got {holder:?}");
+        // The codex seat's family is fine, so it is NOT a holder; no "no family read" for it either.
+        assert!(!lines.iter().any(|l| l.contains("codex-seat") && l.contains("no family read")), "the fine seat must not read UNKNOWN: {lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("claude-seat") && l.contains("no family read")), "the dry seat must not read UNKNOWN: {lines:?}");
     }
 }
 

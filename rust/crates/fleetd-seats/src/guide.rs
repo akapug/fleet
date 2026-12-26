@@ -585,25 +585,41 @@ pub struct Reads {
 }
 
 impl Reads {
-    /// `settings` is a start's settings map; `release_root` the release whose shipped cultures are read, None the running one.
-    pub fn read(settings: &Map<String, Value>, global: &Path, release_root: Option<&Path>) -> Reads {
+    /// Lightweight `Reads` sufficient for [`Reads::target`] and [`Reads::owners_rules`] — skips
+    /// culture discovery, constitution reads, and the global store scan so hot hook paths stay fast.
+    pub fn for_target(settings: &Map<String, Value>, global: &Path) -> Reads {
         let fleet_home = global.parent().unwrap_or(global);
         let words = |key: &str| -> Vec<String> {
-            settings.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
+            settings
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default()
         };
-        let mut slots = crate::roles::slot_values(settings);
-        slots.insert(PAGE_ONE_SLOT.to_owned(), page_one_slot(settings, global));
-        slots.insert(PINNED_RULES_SLOT.to_owned(), pinned_rules_slot(settings, global));
         Reads {
-            culture: crate::identity::culture_dir(global, settings, release_root),
+            culture: None,
             seed: Seed::from_settings(settings),
             user_home: fleet_home.parent().unwrap_or(fleet_home).to_path_buf(),
-            native_family: settings.get("seats.native_family").and_then(Value::as_str).map(str::to_owned),
+            native_family: settings
+                .get("seats.native_family")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             estate: crate::home::estate_homes(&words(crate::seathooks::HOOK_HOMES_KEY), fleet_home),
             vendor_files: words(VENDOR_GUIDE_KEY),
             seats_dir: global.join("seats"),
-            slots,
+            slots: BTreeMap::new(),
         }
+    }
+
+    /// `settings` is a start's settings map; `release_root` the release whose shipped cultures are read, None the running one.
+    pub fn read(settings: &Map<String, Value>, global: &Path, release_root: Option<&Path>) -> Reads {
+        let mut out = Reads::for_target(settings, global);
+        let mut slots = crate::roles::slot_values(settings);
+        slots.insert(PAGE_ONE_SLOT.to_owned(), page_one_slot(settings, global));
+        slots.insert(PINNED_RULES_SLOT.to_owned(), pinned_rules_slot(settings, global));
+        out.culture = crate::identity::culture_dir(global, settings, release_root);
+        out.slots = slots;
+        out
     }
 
     /// What a start on the fleet at `global` reads (the shipped settings under the host's words).
@@ -616,6 +632,19 @@ impl Reads {
         if text(record, "harness") != Some(crate::recipe::VENDOR_CLI) {
             target.home = crate::home::config_dir(&target.home, &self.estate, &self.user_home).map_err(|e| format!("seat guide: {e}"))?;
             target.path = self.claude_file(&target.home);
+        } else if target.family.as_deref() == Some("agy") {
+            if let Some(parent) = target.path.parent() {
+                if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let shared_rules = self.user_home.join(".gemini/config/rules");
+                    if let (Ok(p_real), Ok(s_real)) = (std::fs::canonicalize(parent), std::fs::canonicalize(&shared_rules)) {
+                        if p_real == s_real {
+                            if let Some(name) = target.path.file_name() {
+                                target.path = p_real.join(name);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(Some(target))
     }

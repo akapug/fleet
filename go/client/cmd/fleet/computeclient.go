@@ -101,7 +101,7 @@ func computeCompiledPrior(tree string, line []string, lookup func(string) string
 	}
 	for _, word := range flags {
 		name, _, _ := strings.Cut(word, "=")
-		if slices.Contains(nativeComputeOptions, name) || slices.Contains(pythonComputeWords, word) {
+		if slices.Contains(nativeComputeOptions, name) || slices.Contains(pythonComputeWords, name) {
 			return "", name + " is served by the Python client only (fabd/clientpick.py)"
 		}
 	}

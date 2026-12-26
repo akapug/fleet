@@ -288,22 +288,24 @@ pub struct Table { rows: Vec<Row> }
 /// jobs are a tenth of it. start_share, start_wait_s: MEASURED on 1309 finished gates of 24 h: 20 ran under a
 /// quarter of their ask, 14 of them among the 21 land gates started by hand (kind suite), and stayed that narrow to
 /// their end. The other suites read their width as they start too; that they gain by the same share is a GUESS.
-/// timed-test: own_cores 0 until a node has run a step on cores of its own; one physical core is then the first
-/// figure to try. 20 of 208 flaked tests measure wall time. card, experiment, io-heavy: that day's jobs of these
-/// kinds (330, 80, 17) carry no sign fab could read, so only their own word names them, and a research priority an
-/// experiment. That a card's work is never stopped for a reserve, an experiment weighs least (it used 0.1 core of
-/// 6, MEASURED) and one io-heavy job runs a disk are GUESSES. ramp_s: 60 for every kind, the decay every start had
-/// before the table (the previous scheduler's UNSAMPLED_START_TAU_S), a GUESS by kind. A land gate loses nothing by
-/// it: what a start has not used is still in its grant, which the land reserve takes back. waiting-test,
-/// counting-test: by their own word; they share cores (75 and 27 of 208 flaked tests), as more cores cure neither.
-/// MEASURED p90 GiB by kind, to set where a node runs short: browser 6.3, compile 6.1, test 4.5, card 4.9,
-/// experiment 8.9. other: the row of a job no other matches, last.
+/// timed-test: own_cores 1, MEASURED: the same 98 runs of one thread's work in turns on a node 90 % busy took 1.03
+/// s in the middle and 1.32 at the ninth decile on shared cores, 0.68 and 1.04 on a core of their own, 0.62 alone.
+/// All such steps of a day ran 40 minutes, so that is what the core costs. 20 of 208 flaked tests measure wall
+/// time. card, experiment, io-heavy: that day's jobs of these kinds (330, 80, 17) carry no sign fab could read, so
+/// only their own word names them, and a research priority an experiment. That a card's work is never stopped for a
+/// reserve, an experiment weighs least (it used 0.1 core of 6, MEASURED) and one io-heavy job runs a disk are
+/// GUESSES. ramp_s: 60 for every kind, the decay every start had before the table (the previous scheduler's
+/// UNSAMPLED_START_TAU_S), a GUESS by kind. A land gate loses nothing by it: what a start has not used is still in
+/// its grant, which the land reserve takes back. waiting-test, counting-test: by their own word; they share cores
+/// (75 and 27 of 208 flaked tests), as more cores cure neither. MEASURED p90 GiB by kind, to set where a node runs
+/// short: browser 6.3, compile 6.1, test 4.5, card 4.9, experiment 8.9. other: the row of a job no other matches,
+/// last.
 fn shipped() -> Value {
     json!([
         { "kind": "pre-gate", "match": { "class": ["push-proof"] }, "cores": "gate", "load_max": "gate", "load_if_timed": true, "stop": "young", "start_share": 0.25, "start_wait_s": 120 },
         { "kind": "land-gate", "match": { "class": ["land", "gate-authority", "keeper"] }, "cores": "gate", "load_max": "gate", "load_if_timed": true, "stop": "no", "start_share": 0.25, "start_wait_s": 120 },
         { "kind": "gate", "match": { "gate": true }, "cores": "gate", "stop": "no", "borrow": false, "start_share": 0.25, "start_wait_s": 120 },
-        { "kind": "timed-test", "match": { "quiet": true }, "cores": "whole", "own_cores": 0, "load_max": "gate", "borrow": false },
+        { "kind": "timed-test", "match": { "quiet": true }, "cores": "whole", "own_cores": 1, "load_max": "gate", "borrow": false },
         { "kind": "card", "match": {}, "stop": "no" },
         { "kind": "browser", "match": { "requires": ["browser"], "family": ["playwright", "npx playwright"] } },
         { "kind": "io-heavy", "match": {}, "per_disk_max": 1 },
@@ -583,7 +585,7 @@ mod tests {
         let gate = Signs { word: Some("compile"), class: "push-proof", quiet: true, ..Signs::default() };
         let n = t.needs(&gate);
         assert_eq!(kind(&t, &gate), "pre-gate+timed-test+compile");
-        assert_eq!((n.cores, n.own_cores, n.stop, n.borrow), (Cores::Gate, 0, Stop::Young, false), "the stricter of each column");
+        assert_eq!((n.cores, n.own_cores, n.stop, n.borrow), (Cores::Gate, 1, Stop::Young, false), "the stricter of each column");
         assert_eq!(n.load_bar(Some(0.7), false), Some(0.7), "a quiet ask waits for a calm node with no wall declared");
         let plain = t.needs(&Signs { class: "push-proof", ..Signs::default() });
         assert_eq!((plain.load_bar(Some(0.7), false), plain.load_bar(Some(0.7), true), plain.load_bar(None, true)), (None, Some(0.7), None));

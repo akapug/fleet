@@ -156,7 +156,10 @@ pub fn publish_book(global_dir: &Path, settings: &BTreeMap<String, Value>, now: 
     let _write = crate::published::write_guard();
     let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
     replace_unsynced(&path, &bytes, ReplaceOptions { mode: 0o644 }).map_err(|e| format!("{}: {e}", path.display()))?;
-    let _ = fs::remove_file(book::book_delta_path(&path));
+    let delta = book::book_delta_path(&path);
+    let _ = fs::remove_file(&delta);
+    book::prune_stale_staged_tmps(&path);
+    book::prune_stale_staged_tmps(&delta);
     crate::published::note(&path, doc);
     Ok(now)
 }

@@ -1,6 +1,5 @@
 
 use super::super::shared::{common_gitdir, realpath, train_root};
-use super::super::traintickets::{self, TicketSettings};
 use super::{git, homes, job, repogate, select, Push, RungSettings, Said, Unit};
 use crate::gate_reuse::PINNED_GIT;
 use fleetd_infra::crypto::{random_bytes, sha256_hex};
@@ -273,9 +272,6 @@ pub(super) struct Retry {
     history: Vec<Value>,
     at: u64,
     held: BTreeSet<String>,
-    /// The push's trunk ref and land.ticket.*: a quiet unit's green stands only on a co-signed ticket.
-    trunk_ref: String,
-    tickets: TicketSettings,
 }
 
 impl Retry {
@@ -301,8 +297,7 @@ impl Retry {
             rows
         };
         if !enabled { return None; }
-        Some(Self { path, nonce, scope, runtime: runtime(s)?, history, at: job::now() as u64, held: BTreeSet::new(),
-            trunk_ref: push.trunk_ref.to_owned(), tickets: s.tickets.clone() })
+        Some(Self { path, nonce, scope, runtime: runtime(s)?, history, at: job::now() as u64, held: BTreeSet::new() })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -340,10 +335,9 @@ impl Retry {
             let mut plan = units.clone();
             let reds = row["red"].as_array()?;
             if reds.is_empty() || !reds.iter().all(|name| plan.iter().any(|u| name.as_str() == Some(u.name.as_str()))) { return None; }
-            let timing = self.timing_runs_again(root, base, old, row, greens, units, said);
             let mut kept = BTreeSet::new();
             plan.retain(|u| {
-                if u.audit || rerun.contains(&u.name) || timing.contains(&u.name) || !greens.contains(&json!(u.name)) { return true; }
+                if u.audit || rerun.contains(&u.name) || !greens.contains(&json!(u.name)) { return true; }
                 kept.insert(u.name.clone());
                 false
             });
@@ -360,28 +354,6 @@ impl Retry {
     pub(super) fn kept_count(&self) -> usize { self.held.len() }
 
     #[allow(clippy::too_many_arguments)]
-    fn timing_runs_again(&self, root: &Path, base: &str, old: &str, row: &Value, greens: &[Value], units: &[Unit], said: &mut Said) -> BTreeSet<String> {
-        if !self.tickets.enabled {
-            return BTreeSet::new();
-        }
-        let ran: BTreeSet<String> = greens.iter().filter_map(Value::as_str).filter(|g| units.iter().any(|u| u.quiet && u.name == *g)).map(str::to_owned).collect();
-        if ran.is_empty() {
-            return ran;
-        }
-        let proof = traintickets::Proof { base: base.to_owned(), head: old.to_owned(), modules: ran.clone() };
-        let read = |args: &[&str]| {
-            let got = git::run(root, args, BOUND, &PINNED_GIT);
-            got.ok().then(|| got.out.trim().to_owned())
-        };
-        let (left, again) = traintickets::timing_left(&self.tickets, &read, &self.trunk_ref, base, &[proof], &ran, traintickets::now());
-        let refused = row["ticket_refused"].as_str().map(|w| format!(" (its ticket was not issued: {w})")).unwrap_or_default();
-        for (unit, why) in &again {
-            said.note(format!("TIMING RUNS AGAIN: {unit}: the refused run {} ran it green, but {why}{refused} ({})", &old[..12], traintickets::ENABLED_KEY));
-        }
-        ran.difference(&left).cloned().collect()
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn keep(mut self, root: &Path, fleet_home: &Path, s: &RungSettings, base: &str, head: &str, tree: &str, ran: &job::Ran, order: &[&Unit]) -> Option<()> {
         if !complete(ran, order) || self.runtime != runtime(s)? { return None; }
         let mut red = Vec::new();
@@ -393,14 +365,8 @@ impl Retry {
             else if !unit.audit && part.rc == Some(0) && r.passed > 0 && r.skipped == 0 { self.held.insert(unit.name.clone()); }
         }
         let _ = carry_commits(root, fleet_home, &[base, head], true);
-        let mut row = json!({"head": head, "base": base, "tree": tree, "runtime": self.runtime,
+        let row = json!({"head": head, "base": base, "tree": tree, "runtime": self.runtime,
             "at": self.at, "green": self.held, "red": red});
-        if self.tickets.enabled {
-            // Its ticket stands only on this same base (narrow reuses no other), so it allows 0 commits behind.
-            if let Err(why) = traintickets::attach(&self.tickets, &self.trunk_ref, head, tree, base, 0, traintickets::now()) {
-                row["ticket_refused"] = json!(why);
-            }
-        }
         self.history.insert(0, row);
         self.history.truncate(CANDIDATES);
         let mut doc = json!({"scope": self.scope, "refusals": self.history});

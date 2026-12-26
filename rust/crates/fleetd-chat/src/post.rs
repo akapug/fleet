@@ -68,6 +68,15 @@ pub fn keyed_id(who: &str, key: &str) -> String {
     crypto::sha256_hex(format!("machine_row\0{who}\0{key}").as_bytes())[..12].to_string()
 }
 
+pub fn keyed_id_for_room(room: &str, who: &str, key: &str) -> String {
+    if room.starts_with(crate::store::DM_PREFIX) {
+        crypto::sha256_hex(format!("machine_row\0{who}\0{room}\0{key}").as_bytes())[..12]
+            .to_string()
+    } else {
+        keyed_id(who, key)
+    }
+}
+
 fn keyed_rows_match(prior: &ChatRow, candidate: &ChatRow) -> bool {
     prior.from == candidate.from
         && prior.text == candidate.text
@@ -138,11 +147,26 @@ fn write_row(store: &ChatStore, resolved: &str, mut row: ChatRow, opts: &PostOpt
 
     if opts.row_key.is_some() || opts.idem_key.is_some() {
         let wanted_id = opts.row_key.is_some().then_some(row.id.as_deref()).flatten();
-        match crate::span_index::find_prior_for_commit_path(
+        let mut prior = crate::span_index::find_prior_for_commit_path(
             &room_path,
             wanted_id,
             opts.idem_key.as_deref(),
-        )? {
+        )?;
+        if matches!(prior, crate::span_index::CommitPrior::None)
+            && resolved.starts_with(crate::store::DM_PREFIX)
+        {
+            if let Some(key) = opts.row_key.as_deref() {
+                let legacy = keyed_id(&row.from, key);
+                if Some(legacy.as_str()) != wanted_id {
+                    prior = crate::span_index::find_prior_for_commit_path(
+                        &room_path,
+                        Some(&legacy),
+                        None,
+                    )?;
+                }
+            }
+        }
+        match prior {
             crate::span_index::CommitPrior::ByRowKey(prior) => {
                 if !keyed_rows_match(&prior, &row) {
                     return Err(ChatError::KeyReused(format!(
@@ -198,7 +222,7 @@ pub fn post(
     let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
     let mut row = ChatRow::new(&ts, from, text);
     row.id = Some(match &opts.row_key {
-        Some(key) => keyed_id(from, key),
+        Some(key) => keyed_id_for_room(&resolved, from, key),
         None => make_row_id(&resolved, &ts, from, text),
     });
     let mentions = extract_mentions(text);
@@ -243,7 +267,7 @@ fn post_with_meld_marker(
     let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
     let mut row = ChatRow::new(&ts, from, text);
     row.id = Some(match &opts.row_key {
-        Some(key) => keyed_id(from, key),
+        Some(key) => keyed_id_for_room(&resolved, from, key),
         None => make_row_id(&resolved, &ts, from, text),
     });
     let mentions = extract_mentions(text);
@@ -347,7 +371,7 @@ pub fn dm(
     let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
     let mut row = ChatRow::new(&ts, from, text);
     row.id = Some(match &opts.row_key {
-        Some(key) => keyed_id(from, key),
+        Some(key) => keyed_id_for_room(&resolved, from, key),
         None => make_row_id(&resolved, &ts, from, text),
     });
     let mut mentions = extract_mentions(text);
@@ -459,7 +483,7 @@ pub fn machine_page(store: &ChatStore, subsystem: &str, recipient: &str, text: &
         return Err(ChatError::InvalidInput("page must be one obligation for this recipient and key".into()));
     }
     let mut row = ChatRow::new(now_ts(), subsystem, text);
-    row.id = Some(keyed_id(subsystem, key));
+    row.id = Some(keyed_id_for_room(&room, subsystem, key));
     row.origin = opts.origin.clone();
     row.extra.insert("dm".into(), seat.clone().into());
     row.extra.insert(crate::tags::FIELD.into(), field.clone());

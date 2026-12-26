@@ -1357,6 +1357,7 @@
         "judge.authorized_write_paths",
         "judge.node_host_writes",
         "judge.hub_host_writes",
+        "judge.whole_delete_roots",
         "judge.stale_git_lock_min_age_s",
         "instructions.max_lines"
       ],

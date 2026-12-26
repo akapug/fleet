@@ -23,6 +23,13 @@ pub const NAME: &str = "handler deadlines";
 pub const ATTEMPT_AGE_NAME: &str = "running attempts";
 /// The most bytes one look reads of the recorder's files (a first look on a full hour, or a look after a long gap).
 const READ_MAX: u64 = 8 << 20;
+/// Aggregation granularity for retained deadline counts: one bucket per half minute (30 s) per op,
+/// keeping memory O(ops * window / 30s) instead of O(calls) under sustained hook traffic.
+const BUCKET_S: i64 = 30;
+
+fn bucket_of(at: f64) -> i64 {
+    (at.floor() as i64).div_euclid(BUCKET_S)
+}
 
 /// Oldest currently running write attempt sampled from the front's attempts table.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,21 +74,55 @@ pub fn deadline_sha() -> String {
 /// One recorded call inside the window: (at epoch s, op, answered handler_deadline).
 pub type DeadlineCall = (f64, String, bool);
 
+type CallBuckets = BTreeMap<i64, BTreeMap<String, (u64, u64)>>;
+type VerbBuckets = BTreeMap<i64, BTreeMap<(String, String), u64>>;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeadlineState {
     pub seen: bool,
-    /// The window's calls, oldest first; None: the folder did not read this look.
-    pub calls: Option<Vec<DeadlineCall>>,
+    /// Per half-minute bucket counts `{bucket -> {op -> (calls, deadlines)}}`; None: the folder did not read this look.
+    buckets: Option<CallBuckets>,
+    /// Monotonic revision bumped whenever `buckets` or `verb_buckets` change (avoids cloning state on each look).
+    pub(super) revision: u64,
     /// {hour file name: [inode, offset]} the next look resumes each file at.
     pub cursor: BTreeMap<String, (u64, u64)>,
     /// (pid, start epoch) of the process serve-phase.json names, for the start window.
     pub start: Option<(u32, f64)>,
-    /// Late calls carrying a routed CLI verb (`(at, op, verb)`), for per-verb attribution on `cli.run`.
-    verb_deadlines: Vec<(f64, String, String)>,
+    /// Late calls carrying a routed CLI verb, aggregated per half-minute bucket: `{bucket -> {(op, verb) -> count}}`.
+    verb_buckets: VerbBuckets,
     /// True once a live running-attempts reader has been sampled on this hub.
     pub attempt_bound: bool,
     /// Oldest currently running write attempt sampled on the last look, or None when 0 attempts are running.
     pub oldest_attempt: Option<RunningAttemptSample>,
+}
+
+#[cfg(test)]
+impl DeadlineState {
+    /// Number of per-window `(bucket, op)` entries held in memory for deadline judging.
+    fn retained_entries(&self) -> usize {
+        self.buckets.as_ref().map_or(0, |bs| bs.values().map(BTreeMap::len).sum())
+    }
+
+    /// Approximate heap bytes retained by the bucketed window state (excluding cursor).
+    fn approx_heap_bytes(&self) -> usize {
+        let calls_b = self.buckets.as_ref().map_or(0, |bs| {
+            bs.values()
+                .map(|ops| {
+                    ops.len() * (std::mem::size_of::<(String, (u64, u64))>() + 16)
+                        + ops.keys().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
+        });
+        let verbs_b = self
+            .verb_buckets
+            .values()
+            .map(|vs| {
+                vs.len() * (std::mem::size_of::<((String, String), u64)>() + 16)
+                    + vs.keys().map(|(o, v)| o.capacity() + v.capacity()).sum::<usize>()
+            })
+            .sum::<usize>();
+        calls_b + verbs_b
+    }
 }
 
 fn is_hour(name: &str) -> bool {
@@ -110,19 +151,35 @@ pub fn read(
     window_s: f64,
     read_max: u64,
 ) -> Option<ReadOut> {
-    let (rows, _verbs, kept) = read_with_verbs(folder, cursor, now, window_s, read_max)?;
+    let mut rows = Vec::new();
+    let kept = scan_journal(folder, cursor, now, window_s, read_max, |at, op, late, _verb| {
+        rows.push((at, op.to_owned(), late));
+    })?;
     Some((rows, kept))
 }
 
-type DetailedReadOut = (Vec<DeadlineCall>, Vec<(f64, String, String)>, BTreeMap<String, (u64, u64)>);
+#[derive(serde::Deserialize)]
+struct RecordLine<'a> {
+    #[serde(default)]
+    at: Option<f64>,
+    #[serde(default, borrow)]
+    op: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    answer_sha256: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    joined: Option<bool>,
+    #[serde(default, borrow)]
+    verb: Option<std::borrow::Cow<'a, str>>,
+}
 
-fn read_with_verbs(
+fn scan_journal(
     folder: &Path,
     cursor: &BTreeMap<String, (u64, u64)>,
     now: f64,
     window_s: f64,
     read_max: u64,
-) -> Option<DetailedReadOut> {
+    mut on_call: impl FnMut(f64, &str, bool, Option<&str>),
+) -> Option<BTreeMap<String, (u64, u64)>> {
     let mut names: Vec<String> = std::fs::read_dir(folder)
         .ok()?
         .filter_map(|e| e.ok())
@@ -133,8 +190,6 @@ fn read_with_verbs(
     let since = now - window_s;
     let first = hour_of(since);
     let deadline_sha = deadline_sha();
-    let mut rows = Vec::new();
-    let mut verbs = Vec::new();
     let mut kept: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut budget = read_max;
     for name in names {
@@ -185,29 +240,23 @@ fn read_with_verbs(
             if !line.windows(4).any(|w| w == b"\"op\"") {
                 continue;
             }
-            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
-            let (Some(at), Some(op)) = (
-                doc.get("at").and_then(|a| a.as_f64()),
-                doc.get("op").and_then(|o| o.as_str()),
-            ) else {
-                continue;
-            };
+            let Ok(doc) = serde_json::from_slice::<RecordLine<'_>>(line) else { continue };
+            let (Some(at), Some(op)) = (doc.at, doc.op.as_deref()) else { continue };
             if (since..=now).contains(&at) {
-                let late = doc.get("answer_sha256").and_then(|s| s.as_str()) == Some(deadline_sha.as_str());
-                let joined = doc.get("joined").and_then(|v| v.as_bool()) == Some(true);
-                if joined && late {
+                let late = doc.answer_sha256.as_deref() == Some(deadline_sha.as_str());
+                if doc.joined == Some(true) && late {
                     continue;
                 }
-                if late {
-                    if let Some(verb) = doc.get("verb").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
-                        verbs.push((at, op.to_owned(), verb.to_owned()));
-                    }
-                }
-                rows.push((at, op.to_owned(), late));
+                let verb = if late {
+                    doc.verb.as_deref().filter(|v| !v.is_empty())
+                } else {
+                    None
+                };
+                on_call(at, op, late, verb);
             }
         }
     }
-    Some((rows, verbs, kept))
+    Some(kept)
 }
 
 pub fn derive(
@@ -221,22 +270,68 @@ pub fn derive(
     let Some(folder) = folder else { return };
     state.seen = true;
     let window = look.deadline_window_s;
-    let Some((rows, verbs, cursor)) = read_with_verbs(folder, &state.cursor, at, window, READ_MAX) else {
-        state.calls = None;
-        state.verb_deadlines.clear();
+    let min_bucket = bucket_of(at - window);
+    let mut added_buckets: CallBuckets = BTreeMap::new();
+    let mut added_verbs: VerbBuckets = BTreeMap::new();
+    let mut saw_new = false;
+    let Some(cursor) = scan_journal(folder, &state.cursor, at, window, READ_MAX, |when, op, late, verb| {
+        saw_new = true;
+        let b = bucket_of(when);
+        let ops = added_buckets.entry(b).or_default();
+        if let Some(counts) = ops.get_mut(op) {
+            counts.0 += 1;
+            if late {
+                counts.1 += 1;
+            }
+        } else {
+            ops.insert(op.to_owned(), (1, u64::from(late)));
+        }
+        if let Some(v) = verb {
+            let vb = added_verbs.entry(b).or_default();
+            *vb.entry((op.to_owned(), v.to_owned())).or_insert(0) += 1;
+        }
+    }) else {
+        if state.buckets.take().is_some() || !state.verb_buckets.is_empty() {
+            state.verb_buckets.clear();
+            state.revision = state.revision.wrapping_add(1);
+        }
         return;
     };
-    let mut calls = state
-        .calls
-        .take()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(when, _, _)| *when >= at - window)
-        .collect::<Vec<_>>();
-    calls.extend(rows);
-    state.calls = Some(calls);
-    state.verb_deadlines.retain(|(when, _, _)| *when >= at - window);
-    state.verb_deadlines.extend(verbs);
+    let mut changed = state.buckets.is_none() || saw_new;
+    let buckets = state.buckets.get_or_insert_with(BTreeMap::new);
+    let before_b = buckets.len();
+    buckets.retain(|&b, _| b >= min_bucket);
+    if buckets.len() != before_b {
+        changed = true;
+    }
+    for (b, ops) in added_buckets {
+        if b < min_bucket {
+            continue;
+        }
+        let target = buckets.entry(b).or_default();
+        for (op, (n, d)) in ops {
+            let entry = target.entry(op).or_insert((0, 0));
+            entry.0 += n;
+            entry.1 += d;
+        }
+    }
+    let before_v = state.verb_buckets.len();
+    state.verb_buckets.retain(|&b, _| b >= min_bucket);
+    if state.verb_buckets.len() != before_v {
+        changed = true;
+    }
+    for (b, verbs) in added_verbs {
+        if b < min_bucket {
+            continue;
+        }
+        let target = state.verb_buckets.entry(b).or_default();
+        for (k, c) in verbs {
+            *target.entry(k).or_insert(0) += c;
+        }
+    }
+    if changed {
+        state.revision = state.revision.wrapping_add(1);
+    }
     state.cursor = cursor;
     if let Some(pid) = phase_pid {
         if state.start.is_none_or(|(p, _)| p != pid) {
@@ -306,7 +401,7 @@ fn deadline_item(state: &DeadlineState, look: &LookSettings, at: f64) -> StackIt
         look.deadline_share_pct,
         fleetd_infra::time::ago_words(window)
     );
-    let Some(calls) = &state.calls else {
+    let Some(buckets) = &state.buckets else {
         return StackItem::new(
             NAME,
             LayerState::Unmeasured,
@@ -316,15 +411,19 @@ fn deadline_item(state: &DeadlineState, look: &LookSettings, at: f64) -> StackIt
     };
     let grace = look.accept_start_grace_s;
     let floor = state.start.map_or(0.0, |(_, s)| s + grace);
+    let min_bucket = bucket_of(at - window);
+    let past_floor = |b: i64| state.start.is_none() || (b * BUCKET_S) as f64 >= floor;
     let mut n: BTreeMap<&str, u64> = BTreeMap::new();
     let mut d: BTreeMap<&str, u64> = BTreeMap::new();
-    for (when, op, late) in calls {
-        if *when < floor || *when < at - window {
+    for (&b, ops) in buckets {
+        if b < min_bucket || !past_floor(b) {
             continue;
         }
-        *n.entry(op.as_str()).or_insert(0) += 1;
-        if *late {
-            *d.entry(op.as_str()).or_insert(0) += 1;
+        for (op, &(calls, late)) in ops {
+            *n.entry(op.as_str()).or_insert(0) += calls;
+            if late > 0 {
+                *d.entry(op.as_str()).or_insert(0) += late;
+            }
         }
     }
     let total: u64 = n.values().sum();
@@ -350,11 +449,13 @@ fn deadline_item(state: &DeadlineState, look: &LookSettings, at: f64) -> StackIt
     let breached = !over.is_empty();
     let shown: Vec<(u64, &str)> = if breached { over } else { worst };
     let mut verb_counts: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
-    for (when, op, verb) in &state.verb_deadlines {
-        if *when < floor || *when < at - window {
+    for (&b, verbs) in &state.verb_buckets {
+        if b < min_bucket || !past_floor(b) {
             continue;
         }
-        *verb_counts.entry(op.as_str()).or_default().entry(verb.as_str()).or_insert(0) += 1;
+        for ((op, verb), &count) in verbs {
+            *verb_counts.entry(op.as_str()).or_default().entry(verb.as_str()).or_insert(0) += count;
+        }
     }
     let words = shown
         .iter()
@@ -541,6 +642,66 @@ mod tests {
             counted1, 2,
             "tick 2 with the budget restored must read the newest file"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: stuck: storing one row per hook call leaks +1.9 MiB/30s in fleetd-front heap under steady load
+    #[test]
+    fn derive_aggregates_12000_calls_into_half_minute_buckets_preserving_verdicts() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-deadlines-buckets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_797_226_800.0;
+        let file = dir.join(format!("{}.jsonl", hour_of(now)));
+        let dl_sha = deadline_sha();
+        {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&file).unwrap());
+            for i in 0..11_400usize {
+                writeln!(w, "{}", serde_json::json!({"at": now - 590.0 + (i as f64) * 0.05, "op": "hook", "answer_sha256": "ok"})).unwrap();
+            }
+            for i in 0..400usize {
+                writeln!(w, "{}", serde_json::json!({"at": now - 580.0 + (i as f64) * 1.4, "op": "chat.read", "answer_sha256": "ok"})).unwrap();
+            }
+            for i in 0..100usize {
+                writeln!(w, "{}", serde_json::json!({"at": now - 580.0 + (i as f64) * 5.5, "op": "ping", "answer_sha256": "ok"})).unwrap();
+            }
+            for i in 0..100usize {
+                let late = i < 10;
+                writeln!(w, "{}", serde_json::json!({
+                    "at": now - 570.0 + (i as f64) * 5.5,
+                    "op": "cli.run",
+                    "verb": "seat",
+                    "answer_sha256": if late { dl_sha.as_str() } else { "ok" },
+                })).unwrap();
+            }
+            w.flush().unwrap();
+        }
+        let look = LookSettings::defaults();
+        let mut state = DeadlineState::default();
+        derive(&mut state, now, &look, Some(&dir), Path::new("/nonexistent"), None);
+        let row = items(&state, &look, now).into_iter().find(|i| i.item == NAME).expect("deadline item");
+        assert_eq!(row.state, LayerState::Broken, "{row:?}");
+        assert!(row.reading.contains("cli.run 10 of 100 (10%) [seat: 10]"), "{}", row.reading);
+        let entries = state.retained_entries();
+        let bytes = state.approx_heap_bytes();
+        eprintln!("DEADLINES_BUCKET_MEM: entries={entries} approx_heap_bytes={bytes}");
+        assert!(entries <= 120, "12,000 calls across 4 ops x 20 half-minute buckets must hold <= 120 entries, held {entries}");
+        assert!(bytes < 16 * 1024, "12,000 calls must hold < 16 KiB heap, held {bytes} B");
+
+        // Advance past window with 1 healthy call: expired buckets prune cleanly and verdict flips Ok.
+        let later = now + 660.0;
+        let file2 = dir.join(format!("{}.jsonl", hour_of(later)));
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&file2).unwrap();
+        writeln!(f, "{}", serde_json::json!({"at": later - 5.0, "op": "ping", "answer_sha256": "ok"})).unwrap();
+        drop(f);
+        derive(&mut state, later, &look, Some(&dir), Path::new("/nonexistent"), None);
+        let row2 = items(&state, &look, later).into_iter().find(|i| i.item == NAME).expect("deadline item");
+        assert_eq!(row2.state, LayerState::Ok, "{row2:?}");
+        assert!(row2.reading.contains("0 deadline(s) in 1 calls"), "{}", row2.reading);
+        assert!(state.retained_entries() <= 4, "expired buckets must prune, held {}", state.retained_entries());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

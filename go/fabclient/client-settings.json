@@ -8,6 +8,7 @@
   "client.ssh_master_unit_s": 3,
   "client.wait_carrier_s": 30,
   "client.follow_patience_s": 1800,
+  "client.job_silent_min": 5,
   "client.follow_reconnect_window_ms": 30000,
   "client.follow_reconnect_lead_ms": 2000,
   "client.follow_reconnect_cap_ms": 120000,

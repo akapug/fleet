@@ -226,6 +226,7 @@ struct TextMentions {
     review: crate::reach::ReviewAskText,
     /// `address::declared_fyi(text) && !address::declared_act(text)` computed once at fold time for zero-span `owed_batch`.
     declared_fyi_only: bool,
+    mixed_act_fyi: bool,
     /// `address::declared_act(text) || text.contains(pending::INVITE_TAG)` computed once at fold time.
     explicit_ask: bool,
     /// `reach::closed_meld_outcome(text)` computed once at fold time.
@@ -253,13 +254,16 @@ fn at_runs(text: &str) -> Vec<String> {
 fn scan_text_mentions(text: &str) -> TextMentions {
     let review = crate::reach::scan_review_ask_text(text);
     let declared_act = address::declared_act(text);
-    let declared_fyi_only = address::declared_fyi(text) && !declared_act;
+    let declared_fyi = address::declared_fyi(text);
+    let declared_fyi_only = declared_fyi && !declared_act;
+    let mixed_act_fyi = declared_act && declared_fyi && !address::lead_act_fyi(text).1.is_empty();
     let explicit_ask = declared_act || text.contains(crate::pending::INVITE_TAG);
     let closed_meld_outcome = crate::reach::closed_meld_outcome(text);
     if !text.as_bytes().contains(&b'@') {
         return TextMentions {
             review,
             declared_fyi_only,
+            mixed_act_fyi,
             explicit_ask,
             closed_meld_outcome,
             ..TextMentions::default()
@@ -310,6 +314,7 @@ fn scan_text_mentions(text: &str) -> TextMentions {
         broadcast,
         review,
         declared_fyi_only,
+        mixed_act_fyi,
         explicit_ask,
         closed_meld_outcome,
     }
@@ -354,6 +359,7 @@ struct FoldRow {
     origin: Option<String>,
     foreign: bool,
     helper: Option<String>,
+    has_closes: bool,
     mentions: TextMentions,
     tagged: Option<Value>,
 }
@@ -390,6 +396,7 @@ impl<'de> serde::Deserialize<'de> for FoldRow {
                         "origin" => r.origin = as_opt_str(map.next_value()?),
                         "foreign" => r.foreign = map.next_value::<Option<IgnoredAny>>()?.is_some(),
                         "helper" => r.helper = as_opt_str(map.next_value()?),
+                        "closes" => r.has_closes = map.next_value::<Value>()?.is_object(),
                         "tagged" => r.tagged = Some(map.next_value()?),
                         "text" => r.mentions = map.next_value()?,
                         _ => { map.next_value::<IgnoredAny>()?; }
@@ -610,20 +617,21 @@ impl FoldRow {
 }
 
 const NO_TS_EPOCH: i64 = i64::MIN;
-const SLOT_REVIEW_ASK: u8 = 1 << 0;
-const SLOT_CUSTOM_DM_DISPLAY: u8 = 1 << 1;
-const SLOT_HAS_DM: u8 = 1 << 2;
-const SLOT_DECLARED_FYI_ONLY: u8 = 1 << 3;
-const SLOT_NEEDS_ROW_RECIPIENT: u8 = 1 << 4;
-const SLOT_EXPLICIT_ASK: u8 = 1 << 5;
-const SLOT_CLOSED_MELD_OUTCOME: u8 = 1 << 6;
-const SLOT_HELPER_DM: u8 = 1 << 7;
+const SLOT_REVIEW_ASK: u16 = 1 << 0;
+const SLOT_CUSTOM_DM_DISPLAY: u16 = 1 << 1;
+const SLOT_HAS_DM: u16 = 1 << 2;
+const SLOT_DECLARED_FYI_ONLY: u16 = 1 << 3;
+const SLOT_NEEDS_ROW_RECIPIENT: u16 = 1 << 4;
+const SLOT_EXPLICIT_ASK: u16 = 1 << 5;
+const SLOT_CLOSED_MELD_OUTCOME: u16 = 1 << 6;
+const SLOT_HELPER_DM: u16 = 1 << 7;
+const SLOT_HAS_CLOSES: u16 = 1 << 8;
 
 struct OweSlot {
     room: u32, start: u64, end: u64,
     rid: Arc<str>, frm: u32, frm_fold: u32, key: Option<i128>, to: SmallIds,
     ts_epoch: i64,
-    flags: u8,
+    flags: u16,
 }
 
 impl OweSlot {
@@ -636,6 +644,7 @@ impl OweSlot {
     fn explicit_ask(&self) -> bool { (self.flags & SLOT_EXPLICIT_ASK) != 0 }
     fn closed_meld_outcome(&self) -> bool { (self.flags & SLOT_CLOSED_MELD_OUTCOME) != 0 }
     fn is_helper_dm(&self) -> bool { (self.flags & SLOT_HELPER_DM) != 0 }
+    fn has_closes(&self) -> bool { (self.flags & SLOT_HAS_CLOSES) != 0 }
 }
 
 struct FoldRoomCtx<'a> {
@@ -900,8 +909,9 @@ impl OwedIndex {
         let dm_unparseable = has_dm && row.dm.as_ref().and_then(|v| canonical(&py_str(v))).is_none();
         let needs_row_recipient = custom_dm_display
             || dm_unparseable
-            || (has_dm && !room.starts_with(DM_PREFIX));
-        let mut flags = 0u8;
+            || (has_dm && !room.starts_with(DM_PREFIX))
+            || row.mentions.mixed_act_fyi;
+        let mut flags = 0u16;
         if row.is_review_ask() { flags |= SLOT_REVIEW_ASK; }
         if custom_dm_display { flags |= SLOT_CUSTOM_DM_DISPLAY; }
         if has_dm { flags |= SLOT_HAS_DM; }
@@ -910,6 +920,7 @@ impl OwedIndex {
         if row.mentions.explicit_ask || row.has_paged_ask() { flags |= SLOT_EXPLICIT_ASK; }
         if row.mentions.closed_meld_outcome { flags |= SLOT_CLOSED_MELD_OUTCOME; }
         if row.is_helper_dm() { flags |= SLOT_HELPER_DM; }
+        if row.has_closes { flags |= SLOT_HAS_CLOSES; }
         let idx = self.slots.len() as u32;
         self.slots.push(OweSlot {
             room: room_id, start, end,
@@ -1263,7 +1274,7 @@ fn open_log(store: &ChatStore, room: &str) -> std::io::Result<(File, std::fs::Me
     Ok((fh, meta))
 }
 
-type OpenFiles = HashMap<String, Result<(u64, u64, u64, bool, File), &'static str>>;
+pub(crate) type OpenFiles = HashMap<String, Result<(u64, u64, u64, bool, File), &'static str>>;
 
 /// `(dev, ino, room_gen, start, end)` of one room line: survives append-only growth on the same inode while
 /// invalidating immediately on rotation, replacement, truncation, or non-incremental refold.
@@ -1540,19 +1551,21 @@ fn resolve_slot(
 }
 
 /// Pre-filtered owed-index output for `reach::sweep`: `owed_keys`, `active` reviewer queue totals, and
-/// exact 1-based `review_positions` are folded in-memory from `OweSlot` + `AckMap`, while only the
-/// actionable (non-ancient, unlatched, past-threshold) slots read their row spans from disk.
+/// exact 1-based `review_positions` are folded in-memory from `OweSlot` + `AckMap`, while candidate
+/// non-ancient, unlatched, past-threshold slots are returned as metadata (`OweMeta`) so `reach.rs`
+/// lazily loads room-log spans ONLY for rows that survive eligibility + reach/unanswered checks.
 #[derive(Default)]
 pub(crate) struct ReachSweepData {
-    pub owes: Vec<Owe>,
+    pub owes: Vec<OweMeta>,
     pub owed_keys: BTreeSet<String>,
     pub active: BTreeMap<String, usize>,
     pub review_positions: HashMap<(String, String), usize>,
 }
 
-/// Scoped owed-index query for `reach::sweep`: computes `owed_keys`, `active` reviewer queues, and
-/// exact review `queue_position`s without reading room-log spans for ancient, already-latched, or
-/// not-yet-due rows, resolving from disk only rows that can produce a `review_wait` or `reach_overdue`.
+/// Scoped metadata-first owed-index query for `reach::sweep`: computes `owed_keys`, `active` reviewer
+/// queues, and exact review `queue_position`s without reading room-log spans from disk; returns
+/// `OweMeta` for non-ancient, unlatched, past-threshold candidates so `reach.rs` skips disk span reads
+/// for already-reached, FYI-only, `ASK_CLOSE`, and closed-meld rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_reach_sweep(
     store: &ChatStore,
@@ -1585,18 +1598,43 @@ pub(crate) fn query_reach_sweep(
     surviving.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut out = ReachSweepData::default();
-    let mut files: OpenFiles = HashMap::new();
     for (ts, rid, s, to) in surviving {
         let age_s = (now - ts as f64).max(0.0);
         let ancient = max_age_s > 0 && age_s > max_age_s as f64;
-        let (sl_room, sl_frm, sl_start, sl_end, is_review, custom_dm) = {
+        let (
+            sl_room,
+            sl_frm,
+            sl_start,
+            sl_end,
+            is_review,
+            has_dm,
+            custom_dm,
+            declared_fyi_only,
+            explicit_ask,
+            closed_meld_outcome,
+            helper_dm,
+            has_closes,
+        ) = {
             let sl = &idx.slots[s];
-            (sl.room, sl.frm, sl.start, sl.end, sl.is_review_ask(), sl.has_custom_dm_display())
+            (
+                sl.room,
+                sl.frm,
+                sl.start,
+                sl.end,
+                sl.is_review_ask(),
+                sl.has_dm(),
+                sl.has_custom_dm_display(),
+                sl.declared_fyi_only(),
+                sl.explicit_ask(),
+                sl.closed_meld_outcome(),
+                sl.is_helper_dm(),
+                sl.has_closes(),
+            )
         };
         let frm_name = idx.strings.resolve(sl_frm);
         let review_overdue = reroute_s > 0 && age_s >= reroute_s as f64;
         let reach_overdue = reach_s > 0 && age_s >= reach_s as f64;
-        let mut need_span = false;
+        let mut need_candidate = false;
         for cf in &to {
             let Some(shown) = keys.get(cf) else { continue };
             if !frm_name.is_empty() && crate::names::recipient_matches(cf, frm_name) {
@@ -1612,73 +1650,75 @@ pub(crate) fn query_reach_sweep(
                 };
                 if !ancient && review_overdue && (custom_dm || !latch.contains_key(&format!("review:{rid}:{shown_fold}"))) {
                     out.review_positions.insert((rid.to_string(), cf.clone()), place);
-                    need_span = true;
+                    need_candidate = true;
                 }
             }
             if !ancient && reach_overdue && (custom_dm || !latch.contains_key(&format!("{rid}:{shown_fold}"))) {
-                need_span = true;
+                need_candidate = true;
             }
         }
-        if !need_span {
+        if !need_candidate {
             continue;
         }
         let room_owned = idx.strings.resolve(sl_room).to_string();
         let frm_owned = idx.strings.resolve(sl_frm).to_string();
-        let (dev, ino, room_gen, seen_size, head_probe) = idx.rooms.get(&room_owned).map_or(
-            (0, 0, 0, 0, Vec::new()),
-            |st| (st.dev, st.ino, st.room_gen, st.seen_size, st.head_probe.clone()),
-        );
-        match read_row_span(
-            store,
-            &mut files,
-            &mut idx.cache,
-            &room_owned,
+        let (dev, ino) = idx.rooms.get(&room_owned).map_or((0, 0), |st| (st.dev, st.ino));
+        out.owes.push(OweMeta {
+            room: room_owned,
             dev,
             ino,
-            room_gen,
-            seen_size,
-            &head_probe,
-            sl_start,
-            sl_end,
-        ) {
-            Ok(row) => out.owes.push(Owe {
-                room: room_owned,
-                dev,
-                ino,
-                end: sl_end,
-                rid: rid.to_string(),
-                frm: frm_owned,
-                to,
-                row,
-            }),
-            Err(why) => faults.push(mk_fault("row", &room_owned, why)),
-        }
+            start: sl_start,
+            end: sl_end,
+            rid: rid.to_string(),
+            frm: frm_owned,
+            to,
+            ts_epoch: Some(ts),
+            is_review_ask: is_review,
+            has_dm,
+            has_custom_dm_display: custom_dm,
+            declared_fyi_only,
+            explicit_ask,
+            closed_meld_outcome,
+            room_meld_closed: false,
+            helper_dm,
+            has_closes,
+            row: None,
+        });
     }
     out
 }
 
-/// Scoped owed-index query for `reach::read(..., Some(sender), now)`: resolves only `sender`'s own
-/// outbound rows addressed to `roster_names`, plus peer review-ask rows only for the specific
-/// reviewers `sender` currently has an open review ask targeting (so `queue_position` matches the
-/// full-fleet scan identically without touching unrelated rooms or thrashing `ack_tails`).
+/// Metadata-first owed-index output for `reach::read(..., Some(sender), now)` (`chat.pending`):
+/// computes `active` reviewer queues and exact 1-based `review_positions` across `sender` and peer
+/// review asks in pure memory from `OweSlot` (zero disk span reads for peer review asks!) and returns
+/// `OweMeta` for `sender`'s own rows so `reach.rs` lazily loads spans ONLY for active review asks and
+/// unreached `reach_overdue` rows.
+#[derive(Default)]
+pub(crate) struct ReachSenderData {
+    pub owes: Vec<OweMeta>,
+    pub active: BTreeMap<String, usize>,
+    pub review_positions: HashMap<(String, String), usize>,
+}
+
+/// Scoped metadata-first owed-index query for `reach::read(..., Some(sender), now)`.
 pub(crate) fn query_reach_for_sender(
     store: &ChatStore,
     sender_canon: &str,
     roster_names: &BTreeSet<String>,
     faults: &mut Vec<Fault>,
-) -> Vec<Owe> {
+) -> ReachSenderData {
     if sender_canon.is_empty() || roster_names.is_empty() {
-        return Vec::new();
+        return ReachSenderData::default();
     }
     let idx_arc = store_index(&store.chat_dir);
     let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
     idx.catch_up(store, faults);
     let idx = &mut *idx;
     idx.cache.resize(store.settings().usize("chat.owed_row_cache_bytes"));
-    let Some(sender_id) = idx.strings.get(sender_canon) else { return Vec::new() };
+    let Some(sender_id) = idx.strings.get(sender_canon) else { return ReachSenderData::default() };
     let mut roster_ids: Vec<u32> = roster_names.iter().filter_map(|n| idx.strings.get(n)).collect();
     if roster_ids.is_empty() {
-        return Vec::new();
+        return ReachSenderData::default();
     }
     roster_ids.sort_unstable();
     roster_ids.dedup();
@@ -1692,43 +1732,121 @@ pub(crate) fn query_reach_for_sender(
         }
     }
     if mine_picked.is_empty() {
-        return Vec::new();
+        return ReachSenderData::default();
     }
     let mine_slots = idx.sort_slots(mine_picked);
     let mut acks_by_room: HashMap<u32, Arc<crate::pending::AckMap>> = HashMap::new();
-    let mut files: OpenFiles = HashMap::new();
-    let mut out = Vec::with_capacity(mine_slots.len());
+    let mut out = ReachSenderData::default();
     let mut reviewers_needed: Vec<u32> = Vec::new();
+    type ReviewRow = (i64, Arc<str>, bool, String, BTreeSet<String>);
+    let mut review_rows: Vec<ReviewRow> = Vec::new();
     for s in mine_slots {
-        let is_review = idx.slots[s].is_review_ask();
-        if let Some(owe) = resolve_slot(store, idx, s, None, &mut acks_by_room, &mut files, faults) {
-            if is_review && crate::pending::epoch(owe.row.get("ts")).is_some() {
-                for cf in owe.to.iter().filter(|cf| cf.as_str() != sender_canon && roster_names.contains(cf.as_str())) {
-                    if let Some(rid) = idx.strings.get(cf) {
-                        insert_sorted(&mut reviewers_needed, rid);
+        let Some(to) = resolve_slot_to(store, idx, s, None, &mut acks_by_room, faults) else {
+            continue;
+        };
+        let (
+            sl_room,
+            sl_frm,
+            sl_start,
+            sl_end,
+            ts_epoch,
+            is_review,
+            has_dm,
+            declared_fyi_only,
+            explicit_ask,
+            closed_meld_outcome,
+            helper_dm,
+            has_closes,
+            rid_arc,
+        ) = {
+            let sl = &idx.slots[s];
+            (
+                sl.room,
+                sl.frm,
+                sl.start,
+                sl.end,
+                sl.ts_epoch(),
+                sl.is_review_ask(),
+                sl.has_dm(),
+                sl.declared_fyi_only(),
+                sl.explicit_ask(),
+                sl.closed_meld_outcome(),
+                sl.is_helper_dm(),
+                sl.has_closes(),
+                Arc::clone(&sl.rid),
+            )
+        };
+        let room_owned = idx.strings.resolve(sl_room).to_string();
+        let frm_owned = idx.strings.resolve(sl_frm).to_string();
+        let (dev, ino) = idx.rooms.get(&room_owned).map_or((0, 0), |st| (st.dev, st.ino));
+        if is_review {
+            if let Some(ts) = ts_epoch {
+                for cf in to.iter().filter(|cf| cf.as_str() != sender_canon && roster_names.contains(cf.as_str())) {
+                    if let Some(rid_id) = idx.strings.get(cf) {
+                        insert_sorted(&mut reviewers_needed, rid_id);
+                    }
+                }
+                review_rows.push((ts, Arc::clone(&rid_arc), true, frm_owned.clone(), to.clone()));
+            }
+        }
+        out.owes.push(OweMeta {
+            room: room_owned,
+            dev,
+            ino,
+            start: sl_start,
+            end: sl_end,
+            rid: rid_arc.to_string(),
+            frm: frm_owned,
+            to,
+            ts_epoch,
+            is_review_ask: is_review,
+            has_dm,
+            has_custom_dm_display: false,
+            declared_fyi_only,
+            explicit_ask,
+            closed_meld_outcome,
+            room_meld_closed: false,
+            helper_dm,
+            has_closes,
+            row: None,
+        });
+    }
+    if !reviewers_needed.is_empty() {
+        let mut peer_picked = BTreeSet::new();
+        for &rid in &reviewers_needed {
+            if let Some(sids) = idx.by_to.get(&rid) {
+                for &s in sids {
+                    let sl = &idx.slots[s as usize];
+                    if sl.is_review_ask() && sl.frm != sender_id && sl.to.contains_sorted(rid) {
+                        peer_picked.insert(s as usize);
                     }
                 }
             }
-            out.push(owe);
+        }
+        for s in peer_picked {
+            let Some(ts) = idx.slots[s].ts_epoch() else { continue };
+            let Some(to) = resolve_slot_to(store, idx, s, None, &mut acks_by_room, faults) else {
+                continue;
+            };
+            let sl = &idx.slots[s];
+            let frm_owned = idx.strings.resolve(sl.frm).to_string();
+            review_rows.push((ts, Arc::clone(&sl.rid), false, frm_owned, to));
         }
     }
-    if reviewers_needed.is_empty() {
-        return out;
-    }
-    let mut peer_picked = BTreeSet::new();
-    for &rid in &reviewers_needed {
-        if let Some(sids) = idx.by_to.get(&rid) {
-            for &s in sids {
-                let sl = &idx.slots[s as usize];
-                if sl.is_review_ask() && sl.frm != sender_id && sl.to.contains_sorted(rid) {
-                    peer_picked.insert(s as usize);
-                }
+    review_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, rid, is_mine, frm, to) in review_rows {
+        for cf in &to {
+            if !roster_names.contains(cf.as_str()) || crate::names::recipient_matches(cf, &frm) {
+                continue;
             }
-        }
-    }
-    for s in idx.sort_slots(peer_picked) {
-        if let Some(owe) = resolve_slot(store, idx, s, None, &mut acks_by_room, &mut files, faults) {
-            out.push(owe);
+            let place = {
+                let n = out.active.entry(cf.clone()).or_default();
+                *n += 1;
+                *n
+            };
+            if is_mine {
+                out.review_positions.insert((rid.to_string(), cf.clone()), place);
+            }
         }
     }
     out
@@ -1744,24 +1862,27 @@ pub(crate) fn warm_index(store: &ChatStore) {
 }
 
 /// Lightweight in-memory owed slot metadata for batch count/age queries (`owed_counts`, `oldest_owed_at`,
-/// `comms_owed`). Populates `row` from disk ONLY for rare edge-case slots that need full JSON
-/// inspection (custom `dm_display`, non-alnum `@` mentions, non-DM rows carrying `dm`, multi-alias mentions
-/// of the same seat in one row, or open explicit asks in Layer-7 comms mode).
+/// `comms_owed`, `open_asks`, `owed_items`, `pending_from`, `reach::read`). Populates `row` from disk
+/// ONLY for rare edge-case slots that need full JSON inspection.
 pub(crate) struct OweMeta {
     pub room: String,
     pub dev: u64,
     pub ino: u64,
+    pub start: u64,
     pub end: u64,
     pub rid: String,
     pub frm: String,
     pub to: BTreeSet<String>,
     pub ts_epoch: Option<i64>,
+    pub is_review_ask: bool,
     pub has_dm: bool,
+    pub has_custom_dm_display: bool,
     pub declared_fyi_only: bool,
     pub explicit_ask: bool,
     pub closed_meld_outcome: bool,
     pub room_meld_closed: bool,
     pub helper_dm: bool,
+    pub has_closes: bool,
     pub row: Option<Row>,
 }
 
@@ -1824,12 +1945,14 @@ pub(crate) fn query_batch_meta_with(
                 sl_start,
                 sl_end,
                 ts_epoch,
+                is_review_ask,
                 has_dm,
                 declared_fyi_only,
                 needs_row_flag,
                 explicit_ask,
                 closed_meld_outcome,
                 helper_dm,
+                has_closes,
                 rid_owned,
             ) = {
                 let sl = &idx.slots[s];
@@ -1839,12 +1962,14 @@ pub(crate) fn query_batch_meta_with(
                     sl.start,
                     sl.end,
                     sl.ts_epoch(),
+                    sl.is_review_ask(),
                     sl.has_dm(),
                     sl.declared_fyi_only(),
                     sl.needs_row_recipient(),
                     sl.explicit_ask(),
                     sl.closed_meld_outcome(),
                     sl.is_helper_dm(),
+                    sl.has_closes(),
                     sl.rid.to_string(),
                 )
             };
@@ -1859,8 +1984,7 @@ pub(crate) fn query_batch_meta_with(
                 (0, 0, 0, 0, Vec::new()),
                 |st| (st.dev, st.ino, st.room_gen, st.seen_size, st.head_probe.clone()),
             );
-            let need_comms_ask_row = comms_mode && explicit_ask && !closed_meld_outcome && !meld_closed;
-            let row = if needs_row_flag || multi_alias || need_comms_ask_row || need_row_text {
+            let row = if needs_row_flag || multi_alias || need_row_text {
                 match read_row_span(
                     store,
                     &mut files,
@@ -1887,23 +2011,59 @@ pub(crate) fn query_batch_meta_with(
                 room: room_owned,
                 dev,
                 ino,
+                start: sl_start,
                 end: sl_end,
                 rid: rid_owned,
                 frm: frm_owned,
                 to,
                 ts_epoch,
+                is_review_ask,
                 has_dm,
+                has_custom_dm_display: false,
                 declared_fyi_only,
                 explicit_ask,
                 closed_meld_outcome,
                 room_meld_closed: meld_closed,
                 helper_dm,
+                has_closes,
                 row,
             });
         }
         results.push(out);
     }
     results
+}
+
+/// Lazily load full JSON row text for one surviving [`OweMeta`] slot (used by `inbox::owed_batch` so
+/// Layer-7 `comms_owed` never opens or decodes room files for historical `acted`, `baselined`,
+/// self-sent, service-sender, or closed-meld `[ACT]` slots).
+pub(crate) fn load_meta_row(
+    store: &ChatStore,
+    files: &mut OpenFiles,
+    owe: &OweMeta,
+) -> Result<Row, &'static str> {
+    const ROTATED: &str = "rotated or unreadable since the ledger read it";
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let (room_gen, seen_size, head_probe) = match idx.rooms.get(&owe.room) {
+        Some(st) if st.dev == owe.dev && st.ino == owe.ino => {
+            (st.room_gen, st.seen_size, st.head_probe.clone())
+        }
+        _ => return Err(ROTATED),
+    };
+    read_row_span(
+        store,
+        files,
+        &mut idx.cache,
+        &owe.room,
+        owe.dev,
+        owe.ino,
+        room_gen,
+        seen_size,
+        &head_probe,
+        owe.start,
+        owe.end,
+    )
 }
 
 /// Which of `rooms` are minted melds that are closed, by the verdict the comms counts cache per room.

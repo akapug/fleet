@@ -80,6 +80,11 @@ func main() {
 		os.Exit(2)
 	}
 	verb := os.Args[1]
+	// A statusLine command: redrawn in every pane, so ahead of everything that reads or dials.
+	if verb == "statusline" {
+		runStatusline(os.Args[2:])
+		return
+	}
 	if verb == "install-console-url" && len(os.Args) == 2 {
 		hostname, _ := os.Hostname()
 		fmt.Println(installConsoleURL(filepath.Join(os.Getenv("HOME"), ".fleet", "_global"), hostname))
@@ -998,6 +1003,17 @@ func callOp(sockPath, keyFile string, timeout time.Duration, req proto.Request) 
 // callOpTo is callOp for a list read: with out set, an answer past one page is written to out page by page as it arrives,
 // and what returns is the rest of it (sock.CallPaged).
 func callOpTo(sockPath, keyFile string, timeout time.Duration, req proto.Request, out io.Writer) (proto.Response, error) {
+	if req.Op == "settings.cli_read" && keyFile == "" && os.Getenv("FLEETD_KEY_FILE") == "" {
+		if sockPath == "" {
+			sockPath = sock.Resolve()
+		}
+		c, err := sock.Dial(sockPath, timeout)
+		if err != nil {
+			return proto.Response{}, err
+		}
+		defer c.Close()
+		return c.CallOrDefer(sockPath, req, timeout, out)
+	}
 	sockPath, key, err := callTarget(sockPath, keyFile)
 	if err != nil {
 		return proto.Response{}, err
@@ -1910,7 +1926,7 @@ func runChatPost(verb string, args []string) {
 	}
 	valued := map[string]bool{"--room": true, "--dm": true, "--reply-to": true, "--seat": true, "--idempotency-key": true,
 		"--foreign-service": true, "--foreign-channel": true, "--foreign-author": true, "--foreign-id": true, "--hold-why": true}
-	t := chatScan(args, valued, false)
+	t := chatStdinAfterOperand(chatScan(args, valued, false), verb)
 	if len(t.rest) > 0 && t.rest[0] == "--read" || verb == "dm" && chatHas(t.rest, "--read") {
 		passed := []string{"--sock", t.sock, "--key-file", t.keyFile, "--dm"}
 		readValued := map[string]bool{"--last": true, "--limit": true, "--since": true, "--after": true, "--recent": true, "--id": true, "--seat": true}
@@ -2154,6 +2170,13 @@ func chatStdinBody(t *chatTransport, verb string) {
 		os.Exit(2)
 	}
 	t.rest = []string{body}
+}
+
+func chatStdinAfterOperand(t chatTransport, verb string) chatTransport {
+	if n := len(t.rest); verb != "post" && n > 1 && t.rest[n-1] == "--stdin" && chatNoText(t.rest[:n-1], verb) {
+		t.rest, t.stdin = t.rest[:n-1], true
+	}
+	return t
 }
 
 // chatNoText says the line ends before a body starts: only flags, and the operand a reply or dm opens with.
@@ -2675,7 +2698,7 @@ func runChatWait(args []string) {
 			ackUntil, bounded := time.Now().Add(chatPatience), !carryUntil.IsZero()
 			if bounded && until.Before(ackUntil) {
 				// A carry owed bounds the acknowledgement by the loop's one cutoff, the earlier of the carry window and
-				// --timeout (fleet-demorb-codex, meld-1795650172, meld-1795650609).
+				// --timeout (fleet-demotb-codex, meld-1795650172, meld-1795650609).
 				ackUntil = until
 			}
 			if *data.Ring == printed {

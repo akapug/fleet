@@ -285,30 +285,56 @@ impl Drop for Looping<'_> {
     }
 }
 
-/// How long a kept thread waits for its next connection before it ends.
+/// How long a kept thread waits for its next call before it ends.
 const KEPT_THREAD_IDLE: Duration = Duration::from_secs(10);
 
 type Call = (Arc<AdmissionSlot>, UnixStream);
 
-/// The threads of one accept loop that wait for their next connection. `calls` never holds more than `waiting`, so a
-/// connection handed over always has a waiting thread, and none ever stands behind a call that runs.
-#[derive(Default)]
-struct Kept {
+struct Kept<T> {
     waiting: usize,
-    calls: VecDeque<Call>,
+    calls: VecDeque<T>,
     closed: bool,
 }
 
-#[derive(Default)]
-struct KeptThreads(Mutex<Kept>, Condvar);
+/// Threads whose call ended and that wait for the next one (a connection, a duty's body). `calls` never holds more than
+/// `waiting`, so a call handed over always has a waiting thread, and none ever stands behind a call that runs.
+pub struct KeptThreads<T>(Mutex<Kept<T>>, Condvar);
 
-impl KeptThreads {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
+impl<T> Default for KeptThreads<T> {
+    fn default() -> Self {
+        Self(Mutex::new(Kept { waiting: 0, calls: VecDeque::new(), closed: false }), Condvar::new())
+    }
+}
+
+impl<T: Send + 'static> KeptThreads<T> {
+    /// Run `each` on `call` now: on a thread that waits, else on a new one from `fresh`. A thread whose `each` said true
+    /// waits a few seconds for the next call when fewer than `most` do.
+    pub fn run<F>(self: &Arc<Self>, call: T, most: usize, fresh: std::thread::Builder, each: F) -> io::Result<()>
+    where
+        F: Fn(T) -> bool + Send + 'static,
+    {
+        let Some(call) = self.hand(call) else { return Ok(()) };
+        let kept = Arc::clone(self);
+        fresh.spawn(move || {
+            let mut call = Some(call);
+            while let Some(now) = call.take() {
+                if !each(now) {
+                    return;
+                }
+                call = kept.next(most);
+            }
+        })?;
+        Ok(())
+    }
+}
+
+impl<T> KeptThreads<T> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Kept<T>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Give `call` to a waiting thread, or back when none is free for it.
-    fn hand(&self, call: Call) -> Option<Call> {
+    fn hand(&self, call: T) -> Option<T> {
         let mut kept = self.lock();
         if kept.waiting <= kept.calls.len() {
             return Some(call);
@@ -318,8 +344,8 @@ impl KeptThreads {
         None
     }
 
-    /// The next connection for a thread whose last one ended; None ends the thread.
-    fn next(&self, most: usize) -> Option<Call> {
+    /// The next call for a thread whose last one ended; None ends the thread.
+    fn next(&self, most: usize) -> Option<T> {
         let mut kept = self.lock();
         if kept.closed || kept.waiting >= most {
             return None;
@@ -335,7 +361,7 @@ impl KeptThreads {
 }
 
 /// Ends the waiting threads on every way `serve_draining` returns: they hold the handler, and with it the service.
-struct Close(Arc<KeptThreads>);
+struct Close(Arc<KeptThreads<Call>>);
 
 impl Drop for Close {
     fn drop(&mut self) {
@@ -513,20 +539,14 @@ impl Acceptor {
                 park_state: AtomicU8::new(PARK_ACTIVE),
                 peer,
             });
-            let Some(call) = kept.hand((slot, stream)) else {
-                continue;
-            };
-            let (cb, kept) = (Arc::clone(&handle), Arc::clone(&kept));
-            let spawned = std::thread::Builder::new()
+            let cb = Arc::clone(&handle);
+            let fresh = std::thread::Builder::new()
                 .name(self.limits.thread_name.clone())
-                .stack_size(self.limits.conn_stack_bytes)
-                .spawn(move || {
-                    let mut call = Some(call);
-                    while let Some((slot, stream)) = call.take() {
-                        cb(slot, stream);
-                        call = kept.next(most);
-                    }
-                });
+                .stack_size(self.limits.conn_stack_bytes);
+            let spawned = kept.run((slot, stream), most, fresh, move |(slot, stream)| {
+                cb(slot, stream);
+                true
+            });
             if let Err(e) = spawned {
                 eprintln!(
                     "{}: no thread for a connection: {e}",

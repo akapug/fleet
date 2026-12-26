@@ -831,7 +831,7 @@ fn fired_text(row: &Row) -> String {
 
 fn withheld_text(row: &Row) -> String {
     let mut parts: Vec<String> = Vec::new();
-    for why in ["budget", "cap", "cooled"] {
+    for why in ["budget", "cap", "cooled", "static"] {
         let ids = withheld_ids(row, why);
         if ids.is_empty() {
             continue;
@@ -909,6 +909,9 @@ fn render_turns(
         let mut head = format!("  {arrival} turn {}", row_turn(row));
         if let Some(sess) = row_str(row, "session").filter(|s| !s.is_empty()) {
             let _ = write!(head, "  session {sess}");
+        }
+        if let Some(b) = row.get("bytes").and_then(Value::as_u64) {
+            let _ = write!(head, "  {b}B");
         }
         out.push(head);
         out.push(format!("    fired: {}", fired_text(row)));
@@ -991,6 +994,10 @@ fn stats(by_seat: &BTreeMap<String, Vec<Row>>, hours: f64, dir: &Path) -> Value 
                     .unwrap_or(0)
             })
             .collect();
+        let bytes_vals: Vec<usize> = turns
+            .iter()
+            .filter_map(|r| r.get("bytes").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()))
+            .collect();
         let mut buckets: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut top: BTreeMap<String, usize> = BTreeMap::new();
         for r in &turns {
@@ -1037,19 +1044,26 @@ fn stats(by_seat: &BTreeMap<String, Vec<Row>>, hours: f64, dir: &Path) -> Value 
             .into_iter()
             .map(|(k, v)| (k, json!(v)))
             .collect();
-        seats.insert(
-            key.clone(),
-            json!({
-                "turns": n,
-                "fired_mean": mean(&fired),
-                "fired_p95": p95(&fired),
-                "withheld_turns": Value::Object(withheld_turns),
-                "withheld_pct": Value::Object(withheld_pct),
-                "withheld_entries": Value::Object(withheld_entries),
-                "top_withheld": Value::Array(top_withheld.into_iter().map(|(k, v)| json!([k, v])).collect()),
-                "checks": Value::Object(checks_map),
-            }),
-        );
+        let mut seat_obj = json!({
+            "turns": n,
+            "fired_mean": mean(&fired),
+            "fired_p95": p95(&fired),
+            "withheld_turns": Value::Object(withheld_turns),
+            "withheld_pct": Value::Object(withheld_pct),
+            "withheld_entries": Value::Object(withheld_entries),
+            "top_withheld": Value::Array(top_withheld.into_iter().map(|(k, v)| json!([k, v])).collect()),
+            "checks": Value::Object(checks_map),
+        });
+        if !bytes_vals.is_empty() {
+            let total: usize = bytes_vals.iter().sum();
+            if let Some(m) = seat_obj.as_object_mut() {
+                m.insert("bytes_turns".into(), json!(bytes_vals.len()));
+                m.insert("bytes_total".into(), json!(total));
+                m.insert("bytes_mean".into(), json!(mean(&bytes_vals)));
+                m.insert("bytes_p95".into(), json!(p95(&bytes_vals)));
+            }
+        }
+        seats.insert(key.clone(), seat_obj);
     }
     json!({
         "hours": hours,
@@ -1092,10 +1106,18 @@ fn render_stats(report: &Value) -> String {
             py_num(s.get("fired_mean")),
             py_num(s.get("fired_p95"))
         ));
+        if s.get("bytes_mean").is_some_and(|v| !v.is_null()) {
+            out.push(format!(
+                "  bytes/turn: mean {}, p95 {}, total {}",
+                py_num(s.get("bytes_mean")),
+                py_num(s.get("bytes_p95")),
+                py_num(s.get("bytes_total")),
+            ));
+        }
         let wturns = s.get("withheld_turns").and_then(Value::as_object);
         let wpct = s.get("withheld_pct").and_then(Value::as_object);
         let wentries = s.get("withheld_entries").and_then(Value::as_object);
-        for why in ["budget", "cap", "cooled"] {
+        for why in ["budget", "cap", "cooled", "static"] {
             let Some(t) = wturns.and_then(|m| m.get(why)).and_then(Value::as_u64).filter(|&t| t > 0) else {
                 continue;
             };

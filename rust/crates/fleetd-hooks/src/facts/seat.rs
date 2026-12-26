@@ -224,23 +224,31 @@ pub(crate) fn rest_held(global_dir: &std::path::Path, seat: &str, now: f64) -> b
 /// `sessionstart.answer` (`crate::sessionstart::answer`): the caller the duty read natively, through the front's seam; a
 /// context with none read answers as a caller with no key.
 fn read_sessionstart_answer(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let (caller, seam) = ctx.session_start();
-    let unread;
-    let caller = match caller {
-        Some(caller) => caller,
-        None => {
-            unread = crate::sessionstart::Caller::read(&ctx.environ, &crate::sessionstart::Reading { key_dir: None, fleet_home: None, seam: None, authenticated: None });
-            &unread
-        }
-    };
-    Ok(crate::sessionstart::answer(&crate::sessionstart::Answering {
-        payload: &ctx.payload,
-        caller,
-        seam,
-        global_dir: &ctx.global_dir,
-        settings: &ctx.settings,
-        daemon_home: ctx.session_start_home.as_deref(),
-    }))
+    Ok(ctx
+        .sessionstart_answer
+        .get_or_init(|| {
+            let (caller, seam) = ctx.session_start();
+            let unread;
+            let caller = match caller {
+                Some(caller) => caller,
+                None => {
+                    unread = crate::sessionstart::Caller::read(
+                        &ctx.environ,
+                        &crate::sessionstart::Reading { key_dir: None, fleet_home: None, seam: None, authenticated: None },
+                    );
+                    &unread
+                }
+            };
+            crate::sessionstart::answer(&crate::sessionstart::Answering {
+                payload: &ctx.payload,
+                caller,
+                seam,
+                global_dir: &ctx.global_dir,
+                settings: &ctx.settings,
+                daemon_home: ctx.session_start_home.as_deref(),
+            })
+        })
+        .clone())
 }
 
 fn read_seat_of(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> { Ok(json!({ "seat": resolved_seat(ctx) })) }
@@ -259,7 +267,7 @@ fn read_seat_chat_session(ctx: &LiveFactContext, _: &Value) -> Result<Value, Str
     Ok(s.map_or(Value::Null, |v| Value::String(v.to_string())))
 }
 
-const SEAT_RECORD_CACHE_MAX: usize = 512;
+const SEAT_RECORD_CACHE_MAX: usize = 2048;
 const SEAT_RECORD_CACHE_MAX_BYTES: usize = 16 << 20;
 const SEAT_RECORD_ENTRY_MAX_BYTES: usize = 256 << 10;
 const SEAT_RECORD_MAX_BYTES: u64 = 1 << 20;
@@ -580,15 +588,19 @@ pub(crate) fn live_settings_doc(global_dir: &Path) -> Option<Arc<Value>> {
     Some(doc)
 }
 
-pub(crate) fn live_setting(ctx: &LiveFactContext, key: &str) -> Option<Value> {
-    if let Some(doc) = live_settings_doc(&ctx.global_dir) {
+pub(crate) fn live_setting_in(global_dir: &Path, loaded: &std::collections::BTreeMap<String, Value>, key: &str) -> Option<Value> {
+    if let Some(doc) = live_settings_doc(global_dir) {
         if let Some(m) = doc.as_object() {
             if let Some(val) = m.get(key) {
                 return Some(val.clone());
             }
         }
     }
-    ctx.settings.get(key).cloned()
+    loaded.get(key).cloned()
+}
+
+pub(crate) fn live_setting(ctx: &LiveFactContext, key: &str) -> Option<Value> {
+    live_setting_in(&ctx.global_dir, &ctx.settings, key)
 }
 
 pub(crate) fn live_carry_settings(global_dir: &Path, loaded: &std::collections::BTreeMap<String, Value>) -> std::collections::BTreeMap<String, Value> {
@@ -712,11 +724,9 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     } else {
         Vec::new()
     };
-    // What the same SessionStart(compact) answer carries beside this note: the session-start line (the
-    // `sessionstart.answer` fact, read again here; it plans the join and writes nothing). The whole answer is held
-    // inside the seat's inline cap, never this note alone (crate::powercompact::fold_carry).
-    let compact = ctx.payload.get("source").and_then(Value::as_str) == Some("compact");
-    let beside = if compact {
+    let source = ctx.payload.get("source").and_then(Value::as_str);
+    let compact = source == Some("compact");
+    let beside = if matches!(source, Some("compact" | "resume")) {
         read_sessionstart_answer(ctx, &Value::Null)
             .ok()
             .and_then(|v| v.get("line").and_then(Value::as_str).map(str::len))
@@ -747,7 +757,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     // What the seat measured as its best (fleetd_seats::best): fold_carry lays its own, this is the plain arm's.
     let best = match &caller_seat {
         crate::powercompact::CallerSeat::Seat(Some(seat)) if inject_on && compact => {
-            crate::powercompact::best_ever(&ctx.global_dir, Some(ctx.front_state_root()), &ctx.settings, seat)
+            crate::powercompact::seat_pages(&ctx.global_dir, Some(ctx.front_state_root()), &ctx.settings, seat)
         }
         _ => String::new(),
     };
@@ -851,7 +861,10 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
                 .flatten()
                 .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
                 .collect();
-            crate::powercompact::skills::carry_line_with_used(&ctx.global_dir, &ctx.settings, transcript, &extra_used)
+            let owner_named = carried
+                .map(|sid| crate::powercompact::skills::owner_named_skills_for_session(&ctx.global_dir, &ctx.settings, sid))
+                .unwrap_or_default();
+            crate::powercompact::skills::carry_line_with_used(&ctx.global_dir, &ctx.settings, transcript, &extra_used, &owner_named)
         })
         .filter(|s| !s.is_empty());
     let skills_reserve = skills_raw
@@ -1914,6 +1927,78 @@ mod keeper_step {
         assert!(text.contains("used before compaction: onboard, tdd"), "payload.used_skills missing: {text}");
         assert!(text.contains("standing: away, commonsense, generalize, learn, meld"), "standing skills crowded out by typed_messages: {text}");
         assert!(text.len() <= 2400, "carry must still stay inside inline_max_bytes (len={}): {text}", text.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fold_compaction_carry_keeps_owner_named_skills_across_earlier_spans_without_path_false_positives() {
+        use serde_json::{json, Value};
+        let root = std::env::temp_dir().join(format!("fleetd-hooks-owner-named-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, state_root) = (root.join("global"), root.join("state"));
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        std::fs::create_dir_all(global.join(".state/powercompact")).unwrap();
+        for sk in ["away", "build", "fix", "learn", "meld", "orca-cli", "reframe", "sop"] {
+            let d = global.join("skills-hub").join(sk);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("# {sk}\n")).unwrap();
+        }
+        let tr = root.join("sess.jsonl");
+        let lines = [
+            json!({
+                "type": "user",
+                "turnOrigin": "human",
+                "origin": {"kind": "human"},
+                "promptSource": "typed",
+                "sessionId": "s-owner-skills",
+                "promptId": "prompt-0",
+                "uuid": "u-owner-1",
+                "isSidechain": false,
+                "timestamp": "2026-12-22T11:38:35.641Z",
+                "message": {"role": "user", "content": "im /away just food for thought for you to /reframe if needed and use /SOP and $orca-cli (ignore /build/foo, http://host/fix, and/or, /nonexistent-skill)"}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-peer-1",
+                "timestamp": "2026-12-22T12:00:00.000Z",
+                "message": {"role": "user", "content": "[fleet chat] peer says /learn"}
+            }),
+            json!({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-23T01:00:00.000Z"}),
+            json!({"type": "assistant", "timestamp": "2026-12-24T02:00:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "working"}]}}),
+            json!({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-25T13:15:41.000Z"}),
+            json!({"type": "attachment", "timestamp": "2026-12-25T13:15:41.018Z", "attachment": {"type": "invoked_skills", "skills": [{"name": "away", "content": "..."}]}}),
+        ];
+        std::fs::write(&tr, lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        let settings = std::collections::BTreeMap::from([
+            ("inject.enabled".into(), json!(true)),
+            ("skills.front".into(), json!(["away", "build", "fix", "learn", "meld"])),
+        ]);
+        let env = std::collections::BTreeMap::from([
+            ("HOME".into(), global.to_string_lossy().into_owned()),
+            ("FLEET_CHAT_NAME".into(), "heron".into()),
+            ("FLEET_POWER_COMPACT".into(), "1".into()),
+        ]);
+        let payload = crate::Object::from_iter([
+            ("session_id".into(), json!("s-owner-skills")),
+            ("cwd".into(), json!(global)),
+            ("source".into(), json!("compact")),
+            ("transcript_path".into(), json!(tr)),
+        ]);
+        let (_, eff) = crate::powercompact::precompact(&global, &settings, &env, &payload, Some("heron"), false);
+        crate::powercompact::settle_precompact(&global, &settings, eff.as_ref().expect("precompact effect"));
+        let fb = std::sync::Arc::new(std::sync::OnceLock::new());
+        fb.set(state_root.clone()).unwrap();
+        let scalars = crate::facts::Scalars::from_payload_with_seat(crate::Event::SessionStart, &payload, Some("heron"));
+        let ctx = crate::facts::LiveFactContext::new(global.clone(), state_root.clone(), scalars, payload, env, settings, crate::facts::FactCaps::default(), None).with_fallback_root(fb);
+        let text = super::read_compaction_carry(&ctx, &Value::Null).expect("carry")["text"].as_str().unwrap_or("").to_string();
+        let skills_line = text.lines().find(|l| l.starts_with("SKILLS (reload if needed): ")).unwrap_or("");
+        assert!(skills_line.contains("named by owner: "), "missing owner-named skills section: {skills_line}");
+        for sk in ["reframe", "sop", "orca-cli"] {
+            assert!(skills_line.contains(sk), "owner-named skill `{sk}` missing from SKILLS line: {skills_line}");
+        }
+        assert!(!skills_line.contains("away") && !skills_line.contains("nonexistent-skill"), "restored/invalid skill leaked: {skills_line}");
+        let owner_part = skills_line.split("named by owner: ").nth(1).unwrap_or("").split(';').next().unwrap_or("");
+        assert!(!owner_part.contains("build") && !owner_part.contains("fix") && !owner_part.contains("learn"), "path/url/peer false positive in named by owner: {skills_line}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

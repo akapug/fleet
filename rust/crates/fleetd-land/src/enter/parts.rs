@@ -38,6 +38,11 @@ impl Parts {
         Self([(WHOLE.to_string(), BTreeSet::new())].into())
     }
 
+    /// Whether the project names a part so.
+    pub fn has(&self, part: &str) -> bool {
+        self.0.contains_key(part)
+    }
+
     /// The parts with a changed file and all that build against them, however far. A file in no part is in all of them.
     pub fn touched(&self, paths: &BTreeSet<String>) -> BTreeSet<String> {
         let mut hit: BTreeSet<String> = BTreeSet::new();

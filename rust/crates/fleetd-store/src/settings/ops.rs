@@ -3,7 +3,7 @@ use super::cli::{self, CliWriteOutcome};
 use super::hostbinding;
 use super::products::{self, Product};
 use super::products_write::{RevertOpts, SetOpts, WriteResult};
-use super::scoped::{Scope, SCOPED_CAP};
+use super::scoped::Scope;
 use super::val::{self, Value};
 
 pub const MAX_KEYS: usize = 4096;
@@ -299,7 +299,7 @@ impl<'a> Server<'a> {
     fn op_revert(&self, request: &Value) -> Result<Value, Value> {
         let (product, project) = self.resolve(request, None)?;
         let gate = self.require_gate("settings.revert")?;
-        require_revert_cap(gate)?;
+        let scope = require_revert_scope(gate)?;
         let because = req_because(request, "settings.revert")?;
         let has_key = request.get("key").is_some();
         let has_keys = request.get("keys").is_some();
@@ -320,6 +320,7 @@ impl<'a> Server<'a> {
             expected_version: request.get("expected_version").and_then(val::as_i64),
             held_by: request.get("held_by").and_then(Value::as_str),
             accept_loss: request.get("accept_loss").and_then(Value::as_str),
+            scope: scope.as_ref(),
             ..RevertOpts::default()
         };
         let admit = |k: &str| gate.admit_key(product, k);
@@ -359,10 +360,7 @@ impl<'a> Server<'a> {
         let gate = self.require_gate("settings.cli_write")?;
         let scope = match sub {
             "set" => require_set_scope(gate)?,
-            "revert" => {
-                require_revert_cap(gate)?;
-                None
-            }
+            "revert" => require_revert_scope(gate)?,
             _ => {
                 return cli_answer(
                     product,
@@ -399,16 +397,11 @@ fn require_set_scope(gate: &dyn WriteGate) -> Result<Option<Scope>, Value> {
     }
 }
 
-fn require_revert_cap(gate: &dyn WriteGate) -> Result<(), Value> {
+fn require_revert_scope(gate: &dyn WriteGate) -> Result<Option<Scope>, Value> {
     if gate.has_cap("settings.revert") {
-        Ok(())
-    } else if gate.has_cap(SCOPED_CAP) {
-        Err(err_resp(
-            "capability_denied",
-            Some(&format!(
-                "{SCOPED_CAP} may not revert a whole key: a revert drops every word it holds, including seats outside this lead's roster; set the words it may write instead"
-            )),
-        ))
+        Ok(None)
+    } else if let Some(s) = gate.scope() {
+        Ok(Some(s))
     } else {
         Err(err_resp("capability_denied", Some("caller lacks settings.revert")))
     }
@@ -529,17 +522,8 @@ fn unknown_key(product: &Product, key: &str, project: Option<&str>) -> Value {
         ),
         None => format!("{key} is not a {} settings key ({})", product.name, product.not_a_key(key)),
     };
-    // A dead key — the file holds it and no catalog of this release knows it — is refused like any unknown key, but
-    // the refusal names the verb that ends it.
-    if product.holds_dead_key(key, project) {
-        let where_s = match project {
-            Some(p) => format!("project {p}'s override"),
-            None => format!("{}'s host override", product.name),
-        };
-        detail.push_str(&format!(
-            "; it sits in {where_s} unread — `{} settings revert {key} --because TEXT` ends it",
-            product.name
-        ));
+    if let Some(note) = product.dead_key_note(key, project) {
+        detail.push_str(&note);
     }
     err_resp("unknown_key", Some(&detail))
 }

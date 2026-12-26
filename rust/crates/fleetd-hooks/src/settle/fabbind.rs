@@ -32,7 +32,9 @@ fn sighting(env: &Env<'_>, payload: &Map<String, Value>) -> Option<Option<String
     let command = payload.get("tool_input").and_then(|t| t.get("command")).and_then(Value::as_str)?;
     let resp = payload.get("tool_response").and_then(Value::as_object)?;
     let event = payload.get("hook_event_name").and_then(Value::as_str).unwrap_or("");
+    // A call still running in the background (an empty success with its task id) has answered nothing yet.
     if !command.contains("fab")
+        || resp.get("backgroundTaskId").is_some()
         || !matches!(event, "PostToolUse" | "PostToolUseFailure")
         || payload.get("is_interrupt").is_some_and(super::truthy)
     {

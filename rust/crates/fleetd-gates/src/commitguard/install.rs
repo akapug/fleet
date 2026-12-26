@@ -301,28 +301,34 @@ pub(crate) fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn checked_profile(repo: &Repo) -> Result<(), String> {
-    let mut seen = Vec::new();
-    for key in ["fab.guard.profile", "fleet.guard.profile"] {
-        let o = repo.git(&["config", "--get", key]);
-        if o.rc == Some(1) && o.out.is_empty() {
-            continue;
-        }
-        let v = o.text().trim().to_owned();
-        if !o.ok() || !matches!(v.as_str(), "leak" | "rail") {
-            return Err("guard profile declaration UNKNOWN; correct the declaration in this repository".into());
-        }
-        seen.push(v);
+fn checked_profile(repo: &Repo) -> Result<bool, String> {
+    let unknown = || "guard profile declaration UNKNOWN; correct the declaration in this repository".to_owned();
+    let o = repo.git(&["config", "-z", "--show-scope", "--get-regexp", r"^(fab|helm)\.guard\.profile$"]);
+    if !o.ok() && !(o.rc == Some(1) && o.out.is_empty()) {
+        return Err(unknown());
     }
+    // `scope NUL key LF value NUL`, in the order git reads them: the last of a key is the one `config --get` answers.
+    let text = o.text();
+    let mut declared = std::collections::BTreeMap::new();
+    let mut fields = text.split_terminator('\0');
+    while let (Some(scope), Some(pair)) = (fields.next(), fields.next()) {
+        let (key, value) = pair.split_once('\n').unwrap_or((pair, ""));
+        declared.insert(key, (scope, value.trim()));
+    }
+    if declared.values().any(|(_, v)| !matches!(*v, "leak" | "rail")) {
+        return Err(unknown());
+    }
+    let local = declared.get("fab.guard.profile") == Some(&("local", "leak"));
+    let mut seen: Vec<&str> = declared.values().map(|(_, v)| *v).collect();
     seen.sort();
     seen.dedup();
     if seen.len() > 1 {
         return Err("conflicting guard profile declarations; reconcile this repository's declarations".into());
     }
-    if seen.first().is_some_and(|p| p == "rail") {
+    if seen.first() == Some(&"rail") {
         return Err(RAIL_REFUSED.into());
     }
-    Ok(())
+    Ok(local)
 }
 
 const RAIL: [&str; 3] = ["reference-transaction", "post-checkout", "commit-msg"];
@@ -557,7 +563,7 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
 fn row_merge_driver(root: &Path, estate: &Path, apply: bool) -> Result<Option<String>, String> {
     const KEY: &str = "merge.jsonl-keyed.driver";
     let repo = Repo::at(root);
-    let top = venue(&repo)?.top;
+    let top = repo.toplevel().ok_or("Git ownership read UNKNOWN: not inside a work tree")?;
     let marks = |t: String| t.lines().any(|l| !l.trim_start().starts_with('#') && l.split_whitespace().any(|w| w == "merge=jsonl-keyed"));
     match fleetd_infra::fs::read_regular(&top.join(".gitattributes")) {
         Ok(raw) if marks(String::from_utf8_lossy(&raw).into_owned()) => {}
@@ -628,7 +634,7 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
     let repo = Repo::at(&top);
     // Held across the plan, the publish, the downgrade log and the config commit: one installer at a time plans and writes a venue.
     let _lock = installer_lock(&repo, apply, "guard")?;
-    checked_profile(&repo)?;
+    let declared_leak = checked_profile(&repo)?;
     if installed_profile(&hooks_dir)? == Some("rail") {
         return Err(RAIL_REFUSED.into());
     }
@@ -709,8 +715,12 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
         bytes: text.as_bytes(),
         mode: expected.as_ref().map_or(0o755, |v| v.mode | 0o100),
     }).collect();
+    lines.extend(super::hook_trial::run(&rendered, &hooks_dir)?);
     record_guarded(estate, &top)?;
     let commit = || {
+        if declared_leak {
+            return Ok(());
+        }
         let o = repo.git(&["config", "--local", "fab.guard.profile", "leak"]);
         if o.ok() { Ok(()) } else { Err("Git ownership read UNKNOWN: config (rc 1)".into()) }
     };
@@ -1172,6 +1182,7 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
         bytes: text.as_bytes(),
         mode: expected.as_ref().map_or(0o755, |v| v.mode | 0o100),
     }).collect();
+    lines.extend(super::hook_trial::run(&rendered, &hooks_dir)?);
     record_guarded(estate, &top)?;
     let record = || {
         // Git locks and replaces its local configuration atomically. It is the final step, so

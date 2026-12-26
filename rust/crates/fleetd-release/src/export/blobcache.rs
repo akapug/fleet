@@ -311,11 +311,12 @@ pub(crate) struct CheckCacheKey {
     home_env: Option<String>,
     path_env: Option<String>,
     timeout_s: Option<u64>,
+    roster_sha256: Option<String>,
 }
 
 impl CheckCacheKey {
     /// Build a check cache key ONLY when both operator lists read cleanly from `list_raw`.
-    /// Unreadable list files return `None` so callers never hit or populate a cached pass.
+    /// Unreadable list files, or an unreadable roster, return `None` so callers never hit or populate a cached pass.
     pub(crate) fn build_if_readable(
         opts: &ExportOptions,
         repo_key: Arc<PathBuf>,
@@ -337,6 +338,7 @@ impl CheckCacheKey {
             home_env: std::env::var("HOME").ok(),
             path_env: std::env::var("PATH").ok(),
             timeout_s: limits.timeout_s,
+            roster_sha256: super::public_copy::roster_digest(opts).ok()?,
         })
     }
 
@@ -344,7 +346,7 @@ impl CheckCacheKey {
     /// binary's SHA-256 identity) for disk-persisted check outcomes.
     pub(crate) fn digest_with_program(&self, program: &str) -> String {
         let mut buf = Vec::with_capacity(512);
-        push_len_prefixed(&mut buf, b"export-check-outcome-disk-v1");
+        push_len_prefixed(&mut buf, b"export-check-outcome-disk-v2");
         push_len_prefixed(&mut buf, self.repo_key.as_os_str().as_encoded_bytes());
         push_len_prefixed(&mut buf, self.commit.as_bytes());
         push_len_prefixed(&mut buf, self.names_path.as_os_str().as_encoded_bytes());
@@ -355,6 +357,7 @@ impl CheckCacheKey {
         push_opt_bytes(&mut buf, self.pull_label.as_deref().map(str::as_bytes));
         push_opt_bytes(&mut buf, self.home_env.as_deref().map(str::as_bytes));
         push_opt_bytes(&mut buf, self.path_env.as_deref().map(str::as_bytes));
+        push_opt_bytes(&mut buf, self.roster_sha256.as_deref().map(str::as_bytes));
         match self.timeout_s {
             Some(v) => {
                 buf.push(1);
@@ -368,14 +371,15 @@ impl CheckCacheKey {
 }
 
 /// Returns `true` when `outcome` is a deterministic check-only result that is safe to cache in
-/// memory or on disk. Never caches writes, transient reach-census unavailability, or unreadable
-/// list refusals so retries and missing-list failures always report UNKNOWN live.
+/// memory or on disk. Never caches writes, transient reach-census unavailability, a scrubber that refused (it may
+/// have run out of time), or unreadable list refusals so retries and missing-list failures always report UNKNOWN live.
 pub(crate) fn is_cacheable_check_outcome(outcome: &ExportOutcome) -> bool {
     !outcome.written
         && !outcome.refusals.iter().any(|r| {
             matches!(
                 r.class,
                 ScrubClass::ReachUnavailable
+                    | ScrubClass::PublicCopyInvalid
                     | ScrubClass::PrivateNamesUnknown
                     | ScrubClass::PrivateNeedlesUnknown
             )
@@ -1225,6 +1229,7 @@ mod tests {
             home_env: None,
             path_env: None,
             timeout_s: None,
+            roster_sha256: None,
         }
     }
 

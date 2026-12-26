@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Lists a Cargo workspace's single tests for the landing system, or runs some: the "tests" command of a project's settings.
 
-usage: scripts/land-tests-cargo [DIR] [--run ROUNDS NAMES | --all | --source]    (DIR holds the workspace, the current folder if not given)
+usage: scripts/land-tests-cargo [DIR] [--run ROUNDS NAMES | --all [--half low|rest] | --source]    (DIR holds the workspace, the current folder if not given)
+
+With --half it lists and runs one of two parts of --all, which two jobs can do side by side: "low" is every package that
+builds against at most LOW_CLOSURE crates of the workspace, itself counted, dev-dependencies too, bar those of REST_TOO, and
+"rest" is all others.
+Together they hold the tests of --all, none twice. Words it does not know end it with 2: a list without a whole-line that
+ends well would pass for no answer only after a whole build.
 
 It builds the test programs once and prints a JSON line for every test that is not ignored: its crate, its program, its
 name, the command that runs it alone and a digest of what its crate can read. A test under a "danger:" comment is marked.
@@ -20,14 +26,17 @@ core-seconds incremental, 931 to 998 without when the cache has none of them, 52
 against 2.8. Where no cache is, incremental is better: one line changed in every crate cost 850 against 2,661. Debug info
 is the workspace's own word (rust/Cargo.toml, [profile.dev]).
 """
+import atexit
 import concurrent.futures
 import contextlib
+import functools
 import hashlib
 import heapq
 import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -51,6 +60,27 @@ FLAG_ENV = frozenset({
 def build_env():
     """The environment cargo gets. BUILD wins over what the job runner's box says."""
     return {**os.environ, **BUILD}
+
+
+def own_past_the_cache():
+    """What cargo gets so that the workspace's own crates go past the box's compile cache: through it each waits until the one
+    below is compiled to its end, else only for its early metadata. fab's wrapper (node_runner.rs, fab-rustc-cache) caches an
+    own crate only where the first word is rustc, so this one says env before it. Outside crates (vendor, registry, git) are
+    passed straight through without env so fab-rustc-cache still hands sccache rustc as $1, and non-fab wrappers are left alone.
+    Cargo counts no RUSTC_WRAPPER in a unit: a folder built either way stands for the other."""
+    cache = os.environ.get("RUSTC_WRAPPER")
+    if not cache or os.path.basename(cache) != "fab-rustc-cache":
+        return {}
+    fd, path = tempfile.mkstemp(prefix="land-rustc-")
+    with open(fd, "w", encoding="utf-8") as f:
+        f.write(
+            '#!/bin/bash\n'
+            'case "${CARGO_MANIFEST_DIR:-}" in */vendor/*|*/registry/src/*|*/git/checkouts/*) exec %s "$@";; esac\n'
+            'exec %s env "$@"\n' % ((shlex.quote(cache),) * 2)
+        )
+    os.chmod(path, 0o700)
+    atexit.register(os.unlink, path)
+    return {"RUSTC_WRAPPER": path}
 
 
 def flag_digest(env):
@@ -125,14 +155,49 @@ def target_selectors(packages):
     return out
 
 
+def needs_of(packages):
+    """{crate folder: the workspace folders it depends on, dev-dependencies too}"""
+    return {os.path.dirname(p["manifest_path"]): {d["path"] for d in p["dependencies"] if d.get("path")} for p in packages}
+
+
+def closure(needs, folder):
+    """The workspace folders that a build of this one takes, itself among them."""
+    seen, todo = set(), [folder]
+    while todo:
+        f = todo.pop()
+        if f in needs and f not in seen:
+            seen.add(f)
+            todo.extend(needs[f])
+    return seen
+
+
+LOW_CLOSURE = 3
+# The low half goes to the slower boxes. With these it took 469 s there and the rest 215 s; the rest builds them
+# anyway.
+REST_TOO = {"fleetd-land"}
+
+
+def halves(packages):
+    """{"low": package names, "rest": package names}"""
+    needs = needs_of(packages)
+    low = {p["name"] for p in packages if len(closure(needs, os.path.dirname(p["manifest_path"]))) <= LOW_CLOSURE} - REST_TOO
+    return {"low": low, "rest": {p["name"] for p in packages} - low}
+
+
+def check_halves(packages, split):
+    """Ends the run unless each package is in exactly one half: else tests are lost or run twice, and the round is green."""
+    for p in packages:
+        held = [half for half, names in split.items() if p["name"] in names]
+        if len(held) != 1:
+            sys.exit(f"land-tests-cargo: package {p['name']} is in {'both halves' if held else 'neither half'}")
+
+
 def reads(top, packages=None, only_folders=None):
     """By crate folder: a digest of its files, those of every crate it builds against, all files that are in no crate, and the
     files of other crates its sources name: a test build reads those when it runs, and cargo builds nothing for them."""
     if packages is None:
         packages = workspace_meta(top)
-    needs = {}
-    for p in packages:
-        needs[os.path.dirname(p["manifest_path"])] = {d["path"] for d in p["dependencies"] if d.get("path")}
+    needs = needs_of(packages)
     root = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=top, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
     own = {folder: hashlib.sha256() for folder in needs}
     rest = hashlib.sha256()
@@ -148,12 +213,7 @@ def reads(top, packages=None, only_folders=None):
     closures = {}
     all_seen = set()
     for folder in target_folders:
-        seen, todo = set(), [folder]
-        while todo:
-            f = todo.pop()
-            if f in needs and f not in seen:
-                seen.add(f)
-                todo.extend(needs[f])
+        seen = closure(needs, folder)
         closures[folder] = seen
         all_seen |= seen
     if only_folders is not None and len(all_seen) < len(needs):
@@ -277,6 +337,15 @@ def programs(top, only, targets=None, packages=()):
 FAILED = re.compile(r"^    (\S.*)$", re.M)
 HEADER = re.compile(r"^---- .+ stdout ----$", re.M)
 ALL_S, ONE_S = 600, 120
+# A program that has a last time gets TIMES that, at least FLOOR_S. Of 16 real rounds one program's times lay up
+# to 5.9 apart, box and load included.
+TIMES, FLOOR_S = 6, 60
+
+
+def program_limit(durations, crate, target):
+    """The seconds one program's run gets: by its own last time, so that one sleeping test does not hold the round for ALL_S."""
+    known = durations.get(f"{crate}/{target}")
+    return ALL_S if known is None else min(ALL_S, max(FLOOR_S, TIMES * known // 1000))
 
 
 def _make_writable(path):
@@ -325,9 +394,10 @@ def own_tmp():
         _rmtree_force(own)
 
 
-def ask_timed(program, folder, tests, wall, test_threads=None, bins=()):
+def ask_timed(program, folder, tests, wall, test_threads=None, bins=(), told=False):
     """({name: passed}, per_test_core_ms) of one run of a program; (None, 0) if it did not end cleanly or cannot be parsed, or
-    a test failed and one of bins, the binaries it starts, was not there all along: that says nothing of the test."""
+    a test failed and one of bins, the binaries it starts, was not there all along: that says nothing of the test. With told
+    the words of its red stand in the log already and are not written again."""
     found = files_now(bins)
     env = dict(os.environ, CARGO_MANIFEST_DIR=folder, CARGO_PKG_NAME=os.path.basename(folder))
     if test_threads is not None:
@@ -420,9 +490,10 @@ def ask_timed(program, folder, tests, wall, test_threads=None, bins=()):
             end = nxt.start() if nxt else len(body)
             err_lines.append(body[m.start() : min(end, m.start() + 3000)].rstrip("\n") + "\n")
     err_lines.append(out[-20000:] + "\n")
-    with TELL_LOCK:
-        sys.stderr.write(quoted("".join(err_lines)))
-        sys.stderr.flush()
+    if not told:
+        with TELL_LOCK:
+            sys.stderr.write(quoted("".join(err_lines)))
+            sys.stderr.flush()
     return {t: t not in red for t in tests}, core_ms
 
 
@@ -432,6 +503,59 @@ def ask(program, folder, tests, wall):
 
 
 ALONE = 8  # so many tests of a program that did not end well are asked at once, each in a process of its own
+
+
+def ask_each(program, folder, tests, bins, tell):
+    """Asks each test in a process of its own and tells what is answered. True if every one answered within FLOOR_S."""
+    quick = 0
+    # Side by side: one after the other, a program of 836 tests held the whole round for 12 minutes.
+    with concurrent.futures.ThreadPoolExecutor(ALONE) as side:
+        asks = {side.submit(ask_timed, program, folder, [t], ONE_S, test_threads=1, bins=bins): t for t in tests}
+        for done in concurrent.futures.as_completed(asks):
+            name, (res, ms) = asks[done], done.result()
+            if res:
+                tell(name, res[name], ms)
+                quick += ms <= FLOOR_S * 1000
+    return quick == len(tests)
+
+
+AGAIN = 12  # with more reds than this the program is broken, and each of them asked once more would tell nothing new
+
+
+def tell_all(program, folder, tests, said, batch_ms, bins, tell):
+    """Tells the answers of one run of a program. A test that is red beside others is asked once more at once, alone, with the
+    program that is built already: of 302 reds that were looked at again in jobs of their own, 290 were green alone, and those
+    jobs built for eleven times as long as they tested (12-25). Green alone is told as passed with "alone": true, and stderr
+    names it: a fault of order or load can still be counted by its test."""
+    reds = [t for t in tests if said.get(t) is False]
+    for name in tests:
+        if said.get(name):
+            tell(name, True, batch_ms)
+    if len(tests) == 1 or len(reds) > AGAIN:
+        for name in reds:
+            tell(name, False, batch_ms)
+        return
+
+    def look(name):
+        res, ms = ask_timed(program, folder, [name], ONE_S, test_threads=1, bins=bins, told=True)
+        if not (res and res[name]):
+            tell(name, False, batch_ms)
+            return
+        with TELL_LOCK:
+            sys.stderr.write(f"land-tests-cargo: red beside others, green alone at once: {os.path.basename(folder)} {os.path.basename(program)} {name}\n")
+            sys.stderr.flush()
+        tell(name, True, ms, alone=True)
+
+    if reds:
+        with concurrent.futures.ThreadPoolExecutor(2) as side:
+            list(side.map(look, reds))
+
+
+def forget_if_grown(durations, crate, target, quick):
+    """A program that did not end in its time though no test of it is slow alone has grown: without its old time it gets
+    ALL_S next, and that run is measured. The time of the run that did not end is never saved."""
+    if quick:
+        durations.pop(f"{crate}/{target}", None)
 EARLY = 128  # so many of the names first asked, the likely reds, have a run of their own before the rest of their program
 ONE_CALL_CRATES, ONE_CALL_TARGETS = 8, 12
 
@@ -494,13 +618,30 @@ def target_threads(base_threads, cores, test_count, est_ms):
     return base_threads
 
 
-class SideBySide:
-    """Runs what is added, the lowest key first, on so many threads, until the `with` block has ended and nothing is left."""
+def build_parallelism(cores):
+    """Concurrent binaries and per-binary threads while cargo is still compiling/linking the workspace:
+    keeps early overlapping tests inside ~half the node so rustc/lld reaches fleetd-front without
+    64-thread starvation (round 21 on a 16-core node ran 4x16 test threads beside cargo, stretching compile_link to 305s)."""
+    cores = max(1, cores)
+    build_jobs = 1 if cores < 12 else 2
+    build_threads = max(2, min(8, cores // (build_jobs * 2)))
+    return build_jobs, build_threads
 
-    def __init__(self, hands, run):
-        self.run, self.ready, self.added, self.busy, self.broke, self.stopping = run, [], 0, 1, False, False
+
+class SideBySide:
+    """Runs what is added, the lowest key first, on so many threads, until the `with` block has ended and nothing is left.
+    An optional `active_limit` throttles concurrency (e.g. while cargo compiles) until `set_limit` widens it."""
+
+    def __init__(self, hands, run, active_limit=None):
+        self.run, self.ready, self.added, self.busy, self.running, self.broke, self.stopping = run, [], 0, 1, 0, False, False
+        self.limit = hands if active_limit is None else max(1, min(hands, active_limit))
         self.moved = threading.Condition()
         self.hands = [threading.Thread(target=self.work) for _ in range(hands)]
+
+    def set_limit(self, limit):
+        with self.moved:
+            self.limit = max(1, min(len(self.hands), limit))
+            self.moved.notify_all()
 
     def add(self, key, task):
         with self.moved:
@@ -513,11 +654,12 @@ class SideBySide:
     def work(self):
         while True:
             with self.moved:
-                while not self.ready and self.busy:
+                while (not self.ready or self.running >= self.limit) and self.busy:
                     self.moved.wait()
                 if not self.ready:
                     return
                 task = heapq.heappop(self.ready)[2]
+                self.running += 1
                 self.busy += 1
             try:
                 self.run(task)
@@ -532,6 +674,7 @@ class SideBySide:
 
     def done(self):
         with self.moved:
+            self.running -= 1
             self.busy -= 1
             self.moved.notify_all()
 
@@ -545,6 +688,7 @@ class SideBySide:
             if exc_type is not None:
                 self.stopping = True
                 self.ready.clear()
+            self.limit = len(self.hands)
             self.busy -= 1
             self.moved.notify_all()
         for hand in self.hands:
@@ -587,8 +731,6 @@ def load_durations(top):
 
 def save_durations(top, prior, measured):
     """Atomically persists merged per-target wall durations (fail-open: never breaks a test run)."""
-    if not measured:
-        return
     path = durations_path(top)
     merged = {**prior, **measured}
     try:
@@ -625,39 +767,35 @@ def run_some(top, rounds, names_file):
     for rank, (crate, target, name) in enumerate(ordered):
         if (crate, target) in selectors:
             asked.setdefault((crate, target), (rank, [], []))[1 if rank < EARLY else 2].append(name)
-    jobs, threads = bulk_parallelism(len(asked))
+    cores = available_cores()
+    jobs, threads = bulk_parallelism(len(asked), cores=cores)
 
-    def tell_row(folder, crate, target, name, passed, ms):
-        say({"test": [crate, target, name], "passed": passed, "reads": digests.of(folder, target, name), "core_ms": ms})
+    def tell_row(folder, crate, target, name, passed, ms, **more):
+        say({"test": [crate, target, name], "passed": passed, "reads": digests.of(folder, target, name), "core_ms": ms, **more})
 
     def run_tests(task):
-        (crate, target), (folder, program, bins), there, tests, then = task
+        (crate, target), (folder, program, bins), there, tests, then, t_threads, before = task
         if there is None:
             # One that is ignored there would end without an error, and that is no pass.
             there = set(names(program, folder)) - set(names(program, folder, "--ignored"))
         tests = [t for t in tests if t in there]
         t0 = time.monotonic()
+        whole_runs = True
         for _ in range(rounds if tests else 0):
-            said, batch_ms = ask_timed(program, folder, tests, ALL_S, test_threads=threads, bins=bins)
+            said, batch_ms = ask_timed(program, folder, tests, program_limit(durations, crate, target), test_threads=t_threads, bins=bins)
             if said is None:
-                # Side by side: one after the other, a program of 836 tests held the whole round for 12 minutes.
-                with concurrent.futures.ThreadPoolExecutor(ALONE) as side:
-                    asks = {side.submit(ask_timed, program, folder, [t], ONE_S, test_threads=1, bins=bins): t for t in tests}
-                    for done in concurrent.futures.as_completed(asks):
-                        name, (res, ms) = asks[done], done.result()
-                        if res:
-                            tell_row(folder, crate, target, name, res[name], ms)
+                whole_runs = False
+                forget_if_grown(durations, crate, target, ask_each(program, folder, tests, bins, functools.partial(tell_row, folder, crate, target)))
                 continue
-            # The reds first, for who reads along.
-            for name in sorted((t for t in tests if t in said), key=lambda t: said[t]):
-                tell_row(folder, crate, target, name, said[name], batch_ms)
-        if rounds == 1 and then is None and len(tests) == len(there) and tests:
-            wall_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
-            with measured_lock:
-                measured[f"{crate}/{target}"] = wall_ms
+            tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target))
+        # A program asked in two parts took what both took. before is None once a part has no time that can be counted.
+        so_far = (before[0] + (time.monotonic() - t0) * 1000, before[1] + len(tests)) if before and whole_runs and rounds == 1 else None
         if then:
             est = est_duration_ms(durations, crate, target, len(then))
-            pool.add((1, -est, -len(then)), ((crate, target), (folder, program, bins), there, then, None))
+            pool.add((1, -est, -len(then)), ((crate, target), (folder, program, bins), there, then, None, t_threads, so_far))
+        elif so_far and so_far[1] == len(there) and there:
+            with measured_lock:
+                measured[f"{crate}/{target}"] = max(1, int(round(so_far[0])))
 
     linked = set()
     linked_cts = set()
@@ -675,7 +813,9 @@ def run_some(top, rounds, names_file):
                     else:
                         est = est_duration_ms(durations, ct[0], ct[1], len(rest))
                         key = (1, -est, -len(rest))
-                    pool.add(key, (ct, (folder, program, bins), None, first or rest, rest if first else None))
+                    count = len(first) + len(rest)
+                    t_threads = target_threads(threads, cores, count, est_duration_ms(durations, ct[0], ct[1], count))
+                    pool.add(key, (ct, (folder, program, bins), None, first or rest, rest if first else None, t_threads, (0, 0)))
             return True
         except SystemExit:
             return False
@@ -704,13 +844,22 @@ def run_some(top, rounds, names_file):
     return 0 if whole and not pool.broke else 3
 
 
-def list_and_run(top):
-    """Builds the workspace's test programs once, listing and starting each program as soon as it is linked (ordered by
+def list_and_run(top, half=None):
+    """Builds the workspace's test programs (or those of one half of them) once, listing and starting each program as soon as it is linked (ordered by
     last measured duration, falling back to test count), prints {"listed": N} once every program has compiled and listed,
     and saves measured durations for the next run. A compile error exits before {"listed": N} is ever printed."""
     t_start = time.monotonic()
     here = os.path.abspath(".")
     packages = workspace_meta(top)
+    only = None
+    if half:
+        split = halves(packages)
+        check_halves(packages, split)
+        only = split[half]
+        print(f"land-tests-cargo: half {half} holds {len(only)} of {len(packages)} packages: {' '.join(sorted(only))}", file=sys.stderr, flush=True)
+        if not only:
+            say({"listed": 0})
+            return 0
     digests = Digests(top, packages)
     durations = load_durations(top)
     measured = {}
@@ -720,27 +869,27 @@ def list_and_run(top):
     total = 0
     cores = available_cores()
     _, base_threads = bulk_parallelism(max(1, len(packages) * 2), cores=cores)
-    # Fewer concurrent binaries (<=4) with full core width for heavy binaries cuts compile contention and tail drag.
-    jobs = min(4, max(1, cores // 3), max(1, len(packages) * 2))
+    # Fewer concurrent binaries (<=4) with full core width post-build; throttled while cargo compiles/links so
+    # rustc/lld reaches fleetd-front without 64-thread contention.
+    jobs = min(4, max(1, cores // 2), max(1, len(packages) * 2))
+    build_jobs, build_threads = build_parallelism(cores)
+    is_building = threading.Event()
+    is_building.set()
 
-    def tell_row(folder, crate, target, name, passed, ms):
-        say({"test": [crate, target, name], "passed": passed, "reads": digests.of(folder, target, name), "core_ms": ms})
+    def tell_row(folder, crate, target, name, passed, ms, **more):
+        say({"test": [crate, target, name], "passed": passed, "reads": digests.of(folder, target, name), "core_ms": ms, **more})
 
     def run_tests(task):
-        crate, target, folder, program, bins, tests, t_threads = task
+        crate, target, folder, program, bins, tests, est = task
+        # A program keeps its threads to its end, also long after the build: a heavy one gets its width at once. The build
+        # is spared by build_jobs.
+        t_threads = target_threads(build_threads if is_building.is_set() else base_threads, cores, len(tests), est)
         t0 = time.monotonic()
-        said, batch_ms = ask_timed(program, folder, tests, ALL_S, test_threads=t_threads, bins=bins)
+        said, batch_ms = ask_timed(program, folder, tests, program_limit(durations, crate, target), test_threads=t_threads, bins=bins)
         if said is None:
-            with concurrent.futures.ThreadPoolExecutor(ALONE) as side:
-                asks = {side.submit(ask_timed, program, folder, [t], ONE_S, test_threads=1, bins=bins): t for t in tests}
-                for done in concurrent.futures.as_completed(asks):
-                    name, (res, ms) = asks[done], done.result()
-                    if res:
-                        tell_row(folder, crate, target, name, res[name], ms)
+            forget_if_grown(durations, crate, target, ask_each(program, folder, tests, bins, functools.partial(tell_row, folder, crate, target)))
             t1 = time.monotonic()
-            wall_ms = max(1, int(round((t1 - t0) * 1000)))
             with measured_lock:
-                measured[f"{crate}/{target}"] = wall_ms
                 timings.append((f"{crate}/{target}", t0 - t_start, t1 - t_start, t1 - t0, t_threads, len(tests)))
             return
         t1 = time.monotonic()
@@ -748,12 +897,11 @@ def list_and_run(top):
         with measured_lock:
             measured[f"{crate}/{target}"] = wall_ms
             timings.append((f"{crate}/{target}", t0 - t_start, t1 - t_start, t1 - t0, t_threads, len(tests)))
-        for name in sorted((t for t in tests if t in said), key=lambda t: said[t]):
-            tell_row(folder, crate, target, name, said[name], batch_ms)
+        tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target))
 
     t_built = t_start
-    with SideBySide(jobs, run_tests) as pool:
-        for folder, target, program, bins in programs(top, None, packages=packages):
+    with SideBySide(jobs, run_tests, active_limit=build_jobs) as pool:
+        for folder, target, program, bins in programs(top, only, packages=packages):
             if folder not in marked:
                 marked[folder] = dangers(folder)
             ignored = set(names(program, folder, "--ignored"))
@@ -767,9 +915,10 @@ def list_and_run(top):
                 total += 1
             if active:
                 est = est_duration_ms(durations, crate, target, len(active))
-                t_threads = target_threads(base_threads, cores, len(active), est)
-                pool.add((0, -est, -len(active)), (crate, target, folder, program, bins, active, t_threads))
+                pool.add((0, -est, -len(active)), (crate, target, folder, program, bins, active, est))
         t_built = time.monotonic()
+        is_building.clear()
+        pool.set_limit(jobs)
         # Every workspace test program compiled and printed its listing rows cleanly; emit the whole-listing marker now.
         say({"listed": total})
     t_end = time.monotonic()
@@ -783,7 +932,7 @@ def list_and_run(top):
         with TELL_LOCK:
             sys.stderr.write(
                 f"land-tests-cargo: timing total={t_end - t_start:.1f}s compile_link={t_built - t_start:.1f}s "
-                f"after_build={t_end - t_built:.1f}s tail_solo={tail_s:.1f}s "
+                f"after_build={t_end - t_built:.1f}s own_crates={'past_cache' if 'RUSTC_WRAPPER' in BUILD else 'cached'} tail_solo={tail_s:.1f}s "
                 f"last={last[0]}({last[3]:.1f}s,t={last[4]},n={last[5]}) jobs={jobs} threads={base_threads} "
                 f"durations_hit={len(durations)} top5=[{top5}]\n"
             )
@@ -844,22 +993,16 @@ def list_and_run_source(top):
     total = 0
     jobs, threads = bulk_parallelism(len(by_ct))
 
-    def tell_row(folder, crate, target, name, passed, ms):
-        say({"test": [crate, target, name], "passed": passed, "reads": source_digest(folder, crate, target, name), "core_ms": ms})
+    def tell_row(folder, crate, target, name, passed, ms, **more):
+        say({"test": [crate, target, name], "passed": passed, "reads": source_digest(folder, crate, target, name), "core_ms": ms, **more})
 
     def run_tests(task):
         crate, target, folder, program, bins, tests = task
-        said, batch_ms = ask_timed(program, folder, tests, ALL_S, test_threads=threads, bins=bins)
+        said, batch_ms = ask_timed(program, folder, tests, program_limit(durations, crate, target), test_threads=threads, bins=bins)
         if said is None:
-            with concurrent.futures.ThreadPoolExecutor(ALONE) as side:
-                asks = {side.submit(ask_timed, program, folder, [t], ONE_S, test_threads=1, bins=bins): t for t in tests}
-                for done in concurrent.futures.as_completed(asks):
-                    name, (res, ms) = asks[done], done.result()
-                    if res:
-                        tell_row(folder, crate, target, name, res[name], ms)
+            ask_each(program, folder, tests, bins, functools.partial(tell_row, folder, crate, target))
             return
-        for name in sorted((t for t in tests if t in said), key=lambda t: said[t]):
-            tell_row(folder, crate, target, name, said[name], batch_ms)
+        tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target))
 
     seen_bin = set()
     with SideBySide(jobs, run_tests) as pool:
@@ -892,12 +1035,21 @@ def main():
     here = os.path.abspath(".")
     args = sys.argv[1:]
     top = os.path.abspath(args.pop(0) if args and not args[0].startswith("--") else ".")
+    # Two comparisons of one or two builds each did not settle which way is faster (at most 20 s, then 23 to 56), so the rounds
+    # themselves do: every other minute goes past the cache, and the timing line says which. The slower way goes then.
+    if args[:1] == ["--all"] and int(time.time()) // 60 % 2:
+        BUILD.update(own_past_the_cache())
     if args[:1] == ["--run"]:
         return run_some(top, int(args[1]), args[2])
     if args == ["--all"]:
         return list_and_run(top)
+    if args[:2] == ["--all", "--half"] and args[2:] in (["low"], ["rest"]):
+        return list_and_run(top, args[2])
     if args == ["--source"]:
         return list_and_run_source(top)
+    if args:
+        print(f"land-tests-cargo: unknown words {' '.join(args)}; this commit's script lists nothing for them", file=sys.stderr)
+        return 2
     digests = Digests(top, workspace_meta(top))
     marked = {}
     for folder, target, program, _ in list(programs(top, None)):

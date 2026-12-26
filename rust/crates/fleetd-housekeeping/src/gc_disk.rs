@@ -21,11 +21,12 @@
 //! has to stop it. Stopping an empty one loses no file, and `disk.auto_apply` guards files: off for two weeks, it left
 //! 2,253 empty slices, and the user manager answered no new scope in time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -33,7 +34,7 @@ use crate::gc_keep::Records;
 use crate::gc_plan::{Act, Kept, Plan, Row};
 use crate::gc_trash::Ident;
 use crate::settings::Settings;
-use fleetd_seats::census::is_pid_gone;
+use fleetd_seats::census::{is_pid_gone, ProcFs, RealProc};
 
 pub const DAY: f64 = 86400.0;
 pub const VOLATILE_FS: [&str; 3] = ["tmpfs", "ramfs", "devtmpfs"];
@@ -365,15 +366,119 @@ fn seat_excused(base: &Path) -> io::Result<bool> {
     Ok(!(comm == "claude" || comm == "claude.exe" || versioned))
 }
 
+const SEAT_CENSUS_CACHE_MAX_ENTRIES: usize = 4096;
+const SEAT_CENSUS_CACHE_MAX_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Debug)]
+struct SeatPidEntry {
+    starttime: u64,
+    exec_stamp: u64,
+    comm: String,
+    exe: Option<String>,
+    token_ids: Vec<u32>,
+}
+
+/// Bounded, interned per-process token cache for [`seat_census`]: skips re-reading `/proc/<pid>/cmdline`
+/// and `/proc/<pid>/environ` when an owned process's `(pid, starttime, exec_stamp, comm, exe)` is unchanged
+/// since the prior pass (mirroring `fleetd_seats::census::WalkPidCache`). Failed/unread PIDs are never
+/// cached, and exited PIDs are pruned on every pass when the compacted table replaces the prior snapshot.
+#[derive(Default)]
+struct SeatCensusCache {
+    strings: Vec<String>,
+    entries: BTreeMap<i32, SeatPidEntry>,
+    approx_bytes: usize,
+}
+
+static SEAT_CENSUS_CACHE: OnceLock<Mutex<Arc<SeatCensusCache>>> = OnceLock::new();
+
+fn seat_census_cache() -> &'static Mutex<Arc<SeatCensusCache>> {
+    SEAT_CENSUS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "housekeeping.gc_disk.seat_census",
+                "gc_disk.rs:SEAT_CENSUS_CACHE",
+                "bounded interned (pid, starttime, exec_stamp, comm, exe) token cache for gc_disk::seat_census",
+            )
+            .bound(SEAT_CENSUS_CACHE_MAX_ENTRIES)
+            .bound_bytes(SEAT_CENSUS_CACHE_MAX_BYTES as u64);
+            let Some(lock) = SEAT_CENSUS_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(lock, |r, c| r.entries(c.entries.len()).bytes(c.approx_bytes as u64).estimate())])
+        });
+        Mutex::new(Arc::new(SeatCensusCache::default()))
+    })
+}
+
+fn intern_token(
+    strings: &mut Vec<String>,
+    intern: &mut HashMap<String, u32>,
+    approx_bytes: &mut usize,
+    tok: &str,
+) -> u32 {
+    if let Some(&id) = intern.get(tok) {
+        return id;
+    }
+    let id = strings.len() as u32;
+    let owned = tok.to_owned();
+    *approx_bytes = approx_bytes.saturating_add(owned.len() + 64);
+    intern.insert(owned.clone(), id);
+    strings.push(owned);
+    id
+}
+
 /// One pass over `proc` -> (tokens some live process of this user names, complete). Keep every name already
 /// observed, even if the next read loses the pid. Check status and comm after a failed read: a vanished task
 /// does not block the pass, but a still-readable potential session makes it incomplete.
 fn seat_census(proc: &Path) -> Result<(BTreeSet<String>, bool), String> {
     let real_proc = real(proc) == real(Path::new("/proc"));
+    seat_census_with_cache(proc, real_proc, real_proc.then(seat_census_cache))
+}
+
+fn seat_census_with_cache(
+    proc: &Path,
+    real_proc: bool,
+    cache: Option<&Mutex<Arc<SeatCensusCache>>>,
+) -> Result<(BTreeSet<String>, bool), String> {
     let (me, self_pid) = (getuid(), real_proc.then(|| std::process::id().to_string()));
     let pids: Vec<String> = fs::read_dir(proc).map_err(|e| format!("the process table could not be listed ({})", exc(&e)))?
         .flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).collect();
     let (mut named, mut unread) = (BTreeSet::new(), false);
+    let Some(cache_lock) = cache else {
+        for pid in pids {
+            if self_pid.as_deref() == Some(pid.as_str()) {
+                continue;
+            }
+            let base = proc.join(&pid);
+            match fs::metadata(&base) {
+                Ok(m) if m.uid() == me => {}
+                _ => continue,
+            }
+            let (argv, env) = (proc_bytes(&base, "cmdline"), proc_bytes(&base, "environ"));
+            for raw in [&argv, &env].into_iter().flatten() {
+                named.extend(tokens(raw));
+            }
+            if argv.is_err() || env.is_err() {
+                match seat_excused(&base) {
+                    Ok(true) => {}
+                    Err(e) if is_pid_gone(&e) => continue,
+                    _ => unread = true,
+                }
+            }
+        }
+        return Ok((named, !unread));
+    };
+
+    let prev = cache_lock
+        .lock()
+        .map(|g| Arc::clone(&*g))
+        .unwrap_or_else(|e| Arc::clone(&*e.into_inner()));
+    let proc_reader = RealProc { root: proc.to_path_buf() };
+    let mut next_strings: Vec<String> = Vec::new();
+    let mut intern: HashMap<String, u32> = HashMap::new();
+    let mut next_entries: BTreeMap<i32, SeatPidEntry> = BTreeMap::new();
+    let mut next_bytes: usize = 0;
+
     for pid in pids {
         if self_pid.as_deref() == Some(pid.as_str()) {
             continue;
@@ -382,6 +487,78 @@ fn seat_census(proc: &Path) -> Result<(BTreeSet<String>, bool), String> {
         match fs::metadata(&base) {
             Ok(m) if m.uid() == me => {}
             _ => continue,
+        }
+        if let Ok(pid_i32) = pid.parse::<i32>() {
+            if let Ok(Some((stat, exec_stamp))) = proc_reader.stat_exec(pid_i32) {
+                let exe = proc_reader.link(pid_i32, "exe").ok();
+                if let Some(hit) = prev.entries.get(&pid_i32).filter(|e| {
+                    e.starttime == stat.starttime
+                        && e.exec_stamp == exec_stamp
+                        && e.comm == stat.comm
+                        && e.exe == exe
+                }) {
+                    let entry_overhead = 96 + stat.comm.len() + exe.as_ref().map_or(0, String::len) + hit.token_ids.len() * 4;
+                    if next_entries.len() < SEAT_CENSUS_CACHE_MAX_ENTRIES
+                        && next_bytes.saturating_add(entry_overhead) <= SEAT_CENSUS_CACHE_MAX_BYTES
+                    {
+                        let mut new_ids = Vec::with_capacity(hit.token_ids.len());
+                        for &old_id in &hit.token_ids {
+                            if let Some(tok) = prev.strings.get(old_id as usize) {
+                                new_ids.push(intern_token(&mut next_strings, &mut intern, &mut next_bytes, tok));
+                            }
+                        }
+                        next_bytes = next_bytes.saturating_add(entry_overhead);
+                        next_entries.insert(pid_i32, SeatPidEntry {
+                            starttime: stat.starttime,
+                            exec_stamp,
+                            comm: stat.comm,
+                            exe,
+                            token_ids: new_ids,
+                        });
+                    } else {
+                        for &old_id in &hit.token_ids {
+                            if let Some(tok) = prev.strings.get(old_id as usize) {
+                                named.insert(tok.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let (argv, env) = (proc_bytes(&base, "cmdline"), proc_bytes(&base, "environ"));
+                let mut pid_tokens = BTreeSet::new();
+                for raw in [&argv, &env].into_iter().flatten() {
+                    pid_tokens.extend(tokens(raw));
+                }
+                if argv.is_ok() && env.is_ok() {
+                    let entry_overhead = 96 + stat.comm.len() + exe.as_ref().map_or(0, String::len) + pid_tokens.len() * 4;
+                    if next_entries.len() < SEAT_CENSUS_CACHE_MAX_ENTRIES
+                        && next_bytes.saturating_add(entry_overhead) <= SEAT_CENSUS_CACHE_MAX_BYTES
+                    {
+                        let mut token_ids = Vec::with_capacity(pid_tokens.len());
+                        for tok in &pid_tokens {
+                            token_ids.push(intern_token(&mut next_strings, &mut intern, &mut next_bytes, tok));
+                        }
+                        next_bytes = next_bytes.saturating_add(entry_overhead);
+                        next_entries.insert(pid_i32, SeatPidEntry {
+                            starttime: stat.starttime,
+                            exec_stamp,
+                            comm: stat.comm,
+                            exe,
+                            token_ids,
+                        });
+                    } else {
+                        named.extend(pid_tokens);
+                    }
+                    continue;
+                }
+                named.extend(pid_tokens);
+                match seat_excused(&base) {
+                    Ok(true) => {}
+                    Err(e) if is_pid_gone(&e) => continue,
+                    _ => unread = true,
+                }
+                continue;
+            }
         }
         let (argv, env) = (proc_bytes(&base, "cmdline"), proc_bytes(&base, "environ"));
         for raw in [&argv, &env].into_iter().flatten() {
@@ -394,6 +571,17 @@ fn seat_census(proc: &Path) -> Result<(BTreeSet<String>, bool), String> {
                 _ => unread = true,
             }
         }
+    }
+
+    named.extend(next_strings.iter().cloned());
+    let updated = Arc::new(SeatCensusCache {
+        strings: next_strings,
+        entries: next_entries,
+        approx_bytes: next_bytes,
+    });
+    match cache_lock.lock() {
+        Ok(mut g) => *g = updated,
+        Err(e) => *e.into_inner() = updated,
     }
     Ok((named, !unread))
 }
@@ -1336,31 +1524,87 @@ impl<'a> Mover<'a> {
     }
 }
 
+#[derive(Clone, Default)]
+struct ReconcileLedgerState {
+    open_by_mover: BTreeMap<String, Vec<Value>>,
+}
+
+fn reconcile_ledger() -> &'static fleetd_infra::filecache::AppendLogCache<ReconcileLedgerState> {
+    static CACHE: OnceLock<fleetd_infra::filecache::AppendLogCache<ReconcileLedgerState>> = OnceLock::new();
+    CACHE.get_or_init(|| fleetd_infra::filecache::AppendLogCache::new(4))
+}
+
+fn fold_reconcile_rows(chunk: &[u8], state: &mut ReconcileLedgerState) -> Result<(), String> {
+    for line in chunk.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let row = serde_json::from_slice::<Value>(line).map_err(|e| format!("invalid moves ledger row ({e})"))?;
+        let Some(mover) = row["mover"].as_str() else {
+            continue;
+        };
+        match row["phase"].as_str() {
+            Some("intent") => state.open_by_mover.entry(mover.to_owned()).or_default().push(row),
+            Some("done" | "abandoned") => {
+                if let Some(rows) = state.open_by_mover.get_mut(mover) {
+                    rows.retain(|r| r["id"] != row["id"]);
+                    if rows.is_empty() {
+                        state.open_by_mover.remove(mover);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn open_intents_for(ledger: &Path, mover: &str) -> Result<Option<Vec<Value>>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let cache = reconcile_ledger();
+    if let Some(state) = cache.settled_hit(ledger) {
+        return Ok(Some(state.open_by_mover.get(mover).cloned().unwrap_or_default()));
+    }
+    let mut file = match fleetd_infra::fs::open_no_follow(ledger, fs::OpenOptions::new().read(true), false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("the moves ledger {} is unreadable ({})", ledger.display(), exc(&e))),
+    };
+    let meta = file.metadata().map_err(|e| format!("the moves ledger {} is unreadable ({})", ledger.display(), exc(&e)))?;
+    if !meta.is_file() {
+        return Err(format!("the moves ledger {} is unreadable (InvalidInput)", ledger.display()));
+    }
+    let post_stamp = fleetd_infra::filecache::FileStamp::from_meta(&meta);
+    if post_stamp.len == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let (mut state, start) = match cache.resume_or_hit(ledger, &mut file, post_stamp) {
+        Ok(state) => return Ok(Some(state.open_by_mover.get(mover).cloned().unwrap_or_default())),
+        Err(resumed) => resumed,
+    };
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("the moves ledger {} is unreadable ({})", ledger.display(), exc(&e)))?;
+    }
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)
+        .map_err(|e| format!("the moves ledger {} is unreadable ({})", ledger.display(), exc(&e)))?;
+    if !tail.is_empty() && !tail.ends_with(b"\n") {
+        return Err(format!("the moves ledger {} ends in an incomplete row", ledger.display()));
+    }
+    fold_reconcile_rows(&tail, &mut state)?;
+    let read_to = start + tail.len() as u64;
+    if read_to > start {
+        cache.store(ledger, &mut file, post_stamp, read_to, state.clone());
+    }
+    Ok(Some(state.open_by_mover.get(mover).cloned().unwrap_or_default()))
+}
+
 /// Settle the intent rows an earlier pass left without an outcome: a match found in the trash and gone from its path is
 /// done, one still at its path and not in the trash was abandoned, anything else is named UNKNOWN for a hand. Dry only
 /// names them. Err when the ledger will not read.
 fn reconcile(ledger: &Path, class: &str, apply: bool, now: f64, rep: &mut Report) -> Result<(), String> {
-    let bytes = match fleetd_infra::fs::read_regular(ledger) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("the moves ledger {} is unreadable ({})", ledger.display(), exc(&e))),
-    };
     let mover = format!("gc:disk:{class}");
-    let mut open: Vec<Value> = Vec::new();
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        return Err(format!("the moves ledger {} ends in an incomplete row", ledger.display()));
-    }
-    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        let row = serde_json::from_slice::<Value>(line).map_err(|e| format!("invalid moves ledger row ({e})"))?;
-        if row["mover"] != mover.as_str() {
-            continue;
-        }
-        match row["phase"].as_str() {
-            Some("intent") => open.push(row),
-            Some("done" | "abandoned") => open.retain(|r| r["id"] != row["id"]),
-            _ => {}
-        }
-    }
+    let Some(open) = open_intents_for(ledger, &mover)? else {
+        return Ok(());
+    };
     for row in open {
         let field = |key: &str| row[key].as_str().filter(|s| Path::new(s).is_absolute())
             .ok_or_else(|| format!("intent {} has no absolute {key}", row["id"]));
@@ -1952,6 +2196,239 @@ mod slice_stop_timeout_tests {
         fs::rename(&ledger, &real).unwrap();
         symlink(&real, &ledger).unwrap();
         assert_eq!(cache_moved(&settings, &global, &u2), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_reuses_incremental_ledger_cache_and_preserves_errors() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-gcdisk-reconcile-cache-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join(MOVES_LEDGER);
+        let pad = "x".repeat(420);
+        let mut content = String::with_capacity(800_000);
+        for i in 0..1500 {
+            content.push_str(&json!({
+                "v": 2, "phase": "done", "id": format!("d-{i}"), "at": 1700000000.0,
+                "owner": "fleet", "mover": "gc:disk:fleet_estate",
+                "path": format!("/tmp/done-{i}-{pad}")
+            }).to_string());
+            content.push('\n');
+        }
+        fs::write(&ledger, &content).unwrap();
+
+        let mut rep = Report::default();
+        reconcile(&ledger, "fleet_estate", false, 1700000100.0, &mut rep).unwrap();
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..5 {
+            reconcile(&ledger, "fleet_estate", false, 1700000100.0, &mut rep).unwrap();
+            reconcile(&ledger, "tool_caches", false, 1700000100.0, &mut rep).unwrap();
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(
+            delta < 32 * 1024,
+            "10 repeat reconcile calls over an unchanged 750+ KiB ledger must reuse incremental cache (< 32 KiB, got {delta} B)"
+        );
+
+        // Appending an open delete intent is detected by reading only the delta, and settling it clears it.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"still-here").unwrap();
+        let vmd = fs::symlink_metadata(&victim).unwrap();
+        let intent = json!({
+            "v": 2, "phase": "intent", "id": "open-1", "at": 1700000100.0,
+            "owner": "fleet", "mover": "gc:disk:tool_caches", "act": "delete",
+            "path": victim.to_string_lossy(), "dev": vmd.dev(), "ino": vmd.ino(), "dest": Value::Null
+        });
+        let mut f = fs::OpenOptions::new().append(true).open(&ledger).unwrap();
+        writeln!(f, "{intent}").unwrap();
+        drop(f);
+
+        let mut dry_rep = Report::default();
+        let mark_app = fleetd_infra::proc::thread_read_mark();
+        reconcile(&ledger, "tool_caches", false, 1700000200.0, &mut dry_rep).unwrap();
+        let app_delta = fleetd_infra::proc::thread_read_delta(mark_app).unwrap_or(0);
+        assert!(
+            app_delta < 32 * 1024,
+            "append reconcile must read only the delta (< 32 KiB, got {app_delta} B)"
+        );
+        assert!(
+            dry_rep.lines.iter().any(|l| l.contains("would settle intent row") && l.contains("open-1") && l.contains("abandoned")),
+            "dry reconcile must surface appended open intent: {:?}", dry_rep.lines
+        );
+
+        let mut live_rep = Report::default();
+        reconcile(&ledger, "tool_caches", true, 1700000201.0, &mut live_rep).unwrap();
+        assert!(
+            live_rep.lines.iter().any(|l| l.contains("settled intent row") && l.contains("open-1") && l.contains("abandoned")),
+            "live reconcile must settle appended open intent: {:?}", live_rep.lines
+        );
+        let mut after_rep = Report::default();
+        reconcile(&ledger, "tool_caches", false, 1700000202.0, &mut after_rep).unwrap();
+        assert!(after_rep.lines.is_empty(), "settled intent must not re-fire: {:?}", after_rep.lines);
+
+        // Appending an incomplete (no trailing newline) row fails closed.
+        let partial = intent.to_string();
+        let mut f = fs::OpenOptions::new().append(true).open(&ledger).unwrap();
+        f.write_all(&partial.as_bytes()[..12]).unwrap();
+        drop(f);
+        let err = reconcile(&ledger, "tool_caches", false, 1700000203.0, &mut after_rep).unwrap_err();
+        assert!(err.contains("incomplete row"), "expected incomplete row error, got: {err}");
+
+        // Overwriting with malformed JSON fails closed (invalidates cached prefix).
+        fs::write(&ledger, "not-json\n").unwrap();
+        let err = reconcile(&ledger, "tool_caches", false, 1700000204.0, &mut after_rep).unwrap_err();
+        assert!(err.contains("invalid moves ledger row"), "expected malformed row error, got: {err}");
+
+        // Symlinked ledger fails closed.
+        let real = dir.join("real-reconcile.jsonl");
+        fs::write(&real, "").unwrap();
+        fs::remove_file(&ledger).unwrap();
+        symlink(&real, &ledger).unwrap();
+        let err = reconcile(&ledger, "tool_caches", false, 1700000205.0, &mut after_rep).unwrap_err();
+        assert!(err.contains("unreadable"), "symlinked ledger must fail closed, got: {err}");
+
+        // Missing ledger succeeds with no lines.
+        fs::remove_file(&ledger).unwrap();
+        let mut missing_rep = Report::default();
+        reconcile(&ledger, "tool_caches", false, 1700000206.0, &mut missing_rep).unwrap();
+        assert!(missing_rep.lines.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seat_census_real_proc_reuses_unchanged_pid_tokens_cache() {
+        let proc = Path::new("/proc");
+        let cold_mark = fleetd_infra::proc::thread_read_mark();
+        let (cold_tokens, _) = seat_census(proc).expect("cold /proc seat_census");
+        let cold_bytes = fleetd_infra::proc::thread_read_delta(cold_mark).unwrap_or(0);
+        assert!(!cold_tokens.is_empty(), "real /proc must yield live tokens");
+
+        // What the computer starts between two looks is new to each: the least of a few looks is what the unchanged ones cost.
+        let warm_bytes = (0..5)
+            .map(|_| {
+                let warm_mark = fleetd_infra::proc::thread_read_mark();
+                let (warm_tokens, _) = seat_census(proc).expect("warm /proc seat_census");
+                assert!(!warm_tokens.is_empty());
+                fleetd_infra::proc::thread_read_delta(warm_mark).unwrap_or(0)
+            })
+            .min()
+            .unwrap_or(0);
+        assert!(
+            cold_bytes > 0 && warm_bytes * 2 < cold_bytes,
+            "warm /proc seat_census must read < 50% of cold cmdline+environ bytes (cold={cold_bytes} B, warm={warm_bytes} B)"
+        );
+    }
+
+    #[test]
+    fn seat_census_with_cache_reuses_and_invalidates_on_exec_comm_exe_exit() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-gcdisk-seat-census-cache-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let proc = dir.join("proc");
+        let bin_a = dir.join("bin-a");
+        let bin_b = dir.join("bin-b");
+        fs::create_dir_all(&proc).unwrap();
+        fs::write(&bin_a, b"a").unwrap();
+        fs::write(&bin_b, b"b").unwrap();
+
+        let make_stat = |pid: i32, comm: &str, starttime: u64, env_start: u64| -> String {
+            let mut fields = vec!["0".to_string(); 50];
+            fields[0] = "S".into(); // state
+            fields[1] = "1".into(); // ppid
+            fields[3] = "1".into(); // session
+            fields[19] = starttime.to_string(); // starttime (field 22)
+            fields[47] = env_start.to_string(); // env_start (field 50 -> STAT_ENV_START = 47)
+            format!("{pid} ({comm}) {}\n", fields.join(" "))
+        };
+        let pad = "p".repeat(32 * 1024);
+        let write_pid = |pid: i32, comm: &str, exe: &Path, starttime: u64, env_start: u64, marker: &str| {
+            let pdir = proc.join(pid.to_string());
+            fs::create_dir_all(&pdir).unwrap();
+            fs::write(pdir.join("stat"), make_stat(pid, comm, starttime, env_start)).unwrap();
+            let exe_link = pdir.join("exe");
+            let _ = fs::remove_file(&exe_link);
+            symlink(exe, &exe_link).unwrap();
+            fs::write(pdir.join("cmdline"), format!("ssh\0{marker}\0{pad}\0")).unwrap();
+            fs::write(pdir.join("environ"), format!("ENV_{marker}=1\0PAD={pad}\0")).unwrap();
+        };
+
+        for i in 0..16 {
+            write_pid(1000 + i, "ssh", &bin_a, 500 + i as u64, 9000 + i as u64, &format!("tok-{i}"));
+        }
+
+        let cache = Mutex::new(Arc::new(SeatCensusCache::default()));
+        let cold_mark = fleetd_infra::proc::thread_read_mark();
+        let (cold_toks, cold_ok) = seat_census_with_cache(&proc, false, Some(&cache)).unwrap();
+        let cold_bytes = fleetd_infra::proc::thread_read_delta(cold_mark).unwrap_or(0);
+        assert!(cold_ok);
+        assert!(cold_toks.contains("tok-0") && cold_toks.contains("tok-15"));
+        assert!(cold_bytes > 500 * 1024, "cold walk over 16 x 64 KiB pids must read > 500 KiB, got {cold_bytes} B");
+
+        let warm_mark = fleetd_infra::proc::thread_read_mark();
+        let (warm_toks, warm_ok) = seat_census_with_cache(&proc, false, Some(&cache)).unwrap();
+        let warm_bytes = fleetd_infra::proc::thread_read_delta(warm_mark).unwrap_or(0);
+        assert!(warm_ok);
+        assert_eq!(warm_toks, cold_toks);
+        assert!(
+            warm_bytes < 32 * 1024,
+            "warm walk over 16 unchanged pids must skip cmdline+environ (< 32 KiB, got {warm_bytes} B vs cold {cold_bytes} B)"
+        );
+
+        // 1. Same-binary execve updates env_start -> invalidates pid 1000.
+        write_pid(1000, "ssh", &bin_a, 500, 99999, "exec-new");
+        let (t1, ok1) = seat_census_with_cache(&proc, false, Some(&cache)).unwrap();
+        assert!(ok1 && t1.contains("exec-new") && !t1.contains("tok-0"));
+
+        // 2. PID reuse updates starttime -> invalidates pid 1001.
+        write_pid(1001, "ssh", &bin_a, 777, 9001, "reused-new");
+        let (t2, ok2) = seat_census_with_cache(&proc, false, Some(&cache)).unwrap();
+        assert!(ok2 && t2.contains("reused-new") && !t2.contains("tok-1"));
+
+        // 3. comm change -> invalidates pid 1002.
+        write_pid(1002, "claude", &bin_a, 502, 9002, "comm-new");
+        let (t3, ok3) = seat_census_with_cache(&proc, false, Some(&cache)).unwrap();
+        assert!(ok3 && t3.contains("comm-new") && !t3.contains("tok-2"));
+
+        // 4. exe symlink target change -> invalidates pid 1003.
+        write_pid(1003, "ssh", &bin_b, 503, 9003, "exe-new");
+        let (t4, ok4) = seat_census_with_cache(&proc, false, Some(&cache)).unwrap();
+        assert!(ok4 && t4.contains("exe-new") && !t4.contains("tok-3"));
+
+        // 5. Exited PID is pruned from tokens and cache entries.
+        fs::remove_dir_all(proc.join("1004")).unwrap();
+        let (t5, ok5) = seat_census_with_cache(&proc, false, Some(&cache)).unwrap();
+        assert!(ok5 && !t5.contains("tok-4"));
+        assert!(!cache.lock().unwrap().entries.contains_key(&1004));
+
+        // 6. Unreadable environ on a claude-comm PID is never cached and fails closed (complete == false).
+        let p_bad = proc.join("2000");
+        fs::create_dir_all(&p_bad).unwrap();
+        fs::write(p_bad.join("stat"), make_stat(2000, "claude", 800, 12345)).unwrap();
+        symlink(&bin_a, p_bad.join("exe")).unwrap();
+        fs::write(p_bad.join("cmdline"), b"claude\0--resume\0").unwrap();
+        fs::write(p_bad.join("environ"), b"SECRET=1\0").unwrap();
+        fs::write(p_bad.join("status"), b"Name:\tclaude\nState:\tS (sleeping)\n").unwrap();
+        fs::write(p_bad.join("comm"), b"claude\n").unwrap();
+        fs::set_permissions(p_bad.join("environ"), fs::Permissions::from_mode(0o000)).unwrap();
+        let (t6, ok6) = seat_census_with_cache(&proc, false, Some(&cache)).unwrap();
+        assert!(!ok6, "unreadable claude environ must mark census incomplete");
+        assert!(t6.contains("--resume"), "readable cmdline tokens must still be preserved");
+        assert!(!cache.lock().unwrap().entries.contains_key(&2000), "failed PID must never enter cache");
+        let _ = fs::set_permissions(p_bad.join("environ"), fs::Permissions::from_mode(0o644));
 
         let _ = fs::remove_dir_all(&dir);
     }

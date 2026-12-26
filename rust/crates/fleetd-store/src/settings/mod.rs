@@ -36,6 +36,22 @@ pub const ENDING_NOTICE_KEY: &str = "settings.ending_notice_h";
 pub struct SettingsDuty {
     fold: Fold,
     seat_said: std::sync::OnceLock<SeatSaid>,
+    area_keeper: std::sync::OnceLock<scoped::AreaKeeper>,
+    keyless: std::sync::OnceLock<bool>,
+}
+
+fn keyless_argv(request: &serde_json::Map<String, SerdeValue>) -> bool {
+    let argv: Vec<&str> = request
+        .get("argv")
+        .and_then(SerdeValue::as_array)
+        .map(|a| a.iter().filter_map(SerdeValue::as_str).collect())
+        .unwrap_or_default();
+    match argv.as_slice() {
+        ["get", key] | ["explain", key] => !key.is_empty() && !key.starts_with('-'),
+        ["explain", key, "--seat", seat] | ["explain", "--seat", seat, key] =>
+            !key.is_empty() && !key.starts_with('-') && !seat.is_empty(),
+        _ => false,
+    }
 }
 
 /// What one seat reads for a key, and the settings words that do nothing: `explain KEY --seat S`, and every write or
@@ -84,12 +100,32 @@ impl SettingsDuty {
                 fab,
             },
             seat_said: std::sync::OnceLock::new(),
+            area_keeper: std::sync::OnceLock::new(),
+            keyless: std::sync::OnceLock::new(),
         }
     }
 
     /// Bind what `fleet settings explain KEY --seat S` asks; the first binding stands.
     pub fn bind_seat_said(&self, said: SeatSaid) {
         let _ = self.seat_said.set(said);
+    }
+
+    pub fn bind_area_keeper(&self, keeper: scoped::AreaKeeper) {
+        let _ = self.area_keeper.set(keeper);
+    }
+
+    pub fn admit_keyless_reads(&self) {
+        let _ = self.keyless.set(true);
+    }
+
+    /// Whether this call is one the keyless door answers: `settings.cli_read`, an argv [`keyless_read`] holds, and the
+    /// request carrying the front's same-uid proof as `env` (a client can never set it: the route's fields hold only
+    /// `argv` and `product`).
+    fn keyless(&self, call: &Call<'_>) -> bool {
+        self.keyless.get() == Some(&true)
+            && call.op == "settings.cli_read"
+            && call.request.contains_key("env")
+            && keyless_argv(call.request)
     }
 
     pub fn fold(&self) -> &Fold {
@@ -158,6 +194,7 @@ struct CallerGate<'a> {
     seat: String,
     seat_id: Option<String>,
     fold: &'a Fold,
+    area_keeper: Option<&'a scoped::AreaKeeper>,
 }
 
 impl<'a> CallerGate<'a> {
@@ -188,7 +225,13 @@ impl<'a> CallerGate<'a> {
             seat,
             seat_id,
             fold,
+            area_keeper: None,
         }
+    }
+
+    fn with_area_keeper(mut self, area_keeper: Option<&'a scoped::AreaKeeper>) -> Self {
+        self.area_keeper = area_keeper;
+        self
     }
 }
 
@@ -202,7 +245,7 @@ impl WriteGate for CallerGate<'_> {
             return None;
         }
         let enrolled_seat = self.seat_id.as_deref().map(|_| self.seat.as_str());
-        Some(Scope::from_fold(self.fold, enrolled_seat))
+        Some(Scope::from_fold(self.fold, enrolled_seat).with_area_keeper(self.area_keeper.cloned()))
     }
 
     fn admit_key(&self, product: &Product, key: &str) -> Result<(), String> {
@@ -232,10 +275,12 @@ impl Duty for SettingsDuty {
     }
 
     fn call(&self, call: &Call<'_>) -> Result<SerdeValue, Refusal> {
-        let Some(caller) = call.caller else {
-            return Err(Refusal::new("authentication_required"));
+        let keyless = self.keyless(call);
+        let gate = match call.caller {
+            Some(caller) => CallerGate::from_caller(caller, &self.fold).with_area_keeper(self.area_keeper.get()),
+            None if keyless => CallerGate::from_caller(&SerdeValue::Null, &self.fold),
+            None => return Err(Refusal::with("authentication_required", "settings needs a key for this verb")),
         };
-        let gate = CallerGate::from_caller(caller, &self.fold);
         let seat_asked = seat_asked(call);
         let req_obj = SerdeValue::Object(seat_asked.as_ref().map_or_else(|| call.request.clone(), |(asked, _, _)| asked.clone()));
         let req_val = val::from_serde(&req_obj);

@@ -116,6 +116,15 @@ pub fn agree_command(room: &str, tip: &str, author: bool, reviewers: &[String]) 
     format!("fleet chat meld agree {room} {tip}{author_part} --bar 'main no redder' --falsifiers 'unit tests' --findings none{nxt}")
 }
 
+/// What a printed line leaves open for the reader: `FINDING` is no `key=value`, so it cannot post unfilled.
+pub const OPEN_FINDING: &str = "FINDING";
+
+/// The line a refusal prints: the room's own run, tip, bar, falsifiers and NEXT, the finding open.
+pub fn agree_line(room: &str, tip: &str, author: bool, bar: &str, falsifiers: &str, next: &str) -> String {
+    let author_part = if author { " --author" } else { "" };
+    format!("fleet chat meld agree {room} {tip}{author_part} --bar {} --falsifiers {} --findings {OPEN_FINDING} --next {}", shlex_quote(bar), shlex_quote(falsifiers), shlex_quote(next))
+}
+
 /// A parsed outcome block / INVALID projection: the fields `parse_outcome`
 /// returns, as a string map (every value a string, as in Python).
 pub type Outcome = BTreeMap<String, String>;

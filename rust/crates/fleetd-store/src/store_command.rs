@@ -253,7 +253,7 @@ impl ResolveDuty {
         Ok(json!({"state": "KNOWN", "projects": out}))
     }
 
-    /// Internal composition port for land custody, after the front proves the pair. Unlike `registry.read`,
+    /// Internal composition port for the land service's lane check, after the front proves the pair. Unlike `registry.read`,
     /// the lander needs one physical repository, not a list of scoped registry records. None: no operator binding for the
     /// pair (the land service says what that caller may still read); Err: a binding that no longer reads.
     pub fn bound_land_root(&self, project_id: &str, repo_id: &str) -> Result<Option<PathBuf>, Refusal> {

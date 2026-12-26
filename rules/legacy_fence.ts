@@ -253,16 +253,18 @@ function judgeCommand(
 
 const FLEET_PROGRAMS: readonly string[] = ["fleet", "fab", "arc", "helm"];
 
-/** A helper's call that writes its seat's measured bests. */
-function helperWritesBest(host: Host, command: string): boolean {
-  if (!command.includes("best")) return false;
+/** A helper's call that writes its seat's measured bests or settled list. */
+function helperWritesSeatList(host: Host, command: string): "best" | "settled" | null {
+  if (!command.includes("best") && !command.includes("settled")) return null;
   const agent = host.fact("payload", "agent_id");
-  if (typeof agent !== "string" || agent.trim() === "") return false;
-  return host.fact("shell.parse").commands.some((c) => {
+  if (typeof agent !== "string" || agent.trim() === "") return null;
+  for (const c of host.fact("shell.parse").commands) {
     const w = c.args.map((a) => a.text);
-    return c.origin !== "remote" && FLEET_PROGRAMS.includes(c.program) && w[0] === "seat" && w[1] === "best" &&
-      (w[2] === "add" || w[2] === "drop") && !hasAny(w, ["-h", "--help"]);
-  });
+    if (c.origin === "remote" || !FLEET_PROGRAMS.includes(c.program) || w[0] !== "seat" || hasAny(w, ["-h", "--help"])) continue;
+    if (w[1] === "best" && (w[2] === "add" || w[2] === "drop")) return "best";
+    if (w[1] === "settled" && (w[2] === "add" || w[2] === "set" || w[2] === "drop")) return "settled";
+  }
+  return null;
 }
 
 function refuse(reason: string): Verdict {
@@ -362,10 +364,17 @@ function judgeDoor(facts: Facts, host: Host): Verdict {
   if (facts.tool === null || !SHELL_TOOLS.includes(facts.tool)) return ABSTAIN;
   const command = facts.command;
   if (command === null) return ABSTAIN;
-  if (helperWritesBest(host, command)) {
+  const seatList = helperWritesSeatList(host, command);
+  if (seatList === "best") {
     return refuse(
       TAG + " REFUSED before exec: you are a helper, and `fleet seat best` add and drop write your parent's own measured " +
         "bests. Report the value, date, source, how it was reached and what killed it to your parent; reading the list is open.",
+    );
+  }
+  if (seatList === "settled") {
+    return refuse(
+      TAG + " REFUSED before exec: you are a helper, and `fleet seat settled` add, set and drop write your parent's own settled " +
+        "list. Report the settled line to your parent; reading the list is open.",
     );
   }
   const units = words(host, "legacy_fence.units");

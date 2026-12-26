@@ -6,8 +6,8 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 15] = [
-    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "waiting_ceiling_x", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "lend_projects",
+pub(crate) const GRAMMARS: [&str; 18] = [
+    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "waiting_ceiling_x", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "lend_projects", "door_b_lead_model_roof", "door_b_timed_bounds", "door_b_card_gates",
 ];
 
 const WORD_UNTIL: [&str; 2] = ["valid_until", "until"];
@@ -95,7 +95,7 @@ fn form(grammar: &str) -> &'static str {
         "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
         "job_kind" => "<kind>={\"<column>\":<value>,...} (e.g. timed-test={\"own_cores\":1})",
         "fraction" => "<seat, @seat, family or *>=<a number above 0 and below 1> (e.g. qwen4=0.25)",
-        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-demofc-qwen-2=1)",
+        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-demohc-qwen-2=1)",
         "profile" => "<profile>:<key>=<value> (e.g. short:compaction.carry_max_pct=27)",
         "launch_env" => "<family>:<NAME>=<VALUE> or @<seat>:<NAME>=<VALUE>",
         "launch_flags" => "<seat>=<flag> (e.g. flexy=--debug-file={seat_dir}/d-{start}.log)",
@@ -104,6 +104,9 @@ fn form(grammar: &str) -> &'static str {
         "engine_of" => "<seat, @seat, family, tier or *>=<model>@http://<host:port>[/v1] (e.g. qwen4=qwen4-35b@http://box:8000)",
         "role_traits" => "<role>|seat:<seat>|*=<trait>:<value>[,<trait>:<value>] (e.g. guest=goal_loop:off,reviews:off)",
         "lend_projects" => "<project>=<family>:<N> (e.g. beta=gemini:2)",
+        "door_b_lead_model_roof" => "<model-pattern or *>=<N> (e.g. claude-opus=4)",
+        "door_b_timed_bounds" => "<seat, family or *><=N@<unix|RFC3339> | <seat, family or *>>=N@<unix|RFC3339>",
+        "door_b_card_gates" => "<family>=<budget_tokens>[:<min_helper_tokens>]@http://<host:port>[/path][,...]",
         _ => "<family>=<N>[:basis=<slug>]",
     }
 }
@@ -377,8 +380,89 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
         "role_traits" => fleetd_infra::role_traits::row_error(word),
         "launch_flags" => fleetd_infra::launchflags::word_error(word),
         "lend_projects" => lend_projects_why(word),
+        "door_b_lead_model_roof" => door_b_lead_model_roof_why(word),
+        "door_b_timed_bounds" => door_b_timed_bounds_why(word),
+        "door_b_card_gates" => door_b_card_gates_why(word),
         _ => plan_lanes_why(word),
     }
+}
+
+fn door_b_lead_model_roof_why(word: &str) -> Option<String> {
+    let Some((pat, num_s)) = word.split_once('=') else {
+        return Some("the word has no `=` (`<model-pattern or *>=<N>`)".to_string());
+    };
+    let pat = pat.trim();
+    if pat.is_empty() || pat.chars().any(char::is_whitespace) {
+        return Some(format!("the model pattern {} is empty or has whitespace", r(pat)));
+    }
+    let num_s = num_s.trim();
+    if !digits(num_s) || num_s.parse::<u64>().is_err() {
+        return Some(format!("the roof {} is no plain N of 0 or more", r(num_s)));
+    }
+    None
+}
+
+fn door_b_timed_bounds_why(word: &str) -> Option<String> {
+    let Some((expr, until_s)) = word.split_once('@') else {
+        return Some("the word has no `@<valid_until>` expiry".to_string());
+    };
+    let until_s = until_s.trim();
+    let until_ok = until_s.parse::<f64>().is_ok_and(|t| t.is_finite() && t >= 0.0)
+        || fleetd_infra::time::parse_ts_epoch(until_s).is_some();
+    if !until_ok {
+        return Some(format!("the expiry {} is neither a unix timestamp nor an RFC-3339 stamp", r(until_s)));
+    }
+    let Some((target, num_s)) = expr.split_once(">=").or_else(|| expr.split_once("<=")) else {
+        return Some("the word has neither `>=` (floor) nor `<=` (roof)".to_string());
+    };
+    let target = target.trim();
+    if target.is_empty() || (target != "*" && !name_ok(target)) {
+        return Some(format!("the target {} is not a seat, family, or `*`", r(target)));
+    }
+    let num_s = num_s.trim();
+    if !digits(num_s) || num_s.parse::<u64>().is_err() {
+        return Some(format!("the bound {} is no plain N of 0 or more", r(num_s)));
+    }
+    None
+}
+
+fn door_b_card_gates_why(word: &str) -> Option<String> {
+    let Some((family, rest)) = word.split_once('=') else {
+        return Some("the word has no `=` (`<family>=<budget>@<urls>`)".to_string());
+    };
+    let family = family.trim();
+    if !name_ok(family) {
+        return Some(format!("the family {} is invalid", r(family)));
+    }
+    let Some((budget_part, urls_part)) = rest.split_once('@') else {
+        return Some("the word has no `@<url1>,<url2>...` gate list".to_string());
+    };
+    let (budget_s, floor_s) = match budget_part.split_once(':') {
+        Some((b, f)) => (b.trim(), Some(f.trim())),
+        None => (budget_part.trim(), None),
+    };
+    if !digits(budget_s) || budget_s.parse::<u64>().is_err() {
+        return Some(format!("the token budget {} is no plain N of 0 or more", r(budget_s)));
+    }
+    if let Some(f) = floor_s {
+        if !digits(f) || f.parse::<u64>().is_err() {
+            return Some(format!("the helper token floor {} is no plain N of 0 or more", r(f)));
+        }
+    }
+    let urls: Vec<&str> = urls_part.split(',').map(str::trim).filter(|u| !u.is_empty()).collect();
+    if urls.is_empty() {
+        return Some("the word lists no gate urls".to_string());
+    }
+    for u in urls {
+        let Some(rest) = u.strip_prefix("http://") else {
+            return Some(format!("the gate url {} must start with `http://`", r(u)));
+        };
+        let host_port = rest.split('/').next().unwrap_or("");
+        if host_port.is_empty() || !host_port.contains(':') {
+            return Some(format!("the gate url {} must name `<host>:<port>`", r(u)));
+        }
+    }
+    None
 }
 
 fn instant_end(b: &[u8], at: usize) -> Option<usize> {

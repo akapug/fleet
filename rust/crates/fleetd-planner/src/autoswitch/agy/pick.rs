@@ -2,7 +2,7 @@
 //! conversation, undone on a failure. Unlike the wall's, it stops the seat only if its turn still reads ended at the stop: a
 //! turn that starts while the move is prepared is left to run. Orca's selection is never turned for it, and no token is read.
 
-use super::{five_hour_spent, hold_after_proof, left, weekly_identity, Account, Cause, Pass, Reading, Side};
+use super::{five_hour_spent, hold_choice, left, weekly_identity, Account, Cause, Pass, Reading, Side};
 use crate::agymeter::PACE_DAY_S;
 use crate::autoswitch::{resting, rule};
 use serde_json::Value;
@@ -129,12 +129,12 @@ pub(super) fn pick(p: &mut Pass, accts: &[Account], seat: &Seat, metered: bool, 
     }
     // A seat that works is not moved, and no login is read for it: it is judged on the meter's record alone, so each
     // pass still says which login it should be on and why.
-    let works = hold_after_proof(p, seat.name);
+    let works = hold_choice(p, seat.name);
     let terms = terms_of(p);
     let mut lines = Vec::new();
     let mut best: Option<(&Account, Reading, Week, String)> = None;
     for a in accts.iter().filter(|a| *a != seat.on.home) {
-        let recorded = (metered || works.is_some()).then(|| super::cached_reading(p, &a.name)).flatten();
+        let recorded = (metered || works.is_some()).then(|| super::cached_reading(p, &a.name)).flatten().map(|c| c.0);
         let read = match recorded {
             Some(r) => Ok(r),
             None if works.is_some() => Err("no fresh reading of it is on record, and none is made while the seat works".into()),
@@ -168,7 +168,7 @@ pub(super) fn pick(p: &mut Pass, accts: &[Account], seat: &Seat, metered: bool, 
     }
     let Some((home, onto, w, why)) = best else { return Picked { acted: false, lines } };
     // The reads took time: a turn may have started since.
-    if let Some(why) = hold_after_proof(p, seat.name) {
+    if let Some(why) = hold_choice(p, seat.name) {
         lines.push(why);
         return Picked { acted: false, lines };
     }

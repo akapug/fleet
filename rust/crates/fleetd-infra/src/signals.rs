@@ -9,6 +9,8 @@ const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 pub enum ControlSignal {
     Terminate,
     Reload,
+    /// [`ControlSignals::wait_timeout`] returned because its deadline passed with no signal, not because one arrived.
+    Timeout,
 }
 
 /// A synchronous receiver for Linux SIGTERM, SIGINT and SIGHUP.
@@ -87,6 +89,80 @@ impl ControlSignals {
                 libc::SIGHUP => Ok(ControlSignal::Reload),
                 _ => Err(io::ErrorKind::InvalidData.into()),
             };
+        }
+    }
+
+    /// Block until one pending control signal is consumed or `timeout` passes, whichever comes first. Returns
+    /// [`ControlSignal::Timeout`] when the deadline passes with no signal, so a caller can observe other state (a
+    /// follow decision) between signals. Same mask verification as [`wait`].
+    #[allow(unsafe_code)]
+    pub fn wait_timeout(&mut self, timeout: std::time::Duration) -> io::Result<ControlSignal> {
+        // SAFETY: A null input queries the mask without changing it, and the
+        // output points to live writable sigset_t storage.
+        let mut current: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, ptr::null(), &mut current) };
+        pthread_result(rc)?;
+        for signal in SIGNALS {
+            // SAFETY: current contains the queried mask and signal is valid.
+            match unsafe { libc::sigismember(&current, signal) } {
+                1 => (),
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "control signals are not blocked on the waiting thread",
+                    ));
+                }
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+
+        self.wait_until(std::time::Instant::now() + timeout)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn wait_until(&mut self, deadline: std::time::Instant) -> io::Result<ControlSignal> {
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let tv = libc::timespec { tv_sec: left.as_secs() as libc::time_t, tv_nsec: left.subsec_nanos() as libc::c_long };
+            // SAFETY: Wait only on verified blocked signals with a bounded timeout.
+            // Both arguments point to live storage, and signal is writable for the call.
+            let signal = unsafe { libc::sigtimedwait(&self.set, ptr::null_mut(), &tv) };
+            if signal < 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EAGAIN) => return Ok(ControlSignal::Timeout),
+                    Some(libc::EINTR) => continue,
+                    _ => return Err(err),
+                }
+            }
+            return match signal {
+                libc::SIGTERM | libc::SIGINT => Ok(ControlSignal::Terminate),
+                libc::SIGHUP => Ok(ControlSignal::Reload),
+                _ => Err(io::ErrorKind::InvalidData.into()),
+            };
+        }
+    }
+
+    /// macOS has no sigtimedwait: look for a pending one every 50 ms, and take it with the wait that does not end early.
+    #[cfg(not(target_os = "linux"))]
+    #[allow(unsafe_code)]
+    fn wait_until(&mut self, deadline: std::time::Instant) -> io::Result<ControlSignal> {
+        loop {
+            // SAFETY: pending is live writable sigset_t storage, filled by sigpending before it is read.
+            let mut pending: libc::sigset_t = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigpending(&mut pending) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: pending holds the queried set and each signal is valid.
+            if SIGNALS.iter().any(|&signal| unsafe { libc::sigismember(&pending, signal) } == 1) {
+                return self.wait();
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(ControlSignal::Timeout);
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
         }
     }
 }

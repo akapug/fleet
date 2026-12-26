@@ -1056,7 +1056,7 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
     // order) is not a pool member, and printing it would fight the retired-meter rule.
     let mut records: Vec<(String, Value)> = data.reading["accounts"].as_object().into_iter().flatten()
         .map(|(k, v)| (k.clone(), v.clone())).collect();
-    let held: BTreeSet<String> = records.iter().map(|(k, _)| k.clone()).collect();
+    let mut held: BTreeSet<String> = records.iter().map(|(k, _)| k.clone()).collect();
     let mut pool_keys: BTreeSet<String> = data.evidence["order"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     if let Some(key) = data.evidence["current"].as_str() { pool_keys.insert(key.to_owned()); }
     for (key, proven) in data.proven.as_object().into_iter().flatten() {
@@ -1066,6 +1066,7 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
         if !address.starts_with("claude:") { continue; }
         let Some(key) = live["identity_key"].as_str().filter(|k| !k.is_empty()) else { continue };
         if held.contains(key) || !pool_keys.contains(key) { continue; }
+        held.insert(key.to_owned());
         let plan = Some(rule.pool_plan.clone());
         let rec = json!({"label": address.trim_start_matches("claude:"), "homed": true, "excluded": false, "pool": true, "plan": plan});
         let baseline = json!({"class": plan, "capacity_weight": data.reading["baseline_capacity_weight"]});
@@ -1081,7 +1082,9 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
             continue;
         }
         let mut rec = native.clone();
-        let live = data.orca.iter().find(|(k, v)| k.starts_with("claude:") && v["identity_key"] == key.as_str()).map(|(_, v)| v.clone()).unwrap_or_else(|| json!({}));
+        let live = crate::orcaread::best_reading(
+            data.orca.iter().filter(|(k, v)| k.starts_with("claude:") && v["identity_key"] == key.as_str()).map(|(_, v)| v),
+        ).cloned().unwrap_or_else(|| json!({}));
         let has_live = live.as_object().is_some_and(|l| !l.is_empty());
         let wins: BTreeMap<String, Value> = live["windows"].as_array().into_iter().flatten().map(|w| (text(&w["label"]), w.clone())).collect();
         let (week, short) = (wins.get(WEEK_LABEL).cloned().unwrap_or_else(|| json!({})), wins.get(LABEL).cloned().unwrap_or_else(|| json!({})));
@@ -1089,14 +1092,23 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
         let (has_week, has_short) = (has(&week), has(&short));
         let unopened = live["session_unopened"] == true && has_week;
         let weekly_at = n(&rec["weekly_at"]);
-        // An idle account's reading stands as long as the switch counts it as room (switchrule.idle_fresh_s): nothing
-        // draws it, so its level is its reading. One freshness for an idle reading, the switch's and the pace's. The idle
-        // proof is the host's own answer, so it holds only while the host is still asking: an answer older than the widest
-        // spacing the host's refresh backs off to (orcaread.refresh_max_s) is a frozen record, never proof of idle.
-        let idle_read = !has_week && live["active"] == false && live["quota_read_issue"].is_null()
-            && crate::orcaread::pane_event(live.get("why"))
-            && weekly_at.is_some_and(|w| (0.0..=rule.idle_fresh_s.max(orca_max)).contains(&(now - w)));
-        if !idle_read {
+        let idle_bound = rule.idle_fresh_s.max(orca_max);
+        let asked = s.number("orcaread.refresh_max_s").unwrap_or(3600.0).max(orca_max);
+        let host_fresh = facts.orca.as_ref().and_then(|o| n(&o["at"])).is_some_and(|at| (0.0..=asked).contains(&(now - at)));
+        let idle_stale = host_fresh && crate::orcaread::reading_stale(live.get("why"))
+            && n(&live["age_s"]).is_some_and(|a| (0.0..=idle_bound).contains(&a));
+        let idle_read = !has_week && live["active"] == false
+            && ((live["quota_read_issue"].is_null() && crate::orcaread::pane_event(live.get("why"))) || idle_stale)
+            && weekly_at.is_some_and(|w| (0.0..=idle_bound).contains(&(now - w)));
+        let native_fresh_max = cfg.max_age_s.max(orca_max);
+        let native_newer = !has_week && has_live && n(&rec["weekly_pct"]).is_some()
+            && !crate::orcaread::pane_event(live.get("why"))
+            && weekly_at.is_some_and(|w| {
+                (0.0..=native_fresh_max).contains(&(now - w))
+                    && n(&live["observed_at"]).is_some_and(|o| w > o)
+            });
+        let keep_native = idle_read || native_newer;
+        if !keep_native {
             let mut aged = !has_week && weekly_at.is_some();
             let recorded = [&rec["weekly_reset_at"], &rec["weekly_refilled_at"]].into_iter().find(|v| truthy(v)).and_then(n);
             let seen = if has_week { None } else { stand_in(&data.observed, key, n(&rec["weekly_at"]), recorded, now) };
@@ -1158,7 +1170,7 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
         }
         let weekly_at = n(&rec["weekly_at"]);
         // An idle account's reading is evidence for as long as the idle bound above keeps it (nothing draws it).
-        let weekly_max = if idle_read { rule.idle_fresh_s.max(cfg.max_age_s) } else { cfg.max_age_s };
+        let weekly_max = if idle_read { rule.idle_fresh_s.max(cfg.max_age_s) } else if native_newer { native_fresh_max } else { cfg.max_age_s };
         if banked.is_null() && carry.is_none() && weekly_at.is_none_or(|w| !(0.0..=weekly_max).contains(&(now - w))) {
             (rate, why) = (None, Some("weekly reading stale or absent".into()));
         }
@@ -1180,7 +1192,7 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
             && read_status(&rec["last_probe_status"]) && plan_actionable(&rec, now) && !truthy(&rec["locked_reason"]) && session_clear
             && n(&rec["weekly_pct"]) == Some(100.0) && weekly_at.is_some_and(|w| (0.0..=now).contains(&w)) && weekly_reset.is_some_and(|r| r > now);
         let mut usable = if rec["homed"] == false || wall.is_some() { Some(false) }
-            else if rec["homed"] == true && (rec["idle"] == true || carry.is_some() || (measured_fresh(cfg.max_age_s) && n(&rec["used_pct"]).is_some())) { Some(true) }
+            else if rec["homed"] == true && (rec["idle"] == true || carry.is_some() || (measured_fresh(if keep_native { weekly_max } else { cfg.max_age_s }) && n(&rec["used_pct"]).is_some())) { Some(true) }
             else { None };
         if !banked.is_null() {
             usable = if wall.is_some() { Some(false) } else if switchable(&rule, &rec, now) && measured_fresh(rule.sw.max_age_s) { Some(true) } else { None };
@@ -1234,7 +1246,8 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
                        ("observed_at", rec["weekly_at"].clone()),
                        ("source", if truthy(&rec["source"]) { rec["source"].clone() } else { json!("native quota history") }),
                        ("rotation_exit", json!(false)), ("last_usable", last_usable), ("last_unusable_why", last_why),
-                       ("assumable", json!(aged && carry.is_none())), ("quota_read_issue", live["quota_read_issue"].clone()),
+                       ("assumable", json!(aged && carry.is_none())),
+                       ("quota_read_issue", if keep_native { Value::Null } else { live["quota_read_issue"].clone() }),
                        ("drawn", if has_live { json!(live["active"] == true) } else { Value::Null })] {
             acct[k] = v;
         }

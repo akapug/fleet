@@ -49,7 +49,7 @@ pub const USAGE: &str = "usage: fleet secrets run REF [--env NAME] -- /ABS/TOOL 
        fleet secrets admin-grant down   (the migration's down path: revokes the admin key's migrated tool_secrets.grant)
        fleet secrets bind REF /ABS/TOOL IDENTITY [--output none|redacted]   (needs tool_secrets.grant)
        fleet secrets unbind REF /ABS/TOOL IDENTITY   (needs tool_secrets.grant)
-       fleet secrets render-proxy <global>/seats/SEAT --provider P --model M --upstream-key-ref REF [--port N]   (renders that folder's proxy config.yaml with REF's value as the provider's outbound key: one temp file renamed over config.yaml, the seat register untouched; answers written or unchanged; needs tool_secrets.use and either your own seat or effective seats.manage)
+       fleet secrets render-proxy <global>/seats/SEAT --provider P --model M --upstream-key-ref REF [--port N]   (renders that folder's proxy config.yaml with REF's value as the provider's outbound key: written into config.yaml's own inode so the running proxy's watch still fires, the seat register untouched; answers written or unchanged; needs tool_secrets.use and either your own seat or effective seats.manage)
        fleet secrets log      (the newest tool_secrets.log_lines audit rows: who, reference, tool, verdict; never a value)
        fleet secrets id [--mint]   (this node's age public key; --mint generates one if missing/corrupt)
        fleet secrets list      (references and the bindings that name them; never a value)";
@@ -282,24 +282,24 @@ impl Conf {
     }
 
     fn read_at(global: &Path, state_root: &Path) -> Conf {
+        // Each name is written whole: the settings-readers check reads a key only where source spells it or builds it
+        // inside a getter's call, and a name joined here from a list read as no reader at all.
         const KEYS: [&str; 11] = [
-            "vault",
-            "max_bytes",
-            "backend",
-            "age_path",
-            "age_recipients",
-            "age_identity_path",
-            "age_timeout_s",
-            "log",
-            "log_lines",
-            "from_file_allow",
-            "from_file_max_bytes",
+            "tool_secrets.vault",
+            "tool_secrets.max_bytes",
+            "tool_secrets.backend",
+            "tool_secrets.age_path",
+            "tool_secrets.age_recipients",
+            "tool_secrets.age_identity_path",
+            "tool_secrets.age_timeout_s",
+            "tool_secrets.log",
+            "tool_secrets.log_lines",
+            "tool_secrets.from_file_allow",
+            "tool_secrets.from_file_max_bytes",
         ];
-        let full: Vec<String> = KEYS.iter().map(|k| format!("tool_secrets.{k}")).collect();
-        let names: Vec<&str> = full.iter().map(String::as_str).collect();
-        let got = fleet_settings(global, &names);
+        let got = fleet_settings(global, &KEYS);
         let get = |key: &str| {
-            KEYS.iter().position(|k| *k == key).and_then(|i| got[i].clone()).unwrap_or(Value::Null)
+            KEYS.iter().position(|k| k.strip_prefix("tool_secrets.") == Some(key)).and_then(|i| got[i].clone()).unwrap_or(Value::Null)
         };
         let vault = get("vault");
         let vault = if truthy(&vault) {
@@ -997,7 +997,7 @@ fn env_value(text: &str, name: &str) -> Result<String, &'static str> {
 /// own config.yaml) chooses from.
 const PORT_FIRST_KEY: &str = "proxy.render_port_first";
 const PORT_SPAN_KEY: &str = "proxy.render_port_span";
-/// How long a render waits for another render's hold on the seats folder (its port choice and its rename).
+/// How long a render waits for another render's hold on the seats folder (its port choice and its write).
 const RENDER_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// One `render-proxy` ask: the seat folder, provider, model, the vault reference and an optional port.
@@ -1099,13 +1099,7 @@ fn port_answers(port: i64) -> bool {
     std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(200)).is_ok()
 }
 
-/// `fleet secrets render-proxy`: renders one seat folder's proxy `config.yaml` with a stored reference as the provider's
-/// outbound key, and nothing else. Requires `tool_secrets.use` and seat-add authority before target or vault I/O.
-/// The held target is a private directory under `<global>/seats` holding its bearer `token`. The seats-folder lock
-/// serializes renders. Choose the requested port, the target's own port or the first free configured port. Refuse
-/// unknown sibling reservations and conflicts even on a reused port. The write is one held-directory rename.
-/// The answer's one line is `written` or `unchanged, nothing written`; a refusal says nothing was written. The seat
-/// register is not read or written: the folder is read as the seat's record on its first read, as an old seat's is.
+/// `fleet secrets render-proxy`: renders one seat folder's proxy `config.yaml` with a stored reference as the provider's outbound key, and nothing else.
 fn render_proxy(call: &Call, ask: &RenderAsk) -> CliAnswer {
     const OP: &str = "fleet secrets render-proxy";
     if !call.may(USE) {
@@ -1207,7 +1201,7 @@ fn render_proxy(call: &Call, ask: &RenderAsk) -> CliAnswer {
             call.record(&row("written"));
             let mut notes = vec![detail];
             if let Err(kind) = synced {
-                notes.push(format!("the folder's sync after the rename failed ({kind}): config.yaml is in place; a crash before the next sync could undo it"));
+                notes.push(format!("the folder's sync after the write failed ({kind}): config.yaml is in place; a crash before the next sync could undo it"));
             }
             CliAnswer { lines: vec!["written".into()], notes, rc: 0 }
         }

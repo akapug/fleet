@@ -240,6 +240,11 @@ impl AskWords {
         self.verbs.iter().any(|v| v == word)
     }
 
+    /// Does `rest`, which opens with the word `first`, give an order? "READ CLEAN" is a reader's verdict, not "read".
+    pub fn imperative(&self, first: &str, rest: &str) -> bool {
+        !first.is_empty() && self.verb(&first.to_lowercase()) && !rest.starts_with("READ CLEAN")
+    }
+
     pub fn verbs(&self) -> &[String] {
         &self.verbs
     }

@@ -27,6 +27,7 @@ pub const SUBMIT: &[Read] = &[
     r("suite", "server.rs", r#"req.extra.get("suite")"#), r("input", "server.rs", r#"req.extra.get("input")"#),
     r("serves", "server.rs", r#"req.extra.get("serves")"#), r("supersede_key", "engine.rs", r#"extra.get("supersede_key")"#),
     r("attached", "engine.rs", r#"req.extra.get("attached")"#), r("keep_on_loss", "engine.rs", r#"req.extra.get("keep_on_loss")"#),
+    r("no_answer_reuse", "fabtest_trial.rs", r#"req.extra.get(NO_REUSE_KEY)"#),
     r("cores_exact", "engine.rs", r#"req.extra.get("cores_exact")"#), r("threads_max", "server.rs", r#"params.get("threads_max")"#),
     r("cpu_min_millicores", "engine.rs", r#"extra.get("cpu_min_millicores")"#),
     r("compiler_use", "engine.rs", r#"req.extra.get("compiler_use")"#), r("shell_compiler_use", "engine.rs", r#"req.extra.get("shell_compiler_use")"#),
@@ -39,7 +40,7 @@ pub const SUBMIT: &[Read] = &[
     r("lane_head", "server.rs", "req.extra.get(crate::engine::overtaken::LANE_HEAD_KEY)"),
     r("isolated_home", "server.rs", r#"req.extra.get("isolated_home")"#), r("isolated_network", "server.rs", r#"params.get("isolated_network")"#),
     r("docker", "server.rs", r#"params.get("docker")"#), r("hub_ports", "server.rs", r#"params.get("hub_ports")"#),
-    r("unsandboxed", "server.rs", r#"params.get("unsandboxed")"#), r("user_manager", "server.rs", r#"params.get("user_manager")"#),
+    r("unsandboxed", "server.rs", r#"params.get("unsandboxed")"#), r("user_manager", "server.rs", r#"params.get("user_manager")"#), r("userns", "server.rs", r#"params.get("userns")"#),
     r("memory_bytes", "engine.rs", r#"extract_u64_extra(&req.extra, "memory_bytes""#), r("memory_explicit", "engine.rs", r#"req.extra.get("memory_explicit")"#),
     r("memory_need_bytes", "engine.rs", r#"req.extra.get("memory_need_bytes")"#), r("scratch_explicit", "engine.rs", r#"req.extra.get("scratch_explicit")"#),
     r("isolated_memory_bytes", "engine.rs", r#"extract_u64_extra(extra, "isolated_memory_bytes""#), r("hot_in_ram", "engine.rs", r#"extra.get("hot_in_ram")"#),
@@ -53,10 +54,6 @@ pub const SUBMIT: &[Read] = &[
     r("cache_results", "server.rs", r#"["control", "cache_results", "rerun_since"]"#), r("rerun_since", "server.rs", r#"["control", "cache_results", "rerun_since"]"#),
     r("pair_key", "requirements.rs", r#"["pair_key", "pair_arm"]"#), r("pair_arm", "requirements.rs", r#"["pair_key", "pair_arm"]"#),
     r("placement.pair_key", "requirements.rs", r#"["pair_key", "pair_arm"]"#), r("placement.pair_arm", "requirements.rs", r#"["pair_key", "pair_arm"]"#),
-    // kind LAND, read by the land bridge.
-    r("trunk", "land_bridge.rs", r#"params.get("trunk")"#), r("envelope_json", "land_bridge.rs", r#"params.get("envelope_json")"#),
-    r("envelope_hex", "land_bridge.rs", r#"params.get("envelope_hex")"#), r("key_id", "land_bridge.rs", r#"req_str(params, "key_id")"#),
-    r("base_ref", "land_bridge.rs", r#"opt_str(params, "base_ref")"#), r("declaration_version", "land_bridge.rs", r#"params.get("declaration_version")"#),
     r("resources.cpu_millicores", "server.rs", r#"resources.get("cpu_millicores")"#), r("resources.cpu_min_millicores", "server.rs", r#"resources.get("cpu_min_millicores")"#),
     r("resources.memory_bytes", "engine.rs", r#"r.get("memory_bytes")"#), r("resources.scratch_bytes", "server.rs", r#"resources.get("scratch_bytes")"#),
     r("resources.wall_ms", "server.rs", r#"resources.get("wall_ms")"#),
@@ -77,12 +74,12 @@ pub const TOLD: &[(&str, &str)] = &[
 
 /// What a name clients still offer would have done, for its refusal.
 const NEVER_DID: &[(&str, &str)] = &[
-    ("dry_run", "it would run or land for real (ask job.preview where a job would run)"),
+    ("dry_run", "it would run for real (ask job.preview where a job would run)"),
     ("placement.volumes", "it binds no node data volume into a job (name the node with --host, the path in the command)"),
     ("placement.role", "it knows no node roles (say what the job needs with --require, or name a --host)"),
     ("isolated_toolchain", "the job would use the node's ordinary toolchain"),
-    ("modules", "it lands the tip its own checks select"), ("agreement_ref", "a land takes the agreement published for its tip"),
-    ("ref", "a land takes its tip alone"), ("expected_remotes", "a land goes where the trunk's declaration says"),
+    ("modules", "fab land is gone; use fleet land enter"), ("agreement_ref", "fab land is gone; use fleet land enter"),
+    ("ref", "fab land is gone; use fleet land enter"), ("expected_remotes", "fab land is gone; use fleet land enter"),
 ];
 
 /// Project config keys, dotted; `*` is any one name.
@@ -98,7 +95,7 @@ pub const CONFIG: &[Read] = &[
 
 /// Sections a project config took and nothing reads, with what does the job instead. A doc that holds one keeps it.
 pub const CONFIG_UNREAD: &[(&str, &str)] = &[
-    ("land", "a land goes where the trunk's declaration says (trunk.declare)"), ("staging", "nothing stages a land"),
+    ("land", "fab land is gone; use fleet land enter"), ("staging", "nothing stages a land"),
     ("forge", "nothing reads which forge a project names"), ("services", "no service provider is built"),
 ];
 
@@ -119,15 +116,9 @@ fn row<'a>(rows: &[(&str, &'a str)], name: &str) -> Option<&'a str> { rows.iter(
 pub(crate) fn refuse_unread_submit(params: &Value) -> Result<(), FabError> {
     let top = params.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v));
     let inner = ["resources", "placement"].into_iter().flat_map(|part| params.get(part).and_then(Value::as_object).into_iter().flatten().map(move |(k, v)| (format!("{part}.{k}"), v)));
-    let mut unread: Vec<String> = top.chain(inner)
+    let unread: Vec<String> = top.chain(inner)
         .filter(|(name, v)| asks(v) && !SUBMIT.iter().any(|r| r.name == name) && row(TOLD, name).is_none())
         .map(|(name, _)| name).collect();
-    // A land runs in fabd and takes neither: `env` is `fab land --env NAME`, a staging target there is none of.
-    if params.get("kind").and_then(Value::as_str) == Some("LAND") {
-        unread.extend(["env", "placement.host"].into_iter().filter(|p| {
-            p.split('.').try_fold(params, |v, k| v.get(k)).is_some_and(asks)
-        }).map(str::to_owned));
-    }
     if unread.is_empty() { return Ok(()); }
     let said: Vec<String> = unread.iter().map(|n| row(NEVER_DID, n).map_or_else(|| n.clone(), |why| format!("{n} ({why})"))).collect();
     Err(FabError::new(ErrorCode::UnknownField, format!("this fabd does not read {}; nothing was submitted", said.join("; "))))

@@ -56,7 +56,7 @@ pub enum UnitRole {
 impl UnitRole {
     /// Classify a systemd unit name into its weighing role.
     pub fn classify(unit: &str) -> Self {
-        if unit.starts_with("fleet-fleetd-current") {
+        if unit.strip_prefix("fleet-fleetd-").is_some_and(|name| !name.starts_with("rs") && !name.starts_with("front")) {
             Self::Front
         } else if unit == "app.slice"
             || unit.starts_with("app-gnome-")

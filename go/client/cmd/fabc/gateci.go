@@ -50,7 +50,7 @@ func cmdCI(args []string) int {
 
 func cmdDerive(args []string) int {
 	if len(args) > 0 && args[0] == "status" {
-		return cmdLandOperation("status", args[1:])
+		return cmdLand(args)
 	}
 	return gateJobs(args, "LAND")
 }

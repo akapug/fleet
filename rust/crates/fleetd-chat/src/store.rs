@@ -122,6 +122,7 @@ pub const SUBSYSTEMS: &[(&str, SenderClass)] = &[
     ("superfan", SenderClass::Status),
     ("teams", SenderClass::Status),
     ("train-blame", SenderClass::Status),
+    ("unit-identity", SenderClass::Status),
     ("upstream-watch", SenderClass::Status),
     ("watchdog", SenderClass::Status),
     ("worktree-gc", SenderClass::Status),
@@ -890,8 +891,8 @@ impl ChatStore {
         row: &mut ChatRow,
         sync: bool,
     ) -> Result<PathBuf> {
-        let shown = if row.text.as_deref().is_some_and(|s| s.contains('@')) || row.extra.contains_key("dm") || row.rfrom.is_some() {
-            serde_json::to_value(&*row)?.as_object().and_then(|m| crate::delivery::shown_answers(self, m))
+        let shown = if row.text.as_deref().is_some_and(|s| s.contains('@') || s.contains("task/")) || row.extra.contains_key("dm") || row.rfrom.is_some() {
+            serde_json::to_value(&*row)?.as_object().and_then(|m| crate::delivery::shown_answers(self, resolved, m))
         } else { None };
         if let Some(ref mut ks) = row.ksig {
             ks.at = Some(commit_stamp());

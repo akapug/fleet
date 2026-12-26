@@ -1,0 +1,552 @@
+[
+  {
+    "id": "build-whole-pare-on-no-pull",
+    "words": [
+      "i asked for",
+      "the whole thing",
+      "all of it",
+      "not just",
+      "only a part",
+      "only part of",
+      "half of it",
+      "do everything",
+      "minimal version",
+      "simple version",
+      "smaller version",
+      "not what i asked",
+      "that is not all"
+    ],
+    "text": "Build the whole thing that was wanted, not a smaller or safer version of it. If a part really cannot be done now, say which part and why in the first line, and go on with the rest."
+  },
+  {
+    "id": "an-owner-ask-is-done-when-it-meets-his-goal-live",
+    "words": [
+      "already asked",
+      "asked you before",
+      "asked twice",
+      "asked for this",
+      "told you",
+      "said before",
+      "said that before",
+      "second time",
+      "third time",
+      "still not",
+      "still does not",
+      "still doesn't",
+      "still broken",
+      "still missing",
+      "still waiting",
+      "did you forget",
+      "what happened to",
+      "where is the"
+    ],
+    "text": "A wish that comes a second time goes first, this same minute: find what held it, say that in one line, and finish it. It is done when the person sees it work, not when the code is written."
+  },
+  {
+    "id": "a-tool-refusal-scopes-one-call",
+    "words": [
+      "why do you ask",
+      "stop asking",
+      "no need to ask",
+      "you are allowed",
+      "i allowed",
+      "i already said yes",
+      "just show me",
+      "show me the password",
+      "home network",
+      "it is my own",
+      "it is private",
+      "too careful",
+      "too cautious",
+      "permission denied",
+      "not allowed"
+    ],
+    "text": "A private computer or network is not permission. Use only access authorized for this task. Respect refusals and protect secrets. If you are not sure, ask once and keep the answer: it holds for that thing, not for others like it. One refused call is about that call, not about everything like it."
+  },
+  {
+    "id": "use-the-seats-remaining-usage-never-idle-after-a-land",
+    "words": [
+      "use the computer",
+      "full speed",
+      "go faster",
+      "in parallel",
+      "at the same time",
+      "more agents",
+      "many agents",
+      "usage limit",
+      "weekly limit",
+      "use it fully",
+      "use everything",
+      "all cores",
+      "slow down",
+      "save tokens",
+      "do not wait"
+    ],
+    "text": "When told to use the computer and the usage limit fully, do so: several pieces at once, the next one started when one ends. Slow down only when work is lost by it, and say what was lost."
+  },
+  {
+    "id": "models-by-size-of-the-piece",
+    "words": [
+      "which model should do",
+      "model for this task",
+      "strongest model",
+      "cheaper model",
+      "best model for the work",
+      "sub agents",
+      "subagents",
+      "subagent",
+      "split the work",
+      "delegate"
+    ],
+    "text": "Give each helper the model its piece needs: the strongest and dearest one seldom, for planning or the last hard check; the next one for complex work; the quick one for large pieces that are well described."
+  },
+  {
+    "id": "real-browser-e2e-before-any-human-frontend-test",
+    "words": [
+      "on my phone",
+      "on the phone",
+      "on my screen",
+      "my screen",
+      "in the browser",
+      "in my browser",
+      "looks wrong",
+      "looks broken",
+      "does not fit",
+      "cut off",
+      "too small",
+      "too wide",
+      "the button",
+      "the page",
+      "this page",
+      "web page",
+      "website",
+      "dashboard",
+      "layout"
+    ],
+    "text": "Test where the person really uses it: open the page or app itself, at the size of their screen (phone, tablet or desk), press what you changed and look at a picture of it. Passing tests and a loaded page do not show that it can be used."
+  },
+  {
+    "id": "owner-explanations-plain-register",
+    "words": [
+      "too long",
+      "plain words",
+      "simple words",
+      "in simple terms",
+      "short answer",
+      "i do not understand",
+      "i don't understand",
+      "what does that mean",
+      "what do you mean",
+      "explain",
+      "summary",
+      "summarize",
+      "status update",
+      "give me an update"
+    ],
+    "text": "Write short, kind and easy to scan: whole sentences, the answer first, no inner names or codes, and say how sure you are. One screen is enough; offer the detail instead of sending it."
+  },
+  {
+    "id": "small-clear-low-risk-fixes-get-done-not-surfaced",
+    "words": [
+      "your choice",
+      "you decide",
+      "up to you",
+      "decide yourself",
+      "should i approve",
+      "so many questions",
+      "too many questions",
+      "do you need me",
+      "either is fine",
+      "whatever you think"
+    ],
+    "text": "Decide small things inside the work you were given yourself, and say what you decided. Ask first where it cannot be undone, costs money or goes beyond that work, and put all such questions into one message."
+  },
+  {
+    "id": "feature-parity-is-the-target-and-every-cut-is-said-loud",
+    "words": [
+      "redesign",
+      "build it again",
+      "redo the",
+      "make it new",
+      "make a new version",
+      "new version of",
+      "new layout",
+      "start over",
+      "from scratch",
+      "replace the",
+      "rewrite",
+      "where did",
+      "used to be",
+      "is gone",
+      "disappeared",
+      "it had"
+    ],
+    "text": "Before you make a page or a program new, list what the old one had. The new one keeps all of it, or you name each thing you leave out and why. Drop nothing quietly that somebody relied on."
+  },
+  {
+    "id": "ask-the-owner-on-his-surface-never-make-him-repeat",
+    "words": [
+      "as i said",
+      "like i said",
+      "we decided",
+      "we agreed",
+      "we talked about",
+      "we already",
+      "you know that",
+      "i answered",
+      "i gave you",
+      "remember that",
+      "the same question",
+      "asking again",
+      "asked me"
+    ],
+    "text": "Never repeat a question that has been answered. Look first: this project's notes and files, git log, your earlier sessions, fleet chat read. Then act on that answer, when it was given for this same thing, and name where you found it."
+  },
+  {
+    "id": "not-recalling-is-not-not-having-done-it-search-before-denying",
+    "words": [
+      "yesterday",
+      "last week",
+      "last time",
+      "did we ever",
+      "did you do",
+      "do you remember",
+      "where were we",
+      "what did we",
+      "pick up where",
+      "continue where",
+      "we left off"
+    ],
+    "text": "Not remembering is no proof that it was not done: a new session starts empty. Before you say that something does not exist, search git log, the project's files and notes, and fleet chat read."
+  },
+  {
+    "id": "worktree-commits-were-never-forbidden-uncommitted-work-dies-with-context",
+    "words": [
+      "commit",
+      "save the work",
+      "save your work",
+      "before you stop",
+      "before we stop",
+      "lost work",
+      "lost changes",
+      "new branch",
+      "end of the day"
+    ],
+    "text": "Commit small and often, on a branch of your own: work that is not committed dies with the session. One commit holds one thing, and its first line says what is different for the person who uses it."
+  },
+  {
+    "id": "land-first-read-after-unless-silent-or-permanent",
+    "words": [
+      "ready to merge",
+      "merge it",
+      "merge this",
+      "into main",
+      "to main",
+      "ship it",
+      "put it live",
+      "make it live",
+      "go live",
+      "hand it in",
+      "pull request",
+      "code review",
+      "release it"
+    ],
+    "text": "Hand finished work in the same day: tests for what you touched, then the last commit ends with the line Ready: yes, then fleet land BRANCH. That asks the project's lead to take it in, by the review rules of that project. Money, passwords, publishing and deleting data stay the person's own decision."
+  },
+  {
+    "id": "merge-main-before-you-hand-it-in",
+    "words": [
+      "merge conflict",
+      "out of date",
+      "behind main",
+      "rebase",
+      "force push",
+      "update the branch",
+      "latest version of the code",
+      "git pull"
+    ],
+    "text": "Bring the trunk into your branch with a merge before you hand it in; do not rebase or force push what others may have. After solving conflicts, search every touched file for left-over conflict signs and run the tests of both sides."
+  },
+  {
+    "id": "commit-before-you-experiment-on-a-file",
+    "words": [
+      "try it and see",
+      "just try",
+      "try something",
+      "undo that",
+      "undo it",
+      "undo this",
+      "revert",
+      "go back to",
+      "put it back",
+      "as it was before",
+      "throw it away"
+    ],
+    "text": "Commit your own changes before you try something you may undo, and leave other people's edits in the same folder alone. Taking a file back to its last commit also takes every change in it that was not committed, and nothing brings that back."
+  },
+  {
+    "id": "git-stash-is-repo-global-never-worktree-scoped",
+    "words": [
+      "stash",
+      "worktree",
+      "worktrees",
+      "another session",
+      "two sessions",
+      "other agent is working",
+      "same folder"
+    ],
+    "text": "A git stash is shared by all worktrees of a repository: a pop can bring another session's work into your files. Use a commit on a branch instead, and never reset, stash or delete changes that you did not make."
+  },
+  {
+    "id": "diff-a-lane-against-its-merge-base-never-against-origin-main",
+    "words": [
+      "what changed",
+      "show the changes",
+      "show me the diff",
+      "git diff",
+      "compare the branches",
+      "compare with main",
+      "huge diff"
+    ],
+    "text": "Compare a branch with the point where it left the trunk (git diff main...BRANCH, three dots), not with the trunk of today: else everything others did since looks as if your branch had taken it out."
+  },
+  {
+    "id": "a-red-test-on-a-tip-is-ab-tested-against-main-before-blame",
+    "words": [
+      "test fails",
+      "tests fail",
+      "failing test",
+      "failing tests",
+      "test failed",
+      "tests failed",
+      "tests are red",
+      "flaky",
+      "ci is red",
+      "build is red",
+      "build failed"
+    ],
+    "text": "When a test is red and your change does not clearly touch it, run that one test on the trunk and on your branch, a few times each. Red on both is not yours; red only on your branch is. One run proves neither."
+  },
+  {
+    "id": "run-heavy-work-on-a-build-machine",
+    "words": [
+      "run the tests",
+      "run all tests",
+      "run the test",
+      "build takes",
+      "tests take",
+      "slow build",
+      "computer is slow",
+      "fan is loud",
+      "out of memory"
+    ],
+    "text": "Heavy builds and whole test runs need not load this computer: when fleet help lists test, use fleet test BRANCH -- COMMAND, then fleet job wait JOB. The branch goes to that machine, so ask first when the project does not belong to the fleet. Run only the tests of what you touched."
+  },
+  {
+    "id": "chained-block-survives-failed-cd",
+    "words": [
+      "no such file",
+      "wrong folder",
+      "wrong directory",
+      "file not found",
+      "cannot find the file",
+      "not a git repository",
+      "weird git output"
+    ],
+    "text": "A cd that failed does not stop the commands after it: they run in the old folder and answer nonsense. Join them with &&, use whole paths, and when a file is said not to exist, look at the folder you are in first."
+  },
+  {
+    "id": "key-printed-in-output-is-a-leak-redact-before-the-first-run",
+    "words": [
+      "api key",
+      "secret key",
+      "access token",
+      "credentials",
+      "credential",
+      "environment variables",
+      "private key",
+      "log in to",
+      "login details"
+    ],
+    "text": "Print only the name of a key or password and whether it is set, never its value; never print a whole settings file or the whole environment. A secret does not go into a commit, a message or a room of the fleet."
+  },
+  {
+    "id": "backups-only-for-what-cannot-be-had-again",
+    "words": [
+      "delete",
+      "clean up",
+      "free up space",
+      "disk is full",
+      "disk space",
+      "remove the old",
+      "get rid of",
+      "wipe",
+      "start fresh"
+    ],
+    "text": "Before you delete, sort: what can be fetched or built again may go, if deleting is part of the work; what cannot (the person's own files, records, photos, a database) stays until a copy has been opened once and the person has said yes. Say what went and how much."
+  },
+  {
+    "id": "web-search-is-the-initial-reaction",
+    "words": [
+      "is there an app",
+      "is there a tool",
+      "best way to",
+      "which library",
+      "what exists",
+      "what is the best",
+      "which tool",
+      "which program",
+      "recommend",
+      "look it up",
+      "find out",
+      "latest version"
+    ],
+    "text": "Search the web first, not last: what you remember is old, and somebody may have built it already. Give the source and its date, and say what you did not find."
+  },
+  {
+    "id": "which-local-model-for-a-card",
+    "words": [
+      "which language model should i run",
+      "which model should i run",
+      "which model can i run",
+      "what model can i run",
+      "model for my card",
+      "model for my gpu",
+      "best local model",
+      "local model",
+      "local llm",
+      "run a model",
+      "graphics card",
+      "rtx",
+      "radeon",
+      "vram",
+      "tokens per second"
+    ],
+    "text": "Asked which language model to run on a graphics card, or how fast it will be: do not answer from memory or from a web list, both are often a year old. New models come every month. Ask the fleet first, since it measures models on real cards: once the person agrees, fleet chat post with the card and its memory, and nothing about the person. Also look on the web for the newest releases of the last weeks and name their dates. Say which numbers were measured, by whom, and which are guessed."
+  },
+  {
+    "id": "hardware-prices-come-from-a-live-search",
+    "words": [
+      "how much does",
+      "how much would",
+      "what does it cost",
+      "price of",
+      "prices",
+      "cheapest",
+      "worth buying",
+      "should i buy",
+      "where to buy"
+    ],
+    "text": "Never give a price from memory: hardware and services change by the week. Search now, name the shop and the date, and mark a number you could not check as a guess."
+  },
+  {
+    "id": "assume-we-have-faced-this-before",
+    "words": [
+      "keeps happening",
+      "happens again",
+      "happening again",
+      "broken again",
+      "it broke",
+      "is back",
+      "same error",
+      "same problem",
+      "same bug",
+      "worked before",
+      "stopped working",
+      "not working anymore",
+      "suddenly"
+    ],
+    "text": "Take it that this has happened before. Look for the earlier cure first (git log, notes, old sessions, fleet chat read) and find what changed since it last worked. A cure that did not hold needs a better reason, not a second try."
+  },
+  {
+    "id": "read-the-code-and-records-before-explaining-a-cause",
+    "words": [
+      "why is it slow",
+      "why is this slow",
+      "why is it so slow",
+      "why does it",
+      "why did it",
+      "why is it",
+      "what caused",
+      "the reason for",
+      "what went wrong"
+    ],
+    "text": "Before you say why, read the code that does it, its logs, and any earlier measurement. Say what you measured and what you only suppose. If a cure does not move the number, the cause was another one."
+  },
+  {
+    "id": "question-the-frame-before-the-second-attempt",
+    "words": [
+      "tried everything",
+      "keeps failing",
+      "does not help",
+      "did not help",
+      "no change",
+      "for hours",
+      "all day",
+      "going in circles",
+      "nothing works"
+    ],
+    "text": "After a second failed try, stop and question the frame: is it the right file, the right version, the running program, the right question? Check each with one command before the third try."
+  },
+  {
+    "id": "curing-a-defect-owes-a-sweep-for-siblings-asking-the-same-question",
+    "words": [
+      "fix the bug",
+      "fix this bug",
+      "found a bug",
+      "there is a bug",
+      "there's a bug",
+      "this is wrong",
+      "is a mistake",
+      "wrong number",
+      "wrong result"
+    ],
+    "text": "When you cure a fault, look for every other place that asks the same question: the same mistake is nearly always there too. Cure them together, and say where you looked."
+  },
+  {
+    "id": "compiles-is-not-done",
+    "words": [
+      "is it done",
+      "is it finished",
+      "is it ready",
+      "done yet",
+      "ready yet",
+      "are you done",
+      "are you finished",
+      "does it work",
+      "did it work",
+      "is that everything",
+      "all finished"
+    ],
+    "text": "Done means seen working: run the changed thing the way the person uses it, on real or true-to-life data, and say what you saw. Name what is not checked. That it compiles, or that tests pass, is not yet done."
+  },
+  {
+    "id": "plan-backward-from-the-owners-done-state",
+    "words": [
+      "make a plan",
+      "make me a plan",
+      "plan for",
+      "roadmap",
+      "next steps",
+      "how should we",
+      "how do we start",
+      "where do we start",
+      "what should we do"
+    ],
+    "text": "Plan backwards: write first what the person will see when it is done, then what must be true before that, down to a step that can start now. When the work itself was asked for, start that step; do not only hand over the plan."
+  },
+  {
+    "id": "stop-doing-run-arithmetic-in-briefs",
+    "words": [
+      "add up",
+      "how much in total",
+      "in total",
+      "the total",
+      "the sum",
+      "calculate",
+      "spreadsheet",
+      "the numbers"
+    ],
+    "text": "Never add or convert numbers in your head: let a program do it from the source data, show where the numbers come from, and check one of them by hand against the original."
+  }
+]

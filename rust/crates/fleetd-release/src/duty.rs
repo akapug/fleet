@@ -14,7 +14,7 @@
 //! The `fab`-prefixed spelling in `call` is for direct callers; no ledger verb
 //! carries the literal word `fab`, so it is not claimed either.
 
-use crate::argv::{parse_release_argv, ParsedReleaseCommand};
+use crate::argv::{parse_release_argv, parse_release_argv_for, ParsedReleaseCommand};
 use crate::door::GcMode;
 use crate::follow::FollowAction;
 use crate::probes::{
@@ -74,6 +74,11 @@ type ExportCheck = fn(&Path, &[String], std::time::Duration) -> Value;
 /// The follower's own words (`--break-glass`, its status), answered with its settings, which the front reads: the parsed
 /// command and the proved caller's name.
 pub type FollowerWords = fn(&Path, &ParsedReleaseCommand, Option<&str>, u64) -> CliAnswer;
+
+/// The follower's channel word as these settings' fleet names it.
+fn follower_channel(settings: &ReleaseSettings) -> String {
+    settings.global_root.as_deref().map_or_else(|| crate::release_follower::CHANNEL_DEFAULT.to_owned(), crate::release_follower::channel)
+}
 
 /// Duty 7 on the front's shared `Duty` seam, serving one global estate root.
 #[derive(Debug, Clone)]
@@ -193,7 +198,7 @@ impl Duty for ReleaseDuty {
             let global = self.settings.global_root.as_deref().unwrap_or(&self.settings.estate_root);
             return Ok(run(global, &release[1..], call.left()));
         }
-        if let (Some(run), Ok(cmd @ (ParsedReleaseCommand::FollowBreakGlass(_) | ParsedReleaseCommand::FollowStatus | ParsedReleaseCommand::FollowerStatus))) = (self.follower, parse_release_argv(&release[1..])) {
+        if let (Some(run), Ok(cmd @ (ParsedReleaseCommand::FollowBreakGlass(_) | ParsedReleaseCommand::FollowStatus | ParsedReleaseCommand::FollowerStatus))) = (self.follower, parse_release_argv_for(&release[1..], &follower_channel(&self.settings))) {
             let global = self.settings.global_root.as_deref().unwrap_or(&self.settings.estate_root);
             return Ok(run(global, &cmd, caller_name(call.caller), now_secs).to_value());
         }
@@ -244,7 +249,7 @@ pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_s
         _ => words,
     };
     let as_json = tail.iter().take_while(|w| w.as_str() != "--").any(|w| w == "--json");
-    let mut parsed = match parse_release_argv(tail) {
+    let mut parsed = match parse_release_argv_for(tail, &follower_channel(settings)) {
         Ok(cmd) => cmd,
         Err(err) => return error_to_cli_answer(&err),
     };

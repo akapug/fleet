@@ -347,6 +347,9 @@ pub struct EvaluatedCall {
     /// The rules that deferred (`not_moved:`), each refusing or skipped ([`crate::deferral`]): counted in `hook.stats`.
     pub deferred: Vec<crate::deferral::Deferral>,
     pub(crate) hint: Option<crate::settle::prompt::HintReservation>,
+    /// Planned multi-answer notes (helper compaction carry) fitted after `judgment.notes` inside `hooks.answer_max_chars`,
+    /// with any remainder staged in `answer_limit`'s carry file without counting as unexpected `over-limit` friction.
+    pub(crate) staged_notes: Vec<String>,
 }
 
 /// Production Duty 6 [`RuleHost`] combining QuickJS hosted rules, [`BoundHostedHost`],
@@ -717,13 +720,29 @@ impl ProductionRuleHost {
         let scalars = Scalars::of_call(call);
         let normalized_tool = normalized_tool_for(event, call.payload());
 
-        // A Devin helper writes no record the take could settle by, so the result of the call that started it frees the take:
-        // from there the CLI's store counts the helper.
-        if event == Event::PostToolUse && normalized_tool == Some(DEVIN_SPAWN) {
-            if let Some(id) = call.payload().get("tool_use_id").and_then(Value::as_str) {
-                let _ = crate::spawnreserve::release(&self.config.state_root, id.trim());
+        if let Some(tool) = normalized_tool.filter(|t| SPAWN_TOOLS.contains(t)) {
+            let sync_done = event == Event::PostToolUse
+                && (tool == DEVIN_SPAWN || !is_async_spawn(call.payload()));
+            if event == Event::PostToolUseFailure || sync_done {
+                if let Some(id) = call.payload().get("tool_use_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    let _ = crate::spawnreserve::release(&self.config.state_root, id);
+                }
             }
         }
+        // Release an in-flight spawn reservation immediately if evaluation returns early (Err/Late) or ends in a
+        // refusal, so a refused spawn never leaves a stale row/lane lock behind even if settled() is not called.
+        struct DropTake<'a> {
+            root: &'a Path,
+            id: Option<String>,
+        }
+        impl Drop for DropTake<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.id.take() {
+                    let _ = crate::spawnreserve::release(self.root, &id);
+                }
+            }
+        }
+        let mut drop_take = DropTake { root: &self.config.state_root, id: None };
 
         if event == Event::PreToolUse {
             let max_chars = self.config.effective_max_command_chars();
@@ -759,6 +778,7 @@ impl ProductionRuleHost {
                     },
                     deferred: Vec::new(),
                     hint: None,
+                    staged_notes: Vec::new(),
                 }));
             }
             let spawns = call.payload().get("tool_name").and_then(Value::as_str).is_some_and(crate::plancases::is_spawn_tool);
@@ -784,10 +804,35 @@ impl ProductionRuleHost {
                         },
                         deferred: Vec::new(),
                         hint: None,
+                        staged_notes: Vec::new(),
                     }));
                 }
             }
-            let (reservation, refusal) = self.reserve_spawn_lane(call, proved);
+            let (spawn_rows, row_refusal) = self.check_spawn_row_guard(call, proved);
+            if let Some(refusal) = row_refusal {
+                return Ok(Ok(EvaluatedCall {
+                    judgment: Judgment {
+                        verdict: Verdict::Refuse { reason: refusal },
+                        notes: Vec::new(),
+                    },
+                    call_id: call_id.to_string(),
+                    effects_committed: 0,
+                    after: Vec::new(),
+                    rung_timings: vec![RungTiming {
+                        id: ROW_GUARD.to_string(),
+                        wall_ms: 0.0,
+                        read_bytes: 0,
+                    }],
+                    friction: crate::settle::friction::Tally {
+                        seat: self.friction_seat(call),
+                        ..crate::settle::friction::Tally::refused(ROW_GUARD, &self.config.effective_bypass_prefix())
+                    },
+                    deferred: Vec::new(),
+                    hint: None,
+                    staged_notes: Vec::new(),
+                }));
+            }
+            let (reservation, refusal) = self.reserve_spawn_lane(call, proved, &spawn_rows);
             if let Some(refusal) = refusal {
                 return Ok(Ok(EvaluatedCall {
                     judgment: Judgment {
@@ -809,9 +854,15 @@ impl ProductionRuleHost {
                     },
                     deferred: Vec::new(),
                     hint: None,
+                    staged_notes: Vec::new(),
                 }));
             }
             lane_reservation = reservation;
+            drop_take.id = lane_reservation
+                .as_ref()
+                .and_then(|e| e.args.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
         }
 
         if event == Event::UserPromptSubmit {
@@ -834,6 +885,7 @@ impl ProductionRuleHost {
                     },
                     deferred: Vec::new(),
                     hint: None,
+                    staged_notes: Vec::new(),
                 }));
             }
         }
@@ -854,6 +906,7 @@ impl ProductionRuleHost {
                     },
                     deferred: Vec::new(),
                     hint: None,
+                    staged_notes: Vec::new(),
                 }));
             }
             fence_note = note;
@@ -970,7 +1023,6 @@ impl ProductionRuleHost {
         let mut answers = answers;
         if event == Event::UserPromptSubmit {
             unsaid_on_background(call, &mut answers);
-            self.unsaid_for_working_mood(call, &mut answers);
         }
         // A seat with an `inject.seat_keeps` word hears no rung's note of a kind the word leaves out.
         let live = self.live_settings();
@@ -978,6 +1030,9 @@ impl ProductionRuleHost {
             if let Some(kept) = fleetd_infra::seatkeeps::of_value(Some(words), self.call_seat(call).as_deref()) {
                 unsaid_for_seat(&kept, &mut answers);
             }
+        }
+        if matches!(event, Event::PreToolUse | Event::PostToolUse | Event::PostToolUseFailure) {
+            self.filter_angle_wait(event, call, &live, &mut answers);
         }
 
         // 2.5. Check deadline BEFORE committing any `Phase::Claim` effects.
@@ -1012,6 +1067,25 @@ impl ProductionRuleHost {
             pa: pa_hints,
         };
         let (mut judgment, composer_rewrite) = compose_answers(eval_base, &answers, &compose_opts)?;
+        let over_cap_now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+        for answer in &answers {
+            if let RuleVerdict::CannotDecide { fault: Fault::FactUnresolved, why } = &answer.verdict {
+                if let Some((fact_name, bytes, cap)) = crate::facts::parse_exceeds_cap(why) {
+                    crate::facts::notify_guard_over_cap(
+                        &self.config.global_dir,
+                        self.config.front_state_root(),
+                        &self.call_chat_dir(environ),
+                        &live,
+                        over_cap_now,
+                        &answer.id,
+                        &fact_name,
+                        bytes,
+                        cap,
+                        false,
+                    );
+                }
+            }
+        }
         let mut pre_rewrite_rung: Option<&'static str> = None;
         if let Some(rw) = pre_rewrite {
             if let Verdict::Allow { ref mut updated_input } = judgment.verdict {
@@ -1055,6 +1129,7 @@ impl ProductionRuleHost {
                 friction.rung = deferred.iter().find(|d| d.refuses).map(|d| d.rule.clone()).or_else(|| undecided.first().cloned());
             }
             friction.through.retain(|r| !undecided.contains(r));
+            friction.through_facts.retain(|r, _| !undecided.contains(r));
         }
         if crate::adapters::unknown_tool(call.payload()).is_some() {
             friction.through.push("unknown-tool".to_string());
@@ -1079,8 +1154,10 @@ impl ProductionRuleHost {
         } else { after.retain(|e| e.op != "consume_note"); }
 
         // 5. Event-specific enrichment across all 12 canonical events.
+        let mut staged_notes: Vec<String> = Vec::new();
         match event {
             Event::UserPromptSubmit => {
+                crate::editcheck::sweep(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload(), false);
                 let prompt = call.payload().get("prompt").and_then(Value::as_str).unwrap_or("");
                 let bg_held = crate::settle::prompt::bg_result(prompt)
                     && matches!(judgment.verdict, Verdict::Allow { .. })
@@ -1180,7 +1257,6 @@ impl ProductionRuleHost {
                     });
                 // The lanes' sample rides the answer to its settlement, which writes the prompt's ledgers.
                 let mut rendered = self.enrich_user_prompt_submit(call, &mut judgment, compact_carry_remaining, deadline)?;
-                self.mood_ask_short(&mut judgment, rendered.seat.as_deref());
                 let rendered_seat = rendered.seat.clone();
                 if bg_held {
                     if self.is_stamped_machine(call) {
@@ -1211,6 +1287,9 @@ impl ProductionRuleHost {
                             if !judgment.notes.iter().any(|n| n == line) {
                                 rendered.posture_notice = None;
                             }
+                        }
+                        if rendered.ending.is_none() && rendered.posture_notice.is_some() {
+                            rendered.ending = rendered.ending_short.take();
                         }
                         judgment.notes.extend(rendered.ending.clone());
                         rendered.posture = judgment
@@ -1305,7 +1384,7 @@ impl ProductionRuleHost {
                                 let rules = if no_rules { String::new() } else { self.lane.rules_restore(call.payload(), laid.as_ref()).unwrap_or_default() };
                                 // A start that gets no answer still prints what the seat measured as its best.
                                 let best = self.call_seat(call).map_or_else(String::new, |s| {
-                                    crate::powercompact::best_ever(&self.config.global_dir, Some(self.config.front_state_root()), &live_settings, &s)
+                                    crate::powercompact::seat_pages(&self.config.global_dir, Some(self.config.front_state_root()), &live_settings, &s)
                                 });
                                 let rules = [rules, best].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
                                 if let Some(cap) = effect.args.get_mut("capture").and_then(Value::as_object_mut) {
@@ -1395,8 +1474,15 @@ impl ProductionRuleHost {
                 if event == Event::PostToolUse && matches!(judgment.verdict, Verdict::Allow { .. }) && call.adapter() == Some("devin") {
                     self.enrich_devin_post_tool(call, &mut judgment, &mut after)?;
                 }
+                if event == Event::PostToolUse && matches!(judgment.verdict, Verdict::Allow { .. }) && !self.is_stamped_machine(call) {
+                    self.deliver_post_compact_rules_on_tool(call, &mut judgment, &mut after)?;
+                }
+                if event == Event::PostToolUse {
+                    staged_notes.extend(self.brief_lost(call, event));
+                }
             }
             Event::Stop => {
+                crate::editcheck::sweep(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload(), true);
                 if matches!(judgment.verdict, Verdict::Allow { .. }) {
                     let seat = self.call_seat(call);
                     let now = UtcTimestamp::now().map_or(0, |t| t.unix_parts().0);
@@ -1411,23 +1497,67 @@ impl ProductionRuleHost {
                     ) {
                         judgment.verdict = Verdict::Refuse { reason };
                     } else {
+                        let session = call.payload().get("session_id").and_then(Value::as_str).unwrap_or("");
+                        let home = self.config.environ.get("HOME").map(String::as_str);
+                        let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home);
+                        let heard = || matches!(crate::settle::prompt::heard_ending(&seen_dir, session), Ok(Some(pair)) if pair[0] == "passive");
+                        if !self.is_stamped_machine(call)
+                            && crate::away_ending::missed_marker(&self.config.global_dir, &settings, call.payload(), seat.as_deref(), now as f64, heard)
+                        {
+                            crate::settle::prompt::forget_ending(&seen_dir, session);
+                        }
                         self.model_moment(call, environ, seat, fleetd_seats::duty::model::Moment::TurnEnd);
                     }
                 }
             }
-            // A helper's compaction drops the brief it started with, and this start, the harness's one per compaction, is its
-            // own (agent_id): the standing orders come back in it, in the same words and budget, and after them the helper's
-            // own brief. A seat has the carry instead.
             Event::SessionStart if text("source") == Some("compact") && text("agent_id").is_some_and(|a| !a.trim().is_empty()) => {
-                let pinned = self.enrich_subagent_start(call, &mut judgment)?;
-                if matches!(text("agent_type"), Some(crate::duty::HEADLESS_HELPER | "agy-subagent")) {
+                let headless = text("agent_type") == Some(crate::duty::HEADLESS_HELPER);
+                if !headless {
+                    let mut rules_judgment = Judgment { verdict: Verdict::Allow { updated_input: None }, notes: Vec::new() };
+                    let pinned = self.enrich_subagent_start(call, &mut rules_judgment)?;
+                    let settings = self.live_settings();
+                    let harness = call.adapter().unwrap_or(crate::answer_limit::CLAUDE);
+                    let used_utf16 = |notes: &[String]| -> usize { notes.iter().map(|n| n.encode_utf16().count() + 2).sum() };
+                    let lead_room = crate::answer_limit::limit(&settings, harness)
+                        .map(|lim| lim.saturating_sub(used_utf16(&judgment.notes) + used_utf16(&rules_judgment.notes) + 512));
+                    staged_notes.extend(rules_judgment.notes);
+                    let told = crate::history::told_again(call.payload(), self.carry_chars(call, crate::history::LEAD_CHARS), self.carry_chars(call, crate::history::BRIEF_CHARS));
+                    if let Some(lead) = told.lead {
+                        match lead_room {
+                            Some(room) if room >= 400 && lead.encode_utf16().count() > room => {
+                                let mut used = 0usize;
+                                let end = lead.char_indices().find(|(_, c)| { used += c.len_utf16(); used > room }).map_or(lead.len(), |(at, _)| at);
+                                let cut = lead[..end].rfind('\n').filter(|&at| at > 0).unwrap_or(end);
+                                let head = &lead[..cut];
+                                let tail = lead[cut..].strip_prefix('\n').unwrap_or(&lead[cut..]);
+                                if !head.is_empty() {
+                                    staged_notes.push(head.to_owned());
+                                }
+                                if !tail.is_empty() {
+                                    staged_notes.push(tail.to_owned());
+                                }
+                            }
+                            _ => staged_notes.push(lead),
+                        }
+                    }
+                    if let Some(brief) = told.brief {
+                        staged_notes.push(brief);
+                    }
+                    if text("agent_type") == Some("agy-subagent") {
+                        if let (Some(pinned_text), Some(session)) = (pinned, text("session_id").or_else(|| text("conversationId"))) {
+                            let digest = crate::settle::prompt::pinned_digest(&pinned_text);
+                            after.extend(crate::settle::prompt::session_pinned_effect(session, &digest));
+                        }
+                    }
+                } else {
+                    let pinned = self.enrich_subagent_start(call, &mut judgment)?;
                     if let (Some(pinned_text), Some(session)) = (pinned, text("session_id").or_else(|| text("conversationId"))) {
                         let digest = crate::settle::prompt::pinned_digest(&pinned_text);
                         after.extend(crate::settle::prompt::session_pinned_effect(session, &digest));
                     }
+                    let said = judgment.notes.iter().map(|n| n.chars().count() + 1).sum();
+                    judgment.notes.extend(self.runner_again(call, said));
                 }
-                let said = judgment.notes.iter().map(|n| n.chars().count() + 1).sum();
-                judgment.notes.extend(if text("agent_type") == Some(crate::duty::HEADLESS_HELPER) { self.runner_again(call, said) } else { crate::history::brief_again(call.payload(), said) });
             }
             // A headless helper or agy subagent never fires SubagentStart and its prompt hooks are silenced by
             // `is_stamped_machine`, so its fresh SessionStart delivers its standing brief and always-on rules once.
@@ -1445,6 +1575,7 @@ impl ProductionRuleHost {
                 }
             }
             Event::PostToolUseFailure => {
+                staged_notes.extend(self.brief_lost(call, event));
                 if matches!(judgment.verdict, Verdict::Allow { .. }) && call.adapter() == Some("devin") {
                     self.enrich_devin_post_tool(call, &mut judgment, &mut after)?;
                 }
@@ -1518,14 +1649,21 @@ impl ProductionRuleHost {
                     &self.config.global_dir, &self.live_settings(), call.payload(), || self.call_seat(call),
                 ));
             }
+            if matches!(event, Event::UserPromptSubmit | Event::PreToolUse) {
+                self.history.seat_moment(&self.config.global_dir, &self.live_settings(), call.payload(), event, self.call_seat(call));
+            }
         }
 
         // A refused or missing answer renders no door note (adapters.rs drops judgment.notes on PreToolUse deny),
         // so door-note latches must not be spent or stamp `door-last-line` when another rung refused the call.
-        if !matches!(judgment.verdict, Verdict::Allow { .. }) {
+        if matches!(judgment.verdict, Verdict::Allow { .. }) {
+            // Keep the reservation alive until delivery settlement / transcript correlation / PostToolUse.
+            drop_take.id = None;
+        } else {
             after.retain(|e| {
-                e.op != "mark_scope_note"
-                    || !e.args.get("steer").and_then(Value::as_str).is_some_and(crate::door_index::is_door_steer)
+                e.op != "spawn_reservation"
+                    && (e.op != "mark_scope_note"
+                        || !e.args.get("steer").and_then(Value::as_str).is_some_and(crate::door_index::is_door_steer))
             });
         }
 
@@ -1538,6 +1676,7 @@ impl ProductionRuleHost {
             friction,
             deferred,
             hint,
+            staged_notes,
         }))
     }
 
@@ -1614,6 +1753,19 @@ impl ProductionRuleHost {
     /// acts as the seat asks [`Call::bound`] and never this.
     fn judged_seat(&self, call: &Call) -> Option<String> {
         call.bound().map(|b| b.seat.clone()).filter(|s| !s.is_empty()).or_else(|| self.call_seat(call))
+    }
+
+    /// A `compaction.*_chars` setting as this call's seat has it.
+    fn carry_chars(&self, call: &Call, key: &str) -> usize {
+        carry_chars(&self.live_settings.current(), &self.config.global_dir, self.call_seat(call).as_deref(), key)
+    }
+
+    /// A helper's brief once more, when the answer that told it after its compaction never reached its chat.
+    fn brief_lost(&self, call: &Call, event: Event) -> Option<String> {
+        let payload = call.payload();
+        payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.trim().is_empty())?;
+        crate::answer_limit::brief_owed(Some(self.config.front_state_root()), event, payload, |since, at| crate::history::brief_arrived(payload, since, at))
+            .then(|| crate::history::told_again(payload, 0, self.carry_chars(call, crate::history::BRIEF_CHARS)).brief)?
     }
 
     /// Resolve the seat a call speaks for: caller env `FLEET_CHAT_NAME`/`MELD_CHAT_NAME`, else the seat its key proves
@@ -1807,16 +1959,241 @@ impl ProductionRuleHost {
         host
     }
 
+    fn check_spawn_row_guard(&self, call: &Call, proved: Option<&str>) -> (Vec<String>, Option<String>) {
+        const READ_ONLY: [&str; 5] = ["explore", "explorer", "research", "reviewer", "plan"];
+        let payload = call.payload();
+        let Some(tool) = payload.get("tool_name").and_then(Value::as_str) else {
+            return (Vec::new(), None);
+        };
+        let wakes = tool == DEVIN_SPAWN
+            && payload
+                .get("tool_input")
+                .and_then(|given| given.get("resume"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty());
+        if !(SPAWN_TOOLS.contains(&tool) || tool == "Workflow") || wakes {
+            return (Vec::new(), None);
+        }
+        let Some(ti) = payload.get("tool_input").and_then(Value::as_object) else {
+            return (Vec::new(), None);
+        };
+        let kind = ti.get("subagent_type").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if !kind.is_empty() && READ_ONLY.iter().any(|ro| ro.eq_ignore_ascii_case(kind)) {
+            return (Vec::new(), None);
+        }
+        let desc = ti.get("description").and_then(Value::as_str).unwrap_or("");
+        let prompt = ti.get("prompt").and_then(Value::as_str).unwrap_or("");
+        let desc_rows = fleetd_tasks::custody::brief_task_ids(desc, "");
+        let titled = !desc_rows.is_empty();
+        // What follows PRIOR-ART on a line is history, never the row this helper works.
+        let said: String = prompt
+            .lines()
+            .map(|l| l.split("PRIOR-ART").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let candidates = if titled { desc_rows } else { said_task_ids(&said) };
+        if candidates.is_empty() {
+            return (Vec::new(), None);
+        }
+        let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+        let lift_s = self
+            .config
+            .settings
+            .get("tasks.standdown.principal_lift_max_h")
+            .and_then(Value::as_f64)
+            .filter(|h| h.is_finite() && *h >= 0.0)
+            .unwrap_or(72.0)
+            * 3600.0;
+        // 1. Refuse when the row this brief WORKS on is closed, or when the row it targets is marked HOLD or DROP
+        //    (uses the shared Tasks reader so both native and routed task rows are checked). A closed row is the work
+        //    when the description names it (unless KIND is read/sweep/design/last-read), or when the brief states a
+        //    working KIND and every row it names outside PRIOR-ART is closed. A helper that only cites a row (on
+        //    PRIOR-ART, beside its own row, or with a read-only KIND) takes no reservation on the cited row.
+        let kind_of_work = fleetd_infra::helperplaces::stated_kind(prompt);
+        let kind_of_work = kind_of_work.as_deref();
+        let is_reader = kind_of_work.is_some_and(|k| ["read", "sweep", "design", "last-read"].contains(&k));
+        let is_worker = kind_of_work.is_some_and(|k| ["build", "cure", "guard", "path", "login", "deletion", "long-build"].contains(&k));
+        let mut fallback_tasks: Option<fleetd_tasks::Tasks> = None;
+        let mut read_row = |id: &str| match self.config.tasks.get() {
+            Some(t) => t.row_strict(id).ok().flatten(),
+            None => {
+                let store = fallback_tasks.get_or_insert_with(|| fleetd_tasks::Tasks::open(&self.config.global_dir));
+                store.row_strict(id).ok().flatten()
+            }
+        };
+        let loaded: Vec<(String, Option<Map<String, Value>>)> =
+            candidates.into_iter().map(|id| { let row = read_row(&id); (id, row) }).collect();
+        // A description refuses on any closed row it names; a brief's text only when no row it names is left to work.
+        let check_closed = if titled { !is_reader } else { is_worker };
+        if check_closed {
+            let mut shut: Option<(&str, &Map<String, Value>)> = None;
+            for (id, row) in &loaded {
+                match row.as_ref().filter(|r| fleetd_tasks::record::closed(r)) {
+                    Some(row) => {
+                        shut.get_or_insert((id.as_str(), row));
+                        if titled {
+                            break;
+                        }
+                    }
+                    None if !titled => {
+                        shut = None;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            if let Some((id, row)) = shut {
+                let state = fleetd_tasks::record::s(row, "state");
+                let closed = row.get("closed").and_then(Value::as_object);
+                let by = closed
+                    .and_then(|c| c.get("by"))
+                    .and_then(Value::as_str)
+                    .or_else(|| row.get("by").and_then(Value::as_str))
+                    .unwrap_or("unknown");
+                let why = closed
+                    .and_then(|c| c.get("why"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("no reason recorded");
+                return (
+                    Vec::new(),
+                    Some(format!(
+                        "[fleet row-guard] {id} is {state} (by {by}: {why}); do not start a helper on a closed or dropped row. If this helper only reads about {id}, begin the brief with the line `KIND: read`; {}",
+                        fleetd_tasks::actuator::NEW_ROW
+                    )),
+                );
+            }
+        }
+        // The row(s) this brief targets: description rows when titled; otherwise open rows outside PRIOR-ART,
+        // picking the explicitly worked row when multiple open rows are named so cited rows are never taken or held.
+        let open_ids: Vec<String> = loaded
+            .iter()
+            .filter(|(_, row)| row.as_ref().is_none_or(|r| !fleetd_tasks::record::closed(r)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let judged_rows: Vec<String> = if titled || open_ids.len() <= 1 {
+            open_ids
+        } else {
+            let chosen = explicit_worked_row(&said, &open_ids).unwrap_or_else(|| open_ids[0].clone());
+            vec![chosen]
+        };
+        for id in &judged_rows {
+            let Some(row) = loaded.iter().find(|(k, _)| k == id).and_then(|(_, r)| r.as_ref()) else { continue };
+            if let Some(hold) = fleetd_tasks::actuator::row_hold_or_drop(row, now, lift_s) {
+                return (
+                    Vec::new(),
+                    Some(format!(
+                        "[fleet row-guard] {id} is marked {} by {}: {}; do not start a helper on a held or dropped row. {}",
+                        hold.kind, hold.by, hold.why, hold.lift
+                    )),
+                );
+            }
+        }
+        // A helper that only reads/cites rows (or targets no open row) takes no reservation and blocks no worker.
+        if is_reader || judged_rows.is_empty() {
+            return (Vec::new(), None);
+        }
+        // 2. Refuse when a living headless helper already works any target row.
+        if let Ok(headless) = fleetd_seats::duty::headless_helper_owners(
+            &self.config.global_dir,
+            self.config.front_state_root(),
+            None,
+        ) {
+            for id in &judged_rows {
+                if let Some(who) = headless.get(id) {
+                    return (
+                        Vec::new(),
+                        Some(format!(
+                            "[fleet row-guard] {id} is already worked by {who}; do not start a second helper on the same row."
+                        )),
+                    );
+                }
+            }
+        }
+        // 3. Refuse when another living in-agent helper in this session (or on the target row's owner seat when a
+        //    different seat tries to work it) already works any target row.
+        let seat_owned = proved
+            .map(str::to_owned)
+            .or_else(|| self.judged_seat(call))
+            .unwrap_or_else(|| "seat".to_owned());
+        let smap: Map<String, Value> = self.config.settings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        if let Ok(knobs) = fleetd_tasks::lane_census::Knobs::of(&smap) {
+            let memo_s = smap
+                .get("stopguard.slots_memo_s")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .unwrap_or(300.0);
+            let max_bytes = smap
+                .get("planner.slots_memo_max_bytes")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && *n >= 1.0)
+                .unwrap_or(65536.0) as u64;
+            let has_tx = payload
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let own_session = if has_tx {
+                Some(Value::Object(payload.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
+            } else {
+                let memo_path = fleetd_tasks::lane_census::slots_memo_path(&self.config.global_dir, &smap, &seat_owned);
+                fleetd_tasks::lane_census::session_from_memo(&memo_path, &seat_owned, now, memo_s, max_bytes)
+                    .ok()
+                    .flatten()
+            };
+            let mut extra_seats: Vec<String> = Vec::new();
+            for id in &judged_rows {
+                let owner = loaded
+                    .iter()
+                    .find(|(k, _)| k == id)
+                    .and_then(|(_, r)| r.as_ref())
+                    .and_then(|r| r.get("owner"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case(&seat_owned));
+                if let Some(owner) = owner {
+                    if !extra_seats.iter().any(|s| s.eq_ignore_ascii_case(owner)) {
+                        extra_seats.push(owner.to_owned());
+                    }
+                }
+            }
+            let check_seat = |seat_name: &str, session_val: Option<&Value>| -> Option<String> {
+                let in_agent = fleetd_tasks::lane_census::running_helper_rows(
+                    session_val,
+                    seat_name,
+                    now,
+                    &knobs,
+                    None,
+                )
+                .ok()?;
+                for id in &judged_rows {
+                    if let Some(who) = in_agent.get(id) {
+                        return Some(format!(
+                            "[fleet row-guard] {id} is already worked by {who}; do not start a second helper on the same row."
+                        ));
+                    }
+                }
+                None
+            };
+            if let Some(refusal) = check_seat(&seat_owned, own_session.as_ref()) {
+                return (Vec::new(), Some(refusal));
+            }
+            for owner in &extra_seats {
+                let memo_path = fleetd_tasks::lane_census::slots_memo_path(&self.config.global_dir, &smap, owner);
+                let owner_session = fleetd_tasks::lane_census::session_from_memo(&memo_path, owner, now, memo_s, max_bytes)
+                    .ok()
+                    .flatten();
+                if let Some(refusal) = check_seat(owner, owner_session.as_ref()) {
+                    return (Vec::new(), Some(refusal));
+                }
+            }
+        }
+        (judged_rows, None)
+    }
+
     /// One lane of a spawn, taken before the hosted batch: `(the release owed, the refusal)`.
-    ///
-    /// The take is exclusive under the record's one lock (`spawnreserve::reserve`), so N launches started at once
-    /// take N different lanes and the last one past the cap is refused here. `live` is the disk count ONLY: the takes
-    /// are what this guard adds to it, and the census a rule reads counts them too (`census::Knobs::reserving`), so
-    /// both instruments judge the same number.
     ///
     /// `seat` is the proved one, so an unsigned Claude launch takes no lane yet: `census_live` counts a waiting child, which
     /// `subagent_cap.ts` lets pass (`subagent_cap.waiting_holds_lane` off), and the take would refuse what the rule admits.
-    fn reserve_spawn_lane(&self, call: &Call, seat: Option<&str>) -> (Option<ValidatedEffect>, Option<String>) {
+    fn reserve_spawn_lane(&self, call: &Call, seat: Option<&str>, rows: &[String]) -> (Option<ValidatedEffect>, Option<String>) {
         let payload = call.payload();
         let Some(tool) = payload.get("tool_name").and_then(Value::as_str) else { return (None, None) };
         // A Devin call that wakes a finished helper is told by the rule and takes no lane, as a SendMessage does.
@@ -1831,26 +2208,86 @@ impl ProductionRuleHost {
         // Without a key a Devin call is of the seat duty.rs named on it: one message starts several helpers, and the rule
         // alone counts none of them before the first is in the CLI's store.
         let seat = seat.or_else(|| payload.get("seat").and_then(Value::as_str).filter(|_| tool == DEVIN_SPAWN));
-        let Some(cap) = self.spawn_reserve_limit(call, seat) else { return (None, None) };
+        let judged_seat = seat.map(str::to_owned).or_else(|| self.judged_seat(call));
+        let cap_opt = self.spawn_reserve_limit(call, seat);
         let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+        // When no numeric cap applies (uncapped/unsigned) but the brief targets task row(s), still serialize on `rows`
+        // under the reservation lock when the payload carries a correlatable harness `tool_use_id`; calls without a
+        // `tool_use_id` (e.g. policy probes) check live takes read-only without writing an un-settleable ghost lock.
+        let Some(cap) = cap_opt else {
+            if rows.is_empty() {
+                return (None, None);
+            }
+            if !crate::spawnreserve::has_tool_use_id(payload) {
+                return match crate::spawnreserve::busy_row(&self.config.state_root, rows, ttl, now) {
+                    Ok(Some((row, holder))) => (
+                        None,
+                        Some(format!(
+                            "[fleet row-guard] {row} is already worked by {holder}; do not start a second helper on the same row."
+                        )),
+                    ),
+                    Ok(None) | Err(_) => (None, None),
+                };
+            }
+            return match crate::spawnreserve::reserve_with_rows(
+                &self.config.state_root,
+                i64::MAX,
+                || Some(0),
+                payload,
+                judged_seat.as_deref(),
+                rows,
+                Some("in-agent"),
+                ttl,
+                now,
+            ) {
+                Ok(crate::spawnreserve::ReserveRowResult::Reserved(take)) => {
+                    let mut args = Map::new();
+                    args.insert("id".to_string(), Value::String(take.id));
+                    (Some(ValidatedEffect { op: "spawn_reservation".to_string(), args }), None)
+                }
+                Ok(crate::spawnreserve::ReserveRowResult::RowBusy { row, holder }) => (
+                    None,
+                    Some(format!(
+                        "[fleet row-guard] {row} is already worked by {holder}; do not start a second helper on the same row."
+                    )),
+                ),
+                Ok(crate::spawnreserve::ReserveRowResult::Full) | Err(_) => (None, None),
+            };
+        };
         // The census is sampled INSIDE the record's lock (the closure below), so the count the decision uses is the
         // one at the decision: a count sampled before the lock can go stale while another launch's record appears.
         let mut sampled: Option<Option<i64>> = None;
         let census = || {
             *sampled.get_or_insert_with(|| self.census_live(call, cap, seat))
         };
-        let outcome = crate::spawnreserve::reserve(&self.config.state_root, cap, census, payload, seat, ttl, now);
+        let outcome = crate::spawnreserve::reserve_with_rows(
+            &self.config.state_root,
+            cap,
+            census,
+            payload,
+            seat,
+            rows,
+            Some("in-agent"),
+            ttl,
+            now,
+        );
         let live = sampled.flatten().unwrap_or(0).max(0);
         match outcome {
-            Ok(Some(take)) => {
+            Ok(crate::spawnreserve::ReserveRowResult::Reserved(take)) => {
                 let mut args = Map::new();
                 args.insert("id".to_string(), Value::String(take.id));
                 let effect = ValidatedEffect { op: "spawn_reservation".to_string(), args };
                 (Some(effect), None)
             }
+            Ok(crate::spawnreserve::ReserveRowResult::RowBusy { row, holder }) => (
+                None,
+                Some(format!(
+                    "[fleet row-guard] {row} is already worked by {holder}; do not start a second helper on the same row."
+                )),
+            ),
             // A census that did not read is the rule's own unread case: it admits with a note, never a refusal here.
-            Ok(None) if sampled.flatten().is_none() => (None, None),
-            Ok(None) => {
+            Ok(crate::spawnreserve::ReserveRowResult::Full) if sampled.flatten().is_none() => (None, None),
+            Ok(crate::spawnreserve::ReserveRowResult::Full) => {
                 let tail = self.xfam_tail(call, seat);
                 let reason = if tool == DEVIN_SPAWN {
                     format!(
@@ -1950,9 +2387,13 @@ impl ProductionRuleHost {
         };
         let (names, why) = self.xfam_mates(call, seat);
         let room = if !names.is_empty() {
+            let named: Vec<String> = names.iter().map(|name| match self.area_named(name) {
+                Some(area) => format!("{name} (expert of {area:?})"),
+                None => name.clone(),
+            }).collect();
             format!(
                 "{} of another family {} a free place",
-                names.join(" and "),
+                named.join(" and "),
                 if names.len() == 1 { "has" } else { "have" },
             )
         } else if let Some(why) = why {
@@ -1961,6 +2402,10 @@ impl ProductionRuleHost {
             "no teammate of another family has a free place".to_owned()
         };
         format!("{room}; a strong seat writes the red test, they build, you read the end.")
+    }
+
+    fn area_named(&self, seat: &str) -> Option<String> {
+        fleetd_seats::keycheck::recorded_area(&self.config.global_dir, &self.config.state_root, seat).ok().flatten()
     }
 
     fn commit_effects(
@@ -2036,40 +2481,68 @@ impl ProductionRuleHost {
         if blocks { (None, Some(refused)) } else { (Some(format!("{FENCE_HEAD} {refused}")), None) }
     }
 
-    fn mood_ask_short(&self, judgment: &mut Judgment, seat: Option<&str>) {
-        let Some(seat) = seat else { return };
-        let Some(list) = self.config.settings.get("mood.ask_short_seats").and_then(Value::as_array) else { return };
-        let name = seat.to_lowercase();
-        let on = list.iter().filter_map(Value::as_str).any(|w| !w.is_empty() && name.contains(&w.to_lowercase()));
-        if !on {
-            return;
-        }
-        for note in judgment.notes.iter_mut() {
-            let Some(rest) = note.strip_prefix("MOOD: last check-in: ") else { continue };
-            // Keep the `said` clause (through its first ". "), replace the long tail with the short form.
-            let said = rest.split_once(". ").map(|(head, _)| head).unwrap_or(rest);
-            *note = format!("MOOD: last check-in: {said}. `fleet seat mood set <word> --rating 1-5` — try happy, ok or stuck.");
-        }
-    }
+    fn filter_angle_wait(
+        &self,
+        event: Event,
+        call: &Call,
+        live: &BTreeMap<String, Value>,
+        answers: &mut [RuleAnswer],
+    ) {
+        let now = fleetd_infra::time::now_epoch();
+        let window_s = live
+            .get("angles.window_s")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(3600.0);
+        let tool = call.payload().get("tool_name").and_then(Value::as_str).unwrap_or("");
+        let is_shell = matches!(tool, "Bash" | "Monitor");
+        let failed_now = event == Event::PostToolUseFailure
+            || (event == Event::PostToolUse && is_shell && tool_response_indicates_failure(call.payload()));
 
-fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
-    let Some(seat) = self.call_seat(call) else { return };
-    let live = self.live_settings();
-    let setting: fleetd_seats::bodies::Setting = {
-        let map = live.clone();
-        Arc::new(move |key: &str| map.get(key).cloned().unwrap_or(Value::Null))
-    };
-    let now = fleetd_infra::time::now_epoch();
-    if !fleetd_seats::moodsub::seat_working(&self.config.global_dir, &setting, &seat, now) {
-        return;
-    }
-    for answer in answers.iter_mut() {
-        if answer.id == "mood-ask" {
-            answer.verdict = RuleVerdict::Abstain;
-            answer.effects.clear();
+        for answer in answers.iter_mut() {
+            if answer.id != "angle-wait" {
+                continue;
+            }
+            if failed_now {
+                angle_wait_stamp_red(&mut answer.effects, now);
+            }
+            if !matches!(answer.verdict, RuleVerdict::Note { .. }) {
+                continue;
+            }
+            let target = match &answer.verdict {
+                RuleVerdict::Note { text } => angle_wait_note_target(text).map(str::to_owned),
+                _ => None,
+            };
+            let job_id = target.as_deref().filter(|t| is_fab_job_id(t)).map(str::to_owned);
+            if let Some(ref jid) = job_id {
+                // Read the front's own process environment (never the caller's peer_environ, which holds back
+                // FABD_SOCKET and FABD_TOKEN_FILE so callers cannot redirect fabd or expose credential paths).
+                match fabd_job_state(&self.config.global_dir, live, &self.config.environ, jid) {
+                    FabdJobState::EndedFailed => {
+                        angle_wait_stamp_red(&mut answer.effects, now);
+                        answer.verdict = RuleVerdict::Abstain;
+                        angle_wait_drop_job(&mut answer.effects, jid);
+                        continue;
+                    }
+                    FabdJobState::EndedOther => {
+                        answer.verdict = RuleVerdict::Abstain;
+                        angle_wait_drop_job(&mut answer.effects, jid);
+                        continue;
+                    }
+                    FabdJobState::Active => {}
+                }
+            }
+            // Comment [4] rule: angles are asked only after a RED job or a failed cure in this hour.
+            let red_at = angle_wait_red_at(&answer.effects);
+            let recent_red = red_at.is_some_and(|at| (-60.0..=window_s).contains(&(now - at)));
+            if !recent_red {
+                answer.verdict = RuleVerdict::Abstain;
+                if let Some(ref tgt) = target {
+                    angle_wait_unsay_job(&mut answer.effects, tgt);
+                }
+            }
         }
     }
-}
 
     fn monitor_truncated_owner_wake(&self, call: &Call, prompt: &str, rendered_seat: Option<&str>) -> Option<String> {
         let sidechain = ["agent_id", "agentId", "isSidechain"]
@@ -2241,10 +2714,12 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
                         let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home);
                         crate::settle::prompt::heard_ending(&seen_dir, session.unwrap_or_default())
                     },
+                    || crate::away_ending::owner_quiet(&self.config.global_dir, &self.config.settings, call.payload(), rendered.seat.as_deref(), UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)),
                     self.ending_budget(),
                 );
                 rendered.posture_ending = ending.memo;
                 rendered.posture_over_budget = ending.over_budget;
+                rendered.ending_short = ending.short;
                 if let Some(lane) = ending.block {
                     rendered.posture = lane.len();
                     rendered.ending = Some(lane.clone());
@@ -2255,11 +2730,12 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
                 && !self.is_stamped_machine(call)
                 && !crate::settle::prompt::bg_result(prompt)
             {
-                self.deliver_post_compact_rules_on_envelope(
+                self.deliver_post_compact_rules(
                     call,
                     prompt,
                     project.as_deref(),
                     agy_carry_remaining,
+                    true,
                     judgment,
                     &mut rendered,
                 )?;
@@ -2296,11 +2772,70 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
             0
         };
 
+        let cwd = call.payload().get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let is_agy = call
+            .payload
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let agy_checkpoint = is_agy
+            .then(|| crate::adapters::agy_transcript_checkpoint(&call.payload))
+            .flatten();
+        let heard_state = session
+            .filter(|s| !s.is_empty())
+            .map(|sid| crate::settle::prompt::heard_pinned(&seen_dir, sid));
+        let compact_epoch = session
+            .filter(|s| !s.is_empty())
+            .is_some_and(|sid| crate::settle::prompt::is_compact_epoch(&seen_dir, sid));
+        let compact_pending = compact_epoch && !matches!(heard_state, Some(Ok(Some(_))));
+        let agy_checkpoint_pending = match agy_checkpoint {
+            Some(crate::adapters::AgyTranscriptCheckpoint::Unread) => true,
+            Some(crate::adapters::AgyTranscriptCheckpoint::Read {
+                latest_checkpoint: Some(cp),
+                ..
+            }) if cp > 0 => !matches!(
+                heard_state,
+                Some(Ok(Some(ref prior))) if prior.pinned_checkpoint_covered(cp)
+            ),
+            Some(crate::adapters::AgyTranscriptCheckpoint::Read { .. }) => matches!(
+                heard_state,
+                Some(Ok(Some(ref prior))) if prior.checkpoint_crossed(agy_checkpoint)
+            ),
+            None => false,
+        };
+        let post_compact = compact_pending || agy_checkpoint_pending;
+        let static_loaded = if !post_compact && keep("store") {
+            let live = self.live_settings();
+            Some(crate::static_notes::StaticLoaded::load(
+                &self.config.global_dir,
+                self.config.front_state_root(),
+                &live,
+                environ,
+                rendered.seat.as_deref(),
+                cwd,
+                is_agy,
+            ))
+        } else {
+            None
+        };
         let mut pinned_block: Option<(String, String)> = None;
         let mut pinned_delivered_ids: Vec<String> = Vec::new();
         let mut pinned_in_context = false;
         if keep("store") {
             if let Some(mut lane) = self.lane.build_pinned_lane(project.as_deref()) {
+                if let Some(ref loaded) = static_loaded {
+                    let mut kept_always = Vec::with_capacity(lane.always.len());
+                    for entry in lane.always {
+                        if loaded.covers(&entry.id, &entry.gloss, &entry.statement) {
+                            rendered.withheld_static.push(format!("{}:{}", entry.etype, entry.id));
+                            rendered.in_context = rendered.in_context.saturating_add(1);
+                            pinned_in_context = true;
+                        } else {
+                            kept_always.push(entry);
+                        }
+                    }
+                    lane.always = kept_always;
+                }
                 if prompt_budget > 0 {
                     crate::pinned::order_by_prompt(&mut lane.always, prompt);
                     pinned_cfg.pinned_budget = crate::inject_format::prompt_pinned_budget(
@@ -2330,18 +2865,12 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
                         let digest = crate::settle::prompt::pinned_digest(&text);
                         let notice = crate::settle::owner_provenance::opens_a_machine_envelope(prompt);
                         let (once_per_context, cadence) = self.pinned_delivery_policy();
-                        let agy_checkpoint = call
-                            .payload
-                            .get("conversationId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .and_then(|_| crate::adapters::agy_transcript_checkpoint(&call.payload));
                         let already_heard = once_per_context
                             && session
                                 .filter(|s| !s.is_empty())
                                 .is_some_and(|sid| {
-                                    match crate::settle::prompt::heard_pinned(&seen_dir, sid) {
-                                        Ok(Some(ref prior)) if prior.checkpoint_crossed(agy_checkpoint) => {
+                                    match heard_state.as_ref() {
+                                        Some(Ok(Some(prior))) if prior.checkpoint_crossed(agy_checkpoint) => {
                                             let _removed_seen = crate::sessionstart::forget_seen_only(
                                                 &self.config.global_dir,
                                                 &self.config.settings,
@@ -2350,7 +2879,7 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
                                             );
                                             false
                                         }
-                                        Ok(Some(ref prior)) => prior.is_fresh(&digest, cadence, notice),
+                                        Some(Ok(Some(prior))) => prior.is_fresh(&digest, cadence, notice),
                                         _ => false,
                                     }
                                 });
@@ -2421,6 +2950,13 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
                     let mut jit_items: Vec<RankedItem> = Vec::new();
                     for (entry, score) in &hits {
                         let typed_id = format!("{}:{}", entry.entry_type, entry.id);
+                        if static_loaded
+                            .as_ref()
+                            .is_some_and(|loaded| loaded.covers(&entry.id, &entry.gloss, &entry.statement))
+                        {
+                            rendered.withheld_static.push(typed_id);
+                            continue;
+                        }
                         let fp = crate::inject_format::entry_content_fp(entry);
                         let prior = prior_jit.get(&typed_id);
                         let prior_score = prior.map(|(s, _)| *s);
@@ -2580,11 +3116,12 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
                         a
                     },
                     || crate::settle::prompt::heard_ending(&seen_dir, session_str),
+                    || crate::away_ending::owner_quiet(&self.config.global_dir, &self.config.settings, call.payload(), rendered.seat.as_deref(), UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)),
                     self.ending_budget(),
                 );
                 rendered.posture_ending = ending.memo;
                 rendered.posture_over_budget = ending.over_budget;
-                ending_block = ending.block;
+                ending_block = ending.block.or(ending.short.filter(|_| rendered.posture_notice.is_some()));
                 if crate::ghosttip::enabled(&self.config.settings, rendered.seat.as_deref()) {
                     let passive = resolved_arrival.unwrap_or_else(|| {
                         use crate::settle::owner_provenance::{hook_prompt, HookPrompt};
@@ -2879,7 +3416,7 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
                     let whole = shown
                         .rsplit_once(" chat read --id ")
                         .and_then(|(_, rest)| rest.strip_suffix(" --full]"))
-                        .and_then(|id| fleetd_chat::locate::row_by_id(&store, id))
+                        .and_then(|id| fleetd_chat::locate::row_by_id_for_seat(&store, id, seat.unwrap_or_default()))
                         .filter(|(room, row)| {
                             (*room == own_lane || !room.starts_with(fleetd_chat::store::DM_PREFIX))
                                 && row.get("from").and_then(Value::as_str) == Some(author.as_str())
@@ -2932,18 +3469,7 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
     }
 
     fn is_stamped_machine(&self, call: &Call) -> bool {
-        const MACHINE_STAMPS: [&str; 7] = [
-            "agent_id",
-            "agentId",
-            "agent_type",
-            "isSidechain",
-            "isMeta",
-            "isSynthetic",
-            "isCompactSummary",
-        ];
-        MACHINE_STAMPS
-            .iter()
-            .any(|k| call.payload().get(*k).is_some_and(crate::facts::truthy))
+        crate::history::stamped_machine(call.payload())
     }
 
     fn prompt_enrichment_allowed(&self, call: &Call, prompt: &str, inject_enabled: bool) -> bool {
@@ -3001,12 +3527,54 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
         self.lane.project_for_cwd(&repo)
     }
 
-    fn deliver_post_compact_rules_on_envelope(
+    fn deliver_post_compact_rules_on_tool(
+        &self,
+        call: &Call,
+        judgment: &mut Judgment,
+        after: &mut Vec<ValidatedEffect>,
+    ) -> Result<(), EvaluationError> {
+        if ["agent_id", "agentId", "isSidechain"]
+            .iter()
+            .any(|k| call.payload().get(*k).is_some_and(crate::facts::truthy))
+        {
+            return Ok(());
+        }
+        let Some(sid) = call.payload().get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let home = self.config.environ.get("HOME").map(String::as_str);
+        let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home);
+        if !crate::settle::prompt::is_post_compact_epoch(&seen_dir, sid)
+            || matches!(crate::settle::prompt::heard_pinned(&seen_dir, sid), Ok(Some(_)))
+            || !self.live_settings.current().get("inject.enabled").and_then(Value::as_bool).unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if !crate::settle::prompt::claim_post_compact_tool(&seen_dir, sid) {
+            return Ok(());
+        }
+        let seat = self.call_seat(call);
+        let project = self.lane.project_of(call.payload()).or_else(|| seat.as_deref().and_then(|s| self.seat_project(s)));
+        let mut rendered = crate::settle::prompt::Rendered { seat, ..Default::default() };
+        // The staged first-turn message stays for the next prompt, which alone settles it.
+        if let Err(err) = self.deliver_post_compact_rules(call, "", project.as_deref(), None, false, judgment, &mut rendered) {
+            crate::settle::prompt::release_post_compact_tool_claim(&seen_dir, sid);
+            return Err(err);
+        }
+        if let Some(digest) = rendered.pinned_block {
+            after.extend(crate::settle::prompt::session_pinned_effect(sid, &digest));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_post_compact_rules(
         &self,
         call: &Call,
         prompt: &str,
         project: Option<&str>,
         agy_carry_remaining: Option<usize>,
+        with_first_turn: bool,
         judgment: &mut Judgment,
         rendered: &mut crate::settle::prompt::Rendered,
     ) -> Result<(), EvaluationError> {
@@ -3023,7 +3591,7 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
             home,
             rendered.seat.as_deref(),
         );
-        let staged = if kept.keeps("rules") {
+        let staged = if with_first_turn && kept.keeps("rules") {
             self.config
                 .fallback_root
                 .get()
@@ -3032,7 +3600,9 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
             None
         };
         let compact_epoch = crate::settle::prompt::is_compact_epoch(&seen_dir, sid);
-        if staged.is_none() && !compact_epoch {
+        let heard_state = crate::settle::prompt::heard_pinned(&seen_dir, sid);
+        let compact_pending = compact_epoch && !matches!(heard_state, Ok(Some(_)));
+        if staged.is_none() && !compact_pending {
             return Ok(());
         }
         let mut restored = String::new();
@@ -3092,21 +3662,11 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
             rendered.fired.extend(delivered_ids);
             return Ok(());
         }
-        if !compact_epoch {
+        if !compact_pending {
             return Ok(());
         }
         let max_bytes = self.config.setting_usize("inject.max_bytes", 200);
         if text.len() >= max_bytes || agy_carry_remaining.is_some_and(|room| text.len() > room) {
-            return Ok(());
-        }
-        let (once_per_context, cadence) = self.pinned_delivery_policy();
-        let already_heard = once_per_context
-            && matches!(
-                crate::settle::prompt::heard_pinned(&seen_dir, sid),
-                Ok(Some(ref prior)) if prior.is_fresh(&digest, cadence, true)
-            );
-        if already_heard {
-            rendered.in_context = rendered.in_context.saturating_add(delivered_ids.len());
             return Ok(());
         }
         let remainder = if restored.is_empty() {
@@ -3248,20 +3808,48 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
         Ok(None)
     }
 
-    pub(crate) fn render_agy_wake_pinned(&self, cwd: Option<&str>) -> Result<Option<WakePinned>, String> {
+    pub(crate) fn render_agy_wake_pinned(
+        &self,
+        cwd: Option<&str>,
+        seat: Option<&str>,
+        environ: &BTreeMap<String, String>,
+        post_compact: bool,
+    ) -> Result<Option<(WakePinned, Vec<String>)>, String> {
         let project = cwd.and_then(|c| self.lane.project_for_cwd(c));
-        let Some(lane) = self.lane.build_pinned_lane(project.as_deref()) else {
+        let Some(mut lane) = self.lane.build_pinned_lane(project.as_deref()) else {
             return Ok(None);
         };
         let candidates = lane.always.len();
+        let mut static_quieted = Vec::new();
+        if !post_compact {
+            let live = self.live_settings();
+            let loaded = crate::static_notes::StaticLoaded::load(
+                &self.config.global_dir,
+                self.config.front_state_root(),
+                &live,
+                environ,
+                seat,
+                cwd,
+                true,
+            );
+            let mut kept = Vec::with_capacity(lane.always.len());
+            for entry in lane.always {
+                if loaded.covers(&entry.id, &entry.gloss, &entry.statement) {
+                    static_quieted.push(format!("{}:{}", entry.etype, entry.id));
+                } else {
+                    kept.push(entry);
+                }
+            }
+            lane.always = kept;
+        }
         let pinned_cfg = self.effective_pinned_config();
         let admitted = pinned_admission(&lane, &[], &pinned_cfg)
             .map_err(|e| format!("pinned admission: {e}"))?;
         let lines = render_pinned(&admitted, &pinned_cfg);
-        if lines.is_empty() {
+        if lines.is_empty() && static_quieted.is_empty() {
             return Ok(None);
         }
-        Ok(Some((lines.join("\n"), admitted, candidates, project)))
+        Ok(Some(((lines.join("\n"), admitted, candidates, project), static_quieted)))
     }
 
     fn commit_fable_reasoned_pass(
@@ -3399,6 +3987,13 @@ const SEND_ACTS: &str = "hooks.send_acts";
 /// How long a headless helper's compaction waits for its row; the record is folded in memory, so only a held lock takes time.
 const ROW_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// A `compaction.*_chars` setting as SEAT has it, by its memory profile or the setting itself.
+pub(crate) fn carry_chars(settings: &BTreeMap<String, Value>, global_dir: &Path, seat: Option<&str>, key: &str) -> usize {
+    fleetd_seats::profiles::int(settings, None, global_dir, seat, key)
+        .or_else(|| settings.get(key).or_else(|| crate::facts::catalog_default(key)).and_then(Value::as_i64))
+        .and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+}
+
 pub(crate) fn send_line(acts: &[String], command: &str) -> Option<String> {
     let words: Vec<&str> = command
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`'))
@@ -3469,6 +4064,230 @@ fn unsaid_on_background(call: &Call, answers: &mut [RuleAnswer]) {
 /// is never held back. A dropped note leaves its effects unwritten, so no ask or latch is spent on a seat that did not
 /// hear it. Refocus says three things in one note: the owner's asks stay, the open directives and the refocus line are
 /// kinds of their own, and its counters are written either way.
+fn angle_wait_note_target(text: &str) -> Option<&str> {
+    let rest = text.split_once(" waiting on ")?.1;
+    let target = rest.split_once(',')?.0.trim();
+    (!target.is_empty()).then_some(target)
+}
+
+fn is_fab_job_id(s: &str) -> bool {
+    s.strip_prefix("job_").is_some_and(|hex| hex.len() >= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn expand_fabd_path(raw: &str, global_dir: &Path, environ: &BTreeMap<String, String>) -> PathBuf {
+    let expanded = raw.replace("{global}", &global_dir.to_string_lossy());
+    if let Some(rest) = expanded.strip_prefix("~/") {
+        if let Some(home) = environ.get("HOME").filter(|h| !h.is_empty()).cloned().or_else(|| std::env::var("HOME").ok()) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(expanded)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FabdJobState {
+    Active,
+    EndedFailed,
+    EndedOther,
+}
+
+fn angle_wait_stamp_red(effects: &mut [crate::Effect], now: f64) {
+    for eff in effects {
+        if eff.op == "set_state" {
+            if let Some(val) = eff.args.get_mut("value").and_then(Value::as_object_mut) {
+                val.insert("red_at".to_owned(), json!(now));
+            }
+        }
+    }
+}
+
+fn angle_wait_red_at(effects: &[crate::Effect]) -> Option<f64> {
+    effects.iter().find_map(|eff| {
+        if eff.op != "set_state" {
+            return None;
+        }
+        eff.args.get("value")?.get("red_at")?.as_f64().filter(|v| v.is_finite())
+    })
+}
+
+fn angle_wait_drop_job(effects: &mut [crate::Effect], job_id: &str) {
+    for eff in effects {
+        if eff.op == "set_state" {
+            if let Some(val) = eff.args.get_mut("value").and_then(Value::as_object_mut) {
+                if let Some(jobs) = val.get_mut("jobs").and_then(Value::as_object_mut) {
+                    jobs.remove(job_id);
+                }
+                if val.get("current").and_then(Value::as_str) == Some(job_id) {
+                    val.insert("current".to_owned(), Value::Null);
+                }
+                if let Some(said) = val.get_mut("said").and_then(Value::as_array_mut) {
+                    said.retain(|v| v.as_str() != Some(job_id));
+                }
+            }
+        }
+    }
+}
+
+fn angle_wait_unsay_job(effects: &mut [crate::Effect], job_id: &str) {
+    for eff in effects {
+        if eff.op == "set_state" {
+            if let Some(val) = eff.args.get_mut("value").and_then(Value::as_object_mut) {
+                if let Some(said) = val.get_mut("said").and_then(Value::as_array_mut) {
+                    said.retain(|v| v.as_str() != Some(job_id));
+                }
+            }
+        }
+    }
+}
+
+fn is_readonly_shell_cmd(cmd: &str) -> bool {
+    let first = cmd.split(['|', ';', '&', '\n']).next().unwrap_or("").trim();
+    let mut parts = first.split_whitespace();
+    let Some(prog) = parts.next() else { return false };
+    let prog = prog.rsplit('/').next().unwrap_or(prog);
+    if matches!(prog, "rg" | "grep" | "egrep" | "fgrep" | "cat" | "sed" | "head" | "tail" | "less" | "nl" | "bat" | "awk") {
+        return true;
+    }
+    if prog == "git" {
+        let mut sub = parts.next();
+        while sub == Some("-C") {
+            let _ = parts.next();
+            sub = parts.next();
+        }
+        return matches!(sub, Some("grep" | "show" | "log" | "diff" | "blame" | "status"));
+    }
+    false
+}
+
+fn text_indicates_red_or_failure(text: &str) -> bool {
+    let clip = if text.len() > 65536 { &text[..text.floor_char_boundary(65536)] } else { text };
+    for pat in [
+        "test result: FAILED",
+        "state=FAILED",
+        "status=FAILED",
+        "\"state\":\"FAILED\"",
+        "\"state\": \"FAILED\"",
+        "\"status\":\"FAILED\"",
+        "--- FAIL: ",
+        "FAILED (",
+    ] {
+        if clip.contains(pat) {
+            return true;
+        }
+    }
+    for line in clip.lines() {
+        let t = line.trim_start();
+        if t.starts_with("FAILED ") {
+            return true;
+        }
+        for key in ["exit_code=", "exited with code ", "exit status "] {
+            if let Some(rest) = line.split_once(key).map(|(_, r)| r) {
+                if rest.bytes().next().is_some_and(|b| matches!(b, b'1'..=b'9')) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn tool_response_indicates_failure(payload: &crate::payload::Payload) -> bool {
+    let Some(resp) = payload.get("tool_response") else { return false };
+    if let Some(obj) = resp.as_object() {
+        if ["is_error", "isError", "interrupted"].iter().any(|k| obj.get(*k).and_then(Value::as_bool) == Some(true)) {
+            return true;
+        }
+        if ["exit_code", "exitCode", "returncode", "code"].iter().any(|k| obj.get(*k).and_then(Value::as_i64).is_some_and(|c| c != 0)) {
+            return true;
+        }
+    }
+    let cmd = payload.get("tool_input").and_then(|v| v.get("command")).and_then(Value::as_str).unwrap_or("");
+    if is_readonly_shell_cmd(cmd) {
+        return false;
+    }
+    if let Some(s) = resp.as_str() {
+        return text_indicates_red_or_failure(s);
+    }
+    if let Some(obj) = resp.as_object() {
+        for k in ["stdout", "stderr"] {
+            if obj.get(k).and_then(Value::as_str).is_some_and(text_indicates_red_or_failure) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn fabd_job_state(
+    global_dir: &Path,
+    live: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    job_id: &str,
+) -> FabdJobState {
+    let raw_root = live
+        .get("fabd_node.root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("{global}/fabd");
+    let root = expand_fabd_path(raw_root, global_dir, environ);
+    let sock = environ
+        .get("FABD_SOCKET")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("state").join("run").join("fabd.sock"));
+    let tok_path = environ
+        .get("FABD_TOKEN_FILE")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let raw_tok = live
+                .get("fabd_node.admin_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("state/credentials/domain-admin.token");
+            let p = expand_fabd_path(raw_tok, global_dir, environ);
+            if p.is_absolute() { p } else { root.join(p) }
+        });
+    // fail-open-allow: angle-wait state check is advisory; missing or unreadable fabd token keeps the note.
+    let Ok(token) = std::fs::read_to_string(&tok_path) else { return FabdJobState::Active };
+    let token = token.trim();
+    if token.is_empty() {
+        return FabdJobState::Active;
+    }
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) else { return FabdJobState::Active };
+    let timeout = Some(std::time::Duration::from_millis(200));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let hello = json!({
+        "op": "hello",
+        "proto": 1u32,
+        "client": "angle-wait-check",
+        "token": token,
+    });
+    if fleetd_infra::frame::write_frame(&mut stream, &hello, 1 << 20).is_err() {
+        return FabdJobState::Active;
+    }
+    let Ok(hresp) = fleetd_infra::frame::read_frame::<_, Value>(&mut stream, 1 << 20) else { return FabdJobState::Active };
+    if hresp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return FabdJobState::Active;
+    }
+    let req = json!({ "op": "job.get", "job": job_id });
+    if fleetd_infra::frame::write_frame(&mut stream, &req, 1 << 20).is_err() {
+        return FabdJobState::Active;
+    }
+    let Ok(resp) = fleetd_infra::frame::read_frame::<_, Value>(&mut stream, 1 << 20) else { return FabdJobState::Active };
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return FabdJobState::Active;
+    }
+    let Some(job) = resp.get("job") else { return FabdJobState::Active };
+    match job.get("state").and_then(Value::as_str) {
+        Some("FAILED") => FabdJobState::EndedFailed,
+        Some("SUCCEEDED" | "CANCELLED" | "CANCEL_REQUESTED") => FabdJobState::EndedOther,
+        _ if job.get("terminal").and_then(Value::as_bool) == Some(true) => FabdJobState::EndedOther,
+        _ => FabdJobState::Active,
+    }
+}
+
 fn unsaid_for_seat(kept: &BTreeSet<String>, answers: &mut [RuleAnswer]) {
     for answer in answers.iter_mut() {
         let RuleVerdict::Note { text } = &mut answer.verdict else { continue };
@@ -3611,12 +4430,16 @@ const STATE_CLAIM: &str = "state-claim";
 const HUB_LOAD_GUARD: &str = "hub-load-guard";
 /// The last look before a start: the places this seat's helpers take of `cap`, as the board and the hand judge them, never every subagent alive.
 pub fn door_taken(cap: i64, live: i64, waiting: Option<i64>, seat: Option<&str>, settings: &BTreeMap<String, Value>) -> i64 {
-    let parked_x = fleetd_planner::ceilings::parked_x(
-        &fleetd_planner::settings::Settings::from_doc(settings.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
-        seat,
-        None,
-    );
-    fleetd_planner::ceilings::taken_of(cap, live, waiting, parked_x)
+    let said = |key: &str| settings.get(key).or_else(|| crate::facts::catalog_default(key)).cloned().unwrap_or(Value::Null);
+    let holds = said("subagent_cap.waiting_holds_lane").as_bool().unwrap_or(false);
+    // A words list stands over the shipped words, as the board reads it: a list that drops `*` keeps the shipped `*=2`.
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    let mut raw = said("subagent_cap.waiting_ceiling_x");
+    if let (Some(base), Some(over)) = (crate::facts::catalog_default("subagent_cap.waiting_ceiling_x").and_then(words), words(&raw)) {
+        raw = fleetd_infra::settings_keyed::merge_words(&base, &over).into();
+    }
+    let parked_x = fleetd_infra::helperplaces::parked_x(holds, &raw, seat, None, str::to_owned);
+    fleetd_infra::helperplaces::taken_of(cap, live, waiting, parked_x)
 }
 
 const SPAWN_WIP: &str = "spawn-wip";
@@ -3627,6 +4450,145 @@ const POST_GUARD: &str = "post-guard";
 /// The spawn door's lane reservation rung (crate::spawnreserve): the guard's own name in a refusal's friction tally.
 const SPAWN_GUARD: &str = "subagent-cap";
 const PLAN_CASES: &str = "plan-cases";
+const ROW_GUARD: &str = "row-guard";
+
+/// Every distinct task row id named in `text` (after `PRIOR-ART` tails are stripped) in appearance order: explicit
+/// task references (`task/N`, `tNNNNN`, ...) and `lane/<name>` tokens (which may hold bare 5-6 digit task numbers).
+fn said_task_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_all = |ids: Vec<String>| {
+        for id in ids {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    };
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        let prev = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'/' | b'.' | b'-'));
+        if !prev && bytes[i..].starts_with(b"lane/") && bytes[i + 5].is_ascii_alphanumeric() {
+            let mut j = i + 6;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-')) {
+                j += 1;
+            }
+            push_all(fleetd_tasks::custody::explicit_task_ids(&text[cursor..i]));
+            push_all(fleetd_tasks::custody::lane_task_ids(&text[i..j]));
+            cursor = j;
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    push_all(fleetd_tasks::custody::explicit_task_ids(&text[cursor..]));
+    out
+}
+
+/// When an untitled brief names more than one open row outside `PRIOR-ART`, pick the row explicitly designated as
+/// this helper's work (`ROW:`/`TASK:` header, or a work-target phrase directly before a task or `lane/` token),
+/// returning `None` when none matches so the caller falls back to the first open row.
+fn explicit_worked_row(said: &str, open_ids: &[String]) -> Option<String> {
+    for line in said.lines() {
+        let t = line.trim_start_matches([' ', '\t']);
+        let t = t.strip_prefix(['-', '*']).filter(|l| l.starts_with([' ', '\t'])).unwrap_or(t).trim_start_matches([' ', '\t']);
+        let t = t.strip_prefix('`').unwrap_or(t);
+        let rest = ["ROW", "TASK"].iter().find_map(|h| {
+            t.get(..h.len())
+                .filter(|p| p.eq_ignore_ascii_case(h))
+                .and_then(|_| t[h.len()..].strip_prefix('`').or(Some(&t[h.len()..])))
+                .and_then(|r| r.trim_start_matches([' ', '\t']).strip_prefix(':'))
+        });
+        if let Some(rest) = rest {
+            if let Some(id) = said_task_ids(rest).into_iter().find(|id| open_ids.contains(id)) {
+                return Some(id);
+            }
+        }
+    }
+    const CUES: [&str; 10] = [
+        "work on row",
+        "work row",
+        "work on",
+        "work in",
+        "work",
+        "fix row",
+        "fix",
+        "finish it on",
+        "finish on",
+        "finish",
+    ];
+    let lower = said.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best: Option<(usize, String)> = None;
+    for cue in CUES {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(cue) {
+            let pos = from + rel;
+            from = pos + cue.len();
+            if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let after = pos + cue.len();
+            if !bytes.get(after).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+                continue;
+            }
+            let rest = lower[after..].trim_start_matches([' ', '\t']);
+            let tok = rest.split_whitespace().next().unwrap_or("").trim_matches(['`', '\'', '"']);
+            let ids = if tok.starts_with("lane/") {
+                fleetd_tasks::custody::lane_task_ids(tok)
+            } else {
+                fleetd_tasks::custody::explicit_task_ids(tok)
+            };
+            if let Some(id) = ids.into_iter().find(|id| open_ids.contains(id)) {
+                if best.as_ref().is_none_or(|(best_pos, _)| pos < *best_pos) {
+                    best = Some((pos, id));
+                }
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Whether a spawn `PostToolUse` payload launched an asynchronous/background subagent that continues running after
+/// the tool returns (Claude `run_in_background` / `async_launched` / `isAsync`, or Antigravity `invoke_subagent` /
+/// `conversationId`). A `PostToolUse` carrying a truthy `tool_response.error` failed and is never kept async.
+fn is_async_spawn(payload: &Map<String, Value>) -> bool {
+    let tr = payload.get("tool_response").and_then(Value::as_object);
+    let has_error = tr
+        .and_then(|m| m.get("error"))
+        .is_some_and(|v| match v {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        });
+    if has_error {
+        return false;
+    }
+    let agy_spawn = payload
+        .get("toolCall")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("name"))
+        .and_then(Value::as_str)
+        == Some("invoke_subagent");
+    if agy_spawn {
+        return true;
+    }
+    let bg_input = payload
+        .get("tool_input")
+        .and_then(Value::as_object)
+        .and_then(|ti| ti.get("run_in_background"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if bg_input {
+        return true;
+    }
+    let Some(tr) = tr else {
+        return false;
+    };
+    tr.get("status").and_then(Value::as_str) == Some("async_launched")
+        || tr.get("isAsync").and_then(Value::as_bool) == Some(true)
+        || tr.get("conversationId").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+}
 /// The tools that start a subagent, the cap's own subject (`rules/subagent_cap.ts`).
 const SPAWN_TOOLS: [&str; 3] = ["Agent", "Task", DEVIN_SPAWN];
 
@@ -3667,10 +4629,13 @@ fn check_max_command_chars(scalars: &Scalars, limit: usize) -> Option<String> {
 }
 
 impl ProductionRuleHost {
-    /// The pinned rows held for the pinned lane, and the warm door-store cache.
+    /// The pinned rows held for the pinned lane, the warm door-store cache, and resident host maps.
     pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
         let mut out = self.door_store.census();
         out.push(self.lane.census());
+        out.push(self.history.census());
+        out.push(self.pending_hints.census());
+        out.push(self.grep_hints.census());
         out
     }
 }
@@ -3741,6 +4706,219 @@ mod failopen_wave4_tests {
             "turning away.ending_refuses_idle_act off in settings.json must take effect live, got {:?}",
             eval2.judgment.verdict
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = scratch_dir("angle-wait-14939");
+        let sock_dir = dir.join("state/run");
+        let cred_dir = dir.join("state/credentials");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::create_dir_all(&cred_dir).unwrap();
+        let sock_path = sock_dir.join("fabd.sock");
+        fs::write(cred_dir.join("domain-admin.token"), "test-tok\n").unwrap();
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let Ok(hello) = fleetd_infra::frame::read_frame::<_, Value>(&mut stream, 1 << 20) else { continue };
+                let ok_tok = hello.get("token").and_then(Value::as_str) == Some("test-tok");
+                let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": ok_tok}), 1 << 20);
+                if !ok_tok { continue; }
+                let Ok(req) = fleetd_infra::frame::read_frame::<_, Value>(&mut stream, 1 << 20) else { continue };
+                let jid = req.get("job").and_then(Value::as_str).unwrap_or("");
+                let state = match jid {
+                    "job_dead00000000000000000001" => "CANCELLED",
+                    "job_live00000000000000000002" | "job_c96bf44a7fd65cdaee110ea5" => "RUNNING",
+                    _ => "SUCCEEDED",
+                };
+                let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": true, "job": {"job_id": jid, "state": state}}), 1 << 20);
+            }
+        });
+
+        let rules_dir = dir.join("rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        let src_rule = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rules/angle_wait.ts");
+        fs::copy(&src_rule, rules_dir.join("angle_wait.ts")).unwrap();
+
+        let mut cfg = crate::rulewall::chain(&dir);
+        let state_root = cfg.state_root.clone();
+        cfg.rules_dir = Some(rules_dir);
+        cfg.rungs = vec!["angle-wait".to_owned()];
+        cfg.descriptors.clear();
+        cfg.settings = BTreeMap::from([
+            ("angles.wait_s".to_owned(), json!(60)),
+            ("angles.window_s".to_owned(), json!(3600)),
+            ("angles.min_used".to_owned(), json!(2)),
+            ("angles.families".to_owned(), json!(["claude=claude", "gemini=gemini"])),
+            ("fabd_node.root".to_owned(), json!(dir.to_string_lossy())),
+            ("fabd_node.admin_token".to_owned(), json!("state/credentials/domain-admin.token")),
+        ]);
+        let host = ProductionRuleHost::open(cfg).expect("host");
+        let seed_wait = |session: &str, job: &str, age_s: f64| {
+            let now = fleetd_infra::time::now_epoch();
+            let p = state_root.join("session-state/angle-wait").join(format!("{session}.json"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let tmp = p.with_extension("json.tmp");
+            fs::write(
+                &tmp,
+                json!({
+                    "version": 1,
+                    "state": {
+                        "seen": {},
+                        "asked": {},
+                        "jobs": { job: [now - age_s, now - 5.0] },
+                        "current": job,
+                        "said": [],
+                        "started": {},
+                        "red_at": now - 30.0
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::rename(&tmp, &p).unwrap();
+        };
+        let run_bash = |session: &str, id: &str, cmd: &str| {
+            let body = serde_json::to_vec(&json!({
+                "session_id": session,
+                "tool_name": "Bash",
+                "tool_use_id": id,
+                "tool_input": {"command": cmd}
+            }))
+            .unwrap();
+            let call = Call::decode(Event::PreToolUse, &body).unwrap();
+            let eval = host.evaluate_call(&call, id, SelectionMode::Full).unwrap();
+            host.apply_after(&eval.call_id, &eval.after, &|_| false).unwrap();
+            eval
+        };
+
+        // 0) Sanity: a genuinely RUNNING job in fabd fires the angle-wait note (proves the hosted rule ran).
+        seed_wait("sess-live", "job_live00000000000000000002", 18.0 * 60.0);
+        let live_eval = run_bash("sess-live", "l2", "sleep 30");
+        assert!(
+            live_eval.judgment.notes.iter().any(|n| n.contains("[fleet angles]") && n.contains("job_live00000000000000000002")),
+            "RUNNING job in fabd must still fire angle-wait note: {:?}",
+            live_eval.judgment.notes
+        );
+
+        // 1) Local `fab kill` must clear the tracked job in angle_wait.ts even if fabd still says RUNNING,
+        // and a chained wait tracks the new job rather than the killed one.
+        seed_wait("sess-kill", "job_c96bf44a7fd65cdaee110ea5", 18.0 * 60.0);
+        let _ = run_bash("sess-kill", "k2", "fab kill node-a job_c96bf44a7fd65cdaee110ea5");
+        let after_kill = run_bash("sess-kill", "k3", "sleep 30");
+        assert!(
+            after_kill.judgment.notes.is_empty(),
+            "killed job must not fire angle-wait note: {:?}",
+            after_kill.judgment.notes
+        );
+        seed_wait("sess-chain", "job_c96bf44a7fd65cdaee110ea5", 18.0 * 60.0);
+        let chain_eval = run_bash(
+            "sess-chain",
+            "c2",
+            "fab kill node-a job_c96bf44a7fd65cdaee110ea5 && fab job wait job_5a1e11415f085db3becda7d2",
+        );
+        assert!(
+            chain_eval.judgment.notes.is_empty(),
+            "chained kill+wait must not fire for the killed job: {:?}",
+            chain_eval.judgment.notes
+        );
+        let chain_state: Value = serde_json::from_str(
+            &fs::read_to_string(state_root.join("session-state/angle-wait/sess-chain.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            chain_state.pointer("/state/current").and_then(Value::as_str),
+            Some("job_5a1e11415f085db3becda7d2")
+        );
+        assert!(chain_state.pointer("/state/jobs/job_c96bf44a7fd65cdaee110ea5").is_none());
+
+        // 2) A job cancelled/finished in fabd (without local `fab kill`) must be read before speaking,
+        // suppressed, and cleared from session state.
+        seed_wait("sess-dead", "job_dead00000000000000000001", 18.0 * 60.0);
+        let dead_eval = run_bash("sess-dead", "d2", "sleep 30");
+        assert!(
+            dead_eval.judgment.notes.is_empty(),
+            "CANCELLED job in fabd must not fire angle-wait note: {:?}",
+            dead_eval.judgment.notes
+        );
+        let dead_state: Value = serde_json::from_str(
+            &fs::read_to_string(state_root.join("session-state/angle-wait/sess-dead.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(dead_state.pointer("/state/current").is_some_and(Value::is_null));
+        assert!(dead_state.pointer("/state/jobs/job_dead00000000000000000001").is_none());
+
+        for _ in 0..8 {
+            if std::os::unix::net::UnixStream::connect(&sock_path).is_err() {
+                break;
+            }
+        }
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn angle_wait_requires_red_job_or_failed_cure_in_hour_14939() {
+        let dir = scratch_dir("angle-wait-red-gate-14939");
+        let rules_dir = dir.join("rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rules/angle_wait.ts"), rules_dir.join("angle_wait.ts")).unwrap();
+
+        let mut cfg = crate::rulewall::chain(&dir);
+        let state_root = cfg.state_root.clone();
+        cfg.rules_dir = Some(rules_dir);
+        cfg.rungs = vec!["angle-wait".to_owned()];
+        cfg.descriptors.clear();
+        cfg.settings = BTreeMap::from([
+            ("angles.wait_s".to_owned(), json!(60)),
+            ("angles.window_s".to_owned(), json!(3600)),
+            ("angles.min_used".to_owned(), json!(2)),
+            ("angles.families".to_owned(), json!(["claude=claude", "gemini=gemini"])),
+        ]);
+        let host = ProductionRuleHost::open(cfg).expect("host");
+        let now = fleetd_infra::time::now_epoch();
+        let seed = |sess: &str, job: &str, red_at: Option<f64>| {
+            let p = state_root.join("session-state/angle-wait").join(format!("{sess}.json"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut st = json!({"seen": {}, "asked": {}, "jobs": { job: [now - 1080.0, now - 5.0] }, "current": job, "said": [], "started": {}});
+            if let Some(at) = red_at { st["red_at"] = json!(at); }
+            fs::write(&p, json!({"version": 1, "state": st}).to_string()).unwrap();
+        };
+        let run = |ev: Event, sess: &str, id: &str, cmd: &str, resp: Value| {
+            let mut pl = json!({"session_id": sess, "tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": cmd}});
+            if !resp.is_null() { pl["tool_response"] = resp; }
+            let call = Call::decode(ev, &serde_json::to_vec(&pl).unwrap()).unwrap();
+            let out = host.evaluate_call(&call, id, SelectionMode::Full).unwrap();
+            host.apply_after(&out.call_id, &out.after, &|_| false).unwrap();
+            out.judgment.notes
+        };
+
+        // 1) Clean running job & stale (>1h) red stay silent.
+        seed("s-clean", "job_111111111111111111111111", None);
+        assert!(run(Event::PreToolUse, "s-clean", "c1", "sleep 30", Value::Null).is_empty());
+        seed("s-old", "job_222222222222222222222222", Some(now - 7200.0));
+        assert!(run(Event::PreToolUse, "s-old", "o1", "sleep 30", Value::Null).is_empty());
+
+        // 2) PostToolUseFailure and RED fab job (state=FAILED) arm angles for this hour.
+        seed("s-fail", "job_333333333333333333333333", None);
+        let _ = run(Event::PostToolUseFailure, "s-fail", "f1", "cargo test", json!({"exit_code": 1}));
+        assert!(run(Event::PreToolUse, "s-fail", "f2", "sleep 30", Value::Null).iter().any(|n| n.contains("[fleet angles]") && n.contains("job_333333333333333333333333")));
+
+        seed("s-fab", "job_444444444444444444444444", None);
+        let _ = run(Event::PostToolUse, "s-fab", "r1", "fab job status job_999999999999999999999999", json!({"stdout": "job_999999999999999999999999 state=FAILED exit_code=101\n"}));
+        assert!(run(Event::PreToolUse, "s-fab", "r2", "sleep 30", Value::Null).iter().any(|n| n.contains("[fleet angles]") && n.contains("job_444444444444444444444444")));
+
+        // 3) Read-only `git grep FAILED` does not arm angles.
+        seed("s-grep", "job_555555555555555555555555", None);
+        let _ = run(Event::PostToolUse, "s-grep", "g1", "git grep -n FAILED src/", json!({"stdout": "src/lib.rs:10: state=FAILED\n"}));
+        assert!(run(Event::PreToolUse, "s-grep", "g2", "sleep 30", Value::Null).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

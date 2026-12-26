@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 const FAMILY: &str = "codex";
 const V: i64 = 1;
-const BUDGET_NAME: &str = "codex-pool-budget.json";
+pub(crate) const BUDGET_NAME: &str = "codex-pool-budget.json";
 const RUNWAY_NAME: &str = "codex-runway.json";
 const HISTORY_NAME: &str = "codex-budget-history.jsonl";
 pub(crate) const SEAT_BURN_NAME: &str = "seat-burn.json";
@@ -41,7 +41,7 @@ const CENSUS_MEASURED: &str = "measured";
 const CENSUS_EMPTY: &str = "known-empty";
 const CENSUS_UNREAD: &str = "unread";
 const RUNWAY_UNKNOWN: &str = "unknown";
-const CODEX_GATE_MAX_AGE_S: f64 = 3600.0;
+pub(crate) const CODEX_GATE_MAX_AGE_S: f64 = 3600.0;
 const PANE: &str = "pane host";
 const PANE_UNSIZED: &str = "size UNKNOWN: no fleet home holds this login, so its tokens never pass the proxy and no tokens-per-percent weight is measured, and the pane host names no plan for it";
 const CREDITS_DEPLETED_TYPES: [&str; 2] = ["workspace_member_credits_depleted", "workspace_owner_credits_depleted"];
@@ -576,6 +576,16 @@ impl UsageFold {
             |f, off, line| f.fold_line(off, line),
             |f| { f.key = key; f.prune(since); },
         ).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The requests this fold counted of `family`, seat by seat, over the hours the loop test reads (looptest.rs).
+    fn spent(&self, family: &str, now: f64) -> Option<crate::looptest::Spent> {
+        let (_, state) = self.slot.as_ref()?;
+        let from = (now - crate::looptest::TRAIL_S).max(state.floor);
+        let slots = state.buckets.range(from.floor() as i64..).flat_map(|(at, (_, rows))| {
+            rows.iter().filter(|(k, _)| k.0 == family).map(|(k, n)| (*at as f64, state.bucket_s as f64, k.2.clone(), *n))
+        }).collect();
+        Some(crate::looptest::Spent { from, upto: now, slots })
     }
 
     fn view<'a>(&'a self, family: Option<&'a str>, drop_accounts: &'a BTreeSet<String>) -> LedgerView<'a> {
@@ -1520,6 +1530,9 @@ impl Budget {
             Err(_) => (false, 0),
         };
         let usage_ref = usage_ok.then_some(&self.usage);
+        if let Some(spent) = usage_ref.and_then(|u| u.spent("codex", now)) {
+            crate::looptest::publish(&self.root, "codex", spent);
+        }
         write_record(&self.state_path(RUNWAY_NAME), &read_runway(&s, self.user_home.as_deref(), &lines, usage_ref, now, &policies, &pool_policy))?;
         write_record(&self.state_path(SEAT_BURN_NAME), &build_seat_burn(&s, usage_ref, now))?;
         Ok(json!({"census": census, "accounts": rows.len(), "pane_logins": pane.len(), "probes": probes,

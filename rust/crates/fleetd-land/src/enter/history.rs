@@ -1,6 +1,6 @@
 //! What `enter` asks of main's own line: what it took since the last row of the log, and who brought a file or a tip.
 
-use crate::enter_merge::{oid, Merger};
+use crate::enter_merge::{oid, Asked, Merger};
 use crate::kinds::{Oid, Place};
 use std::collections::HashSet;
 
@@ -18,7 +18,8 @@ pub struct Commit {
 
 pub fn holds(git: &Merger, head: &Oid, commit: &Oid) -> Said<bool> {
     // Nothing of commit is outside head: head holds it.
-    Ok(git.git(&["rev-list", "--max-count=1", commit.as_str(), &format!("^{head}")])?.is_empty())
+    let ask = || git.git(&["rev-list", "--max-count=1", commit.as_str(), &format!("^{head}")]);
+    Ok(git.remembered(Asked::Reached, commit, head, ask)?.is_empty())
 }
 
 pub fn fork(git: &Merger, a: &Oid, b: &Oid) -> Said<Oid> {
@@ -64,11 +65,14 @@ pub fn changed(git: &Merger, from: &Oid, to: &Oid, most: usize) -> Said<Vec<(Oid
 
 /// The commit of main's own line that brought `tip`.
 pub fn brought(git: &Merger, head: &Oid, tip: &Oid) -> Said<Option<Oid>> {
-    let range = format!("{tip}..{head}");
-    // Asked apart: with both words git follows first parents only, and a tip that came in as a second parent is on no such path.
-    let holds = git.git(&["rev-list", "--ancestry-path", &range])?;
-    let holds: std::collections::HashSet<&str> = holds.lines().collect();
-    git.git(&["rev-list", "--first-parent", "--reverse", &range])?.lines().find(|c| holds.contains(c)).map(oid).transpose()
+    let by = git.remembered(Asked::Brought, tip, head, || {
+        let range = format!("{tip}..{head}");
+        // Asked apart: with both words git follows first parents only, and a tip that came in as a second parent is on no such path.
+        let holds = git.git(&["rev-list", "--ancestry-path", &range])?;
+        let holds: HashSet<&str> = holds.lines().collect();
+        Ok(git.git(&["rev-list", "--first-parent", "--reverse", &range])?.lines().find(|c| holds.contains(c)).unwrap_or_default().to_owned())
+    })?;
+    Some(by).filter(|by| !by.is_empty()).map(|by| oid(&by)).transpose()
 }
 
 /// What main took since `from`, oldest first. When `from` is not on main's own line but behind it, that is one step.
@@ -120,6 +124,7 @@ mod tests {
     use crate::enter_merge::Repo;
     use std::io::Write;
     use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn touching_handles_keyed_join_conflict_reasons() {
@@ -140,6 +145,46 @@ mod tests {
         assert!(touching(&git, &m[1], &m[1], &["a.json".into()], 10).unwrap().is_empty());
         assert!(touching(&git, &m[0], &m[1], &[], 10).unwrap().is_empty());
         assert!(touching(&git, &m[0], &m[1], &["a.json".into()], 0).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: refusal: a kept answer that git did not give would refuse, or take for landed, what is not so.
+    #[test]
+    fn a_question_of_two_fixed_commits_starts_git_once() {
+        let dir = std::env::temp_dir().join(format!("land-history-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        let commit = |words: &str| {
+            run(&["commit", "-q", "--allow-empty", "-m", words]);
+            oid(&run(&["rev-parse", "HEAD"])).unwrap()
+        };
+        let base = commit("base");
+        run(&["checkout", "-q", "-b", "lane"]);
+        let (under, tip) = (commit("under"), commit("tip"));
+        run(&["checkout", "-q", "main"]);
+        run(&["merge", "-q", "--no-ff", "-m", "land lane", "lane"]);
+        let head = oid(&run(&["rev-parse", "HEAD"])).unwrap();
+        let git = Merger::new(Repo { store: dir.join(".git"), remote: None, trunk: "main".into(), joins: Default::default(), name: "t".into(), email: "t@t".into(), swaps: 1, guard: None });
+        let starts = |ask: &dyn Fn()| {
+            let before = git.started.load(Ordering::SeqCst);
+            (0..5).for_each(|_| ask());
+            git.started.load(Ordering::SeqCst) - before
+        };
+        let held = starts(&|| assert!(holds(&git, &head, &tip).unwrap() && !holds(&git, &base, &tip).unwrap()));
+        let by = starts(&|| assert_eq!(brought(&git, &head, &tip).unwrap(), Some(head.clone())));
+        let below = starts(&|| assert_eq!(super::super::same_change::under(&git, &base, &tip, |at| *at == under).unwrap(), Some(under.clone())));
+        assert_eq!((held, by, below), (2, 2, 1), "starts for five questions each: holds (two pairs), brought, under");
+        // What git did not answer is asked again, and so is everything after forget().
+        let nobody = oid(&"1".repeat(40)).unwrap();
+        assert_eq!(starts(&|| assert!(holds(&git, &head, &nobody).is_err())), 5);
+        git.forget();
+        assert_eq!(starts(&|| assert!(holds(&git, &head, &tip).unwrap())), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

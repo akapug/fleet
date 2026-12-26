@@ -38,7 +38,7 @@ Fleet doesn't need one and doesn't include one. Several providers discourage or 
 | Family | Run it in | Other programs we tried | How a message wakes it | Its limits | Recipe |
 |---|---|---|---|---|---|
 | Claude | Claude Code | pi, once: too little to judge | It listens by itself the whole time | A 5-hour and a weekly limit. Fleet reads both. | 1 |
-| GPT (Codex) | Codex CLI (`codex`), or Claude Code through a proxy | Both work: `codex` uses your own login directly with hooks; the proxy runs in Claude Code | In `codex`, through its hooks and terminal. In Claude Code, as Claude | The account's own limits | 2, 8 |
+| GPT (Codex) | Codex CLI (`codex`), or Claude Code through a proxy | `codex` on your own login is wired and passed the release checks with a stand-in agent, not a real sign-in; the proxy runs in Claude Code | In `codex`, through its hooks and terminal. In Claude Code, as Claude | The account's own limits | 2, 8 |
 | Gemini | Its own program, `agy` | It ran in Claude Code through a proxy before; we moved to `agy` | Fleet types a line into its window, or its own wait wakes it | A 5-hour and a weekly limit for each login. Fleet reads both. | 3 |
 | Devin | Its own program, `devin` | It ran in Claude Code through a proxy before; we moved to `devin` | Fleet types a line into its window | A daily and a weekly limit, read with your Devin sign-in. The free model has its own, which shows as a message on the screen. | 4 |
 | Grok | Its own program, `grok` | It ran in Claude Code through a proxy before; we moved to `grok` | Fleet types a line into its window | It sees the limit message on the screen | 5 |
@@ -121,7 +121,7 @@ Start it with `fleet seat spawn NAME`. `fleet seat list` shows what is running.
 | `--room` | the room the project's other agents use, else the project's name |
 | `--config-home` | for Claude Code, the agent's own folder, `~/.fleet/_global/seats/NAME/claude` |
 
-With `--harness`, `--endpoint` or a proxy flag, only `--config-home` is taken for you, and without `--cwd` the folder comes from where you run it.
+With `--harness`, `--endpoint` or a proxy flag, only `--config-home` is taken for you. Without `--cwd` the folder comes from where you run it, so run it inside the project.
 
 ### OpenCode with your own model server
 

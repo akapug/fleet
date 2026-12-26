@@ -7,11 +7,19 @@
 //! session its harness process holds (`<state>/harness-sessions/<pid>.json`), the census's only binding of a process to a
 //! session (fleetd-seats `sessions::hook_session`).
 //!
-//! THE CLOCK (`tick`, every `stopguard.slots_memo_s`/2): every register seat whose one live Claude process is proved (its
+//! THE CLOCK (`tick`, every `bones.lanecap.sample_s`, at the latest each `stopguard.slots_memo_s`/2): every register seat whose one live Claude process is proved (its
 //! record's `session_pid` while `session_pid_identity` names that process, else the census's one live row) and whose
 //! session's transcript is under that process's home is adopted, so a seat idle across a resident restart is counted; every
 //! known seat whose harness process still lives is recounted and re-stamped; one whose harness is gone is dropped, so its
 //! memo ages out and reads UNKNOWN, never room that isn't there. A SessionEnd drops its seat at once.
+//!
+//! THE ONE COUNT. `alive` (written as `running` too, its first name, which readers and older releases ask), `working` and
+//! `waiting` with their minute `at` are the published count of a seat's helpers: the board, the ladder, lane-fill, the
+//! Utilization page, seat-facts.json and lane-capacity.jsonl read it and count nothing themselves. Only the spawn door and
+//! a start of fleet's own count anew, through the same census (resident.rs `lanes_live`, `living`), at the moment of the
+//! start. The clock counts every seat once a `bones.lanecap.sample_s`, reads the memo back as its readers read it, and a
+//! memo this writer did not write, or could not, that says another number than the helpers just counted is told once and
+//! written anew ([`SeatLive::differs`]). A count that moved since the last look is no difference: it is published.
 //!
 //! A RENAMED SEAT'S EVENTS COUNT THE SEAT IT IS NOW: a process started before its seat was renamed fires its hooks under the
 //! old name, which no register record holds; the rename lineage (fleetd-seats record `lineage_name`) names the seat it is,
@@ -37,8 +45,8 @@ const MEMO_VERSION: i64 = 1;
 const COUNT_EVENTS: [&str; 5] = ["SessionStart", "SubagentStart", "SubagentStop", "Stop", "SessionEnd"];
 /// The calls whose child exists only once they return.
 const SPAWN_TOOLS: [&str; 3] = ["Agent", "Task", "invoke_subagent"];
-/// The calls after whose answer a count moves with no event of its own (a spawn, and a SendMessage resume).
-const SETTLE_TOOLS: [&str; 4] = ["Agent", "Task", "invoke_subagent", "SendMessage"];
+/// The calls after whose answer a count moves with no event of its own (a spawn, a SendMessage resume, and agy's stop of a helper).
+const SETTLE_TOOLS: [&str; 5] = ["Agent", "Task", "invoke_subagent", "SendMessage", "manage_subagents"];
 const OFFERS_WHY: &str = "fleetd's producer names no offer rows (offer fold is not carried in fleet 0.1)";
 const GATE_EVENTS: [&str; 2] = ["PreToolUse", "Stop"];
 const MEASURED: &str = ".measured";
@@ -134,6 +142,12 @@ pub trait Readers: Send + Sync {
     fn helpers(&self, _seat: &str) -> Option<i64> {
         Some(0)
     }
+    /// The published count said another number than the living helpers: one line, once until they agree again.
+    fn tell(&self, _seat: &str, _line: &str, _now: f64) {}
+    /// Same as [`Self::tell`], carrying whether the writer actually replaced the stale memo so both sides now agree.
+    fn tell_result(&self, seat: &str, line: &str, _rewritten: bool, now: f64) {
+        self.tell(seat, line, now);
+    }
     /// The start ticks of `pid`, or None when it is gone or does not read.
     fn start_of(&self, pid: i64) -> Option<String>;
     /// The register's records, or why they did not read.
@@ -208,6 +222,8 @@ struct Seat {
     asked: Vec<Value>,
     doc: Option<Value>,
     written: f64,
+    /// Its memo was told to differ from its living helpers, and has not agreed since.
+    told: bool,
     recounts: VecDeque<f64>,
     filed: Option<(Harness, String)>,
     /// When the count was last taken: an unread one is taken again no sooner than `stopguard.unread_recount_s` after it.
@@ -644,7 +660,7 @@ impl<R: Readers> SeatLive<R> {
             let state_dir = self.readers.state_dir();
             let (agents, session, _why) = crate::devin::running(&store, Some(worktree), Some(since), Some(&state_dir));
             let running = agents.map(|a| a.len() as i64);
-            let census_payload = session.map(|s| json!({"session_id": format!("devin:{s}"), "store": store.to_string_lossy()}));
+            let census_payload = session.map(|s| json!({"session_id": format!("devin:{s}"), "store": store.to_string_lossy(), "since": since}));
             rec.running = running;
             rec.census_payload = census_payload.clone();
             if let (Some(count), Some((db_s, wal_s))) = (running, before) {
@@ -716,25 +732,25 @@ impl<R: Readers> SeatLive<R> {
         (rec.doc, rec.written) = (None, 0.0);
     }
 
-    fn write_slots(&self, seat: &str, rec: &mut Seat, now: f64, force: bool, payload_changed: bool) {
+    fn write_slots(&self, seat: &str, rec: &mut Seat, now: f64, force: bool, payload_changed: bool) -> bool {
         let half = self.half();
         if !force && !payload_changed && rec.doc.as_ref().is_some_and(|d| rec.same_count(d)) && now - rec.written < half {
-            return; // nothing an event moved, and not yet due: a plain tool call costs no read at all
+            return true; // nothing an event moved, and not yet due: a plain tool call costs no read at all
         }
         let cap = match self.readers.limit(seat) {
             Ok(cap) => cap,
             Err(Unread::FamilyUnknown) => {
                 // No capacity offer from missing identity custody: remove a prior one rather than leave it valid until TTL.
                 self.unlink(seat, rec);
-                return;
+                return false;
             }
-            Err(Unread::Other(_)) => return,
+            Err(Unread::Other(_)) => return false,
         };
         let Some(running) = rec.running else {
             if rec.is_devin() || (rec.own_unread() && rec.doc.is_some()) {
                 self.unlink(seat, rec); // an unproved vendor count is withdrawn now, an inherited memo too
             }
-            return; // an unread count writes no memo: the reader then says UNKNOWN for this seat
+            return false; // an unread count writes no memo: the reader then says UNKNOWN for this seat
         };
         let free = crate::ceilings::free_of(cap, Some(running), rec.waiting, self.readers.parked_x(seat));
         // A recount that moved neither the count nor the cap, on the same session and not yet due, writes nothing and
@@ -743,9 +759,9 @@ impl<R: Readers> SeatLive<R> {
             && rec.doc.as_ref().is_some_and(|d| rec.same_count(d) && d["effective"] == json!(cap) && d["free"] == json!(free))
             && now - rec.written < half
         {
-            return;
+            return true;
         }
-        let mut doc = json!({"seat": seat, "free": free, "running": running, "waiting": rec.waiting, "reported": rec.reported, "effective": cap,
+        let mut doc = json!({"seat": seat, "free": free, "running": running, "alive": running, "working": running - rec.waiting.unwrap_or(0), "waiting": rec.waiting, "reported": rec.reported, "effective": cap,
                              "subagents": rec.census_payload, "project": self.readers.project(seat),
                              "family": self.readers.provider(seat), "offers": [], "offers_why": OFFERS_WHY, "by": WRITER});
         if !rec.quiet.is_empty() {
@@ -771,7 +787,7 @@ impl<R: Readers> SeatLive<R> {
         });
         doc["since"] = if same { prior.map(|p| p["since"].clone()).unwrap_or_default() } else { json!(now) };
         if Some(&doc) == rec.doc.as_ref() && now - rec.written < half {
-            return;
+            return true;
         }
         let mut out = doc.clone();
         out["v"] = json!(MEMO_VERSION);
@@ -782,6 +798,29 @@ impl<R: Readers> SeatLive<R> {
         if written {
             (rec.doc, rec.written) = (Some(doc), now);
         }
+        written
+    }
+
+    /// `seat`'s memo as every reader reads it; None for a missing or old one, which reads UNKNOWN to everybody and so
+    /// misleads nobody.
+    fn published(&self, seat: &str, now: f64) -> Option<crate::reading::Memo> {
+        let max = self.readers.number("planner.slots_memo_max_bytes").max(1.0) as u64;
+        let memo = crate::reading::memo_at(&memo_path(&self.readers.state_dir(), seat), max).ok()??;
+        (0.0..self.readers.number("stopguard.slots_memo_s")).contains(&(now - memo.at)).then_some(memo)
+    }
+
+    /// THE RED OF THE ONE COUNT: the memo `seat`'s readers see, against the helpers just counted, as the line `seat,
+    /// published, living, which` when they say another number. A count that did not read is no difference.
+    fn differs(&self, seat: &str, rec: &Seat, memo: &crate::reading::Memo, now: f64) -> Option<String> {
+        let (alive, waiting) = (rec.running?, rec.waiting.unwrap_or(0));
+        let (said, said_waiting) = (memo.running?, memo.waiting.unwrap_or(0));
+        let which = match (said != alive, said_waiting != waiting) {
+            (false, false) => return None,
+            (true, false) => "alive",
+            (false, true) => "waiting",
+            (true, true) => "alive and waiting",
+        };
+        Some(format!("{seat}, published {said} alive ({said_waiting} waiting) {:.0} s ago, living {alive} alive ({waiting} waiting), which: {which}", now - memo.at))
     }
 
     pub fn tick(&self, due_only: bool) -> (u32, u32) {
@@ -817,7 +856,30 @@ impl<R: Readers> SeatLive<R> {
             while rec.recounts.front().is_some_and(|t| *t <= now) {
                 rec.recounts.pop_front();
             }
-            self.write_slots(&seat, rec, now, due_only, moved || rec.census_payload != prev_census);
+            // A memo that is not the one this writer last wrote is judged before the write that covers it, its own after.
+            let own = |d: &Value, m: &crate::reading::Memo| (d["running"].as_i64(), d["waiting"].as_i64()) == (m.running, m.waiting);
+            let foreign = self.published(&seat, now).filter(|m| rec.doc.as_ref().is_some_and(|d| !own(d, m)));
+            let mut wrong = foreign.and_then(|m| self.differs(&seat, rec, &m, now));
+            if wrong.is_some() {
+                rec.doc = None; // what this writer thinks it wrote is not what stands there
+            }
+            let wrote = self.write_slots(&seat, rec, now, due_only, moved || rec.census_payload != prev_census);
+            let after_memo = self.published(&seat, now);
+            let after = after_memo.as_ref().and_then(|m| self.differs(&seat, rec, m, now));
+            let both_agree = after_memo.as_ref().is_some_and(|m| m.running.is_some())
+                && rec.running.is_some()
+                && after.is_none();
+            let rewritten = wrote && both_agree;
+            wrong = wrong.or(after);
+            if let Some(line) = wrong {
+                if !rec.told {
+                    rec.told = true;
+                    self.readers.tell_result(&seat, &line, rewritten, now);
+                }
+            } else if both_agree {
+                // Clear only after a look where both published and living read and agree, never on an unread look.
+                rec.told = false;
+            }
             stamped += 1;
         }
         (stamped, dropped)
@@ -917,7 +979,12 @@ pub struct Wired {
     pub chat_dir: Option<PathBuf>,
     /// The process census's state dir, where it reads each harness's filed session; None: the memos' own dir.
     pub sessions_dir: Option<PathBuf>,
+    /// Whom a published count that differs is told to, once the front has bound its doors (`Planner::bodies`).
+    pub red: Red,
 }
+
+/// The escalation seat, and the keyed row that tells it.
+pub type Red = Arc<OnceLock<(crate::agentcost::Lead, crate::agentcost::Tell)>>;
 
 impl Wired {
     fn settings(&self) -> crate::settings::Settings {
@@ -1011,6 +1078,16 @@ impl Readers for Wired {
     }
     fn helpers(&self, seat: &str) -> Option<i64> {
         self.resident.helpers(seat).ok()
+    }
+    fn tell(&self, seat: &str, line: &str, now: f64) {
+        self.tell_result(seat, line, true, now);
+    }
+    fn tell_result(&self, seat: &str, line: &str, rewritten: bool, now: f64) {
+        let Some((lead, tell)) = self.red.get() else { return };
+        let Some(to) = lead() else { return };
+        let outcome = if rewritten { "it is written anew now" } else { "it could not be written anew" };
+        let text = format!("[ACT] @{to} one count of helpers: {line}. The board, lane-fill and the pages read the published one; {outcome}. Told once until both agree.");
+        let _ = tell(&to, &text, &format!("one-count/{seat}/{}", now as i64));
     }
     fn count(&self, payload: &Map<String, Value>, _now: f64) -> Option<LiveSplit> {
         wired_count_cached(idle_count_cache(), &self.root, payload, || {
@@ -1277,7 +1354,9 @@ fn run<R: Readers>(
     prove: fn(Option<&Harness>, &BTreeSet<String>) -> Option<Harness>,
 ) {
     let period = || {
-        let p = live.readers.number("stopguard.slots_memo_s") / 2.0;
+        let sample = live.readers.number("bones.lanecap.sample_s");
+        let half = live.readers.number("stopguard.slots_memo_s") / 2.0;
+        let p = if sample >= 1.0 { half.min(sample) } else { half };
         if p.is_finite() && p >= 1.0 { p } else { 1.0 }
     };
     let mut next_tick = live.readers.now() + period();
@@ -1571,13 +1650,15 @@ mod tests {
         unread: bool,
         counts: std::sync::atomic::AtomicUsize,
         members: std::sync::atomic::AtomicUsize,
+        waiting: std::sync::atomic::AtomicI64,
+        told: Mutex<Vec<String>>,
     }
 
     impl Counting {
         fn new(tag: &str, unread: bool) -> Arc<Counting> {
             let dir = std::env::temp_dir().join(format!("g5-seatlive-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            Arc::new(Counting { now: Mutex::new(1000.0), dir, unread, counts: Default::default(), members: Default::default() })
+            Arc::new(Counting { now: Mutex::new(1000.0), dir, unread, counts: Default::default(), members: Default::default(), waiting: Default::default(), told: Default::default() })
         }
         fn at(&self, t: f64) {
             *self.now.lock().unwrap() = t;
@@ -1615,7 +1696,10 @@ mod tests {
         fn count(&self, payload: &Map<String, Value>, _now: f64) -> Option<LiveSplit> {
             self.counts.fetch_add(1, Ordering::SeqCst);
             let s2 = payload.get("session_id") == Some(&json!("s2"));
-            (!self.unread).then_some(LiveSplit { live: if s2 { 0 } else { 1 }, ..LiveSplit::default() })
+            (!self.unread).then_some(LiveSplit { live: if s2 { 0 } else { 1 }, waiting: self.waiting.load(Ordering::SeqCst), ..LiveSplit::default() })
+        }
+        fn tell(&self, _seat: &str, line: &str, _now: f64) {
+            self.told.lock().unwrap().push(line.to_owned());
         }
         fn start_of(&self, _pid: i64) -> Option<String> {
             Some("100".into())
@@ -1674,6 +1758,99 @@ mod tests {
         live.note(&fake_note("seat-a", "Stop"));
         assert_eq!(memo_at(&r.dir, "seat-a"), Some(1003.0), "past slots_memo_s/2 the memo is stamped afresh");
         let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    // danger: stuck: every reader takes the published count, so a wrong one stops or doubles every agent at once.
+    /// The red of the one count: a memo that says 3 where 1 lives is one line and is written anew at once; a helper that
+    /// only began to wait, with no event of its own, is published by the clock and told to nobody.
+    #[test]
+    fn a_published_count_that_differs_from_the_living_is_told_once_and_written_anew() {
+        let r = Counting::new("red", false);
+        let live = SeatLive::new(Arc::clone(&r));
+        live.note(&fake_note("seat-a", "SessionStart"));
+        let path = memo_path(&r.dir, "seat-a");
+        let read = || -> Value { fleetd_infra::json::decode(&std::fs::read(&path).unwrap()).unwrap() };
+        r.waiting.store(1, Ordering::SeqCst);
+        r.at(1000.5);
+        live.tick(false);
+        let memo = read();
+        assert_eq!((&memo["alive"], &memo["working"], &memo["waiting"]), (&json!(1), &json!(0), &json!(1)), "{memo}");
+        assert!(r.told.lock().unwrap().is_empty(), "a count that moved is no difference: {:?}", r.told.lock().unwrap());
+        let plant = || {
+            let mut planted = read();
+            planted["running"] = json!(3);
+            std::fs::write(&path, planted.to_string()).unwrap();
+        };
+        plant();
+        live.tick(false);
+        assert_eq!(*r.told.lock().unwrap(), ["seat-a, published 3 alive (1 waiting) 0 s ago, living 1 alive (1 waiting), which: alive"]);
+        assert_eq!(read()["running"], json!(1), "the count is written anew");
+        live.tick(false);
+        assert_eq!(r.told.lock().unwrap().len(), 1, "told once");
+        plant();
+        r.waiting.store(0, Ordering::SeqCst);
+        live.tick(false);
+        assert_eq!(r.told.lock().unwrap()[1..], ["seat-a, published 3 alive (1 waiting) 0 s ago, living 1 alive (0 waiting), which: alive and waiting"], "a new one is told again, also when the count moves at that look");
+        assert_eq!((&read()["running"], &read()["waiting"]), (&json!(1), &json!(0)));
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    // danger: stuck: when write_slots could not write (e.g. Unread::Other limit), the red claimed "it is written anew now" while the stale memo remained on disk.
+    #[test]
+    fn a_stale_memo_when_write_slots_cannot_write_does_not_claim_written_anew() {
+        let root = std::env::temp_dir().join(format!("g5-seatlive-unwritten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (slots, seats, chat) = (root.join("slots"), root.join("seats"), root.join("chat"));
+        for d in [&slots, &seats, &chat] { std::fs::create_dir_all(d).unwrap(); }
+        // Uncapped family word (-1) with invalid declared_uncapped_width forces Wired::limit() -> Err(Unread::Other).
+        std::fs::write(root.join("settings.json"), json!({
+            "planner.slots_dir": slots, "subagent_cap.by_family": ["claude=-1"], "subagent_cap.declared_uncapped_width": "bad",
+        }).to_string()).unwrap();
+        std::fs::write(chat.join(".roster.json"), r#"{"seat-a": {}}"#).unwrap();
+        std::fs::write(seats.join("seat-a.json"), json!({
+            "v": 1, "seat": "seat-a", "harness": "claude-proxy", "directory": "/tmp", "family": "claude",
+            "project": "p", "pane_host": "fleet-panes", "imported_from": "roster",
+            "minted": "2026-11-20T10:00:00Z", "updated": "2026-12-02T23:00:00Z"
+        }).to_string()).unwrap();
+        let now = fleetd_infra::time::now_epoch();
+        let memo_file = memo_path(&slots, "seat-a");
+        std::fs::write(&memo_file, json!({"v": 1, "seat": "seat-a", "at": now - 1.0, "running": 3, "waiting": 0}).to_string()).unwrap();
+        let posted: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&posted);
+        let red: Red = Red::default();
+        let _ = red.set((
+            Arc::new(|| Some("lead-a".to_owned())),
+            Arc::new(move |_to: &str, text: &str, _key: &str| { sink.lock().unwrap().push(text.to_owned()); Ok(()) }),
+        ));
+        let transcript = root.join("s1.jsonl");
+        std::fs::write(&transcript, format!("{}\n", json!({"type": "assistant", "message": {"stop_reason": "end_turn"}}))).unwrap();
+        let resident = Arc::new(crate::resident::Resident::start(&root));
+        let wired = Wired { resident, root: root.clone(), rows: None, chat_dir: Some(chat), sessions_dir: None, red };
+        let live = SeatLive::new(wired);
+        let mut start = fake_note("seat-a", "SessionStart");
+        start.payload.insert("transcript_path".into(), json!(transcript));
+        start.harness = Some((std::process::id() as i64, start_ticks(std::process::id() as i64).unwrap()));
+        live.note(&start);
+        live.tick(false);
+        {
+            let msgs = posted.lock().unwrap();
+            assert_eq!(msgs.len(), 1, "expected one red alert for stale memo: {msgs:?}");
+            assert!(!msgs[0].contains("it is written anew now"), "must not claim written anew when write_slots failed: {}", msgs[0]);
+            assert!(msgs[0].contains("could not be written anew"), "must state it could not be written anew: {}", msgs[0]);
+        }
+        // An unread look (missing memo) must NOT clear `told`, so a following disagreeing look does not re-ring.
+        let _ = std::fs::remove_file(&memo_file);
+        live.tick(false);
+        std::fs::write(&memo_file, json!({"v": 1, "seat": "seat-a", "at": fleetd_infra::time::now_epoch(), "running": 3, "waiting": 0}).to_string()).unwrap();
+        live.tick(false);
+        assert_eq!(posted.lock().unwrap().len(), 1, "unread look must not clear told");
+        // Only a look where both sides read and agree clears `told`, allowing a later new divergence to ring.
+        std::fs::write(&memo_file, json!({"v": 1, "seat": "seat-a", "at": fleetd_infra::time::now_epoch(), "running": 0, "waiting": 0}).to_string()).unwrap();
+        live.tick(false);
+        std::fs::write(&memo_file, json!({"v": 1, "seat": "seat-a", "at": fleetd_infra::time::now_epoch(), "running": 3, "waiting": 0}).to_string()).unwrap();
+        live.tick(false);
+        assert_eq!(posted.lock().unwrap().len(), 2, "an agreeing look clears told so a later divergence rings again");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A seat that moves to a new session on a plain tool call is counted afresh: its memo never carries the last
@@ -1745,6 +1922,7 @@ mod tests {
             rows: None,
             chat_dir: Some(chat),
             sessions_dir: None,
+            red: Red::default(),
         };
 
         let rchar = || -> u64 {

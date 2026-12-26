@@ -26,6 +26,11 @@ pub(super) struct Dirs {
     pub(super) may: Set,
     /// When every cd before it that ran succeeded. Empty where no command runs then (`cd A || here`).
     reached: Set,
+    /// The `cd` target spelling (e.g. `"$d"`) that made this point's folder unknown, when `may` holds `None`.
+    pub(super) unknown_cd: Option<String>,
+    /// True when an unknown `cd` was joined with a concrete fallback folder (`cd "$d"; cmd` without `set -e`),
+    /// so a failed `cd` may leave the script in the old folder.
+    pub(super) unknown_may_stay: bool,
 }
 
 /// Whether a set of these folders says no more than "unknown".
@@ -68,11 +73,26 @@ fn moved(from: &[Dir], target: Option<&str>) -> Set {
 impl Dirs {
     pub(super) fn of(may: Vec<Dir>) -> Self {
         let may = Rc::new(may);
-        Self { reached: Rc::clone(&may), may }
+        Self { reached: Rc::clone(&may), may, unknown_cd: None, unknown_may_stay: false }
     }
 
     fn or(&self, other: &Dirs) -> Self {
-        Self { may: union(&self.may, &other.may), reached: union(&self.reached, &other.reached) }
+        let may = union(&self.may, &other.may);
+        let reached = union(&self.reached, &other.reached);
+        let is_unk = may.contains(&None);
+        let unknown_cd = if is_unk {
+            self.unknown_cd.clone().or_else(|| other.unknown_cd.clone())
+        } else {
+            None
+        };
+        let self_has_concrete = self.may.iter().any(Option::is_some);
+        let other_has_concrete = other.may.iter().any(Option::is_some);
+        let unknown_may_stay = is_unk
+            && (self.unknown_may_stay
+                || other.unknown_may_stay
+                || (self.unknown_cd.is_some() && other_has_concrete)
+                || (other.unknown_cd.is_some() && self_has_concrete));
+        Self { may, reached, unknown_cd, unknown_may_stay }
     }
 }
 
@@ -94,11 +114,22 @@ struct List {
     /// Where the pipeline being read started.
     pipe: Option<Dirs>,
     not: bool,
+    /// Whether `errexit` was active when this list started (restored on `|` or `&`, which run earlier members in subshells).
+    errexit: bool,
 }
 
 impl List {
-    fn new(start: &Dirs) -> Self {
-        Self { start: start.clone(), yes: start.clone(), no: start.clone(), op: Op::Then, last: None, pipe: None, not: false }
+    fn new(start: &Dirs, errexit: bool) -> Self {
+        Self {
+            start: start.clone(),
+            yes: start.clone(),
+            no: start.clone(),
+            op: Op::Then,
+            last: None,
+            pipe: None,
+            not: false,
+            errexit,
+        }
     }
 
     fn pending(&self) -> bool {
@@ -121,12 +152,20 @@ struct Frame {
     /// Every folder a part of it already read may have left the shell in.
     seen: Dirs,
     first: usize,
+    /// Whether `errexit` was active when this frame opened (restored when a subshell closes).
+    errexit: bool,
 }
 
 pub(super) struct Folders {
     /// Where the next command runs.
     pub(super) here: Dirs,
     pub(super) opaque: bool,
+    /// Whether `set -e` (`errexit`) is active in this shell scope.
+    pub(super) errexit: bool,
+    /// Whether this is a shell of its own (`bash -c`, a here-document), which `set -e` can end. The call itself is not:
+    /// its tool runs it as `eval '...' && pwd`, and bash passes over `set -e` before a `&&`, in a substitution there
+    /// too.
+    pub(super) own: bool,
     list: List,
     frames: Vec<Frame>,
     cd: Option<(Dirs, Dirs)>,
@@ -136,25 +175,84 @@ pub(super) struct Folders {
 
 impl Folders {
     pub(super) fn new(here: Dirs) -> Self {
-        Self { list: List::new(&here), here, opaque: false, frames: Vec::new(), cd: None, bar: false }
+        Self {
+            list: List::new(&here, false),
+            here,
+            opaque: false,
+            errexit: false,
+            own: false,
+            frames: Vec::new(),
+            cd: None,
+            bar: false,
+        }
+    }
+
+    /// True inside a conditional branch, loop, pipeline, or `&&`/`||` tail where an assignment or `set -e` may not
+    /// execute unconditionally in this shell.
+    pub(super) fn in_conditional(&self) -> bool {
+        self.list.op != Op::Then
+            || self.list.pipe.is_some()
+            || self.frames.iter().any(|f| {
+                matches!(f.kind, Kind::If | Kind::Loop)
+                    || f.outer.op != Op::Then
+                    || f.outer.pipe.is_some()
+            })
+    }
+
+    /// Update `errexit` (`set -e` / `set +e`). Turning it off is always conservative; turning it on only takes effect
+    /// outside conditional branches and loops.
+    pub(super) fn set_errexit(&mut self, on: bool) {
+        if !on {
+            self.errexit = false;
+        } else if self.own && !self.in_conditional() {
+            self.errexit = true;
+        }
     }
 
     /// The simple command just read is a cd; `sure` when a cd that succeeds moved this shell (not `env cd A`).
     /// Returns its target as far as every cd before it succeeded; where it runs only after one that failed, every target.
-    /// `on_disk`: from where its target is a folder that is there, it does not fail.
-    pub(super) fn cd(&mut self, target: Option<&str>, sure: bool, on_disk: bool) -> Vec<Dir> {
+    /// `on_disk`: from where its target is a folder that is there (or `probe`, the parent of a `mktemp -d` folder), it does not fail.
+    pub(super) fn cd(
+        &mut self,
+        target: Option<&str>,
+        unknown_label: Option<&str>,
+        sure: bool,
+        on_disk: bool,
+        probe: Option<&str>,
+    ) -> Vec<Dir> {
         let at = moved(&self.here.may, target);
         let reached = moved(&self.here.reached, target);
         let needed = if reached.is_empty() { at.to_vec() } else { reached.to_vec() };
-        let yes = Dirs { may: at, reached };
+        let is_unk = at.contains(&None);
+        let unknown_cd = if is_unk {
+            if target.is_none() {
+                unknown_label.map(str::to_string).or_else(|| self.here.unknown_cd.clone())
+            } else {
+                self.here.unknown_cd.clone()
+            }
+        } else {
+            None
+        };
+        let unknown_may_stay = is_unk && target.is_some() && self.here.unknown_may_stay;
+        let yes = Dirs { may: at, reached, unknown_cd, unknown_may_stay };
         self.cd = Some(if sure {
             let mut may = Rc::clone(&self.here.may);
             if on_disk {
                 Rc::make_mut(&mut may).retain(|from| {
-                    moved(std::slice::from_ref(from), target)[0].as_ref().is_none_or(|to| !std::path::Path::new(to).is_dir())
+                    moved(std::slice::from_ref(from), target)[0]
+                        .as_ref()
+                        .is_none_or(|to| !std::path::Path::new(probe.unwrap_or(to)).is_dir())
                 });
             }
-            (yes, Dirs { may, reached: Set::default() })
+            (
+                yes,
+                Dirs {
+                    may,
+                    reached: Set::default(),
+                    unknown_cd: self.here.unknown_cd.clone(),
+                    unknown_may_stay: self.here.unknown_may_stay,
+                },
+            )
         } else {
             (yes.or(&self.here), self.here.clone())
         });
@@ -214,6 +312,7 @@ impl Folders {
     pub(super) fn pipe(&mut self) {
         self.opaque |= self.list.last.take().is_none();
         self.bar = true;
+        self.errexit &= self.list.errexit;
         self.list.pipe.get_or_insert_with(|| self.here.clone());
     }
 
@@ -223,15 +322,23 @@ impl Folders {
             return;
         }
         self.opaque |= !self.settle();
+        self.errexit &= self.list.errexit;
         self.here = self.list.start.clone();
-        self.list = List::new(&self.here);
+        self.list = List::new(&self.here, self.errexit);
     }
 
     /// `;`, a newline or the text's end. A newline after `&&`, `||` or `|` continues the list.
+    /// Under `set -e`, only an unconditional top-level single command (`frames.is_empty()` and `op == Op::Then`)
+    /// is guaranteed to exit on failure: bash does not exit when a non-final member of `&&`/`||` fails
+    /// (e.g. `set -e; cd /nope && true; cmd`), nor inside a compound command that may be followed by `&&`/`||`.
     pub(super) fn end(&mut self, newline: bool) {
         if self.settle() {
-            self.here = self.list.yes.or(&self.list.no);
-            self.list = List::new(&self.here);
+            self.here = if self.errexit && self.frames.is_empty() && self.list.op == Op::Then {
+                self.list.yes.clone()
+            } else {
+                self.list.yes.or(&self.list.no)
+            };
+            self.list = List::new(&self.here, self.errexit);
         } else if !newline && self.list.pending() {
             self.opaque = true;
         }
@@ -245,8 +352,15 @@ impl Folders {
     pub(super) fn open(&mut self, kind: Kind, first: usize) {
         self.opaque |= self.list.last.is_some();
         self.bar = false;
-        let outer = std::mem::replace(&mut self.list, List::new(&self.here));
-        self.frames.push(Frame { kind, outer, entry: self.here.clone(), seen: self.here.clone(), first });
+        let outer = std::mem::replace(&mut self.list, List::new(&self.here, self.errexit));
+        self.frames.push(Frame {
+            kind,
+            outer,
+            entry: self.here.clone(),
+            seen: self.here.clone(),
+            first,
+            errexit: self.errexit,
+        });
     }
 
     /// The part of `kind` read so far ended and another begins, in any folder a part before it may have left.
@@ -257,7 +371,7 @@ impl Folders {
             Some(frame) if frame.kind == kind => {
                 frame.seen = frame.seen.or(&self.here);
                 self.here = frame.seen.clone();
-                self.list = List::new(&self.here);
+                self.list = List::new(&self.here, self.errexit);
             }
             _ => self.opaque = true,
         }
@@ -275,6 +389,9 @@ impl Folders {
                 return None;
             }
         };
+        if kind == Kind::Subshell {
+            self.errexit = frame.errexit;
+        }
         let after = match kind {
             Kind::Subshell => frame.entry.clone(),
             Kind::Brace => self.here.clone(),
@@ -294,7 +411,7 @@ impl Folders {
             "if" => self.open(Kind::If, at),
             "while" | "until" | "for" => self.open(Kind::Loop, at),
             "{" => self.open(Kind::Brace, at),
-            "then" | "elif" | "else" => self.divide(Kind::If),
+            "then" | "else" | "elif" => self.divide(Kind::If),
             "do" => self.divide(Kind::Loop),
             "fi" => return self.close(Kind::If),
             "}" => return self.close(Kind::Brace),

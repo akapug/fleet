@@ -76,6 +76,8 @@ pub struct Deferral {
     pub rule: String,
     /// The cause token: what `not_moved:<cause>[:...]` names.
     pub cause: String,
+    /// Optional detail suffix after `not_moved:<cause>:` (e.g. human stale-age wording or `"quiet"`).
+    pub detail: Option<String>,
     /// Whether it refuses the call (deny-capable here) or is skipped with a note.
     pub refuses: bool,
 }
@@ -88,6 +90,7 @@ pub fn deferrals(answers: &[RuleAnswer], event: Event, tool: Option<&str>, polic
             RuleVerdict::CannotDecide { why, .. } if is_not_moved(&a.verdict) => Some(Deferral {
                 rule: a.id.clone(),
                 cause: deferral_cause(why),
+                detail: deferral_detail(why),
                 refuses: policy.refuses(&a.id, event, tool),
             }),
             _ => None,
@@ -127,14 +130,19 @@ pub fn undecided(answers: &[RuleAnswer], event: Event, tool: Option<&str>, polic
 }
 
 /// The refusal one listed rule's `cannot_decide` composes: the rule, why it could not read the call (the shell parser's
-/// first unread reason when that is why), and the readable form.
+/// first unread reason, with 1-based line number when known), and the readable form.
 pub fn undecided_refusal(rule: &str, why: &str) -> String {
     const UNREAD: &str = "shell unread (";
     let because = match why.find(UNREAD) {
         Some(at) => {
             let rest = &why[at + UNREAD.len()..];
             let reason = rest.rfind(')').map_or(rest, |end| &rest[..end]);
-            format!("the shell parser could not read the command ({reason})")
+            match reason.rsplit_once(", line ") {
+                Some((cause, line)) if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => {
+                    format!("the shell parser could not read the command (could not read line {line}: {cause})")
+                }
+                _ => format!("the shell parser could not read the command ({reason})"),
+            }
         }
         None => format!("it could not tell what the call does ({why})"),
     };
@@ -142,7 +150,8 @@ pub fn undecided_refusal(rule: &str, why: &str) -> String {
         "{rule} could not decide this call: {because}. It guards harm that reaches past this turn, so a call it cannot \
          read is refused, not let through. Write it as a plain command it can read: the git push, or the file read, \
          spelled out in literal words, not through a command substitution, a pipe or here-doc into a shell, eval, or a \
-         variable the shell has yet to expand. (setting {REFUSE_ON_CANNOT_DECIDE_KEY})"
+         variable the shell has yet to expand; for a text body (task comment, chat, dm), put it in a file and pass \
+         --stdin < file. (setting {REFUSE_ON_CANNOT_DECIDE_KEY})"
     )
 }
 
@@ -313,6 +322,15 @@ pub(crate) fn unjudged_push(fault: Fault) -> String {
 
 /// The note a skipped deferral leaves beside the call.
 pub fn note(d: &Deferral) -> String {
+    if d.cause == "door.sensor_board_stale" {
+        let because = d.detail.as_deref().filter(|s| *s != "quiet").unwrap_or("the alarm board is stale");
+        return format!(
+            "[fleet {rule}] NOTE: {rule} skipped sensor checks ({because}); its answer here is advice only, so the \
+             call goes on without it. Counted as not_moved:{cause}.",
+            rule = d.rule,
+            cause = d.cause
+        );
+    }
     format!(
         "[fleet {rule}] NOTE: {rule} could not answer this call ({cause} missing); its answer here is advice only, so the \
          call goes on without it. Counted as not_moved:{cause}.",
@@ -321,11 +339,28 @@ pub fn note(d: &Deferral) -> String {
     )
 }
 
+/// The note a skipped deferral emits, or `None` when the deferral is quieted (e.g. already noted once for this agent).
+pub fn note_if_loud(d: &Deferral) -> Option<String> {
+    if d.detail.as_deref() == Some("quiet") {
+        None
+    } else {
+        Some(note(d))
+    }
+}
+
 /// Extract the deferral cause token from a `not_moved:<cause>[:...]` detail string.
 pub(crate) fn deferral_cause(why: &str) -> String {
     let rest = why.strip_prefix(crate::effects::NOT_MOVED_PREFIX).unwrap_or(why);
     let head = rest.split(':').next().unwrap_or(rest).trim();
     if head.is_empty() { "unknown".to_string() } else { head.to_string() }
+}
+
+/// Extract the optional detail suffix after `not_moved:<cause>:`.
+pub(crate) fn deferral_detail(why: &str) -> Option<String> {
+    let rest = why.strip_prefix(crate::effects::NOT_MOVED_PREFIX).unwrap_or(why);
+    let (_, tail) = rest.split_once(':')?;
+    let tail = tail.trim();
+    (!tail.is_empty()).then(|| tail.to_string())
 }
 
 /// Publish the loaded rung table in `hook.stats` (`rungs_table`): each rung's `on`, and `advisory` naming the spots

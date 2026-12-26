@@ -167,10 +167,10 @@ fn walk(
             if i64::try_from(text.chars().count()).unwrap_or(i64::MAX) > *bytes {
                 return Err(StoreError::bare(code::INPUT_LIMIT));
             }
-            if !is_nfc(text) {
+            if !unicode_normalization::is_nfc(text) {
                 return Err(StoreError::new(
                     code::INVALID_INPUT,
-                    "a payload string is not NFC-normalised and this build cannot normalise it",
+                    "a payload string is not NFC-normalised",
                 ));
             }
             let byte_len = i64::try_from(text.len()).unwrap_or(i64::MAX);
@@ -200,29 +200,6 @@ fn walk(
             Ok(())
         }
     }
-}
-
-/// Whether `text` is already NFC.
-fn is_nfc(text: &str) -> bool {
-    if text.is_ascii() {
-        return true;
-    }
-    // U+0300..U+036F (combining diacriticals) and U+FE20..U+FE2F (combining half marks) are the
-    // ranges a canonical composition would fold into the preceding character. A string that holds
-    // one directly after a composable base is not NFC. A leading combining mark (no base) is NFC.
-    let mut prev: Option<char> = None;
-    for c in text.chars() {
-        let combining = matches!(c as u32, 0x0300..=0x036F | 0xFE20..=0xFE2F);
-        if combining {
-            if let Some(p) = prev {
-                if (p as u32) < 0x3000 {
-                    return false;
-                }
-            }
-        }
-        prev = Some(c);
-    }
-    true
 }
 
 /// Hex-encode bytes (`crypto::hex_encode` is the base crate's; this names it here so callers in this
@@ -310,5 +287,17 @@ mod hardening_w3_tests {
             code::INVALID_INPUT
         );
         assert_eq!(canonical(&json!(1), usize::MAX, &Limits::default()).unwrap(), b"1");
+    }
+
+    #[test]
+    fn canonical_asks_the_real_nfc_question() {
+        assert!(canonical(&json!({"k": "x\u{0304}"}), 4096, &Limits::default()).is_ok());
+        for bad in ["e\u{0301}", "\u{304b}\u{3099}"] {
+            assert_eq!(
+                canonical(&json!({"k": bad}), 4096, &Limits::default()).unwrap_err().code,
+                code::INVALID_INPUT,
+                "{bad:?} is not NFC and must be refused"
+            );
+        }
     }
 }

@@ -26,4 +26,5 @@ rustls = { version = "=0.23.41", default-features = false, features = ["std", "r
 rustls-pki-types = { version = "=1.14.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

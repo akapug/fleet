@@ -12,6 +12,7 @@ use fleetd_chat::owner_cards::{asker_of, back_at, pyrepr, sk, Book, By, Cards, O
 use fleetd_chat::settings::Settings as ChatSettings;
 use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::intent;
 use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
 use fleetd_infra::ledger::Bounds;
 use fleetd_infra::ownerwords::{Sender, SentFrom};
@@ -624,6 +625,16 @@ impl DecisionStore {
         }))
     }
 
+    /// What he asked for, counted as On You's own list counts it: Home's tile says these.
+    pub(crate) fn read_asked(&self, settings: &ConsoleSettings) -> Value {
+        if self.tasks.is_none() { return json!({"state": "unknown", "why": crate::home_work::TASKS_NOT_BOUND}); }
+        let (mut asks, why) = self.held_marks(settings, settings.page_ttl_s("home"));
+        if let Some(why) = why { return json!({"state": "unknown", "why": why}); }
+        mark_answered(&mut asks, list(&self.open_queue(), "requests"));
+        let (late, _) = late_and_waiting(&asks, &owner_zone(settings), now_s());
+        json!({"state": "ok", "late": late, "open": asks.len()})
+    }
+
     /// Home's share of On You: the size of its list, split as it says it, and the card it opens with.
     pub(crate) fn read_on_you_tile(&self, settings: &ConsoleSettings) -> Value {
         let unknown = |why: String| json!({"state": "unknown", "why": why});
@@ -698,23 +709,46 @@ impl DecisionStore {
         Ok(open)
     }
 
-    /// Each card On You counts, as the project the page puts it in and the seat that asked. The pane host's waiting note
-    /// counts these ([`fleetd_seats::duty::WaitingRead`]); a record that does not read is an error, never a count of zero.
-    pub fn waiting_cards(&self, settings: &ConsoleSettings) -> Result<Vec<fleetd_seats::duty::WaitingCard>, String> {
-        let project_of = self.projects();
-        let (queue, asks) = self.waiting_reads(&project_of)?;
+    /// What On You says waits for him now, read without drawing it; a record that does not read is an error, never a
+    /// count of zero.
+    fn with_waits<T>(&self, settings: &ConsoleSettings, project_of: &impl Fn(&str) -> Option<String>, look: impl FnOnce(&Waits<'_>) -> T) -> Result<T, String> {
+        let (queue, asks) = self.waiting_reads(project_of)?;
         let (mut owner_asks, tasks_why) = self.marks(settings);
         mark_answered(&mut owner_asks, list(&queue, "requests"));
         if let Some(why) = tasks_why { return Err(why); }
         let panes = self.pane_rows().transpose()?.map_or_else(Vec::new, |read| read.0);
-        let waits = waiting_now(&panes, list(&queue, "entries"), &asks, &owner_asks, now_s());
+        Ok(look(&waiting_now(&panes, list(&queue, "entries"), &asks, &owner_asks, now_s())))
+    }
+
+    /// Each card On You counts, as the project the page puts it in and the seat that asked. The pane host's waiting note
+    /// counts these ([`fleetd_seats::duty::WaitingRead`]).
+    pub fn waiting_cards(&self, settings: &ConsoleSettings) -> Result<Vec<fleetd_seats::duty::WaitingCard>, String> {
+        let project_of = self.projects();
         let card = |seat: Option<String>| (seat.as_deref().and_then(&project_of), seat);
         let named = |seat: &str| Some(seat.to_owned()).filter(|s| !s.is_empty() && *s != self.owner_name);
-        Ok(waits.panes.iter().map(|q| card(named(str_field(q, "seat"))))
-            .chain(waits.questions.iter().map(|c| card(named(str_field(c, "asker")))))
-            .chain(waits.errands.iter().map(|r| (r.get("project").and_then(Value::as_str).map(str::to_owned), r.as_object().and_then(asker_of))))
-            .chain(waits.tasks.iter().map(|r| card(named(str_field(r, "owner")))))
-            .collect())
+        self.with_waits(settings, &project_of, |waits| {
+            waits.panes.iter().map(|q| card(named(str_field(q, "seat"))))
+                .chain(waits.questions.iter().map(|c| card(named(str_field(c, "asker")))))
+                .chain(waits.errands.iter().map(|r| (r.get("project").and_then(Value::as_str).map(str::to_owned), r.as_object().and_then(asker_of))))
+                .chain(waits.tasks.iter().map(|r| card(named(str_field(r, "owner")))))
+                .collect()
+        })
+    }
+
+    pub(crate) fn waiting_titles(&self, settings: &ConsoleSettings) -> Result<Vec<String>, String> {
+        self.with_waits(settings, &|_| None, |waits| {
+            let at = |row: &Value, key: &str| stamp_epoch(&field_str(row, key)).unwrap_or(0.0);
+            let mut titled: Vec<(f64, String)> = waits.panes.iter().map(|q| (at(q, "since"), spoken_title(str_field(q, "words"), str_field(q, "seat"))))
+                .chain(waits.questions.iter().map(|c| (at(c, "ts"), spoken_title(str_field(c, "title"), str_field(c, "asker")))))
+                .chain(waits.errands.iter().map(|r| {
+                    let what = [str_field(r, "do"), str_field(r, "ask")].into_iter().find(|w| !w.is_empty()).unwrap_or_default();
+                    (at(r, "ts"), spoken_title(what, str_field(r, "seat")))
+                }))
+                .chain(waits.tasks.iter().map(|r| (at(r, "since"), spoken_title(task_title(r), str_field(r, "owner")))))
+                .collect();
+            titled.sort_by(|a, b| b.0.total_cmp(&a.0));
+            titled.into_iter().map(|(_, title)| title).collect()
+        })
     }
 
     pub fn read_on_you(&self, settings: &ConsoleSettings) -> PageData {
@@ -851,17 +885,22 @@ impl DecisionStore {
                     "id": id, "title": format!("{}{}", intent_prefix_dec(row, settings.work_default.trim()), str_field(row, "title")),
                     // What a card is headed by and says: the title without its stage, and the next step.
                     "subject": str_field(row, "title"), "next": str_field(row, "next"),
+                    "do": str_field(row, "do"), "where": str_field(row, "where"), "takes": str_field(row, "takes"),
+                    "if_not": str_field(row, "if_not"),
                     "words": words.unwrap_or(Value::Null),
                     // A native record says `state`, a routed row `status`.
                     "state": match str_field(row, "state") { "" => str_field(row, "status"), state => state }, "owner": owner,
                     // `due` as the task record carries it: a NUMBER (`fab task list --json` writes 1797480000), and
                     // `str_field` reads "" from a number, so every row used to say "no date".
                     "due": field_str(row, "due"), "link": format!("/work#{id}"),
+                    // Stood down to a day, and why.
+                    "standdown": row["standdown"],
                     // Whose move it is, from the row's own words (fleetd_infra::owner_wait): the owner's when the row's
                     // next step, note or last clock move says he must act, and since when he was asked.
                     "waits": fleetd_infra::owner_wait::waits_on_owner(row, &self.owner_name, &settings.owner_wait_phrases),
                     "asked": fleetd_infra::owner_wait::last_asked(row, &self.owner_name, &settings.owner_wait_phrases),
                     "since": fleetd_infra::owner_wait::asked_at(row, label).map_or(String::new(), |t| (t as i64).to_string()),
+                    "close_proposal": row.get("close_proposal").filter(|p| !p.is_null()).cloned().unwrap_or(Value::Null),
                 })
             })
             .collect();
@@ -1289,6 +1328,38 @@ fn draw_tab(data: &PageData, tab: &str) -> String {
     draw_on_you_with(data, &ConsoleSettings::default(), &query)
 }
 
+/// A row's title as one line to be said aloud: no row ids, "an agent" for the seat that asks, and no `@`, which
+/// would read as the voice's own order.
+fn spoken_title(words: &str, seat: &str) -> String {
+    let bare = |word: &str| word.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_owned();
+    let is_id = |word: &str| bare(word).split_once('/').is_some_and(|(kind, n)| !kind.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && kind.bytes().all(|b| b.is_ascii_lowercase()));
+    let kept: Vec<&str> = words.split_whitespace().filter(|word| !is_id(word)).collect();
+    // An amount is never said aloud: a number with a currency sign, or with the currency's name after it.
+    let sign = |word: &str| word.trim_start_matches('(').starts_with(['$', '€', '£']) && word.contains(|c: char| c.is_ascii_digit());
+    let number = |word: &str| !bare(word).is_empty() && bare(word).chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.');
+    let currency = |word: &str| matches!(bare(word).to_ascii_lowercase().as_str(), "dollar" | "dollars" | "usd" | "euro" | "euros" | "eur" | "pound" | "pounds" | "gbp" | "bucks");
+    let mut said: Vec<String> = Vec::new();
+    for (at, word) in kept.iter().enumerate() {
+        if sign(word) || (number(word) && kept.get(at + 1).is_some_and(|next| currency(next))) {
+            said.push("a sum of money".to_owned());
+        } else if at > 0 && currency(word) && number(kept[at - 1]) {
+        } else if !seat.is_empty() && bare(word) == seat {
+            said.push(word.replace(seat, "an agent"));
+        } else {
+            said.push(word.replace('@', ""));
+        }
+    }
+    let said = said.join(" ");
+    match said.char_indices().nth(SPOKEN_TITLE_CHARS) {
+        _ if said.is_empty() => "something with no title".to_owned(),
+        Some((cut, _)) => format!("{}…", &said[..cut]),
+        None => said,
+    }
+}
+
+/// How much of one title the voice is given: its prompt is paid at every turn.
+const SPOKEN_TITLE_CHARS: usize = 80;
+
 /// The questions that need him now: open, and not put off.
 fn open_questions(entries: &[Value]) -> impl Iterator<Item = &Value> {
     entries.iter().filter(|c| str_field(c, "status") == "open" && !put_off(c))
@@ -1465,7 +1536,7 @@ impl View<'_> {
         fold(out, "More that waits for you", rest.len() + rest_tasks.len(), false, |o| cards(o, |o| { for w in rest { draw(w, o); } for r in rest_tasks { self.task(r, o); } }));
         fold(out, "You answered, and the agent has it", told.len(), false, |o| cards(o, |o| for r in &told { self.task(r, o); }));
         fold(out, "Put off until later", later.len(), false, |o| cards(o, |o| for w in &later { draw(w, o); }));
-        fold(out, "Answered, but not delivered yet", stuck.len(), true, |o| cards(o, |o| for c in &stuck { self.card(c, o); }));
+        fold(out, "Answered, but not delivered yet", stuck.len(), stuck.len() <= OPENS_WITH, |o| cards(o, |o| for c in &stuck { self.card(c, o); }));
         let missed: Vec<String> = self.facts.get("panes_missed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(who).collect();
         if !missed.is_empty() {
             let _ = write!(out, "<p class=\"sub\">A question may also stand in a window that was not read: {}.</p>", missed.join(", "));
@@ -1484,11 +1555,20 @@ impl View<'_> {
         let nobody = agent.is_empty() || agent == str_of(self.facts, "owner_name");
         let head = json!({"id": id, "due": task["due"], "waits": true, "ts": str_field(task, "since")});
         push_card_head(out, &head, &title, "Asked by", if nobody { "" } else { agent }, "", CardClock { zone: &self.zone, now: self.now });
+        answers_quiet(task, out);
         push_story(out, str_field(task, "next"));
-        if self.answers.is_empty() && str_field(task, "next").is_empty() { out.push_str("<p class=\"sub\">Sign in to read it and answer.</p>"); }
+        let proposed = close_proposal(task);
+        if let Some(proposal) = proposed {
+            let by = str_field(proposal, "by");
+            let who = if by.is_empty() { "A seat".to_owned() } else { esc(by) };
+            out.push_str(&format!(
+                "<p class=\"lead\">This row is met. {who} filed the close and the project lead repeats it; nothing else is asked of you.</p>"
+            ));
+        }
+        if self.answers.is_empty() && str_field(task, "next").is_empty() && proposed.is_none() { out.push_str("<p class=\"sub\">Sign in to read it and answer.</p>"); }
         if let Some(sent) = self.list("requests").iter().find(|q| !waits_on_you(task) && q["id"] == task["told"]) {
             let _ = write!(out, "<p class=\"reply\"><b>You</b>, {}: {}</p>", when(sent), linked_text(str_field(sent, "context")));
-        } else if self.answers.contains(&"file") && !nobody {
+        } else if self.answers.contains(&"file") && !nobody && proposed.is_none() {
             let _ = write!(out, "<details class=\"tell\"><summary>Answer</summary><label class=\"sub\">Your answer to {}<textarea data-draft name=\"tell-{}\" rows=\"2\" autocomplete=\"off\"></textarea></label><button type=\"button\" class=\"go\" data-decide=\"file\" data-to=\"{}\">Send</button></details>",
                 who(agent), esc(id), esc(agent));
         } else if self.answers.contains(&"window") {
@@ -1515,10 +1595,11 @@ impl View<'_> {
     }
 
     fn asked(&self, out: &mut String) {
-        let late = |r: &&Value| by_when(r, &self.zone, self.now).starts_with("late");
         if let Some(asks) = self.facts.get("owner_asks").and_then(Value::as_array) {
             let n = asks.len();
-            let lead = if n == 0 { "Nothing you asked for is open.".to_owned() } else { format!("{n} open, {} late.", asks.iter().filter(late).count()) };
+            let (late, rest) = late_and_waiting(asks, &self.zone, self.now);
+            let rest = if rest == 0 { String::new() } else { format!(", {rest} waiting for a set day") };
+            let lead = if n == 0 { "Nothing you asked for is open.".to_owned() } else { format!("{n} open, {late} late{rest}.") };
             let _ = write!(out, "<p class=\"lead\">{lead}</p>");
         }
         push_owner_asks(out, self.facts, &self.zone, self.now);
@@ -1530,9 +1611,9 @@ impl View<'_> {
                 if may_file {
                     o.push_str(
                         "<div class=\"node card\" id=\"file-card\">\
-                         <label class=\"sub\">Which agent <input id=\"file-to\" size=\"14\" autocomplete=\"off\" placeholder=\"its name\"></label>\
-                         <label class=\"sub\">What you need <input id=\"file-title\" size=\"48\" autocomplete=\"off\" placeholder=\"in one line\"></label>\
-                         <label class=\"sub\">Why, and what it is for<textarea id=\"file-context\" rows=\"2\"></textarea></label>\
+                         <label class=\"sub\">Which agent <input id=\"file-to\" name=\"file-to\" size=\"14\" autocomplete=\"off\" placeholder=\"its name\"></label>\
+                         <label class=\"sub\">What you need <input id=\"file-title\" name=\"file-title\" size=\"48\" autocomplete=\"off\" placeholder=\"in one line\"></label>\
+                         <label class=\"sub\">Why, and what it is for<textarea id=\"file-context\" name=\"file-context\" rows=\"2\"></textarea></label>\
                          <button type=\"button\" data-decide=\"file\">Send the request</button></div>",
                     );
                 }
@@ -1572,7 +1653,7 @@ impl View<'_> {
             }
             o.push_str("</ul>");
         });
-        fold(out, "What you asked agents for, now over", over.len(), false, |o| cards(o, |o| for r in &over { draw_request(r, self.answers, &self.zone, self.now, o); }));
+        fold(out, "What you asked agents for that is finished", over.len(), false, |o| cards(o, |o| for r in &over { draw_request(r, self.answers, &self.zone, self.now, o); }));
     }
 }
 
@@ -1626,6 +1707,13 @@ fn push_owner_asks(out: &mut String, facts: &Map<String, Value>, zone: &Zone, no
     let late = |r: &Value| by_when(r, zone, now).starts_with("late");
     // A row waiting on the owner stands first of all: it is his move, and nothing else moves it. Then what is late.
     items.sort_by_cached_key(|r| std::cmp::Reverse((waits_on_you(r), late(r), proven(r), str_field(&r["words"], "at").to_owned(), number(r))));
+    // Why it waits, for the reader who is signed in.
+    let rest_line = |r: &Value| match rests_until(r, now).map(|_| str_field(&r["standdown"], "reason")) {
+        Some(why) if !why.is_empty() => format!("<p class=\"sub\">at rest: {}</p>", free_text(why)),
+        _ => String::new(),
+    };
+    // What he asked for is his own words: the stage in front of a title ([probe], [scale]) is Work's, not his.
+    let title = |r: &Value| free_text(intent::bare(str_field(r, "title")));
     let (shown, rest) = items.split_at(items.len().min(ASKS_SHOWN));
     fold(out, "What you asked for", items.len(), true, |o| {
         o.push_str("<div class=\"scroll\"><table class=\"cols\"><tr><th>Your words</th><th class=\"nowrap\">State</th><th class=\"nowrap\">By when</th><th class=\"nowrap\">Task</th></tr>");
@@ -1641,8 +1729,8 @@ fn push_owner_asks(out: &mut String, facts: &Map<String, Value>, zone: &Zone, no
             let line = |before: &str, text: &str| if text.is_empty() { String::new() } else { format!("<p class=\"sub\">{before}{text}</p>") };
             let _ = write!(o, "<tr><td>{}{}{}{}</td><td class=\"nowrap\">{}</td><td class=\"nowrap\">{}</td><td class=\"nowrap\"><a href=\"{}\">{}</a></td></tr>",
                 // A row with no words of his is headed by its title, not by an empty line.
-                if words.is_empty() { free_text(str_field(r, "title")) } else { linked_text(words) }, line("", &mark),
-                if words.is_empty() { String::new() } else { line("", &free_text(str_field(r, "title"))) }, line("with ", &free_text(str_field(r, "owner"))),
+                if words.is_empty() { title(r) } else { linked_text(words) }, line("", &mark),
+                if words.is_empty() { String::new() } else { line("", &title(r)) }, line("with ", &free_text(str_field(r, "owner"))) + &rest_line(r),
                 esc(&ask_state(r, zone, now)), esc(&by_when(r, zone, now)), esc(str_field(r, "link")), esc(str_field(r, "id")));
         }
         o.push_str("</table></div>");
@@ -1650,7 +1738,7 @@ fn push_owner_asks(out: &mut String, facts: &Map<String, Value>, zone: &Zone, no
             o.push_str("<ul>");
             for r in rest {
                 let _ = write!(o, "<li><a href=\"{}\">{}</a> <span class=\"sub\">{}, {}, {}</span></li>",
-                    esc(str_field(r, "link")), free_text(str_field(r, "title")),
+                    esc(str_field(r, "link")), title(r),
                     esc(&ask_state(r, zone, now)), esc(&by_when(r, zone, now)), esc(str_field(r, "owner")));
             }
             o.push_str("</ul>");
@@ -1761,6 +1849,9 @@ pub(crate) fn by_when(item: &Value, zone: &Zone, now: i64) -> String {
     let Some(epoch) = stamp_epoch(&due) else { return due.to_owned() };
     let at = epoch.floor() as i64;
     let friendly = owner_when(&due, zone, now);
+    if let Some(until) = rests_until(item, now).filter(|until| *until > epoch && !waits_on_you(item)) {
+        return format!("waits until {}", owner_when(&until.to_string(), zone, now));
+    }
     match (at < now, waits_on_you(item)) {
         (true, true) => format!("late since {friendly}"),
         (true, false) => format!("late, was {friendly}"),
@@ -1768,11 +1859,29 @@ pub(crate) fn by_when(item: &Value, zone: &Zone, now: i64) -> String {
     }
 }
 
+/// Of what he asked for, how many are past their date and how many wait for a set day, by the words their rows show.
+fn late_and_waiting(asks: &[Value], zone: &Zone, now: i64) -> (usize, usize) {
+    let said: Vec<String> = asks.iter().map(|r| by_when(r, zone, now)).collect();
+    (said.iter().filter(|s| s.starts_with("late")).count(), said.iter().filter(|s| s.starts_with("waits until")).count())
+}
+
+/// The day a task's keeper stood it down to, while that day is still to come: it waits by word, so it is not late.
+pub(crate) fn rests_until(row: &Value, now: i64) -> Option<f64> {
+    row["standdown"]["until"].as_f64().filter(|until| *until > now as f64)
+}
+
 /// True when the ask's own words say the owner must act and he has not answered them: it is his move, not an agent's.
-fn waits_on_you(ask: &Value) -> bool { ask["waits"] == true && ask["told"].is_null() }
+fn waits_on_you(ask: &Value) -> bool { ask["waits"] == true && ask["told"].is_null() && close_proposal(ask).is_none() }
+
+fn close_proposal(ask: &Value) -> Option<&Value> { ask.get("close_proposal").filter(|p| !p.is_null()) }
 
 /// The State cell of an ask: its task state, and for a row waiting on the owner "waiting on you since <when>" in his clock.
 fn ask_state(ask: &Value, zone: &Zone, now: i64) -> String {
+    if let Some(proposal) = close_proposal(ask) {
+        let by = str_field(proposal, "by");
+        let who = if by.is_empty() { "a seat" } else { by };
+        return format!("done and waiting for the project lead to repeat the close (proposed by {who})");
+    }
     if !waits_on_you(ask) { return str_field(ask, "state").to_owned(); }
     match str_field(ask, "since") {
         "" => "waiting on you".to_owned(),
@@ -1879,7 +1988,13 @@ fn draw_card(card: &Value, answers: &[&str], owner: &str, window: bool, zone: &Z
     // His last comment stands as the reason when he dismisses the card after it: nobody says the same thing twice.
     let said = replies.iter().rev().find(by_him).map_or_else(String::new, |r| format!(" data-said=\"{}\"", esc(str_field(r, "text"))));
     push_card_head(out, card, str_field(card, "title"), "Asked by", str_field(card, "asker"), &said, CardClock { zone, now });
-    push_story(out, str_field(card, "context"));
+    if open {
+        answers_quiet(card, out);
+        push_story(out, str_field(card, "context"));
+    } else if !str_field(card, "context").is_empty() {
+        // He has answered it: what was asked opens on a press.
+        let _ = write!(out, "<details class=\"quiet\"><summary>What was asked</summary><div class=\"ctx\">{}</div></details>", linked_text(str_field(card, "context")));
+    }
     if restricted { out.push_str(ON_DEVICE); }
     for r in replies.iter().skip(replies.len().saturating_sub(2)) {
         let name = if by_him(&r) { "You".to_owned() } else { who(str_field(r, "by")) };
@@ -1952,6 +2067,16 @@ fn end_card(card: &Value, ledger: OwnerLedger, answers: &[&str], words: &str, cl
     out.push_str("</div>");
 }
 
+fn answers_quiet(card: &Value, out: &mut String) {
+    let (where_, takes, if_not) = (str_field(card, "where"), str_field(card, "takes"), str_field(card, "if_not"));
+    if where_.is_empty() && takes.is_empty() && if_not.is_empty() { return; }
+    let _ = write!(out, "<dl class=\"say\"><dt>Where</dt><dd>{}</dd><dt>How long</dt><dd>{}</dd></dl>",
+        linked_text(where_), linked_text(takes));
+    if !if_not.is_empty() {
+        out.push_str(&format!("<p class=\"sub quiet\">If you do nothing: {}.</p>", linked_text(if_not)));
+    }
+}
+
 /// Something only this person can do: what, where and how long first, then the story behind it.
 fn draw_errand(ask: &Value, answers: &[&str], zone: &Zone, now: i64, out: &mut String) {
     let hidden = str_field(ask, "do").is_empty();
@@ -1959,11 +2084,7 @@ fn draw_errand(ask: &Value, answers: &[&str], zone: &Zone, now: i64, out: &mut S
     let from = [seat, str_field(ask, "tell"), str_field(ask, "source")].into_iter().find(|s| !s.is_empty()).unwrap_or("");
     push_card_head(out, ask, if hidden { "Something only you can do" } else { str_field(ask, "do") }, "Asked by", from, "", CardClock { zone, now });
     if hidden { out.push_str("<p class=\"sub\">Sign in to read what it is.</p></div>"); return; }
-    let _ = write!(out, "<dl class=\"say\"><dt>Where</dt><dd>{}</dd><dt>How long</dt><dd>{}</dd></dl>",
-        linked_text(str_field(ask, "where")), linked_text(str_field(ask, "takes")));
-    if !str_field(ask, "if_not").is_empty() {
-        out.push_str(&format!("<p class=\"sub quiet\">If you do nothing: {}.</p>", linked_text(str_field(ask, "if_not"))));
-    }
+    answers_quiet(ask, out);
     push_story(out, str_field(ask, "ask"));
     // His press tells the seat that asked; a row no seat wrote names another agent to tell.
     // A window's one line stands for the buttons alone.
@@ -2046,7 +2167,7 @@ fn draw_request(req: &Value, answers: &[&str], zone: &Zone, now: i64, out: &mut 
     if live && answers.contains(&"revise") {
         let _ = write!(
             out,
-            "<details><summary>Edit this request</summary><label class=\"sub\">What you need <input data-field=\"title\" value=\"{}\" size=\"40\"></label><label class=\"sub\">Why, and what it is for<textarea data-field=\"context\" rows=\"3\">{}</textarea></label><button type=\"button\" data-decide=\"revise\">Save the change</button></details>",
+            "<details><summary>Edit this request</summary><label class=\"sub\">What you need <input data-field=\"title\" name=\"title\" value=\"{}\" size=\"40\"></label><label class=\"sub\">Why, and what it is for<textarea data-field=\"context\" name=\"context\" rows=\"3\">{}</textarea></label><button type=\"button\" data-decide=\"revise\">Save the change</button></details>",
             esc(str_field(req, "title")), esc(str_field(req, "context"))  // an attribute value and a textarea's own text: no <wbr> inside either, it would be typed back into the field
         );
     }
@@ -2526,6 +2647,9 @@ mod owner_asks_tests {
         let late = json!({"id": "task/23992", "due": now - 2 * 86_400});
         let when = by_when(&late, &zone, now);
         assert!(when.starts_with("late, was "), "a past due says it was late: {when}");
+        // Stood down to a day still to come it waits; once that day is over it is late again.
+        let down = |until: i64| by_when(&json!({"id": "task/24029", "due": now - 2 * 86_400, "standdown": {"until": until as f64, "reason": "his week"}}), &zone, now);
+        assert!(down(now + 7 * 86_400).starts_with("waits until ") && down(now - 60).starts_with("late, was "), "{} / {}", down(now + 7 * 86_400), down(now - 60));
         // An RFC 3339 stamp still reads, unchanged.
         let stamp = json!({"id": "task/23993", "due": "2026-12-20T00:00:00Z"});
         assert_ne!(by_when(&stamp, &zone, now), "no date", "an RFC 3339 due still reads a time");
@@ -2545,6 +2669,44 @@ mod owner_asks_tests {
         let mut old = String::new();
         draw_errand(&json!({"id": "ask/2", "do": "Say yes or no", "where": "Chat", "takes": "1 minute"}), &["dismiss"], &zone, now, &mut old);
         assert!(old.contains("Say yes or no") && !old.contains("If you do nothing"), "an old card stands without the fourth: {old}");
+    }
+
+    #[test]
+    fn a_card_of_every_door_shows_the_four_and_an_old_one_still_stands() {
+        let zone = Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").unwrap();
+        let now = UtcTimestamp::now().unwrap().as_unix_f64() as i64;
+        let four = json!({"do": "Plug in the new backup disk", "where": "the kitchen", "takes": "5 minutes", "if_not": "the copy fails again tonight"});
+        // A decision card (`fleet decide file`): the title is the sentence, the rest is drawn under it.
+        let mut card = json!({"id": "dec/1", "status": "open", "title": "Plug in the new backup disk", "context": "The disk is dead.",
+                              "options": [{"label": "Yes", "consequence": "the copy runs tonight"}], "do": four["do"], "where": four["where"],
+                              "takes": four["takes"], "if_not": four["if_not"]});
+        let mut out = String::new();
+        draw_card(&card, &["verdict"], "quinn", false, &zone, now, &mut out);
+        assert!(out.contains("Plug in the new backup disk") && out.contains("Where") && out.contains("the kitchen")
+            && out.contains("How long") && out.contains("If you do nothing: the copy fails again tonight."), "{out}");
+        // A card filed before the four: it stands, under its own title, with no fourth line.
+        for key in ["do", "where", "takes", "if_not"] { card.as_object_mut().unwrap().remove(key); }
+        let mut old = String::new();
+        draw_card(&card, &["verdict"], "quinn", false, &zone, now, &mut old);
+        assert!(old.contains("Plug in the new backup disk") && !old.contains("If you do nothing"), "an old card stands without the fourth: {old}");
+        // A task row on On you: its four come through `read_owner_asks` and stand on the card.
+        let rows = vec![json!({"id": "task/21850", "kind": "task", "state": "open", "owner": "lead-seat", "title": "revoke two vendor API keys",
+                               "labels": ["waits:owner"], "created": 1_790_000_000_i64, "due": 1_795_000_000_i64,
+                               "next": "Revoke the two keys at the vendor.", "do": four["do"], "where": four["where"],
+                               "takes": four["takes"], "if_not": four["if_not"]})];
+        let st = store().with_tasks(Arc::new(move || Ok(rows.clone())) as TaskRows);
+        let settings = ConsoleSettings { owner_ask_label: TEST_LABEL.into(), ..Default::default() };
+        let (asks, why) = st.read_owner_asks(&settings);
+        assert!(why.is_none(), "{why:?}");
+        for key in ["do", "where", "takes", "if_not"] {
+            assert_eq!(asks.as_array().unwrap()[0][key], four[key], "the row's {key} reaches the page");
+        }
+        let Value::Object(facts) = json!({"owner_asks": asks, "owner_name": OWNER_NAME}) else { unreachable!() };
+        let data = PageData::ready(Vec::new(), facts);
+        let view = View { facts: &data.facts, answers: &[], zone, now, featured: None };
+        let mut row_card = String::new();
+        for row in view.rows("owner_asks") { view.task(row, &mut row_card); }
+        assert!(row_card.contains("If you do nothing: the copy fails again tonight.") && row_card.contains("How long"), "{row_card}");
     }
 
     /// His words are the headline, and the time beside them is his own clock ("Dec 15, 5:39pm"), never the raw instant.

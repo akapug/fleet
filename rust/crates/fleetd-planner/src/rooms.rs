@@ -626,7 +626,7 @@ pub fn pool_text(r: &Map<String, Value>) -> String {
     out
 }
 
-pub fn pool_lines(pools: &[&crate::pools::Pool], unread: usize, sense: impl Fn(&crate::pools::Pool) -> Vec<(String, String)>)
+pub fn pool_lines(pools: &[&crate::pools::Pool], unread: usize, s: &crate::settings::Settings, now: f64, sense: impl Fn(&crate::pools::Pool) -> Vec<(String, String)>)
                   -> Vec<String> {
     let mut out = Vec::new();
     let mut grouped: std::collections::BTreeMap<String, Vec<&crate::pools::Pool>> = std::collections::BTreeMap::new();
@@ -643,7 +643,7 @@ pub fn pool_lines(pools: &[&crate::pools::Pool], unread: usize, sense: impl Fn(&
     }
     for (family, meters) in grouped {
         out.push(format!("  {family} quota meters:"));
-        out.extend(group_lines(&meters));
+        out.extend(group_lines(&meters, s, now));
         for p in meters {
             let group = p.room.get("quota_group").and_then(Value::as_str).unwrap_or_default();
             draw(p, format!("    {group}: "), "      ", &mut out);
@@ -657,7 +657,7 @@ pub fn pool_lines(pools: &[&crate::pools::Pool], unread: usize, sense: impl Fn(&
 
 /// One line per model group read in more than one account (the agy meter's one pool per account, crate::agymeter):
 /// the group as one family, each account's room and reset side by side.
-fn group_lines(meters: &[&crate::pools::Pool]) -> Vec<String> {
+fn group_lines(meters: &[&crate::pools::Pool], s: &crate::settings::Settings, now: f64) -> Vec<String> {
     let rank = |p: &crate::pools::Pool| (
         p.scope.as_deref() != Some("detail"),
         p.quota_known && p.remaining_pct.is_some(),
@@ -695,12 +695,39 @@ fn group_lines(meters: &[&crate::pools::Pool]) -> Vec<String> {
         }).collect();
         let read: Vec<f64> = ps.iter().filter(|p| p.quota_known).filter_map(|p| p.remaining_pct).collect();
         let whole = if read.len() == ps.len() {
-            format!("; together {}% of {}%", g(read.iter().sum::<f64>()), ps.len() * 100)
+            format!("; together {}% of {}%{}", g(read.iter().sum::<f64>()), ps.len() * 100, budget_text(&ps, s, now))
         } else {
             format!("; together UNKNOWN ({} of {} accounts read)", read.len(), ps.len())
         };
         format!("    {group}, one family of {} accounts: {}{whole}", ps.len(), said.join("; "))
     }).collect()
+}
+
+/// The accounts as one budget, from the number their mode is judged on (`modes::weekly_budget`): what each refill brings
+/// and when, what they burn together an hour, and whether all are empty before the soonest refill.
+fn budget_text(ps: &[&crate::pools::Pool], s: &crate::settings::Settings, now: f64) -> String {
+    let who = |p: &crate::pools::Pool| p.room.get("account").and_then(Value::as_str).map_or_else(|| p.name.clone(), str::to_owned);
+    let mut refills: Vec<(f64, f64, String)> = ps.iter()
+        .filter_map(|p| Some((p.reset_h?, 100.0 - p.remaining_pct.filter(|l| *l < 100.0)?, who(p))))
+        .collect();
+    refills.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = String::new();
+    if !refills.is_empty() {
+        let each: Vec<String> = refills.iter().map(|(h, add, name)| format!("+{}% in {} ({name})", g(*add), age_dh(h * 3600.0))).collect();
+        out.push_str(&format!("; then {}", each.join(", ")));
+    }
+    let Some(whole) = crate::modes::weekly_budget(ps, s, now) else { return out + "; burn UNKNOWN" };
+    let Some(burn) = whole.burn_pct_h else { return out + "; burn UNKNOWN" };
+    out.push_str(&format!("; burn {burn:.2}%/h"));
+    match whole.forecast.dry_at {
+        Some(at) => out.push_str(&format!("; {} empty at {}", if ps.len() == 2 { "both" } else { "all" }, crate::clock::utc_stamp(at))),
+        None => {
+            if let Some((h, _, name)) = refills.first() {
+                out.push_str(&format!("; lasts to the refill of {name} in {}", age_dh(h * 3600.0)));
+            }
+        }
+    }
+    out
 }
 
 

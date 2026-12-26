@@ -22,7 +22,7 @@ use fleetd_infra::glob::fnmatch_case;
 use crate::settings::{file_values, value};
 use crate::{Bones, Opener};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -669,6 +669,9 @@ pub struct SeatMark {
     pub ask: bool,
     pub stop: bool,
     pub would_stop: bool,
+    pub asked_spawners: BTreeSet<(u64, u64)>,
+    pub stopped_spawners: BTreeSet<(u64, u64)>,
+    pub would_stopped_spawners: BTreeSet<(u64, u64)>,
 }
 
 /// A seat cgroup's births ask that is not answered yet, over however many runs: when it was asked, its last look at or
@@ -1200,8 +1203,10 @@ struct Look {
     seat_of: Option<SeatOf>,
     births_slice: Option<births::SliceFn>,
     opener: Opener,
-    away: crate::holder::Away,
+    duties: crate::holder::Duties,
     pending_rises: PendingRises,
+    /// The guard facts over their cap whose page is opened.
+    told_facts: std::collections::BTreeSet<String>,
     open: Option<Opener>,
     front: Option<FrontRead>,
     andon: AndonHeld,
@@ -1260,6 +1265,23 @@ impl Body for Look {
         }
         got.reading.door_notes = self.front.as_ref().and_then(|f| f.door_notes.as_ref()).map(|read| read());
         got.reading.guard_facts_over = self.front.as_ref().and_then(|f| f.guard_facts_over.as_ref()).map(|read| read());
+        // A fact over its cap is one guard gone blind: its keeper hears of it once per fact and live release. The key
+        // carries both, so a restart of one release says nothing twice.
+        let version = release_root.and_then(Path::file_name).map_or_else(|| "unreleased".into(), |n| n.to_string_lossy().into_owned());
+        let mut untold = Vec::new();
+        for over in got.reading.guard_facts_over.iter().flatten().filter(|o| !self.told_facts.contains(&o.fact)) {
+            let lead = || super::wake::WakeSettings::load(&self.state_root).seat().map(str::to_owned);
+            match over.keeper.clone().or_else(lead) {
+                Some(seat) => untold.push((over.fact.clone(), guard_fact_page(over, &seat, &version, ctx.now))),
+                None => hold(&self.hub).error = Some(format!("{}: over its cap, and no keeper or lead seat is named", over.fact)),
+            }
+        }
+        for (fact, ob) in untold {
+            match self.opener.obligate(ob) {
+                Ok(_) => _ = self.told_facts.insert(fact),
+                Err(e) => hold(&self.hub).error = Some(format!("{fact}: {e}")),
+            }
+        }
         let store_opening = self.front.as_ref().and_then(|f| f.store_opening.as_ref()).and_then(|r| r());
         let hook_tail = self.front.as_ref().and_then(|f| f.hook_tail.as_ref()).map(|r| r());
         let phone_door = self.front.as_ref().and_then(|f| f.phone_door.as_ref()).and_then(|r| r());
@@ -1348,7 +1370,7 @@ impl Body for Look {
         let was_accept = hub.accept.last.clone();
         let was_deadlines = (
             hub.deadlines.seen,
-            hub.deadlines.calls.clone(),
+            hub.deadlines.revision,
             hub.deadlines.start,
             hub.deadlines.attempt_bound,
             hub.deadlines.oldest_attempt.clone(),
@@ -1371,7 +1393,7 @@ impl Body for Look {
         // never do: an unchanged journal is no change).
         let health_changed = hub.accept.last != was_accept
             || hub.deadlines.seen != was_deadlines.0
-            || hub.deadlines.calls != was_deadlines.1
+            || hub.deadlines.revision != was_deadlines.1
             || hub.deadlines.start != was_deadlines.2
             || hub.deadlines.attempt_bound != was_deadlines.3
             || hub.deadlines.oldest_attempt != was_deadlines.4;
@@ -1442,7 +1464,7 @@ impl Body for Look {
         }
         if !self.pending_rises.0.is_empty() {
             let route = super::wake::WakeSettings::load(&self.state_root);
-            let asked = route.ask("hub", &self.away);
+            let asked = route.ask("hub", &self.duties);
             if let Some(why) = self.pending_rises.open(asked.as_ref().map(|a| a.seat.as_str()), ctx.now, |ob| self.opener.obligate(ob)) {
                 hold(&self.hub).error = Some(why);
             }
@@ -1476,7 +1498,7 @@ impl Look {
         let toolcall::Word { step, scope, path, text } = word;
         let owner = self.seat_of.as_ref().and_then(|of| toolcall::seat(&path, of.as_ref()));
         let Some(owner) = owner.or_else(|| {
-            super::wake::WakeSettings::load(&self.state_root).ask("hub", &self.away).map(|asked| asked.seat)
+            super::wake::WakeSettings::load(&self.state_root).ask("hub", &self.duties).map(|asked| asked.seat)
         }) else {
             return;
         };
@@ -1587,7 +1609,15 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
     hub.seat_births.retain(|unit, _| runs.contains_key(unit));
     hub.seat_asks.retain(|_, ask| born.at - ask.over < s.seat_lead_s);
     let mut obs = Vec::new();
-    for (unit, run) in runs {
+    // Order largest loop first (rate desc, spawner rate desc, then unit name) so the biggest offender is always first.
+    let mut ordered: Vec<(&String, &births::SeatRun)> = runs.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.1.rate
+            .total_cmp(&a.1.rate)
+            .then_with(|| b.1.spawner_rate().total_cmp(&a.1.spawner_rate()))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    for (unit, run) in ordered {
         let held = hub.seat_births.entry(unit.clone()).or_insert(SeatMark { since: run.since, ..SeatMark::default() });
         if held.since != run.since {
             *held = SeatMark { since: run.since, ..SeatMark::default() };
@@ -1596,18 +1626,55 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
         let ran = run.seen - run.since;
         let parent_only = run.is_parent_bar(s);
         let short_due = run.parent_short_due(s);
-        let ask = (ran >= s.seat_window_s || short_due) && !held.ask;
+        let spawner_id = run.read.spawner_start.map(|st| (run.read.spawner, st));
+        let spawner_ask_due = spawner_id.is_some()
+            && (run.spawner_held().is_some_and(|h| h >= s.seat_window_s)
+                || run.parent_held().is_some_and(|h| h >= s.seat_window_s)
+                || short_due);
+        let first_ask = (ran >= s.seat_window_s || short_due) && !held.ask;
+        let new_spawner_ask = held.ask
+            && (held.stop
+                || !held.asked_spawners.is_empty()
+                || hub.seat_asks.get(unit).is_some_and(|a| a.told))
+            && spawner_ask_due
+            && spawner_id.is_some_and(|sp| !held.asked_spawners.contains(&sp));
+        let ask = first_ask || new_spawner_ask;
         let seat_stop_due = s.seat_stop && run.spawner_held().is_some_and(|own| own >= s.seat_stop_s);
         let parent_held_stop = run.parent_held().is_some_and(|own| own >= s.seat_stop_s);
         let parent_stop_due = s.parent_stop && parent_held_stop;
-        let stop = (seat_stop_due || parent_stop_due) && !held.stop;
-        let would_stop = !stop && !held.stop && !s.parent_stop && parent_held_stop && !held.would_stop;
+        let first_stop = (seat_stop_due || parent_stop_due) && !held.stop;
+        let new_spawner_stop = held.stop
+            && (seat_stop_due || parent_stop_due)
+            && spawner_id.is_some_and(|sp| !held.stopped_spawners.contains(&sp));
+        let stop = first_stop || new_spawner_stop;
+        let first_would = !stop && !held.stop && !s.parent_stop && parent_held_stop && !held.would_stop;
+        let new_spawner_would = !stop
+            && held.would_stop
+            && !s.parent_stop
+            && parent_held_stop
+            && spawner_id.is_some_and(|sp| !held.stopped_spawners.contains(&sp) && !held.would_stopped_spawners.contains(&sp));
+        let would_stop = first_would || new_spawner_would;
         let stop_on = if parent_only { s.parent_stop } else { s.seat_stop };
         held.ask |= ask;
         held.stop |= stop;
         held.would_stop |= would_stop;
+        if let Some(sp) = spawner_id {
+            if ask && spawner_ask_due {
+                held.asked_spawners.insert(sp);
+            }
+            if stop {
+                held.stopped_spawners.insert(sp);
+            }
+            if would_stop {
+                held.would_stopped_spawners.insert(sp);
+            }
+        }
         if ask {
-            hub.seat_asks.entry(unit.clone()).or_insert(SeatAsk { at: run.seen, ..SeatAsk::default() });
+            if new_spawner_ask && hub.seat_asks.get(unit).is_some_and(|a| a.told) {
+                hub.seat_asks.insert(unit.clone(), SeatAsk { at: run.seen, over: run.seen, ..SeatAsk::default() });
+            } else {
+                hub.seat_asks.entry(unit.clone()).or_insert(SeatAsk { at: run.seen, ..SeatAsk::default() });
+            }
         }
         // The ask still unanswered this look: when it was made, and what its page says.
         let mut unanswered: Option<(f64, Value)> = None;
@@ -1628,22 +1695,29 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
                 unanswered = Some((ask.at, json!({"asked": ask.at, "looks": ask.looks, "commands": commands})));
             }
         }
+        let sp_since = run.spawner_since.or(run.parent_since).or(run.parent_short_since).unwrap_or(run.since);
+        let sp_tag = format!("{}-p{}", sp_since as i64, run.read.spawner);
         let steps = [
-            ("ask", ask.then_some((run.since, Value::Null))),
-            ("stop", stop.then_some((run.since, Value::Null))),
-            ("would-stop", would_stop.then_some((run.since, Value::Null))),
-            ("lead", unanswered),
+            ("ask", ask.then_some((if new_spawner_ask { sp_since } else { run.since }, Value::Null, new_spawner_ask))),
+            ("stop", stop.then_some((if new_spawner_stop { sp_since } else { run.since }, Value::Null, new_spawner_stop))),
+            ("would-stop", would_stop.then_some((if new_spawner_would { sp_since } else { run.since }, Value::Null, new_spawner_would))),
+            ("lead", unanswered.map(|(at, lead)| (at, lead, false))),
         ];
         for (step, due) in steps {
-            if let Some((at, lead)) = due {
+            if let Some((at, lead, per_spawner)) = due {
                 let since = at as i64;
+                let tag = if per_spawner { sp_tag.clone() } else { since.to_string() };
                 let bar_name = if parent_only { "births parent bar" } else { "births seat bar" };
+                let mut args = json!({"seat": seat, "seat_births": step, "run": run, "stop_on": stop_on, "lead": lead});
+                if per_spawner {
+                    args["key_tag"] = json!(tag);
+                }
                 obs.push(Obligation {
-                    id: format!("stack/seat-births/{step}/{unit}/{since}"),
+                    id: format!("stack/seat-births/{step}/{unit}/{tag}"),
                     owner: seat.clone(),
                     deadline: crate::clock::safe_system_time(run.seen.max(0.0)),
                     remedy: WAKE_REMEDY.into(),
-                    args: json!({"seat": seat, "seat_births": step, "run": run, "stop_on": stop_on, "lead": lead}),
+                    args,
                     why: format!(
                         "{unit} over the {bar_name} since {}: {step}",
                         clock_hm(Some(at))
@@ -1657,6 +1731,24 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
         }
     }
     obs
+}
+
+/// `stack/guard-fact/<fact>/<release>`, due at once: one page to the guard's keeper in the hub item's words.
+fn guard_fact_page(over: &hub::GuardFactOver, seat: &str, version: &str, now: SystemTime) -> Obligation {
+    let fact = over.fact.as_str();
+    let text = format!("[ACT] @{seat} guard fact over its cap: {}. Make the fact answer within its cap. fleet q stack", hub::over_said(over));
+    Obligation {
+        id: format!("stack/guard-fact/{fact}/{version}"),
+        owner: seat.to_owned(),
+        deadline: now,
+        remedy: WAKE_REMEDY.into(),
+        args: json!({"seat": seat, "guard_fact": fact, "text": text}),
+        why: format!("{fact} passed its byte cap: page its keeper once"),
+        keep_breached: false,
+        revisable: None,
+        inputs: Vec::new(),
+        discharge: Box::new(|_| Ok(None)),
+    }
 }
 
 /// One as-yet unregistered rise per kind. Keep the first minute and text while the route or registry is unavailable.
@@ -2074,8 +2166,9 @@ pub fn mount_seat(
         seat_of,
         births_slice,
         opener: bones.opener(),
-        away: bones.duties().away,
+        duties: bones.duties(),
         pending_rises: PendingRises::default(),
+        told_facts: Default::default(),
         open,
         front,
         andon,

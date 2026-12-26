@@ -639,7 +639,9 @@ fn collect_causes(rows: &[CachedRefusalRow], checkins: &[Value], now: f64, bar: 
             cause.examples.push((at, seat.clone(), snippet));
         }
         let combined = format!("{blocker} {why}");
-        let names = extract_tagged_tokens(&combined, "guard:", 64, true);
+        let mut names = extract_tagged_tokens(&combined, "guard:", 64, true);
+        // `guard:none` is a brief's answer that no test covers it, quoted; no guard has that name.
+        names.retain(|name| name != "none");
         if !pains.is_empty() && names.is_empty() {
             continue;
         }
@@ -976,7 +978,7 @@ impl<'a> Pass<'a> {
             refs.push(format!("{MOOD_REF}{slug}"));
             kind = Some("mood");
         }
-        let owner = (!self.bar.steward_seat.is_empty()).then_some(self.bar.steward_seat.as_str());
+        let owner = Some(steward(self.global_dir, self.bar, key)).filter(|s| !s.is_empty());
         let payload = json!({
             "cause": cause_ref,
             "kind": kind,
@@ -1614,15 +1616,23 @@ fn pass_lines(rep: &Map<String, Value>, bar: &Bar, verbose: bool) -> Vec<String>
     out
 }
 
-fn announce_owed(events: Vec<Value>, bar: &Bar, poster: Option<&RoomPoster>) -> Vec<Value> {
+/// Who is told of the cause `key`: a refusal is the keeper's of the guards, a pain the keeper's of the program it names; else
+/// the steward the settings name.
+fn steward(global_dir: &Path, bar: &Bar, key: &str) -> String {
+    let about = key.strip_prefix("pain|").unwrap_or("rust/crates/fleetd-hooks/src/hubcost.rs");
+    fleetd_seats::realms::keeper_of(global_dir, None, &[about]).unwrap_or_else(|| bar.steward_seat.clone())
+}
+
+fn announce_owed(global_dir: &Path, events: Vec<Value>, bar: &Bar, poster: Option<&RoomPoster>) -> Vec<Value> {
     let Some(poster) = poster else {
         return events;
     };
     let mut still_owed = Vec::new();
     for ev in events {
         let mut body = ev.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
-        if !bar.steward_seat.is_empty() && !body.contains(&format!("@{}", bar.steward_seat)) {
-            body = format!("@{} {body}", bar.steward_seat);
+        let steward = steward(global_dir, bar, ev.get("key").and_then(Value::as_str).unwrap_or_default());
+        if !steward.is_empty() && !body.contains(&format!("@{steward}")) {
+            body = format!("@{steward} {body}");
         }
         let key = format!(
             "frictionpilot:{}:{}",
@@ -1709,7 +1719,7 @@ pub(super) fn run_pass(
                             state.owed_events.extend(events);
                             if !state.owed_events.is_empty() && room_post.is_some() {
                                 let pending = std::mem::take(&mut state.owed_events);
-                                state.owed_events = announce_owed(pending, &bar, room_post);
+                                state.owed_events = announce_owed(global_dir, pending, &bar, room_post);
                             }
                             let mut body = dumps_value(&state.to_value(), Some(2), false);
                             body.push('\n');

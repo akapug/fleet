@@ -116,7 +116,14 @@ fn memo_state(
     let seat_lower = doc["seat"].as_str().map(str::to_lowercase);
     let v_ok = fleetd_infra::json::py_eq_int(doc.get("v"), 1);
     let at = doc["at"].as_f64();
-    let subagents = doc.get("subagents").filter(|s| s.is_object()).cloned();
+    let mut subagents = doc.get("subagents").filter(|s| s.is_object()).cloned();
+    if let (Some(Value::Object(map)), Some(since)) = (subagents.as_mut(), doc.get("since").and_then(Value::as_f64)) {
+        if !map.contains_key("since")
+            && map.get("session_id").and_then(Value::as_str).is_some_and(|s| s.starts_with("devin:"))
+        {
+            map.insert("since".to_owned(), Value::from(since));
+        }
+    }
     if let Some((ident, mode, true)) = before {
         let still_same = std::fs::symlink_metadata(path)
             .is_ok_and(|m| m.is_file() && Ident::of(&m) == ident && m.mode() == mode && meta_settled(&m));
@@ -163,7 +170,7 @@ pub fn session_from_memo(
 /// Trailer injected by fleet hooks beneath a subagent's brief listing unrelated historical commits.
 const FLEET_TRAILER: &str = "[fleet wrote the lines below, not your caller]";
 
-fn slots_memo_path(global: &Path, vals: &Map<String, Value>, seat: &str) -> PathBuf {
+pub fn slots_memo_path(global: &Path, vals: &Map<String, Value>, seat: &str) -> PathBuf {
     let dir = vals
         .get("planner.slots_dir")
         .and_then(Value::as_str)
@@ -180,121 +187,6 @@ fn slots_memo_path(global: &Path, vals: &Map<String, Value>, seat: &str) -> Path
         .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
         .collect();
     dir.join(format!("stopguard-slots-{}.json", if safe.is_empty() { "seat" } else { &safe }))
-}
-
-/// Extract task row IDs (`task/N`) from the head of an AGY child transcript without reading past `max_bytes`.
-/// A long transcript is normal: only complete JSONL lines inside the leading `max_bytes` are inspected, and the
-/// rest of the file is never read. Returns `Err` when the file cannot be opened/read as a regular file (no-follow)
-/// or when its first line (or brief line after `SYSTEM_SDK` banners) cannot be read within `max_bytes`.
-fn agy_child_brief_rows(child_path: &Path, max_bytes: u64) -> Result<Vec<String>, String> {
-    let bytes = fs::read_head(child_path, max_bytes)
-        .map_err(|e| format!("agy subagent transcript {} did not read ({e})", child_path.display()))?;
-    let truncated = bytes.len() as u64 == max_bytes && !bytes.ends_with(b"\n");
-    let head_slice = if truncated {
-        let Some(nl) = bytes.iter().rposition(|&b| b == b'\n') else {
-            return Err(format!(
-                "agy subagent transcript {} first line did not read (exceeds {max_bytes}-byte bound)",
-                child_path.display()
-            ));
-        };
-        &bytes[..=nl]
-    } else {
-        &bytes[..]
-    };
-    let mut ids = Vec::new();
-    let mut first_line_seen = false;
-    let mut found_brief = false;
-    let mut seen_non_sdk = false;
-    let mut invalid_before_brief = false;
-    for raw_line in head_slice.split(|&b| b == b'\n') {
-        let trimmed = raw_line.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed = fleetd_infra::json::decode::<Value>(trimmed);
-        if !first_line_seen {
-            first_line_seen = true;
-            if !matches!(parsed, Ok(Value::Object(_))) {
-                return Err(format!(
-                    "agy subagent transcript {} first line did not read (invalid JSON)",
-                    child_path.display()
-                ));
-            }
-        }
-        let Ok(Value::Object(rec)) = parsed else {
-            if !found_brief && !seen_non_sdk {
-                invalid_before_brief = true;
-            }
-            continue;
-        };
-        let kind = rec.get("type").and_then(Value::as_str).unwrap_or("");
-        let source = rec.get("source").and_then(Value::as_str).unwrap_or("");
-        let is_sdk = kind == "SYSTEM_MESSAGE" && source == "SYSTEM_SDK";
-        if !is_sdk {
-            seen_non_sdk = true;
-        }
-        let is_brief = kind == "USER_INPUT" || (kind == "SYSTEM_MESSAGE" && source != "SYSTEM_SDK");
-        if !is_brief {
-            continue;
-        }
-        found_brief = true;
-        let Some(content) = rec.get("content").and_then(Value::as_str) else { continue };
-        let caller_part = content.split(FLEET_TRAILER).next().unwrap_or(content);
-        for id in crate::custody::explicit_task_ids(caller_part) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    if !first_line_seen {
-        return Err(format!(
-            "agy subagent transcript {} first line did not read (empty)",
-            child_path.display()
-        ));
-    }
-    if !found_brief && !seen_non_sdk && (truncated || invalid_before_brief) {
-        return Err(format!(
-            "agy subagent transcript {} brief line did not read within {max_bytes}-byte bound",
-            child_path.display()
-        ));
-    }
-    Ok(ids)
-}
-
-/// Extract task row IDs (`task/N`) from an AGY child's subagent descriptor
-/// (`<parent_dir>/.system_generated/subagents/<cid>.json`) via `subagentDescriptor.role` and `workspaceUris`.
-/// Holds ITS row alone when a child's transcript head or tail did not read, without blocking every row of the seat.
-fn agy_child_meta_rows(parent_dir: &Path, cid: &str) -> Vec<String> {
-    let meta = parent_dir
-        .join(".system_generated")
-        .join("subagents")
-        .join(format!("{cid}.json"));
-    let Ok((bytes, _)) = fs::read_no_follow(&meta, AGY_KILL_MAX_BYTES, false) else {
-        return Vec::new();
-    };
-    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else {
-        return Vec::new();
-    };
-    let mut ids = Vec::new();
-    let mut push_all = |found: Vec<String>| {
-        for id in found {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    };
-    if let Some(role) = doc.pointer("/subagentDescriptor/role").and_then(Value::as_str) {
-        push_all(crate::custody::explicit_task_ids(role));
-    }
-    if let Some(uris) = doc.get("workspaceUris").and_then(Value::as_array) {
-        for uri in uris.iter().filter_map(Value::as_str) {
-            let trimmed = uri.trim_end_matches('/');
-            if let Some(base) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
-                push_all(crate::custody::lane_task_ids(base));
-            }
-        }
-    }
-    ids
 }
 
 /// Resolve `(records_dir, seats_root)` for reading a seat's register record under `global`.
@@ -420,6 +312,9 @@ pub(crate) fn living_in_app_helper_rows_in(
             return Ok(BTreeSet::new());
         }
     };
+    if let Some(rows) = devin_helper_rows(&session, seat, Some(&global.join(".state")))? {
+        return Ok(rows.into_keys().collect());
+    }
     let tpath = session.get("transcript_path").and_then(Value::as_str).unwrap_or("");
     if tpath.is_empty() {
         return Ok(BTreeSet::new());
@@ -444,17 +339,9 @@ pub(crate) fn living_in_app_helper_rows_in(
                 Some(false) => continue,
                 None | Some(true) => {
                     let cid = row.get("id").and_then(Value::as_str);
-                    let mut found = row
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .and_then(|cpath| agy_child_brief_rows(Path::new(cpath), head_cap).ok())
-                        .unwrap_or_default();
-                    if found.is_empty() {
-                        if let (Some(pdir), Some(cid)) = (parent_dir, cid) {
-                            found = agy_child_meta_rows(pdir, cid);
-                        }
+                    if let Some(cpath) = row.get("path").and_then(Value::as_str) {
+                        out.extend(agy_child_rows(parent_dir, Path::new(cpath), cid, head_cap));
                     }
-                    out.extend(found);
                 }
             }
         }
@@ -464,15 +351,14 @@ pub(crate) fn living_in_app_helper_rows_in(
         return Ok(out);
     };
     let sub_dir = sess.join("subagents");
-    let reading = fleetd_seats::helperdoor::living(&[sub_dir], 0.0, claude_census);
+    let reading = fleetd_seats::helperdoor::living_brief(&[sub_dir], 0.0, claude_census);
     if let Some(why) = reading.unknown() {
         return Err(why);
     }
     for h in reading.helpers {
-        for text in [h.what.as_str(), h.brief.split(FLEET_TRAILER).next().unwrap_or(h.brief.as_str())] {
-            for id in crate::custody::explicit_task_ids(text) {
-                out.insert(id);
-            }
+        let caller_brief = h.brief.split(FLEET_TRAILER).next().unwrap_or(h.brief.as_str());
+        for id in crate::custody::brief_task_ids(&h.what, caller_brief) {
+            out.insert(id);
         }
         if let Some(lane) = h.lane.as_deref() {
             for id in crate::custody::lane_task_ids(lane) {
@@ -489,6 +375,437 @@ pub(crate) fn living_in_app_helper_rows_in(
 }
 
 pub type Running<'a> = dyn Fn(&Value, f64) -> Result<BTreeMap<String, Option<bool>>, String> + 'a;
+
+/// Read the first `max` bytes of a regular file without following symlinks (unlike [`read_capped`], succeeds even
+/// when the file is longer than `max`, so a long-lived child's initial brief at byte 0 is always read).
+fn read_head_prefix(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let file = match open_no_follow(path, &mut opts, true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut out = Vec::new();
+    file.take(max).read_to_end(&mut out)?;
+    Ok(Some(out))
+}
+
+const AGY_CHILD_HEAD_CACHE_MAX: usize = 512;
+const AGY_CHILD_PROOF_BYTES: usize = 128;
+
+#[derive(Clone)]
+struct AgyDescCached {
+    stamp: fleetd_infra::filecache::FileStamp,
+    desc: String,
+    prompt: String,
+    workspace_rows: Vec<String>,
+    tick: u64,
+}
+
+#[derive(Clone)]
+struct AgyTxHeadCached {
+    dev: u64,
+    ino: u64,
+    proof: Vec<u8>,
+    stamp: fleetd_infra::filecache::FileStamp,
+    max_bytes: u64,
+    prompt: String,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct AgyChildCache {
+    tick: u64,
+    descs: HashMap<PathBuf, AgyDescCached>,
+    heads: HashMap<PathBuf, AgyTxHeadCached>,
+}
+
+fn agy_child_cache() -> &'static Mutex<AgyChildCache> {
+    static CACHE: std::sync::OnceLock<Mutex<AgyChildCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "tasks.lane_census.agy_child_head",
+                "lane_census.rs:AGY_CHILD_HEAD_CACHE",
+                "proof-verified AGY child descriptor and byte-0 brief cache",
+            )
+            .bound(AGY_CHILD_HEAD_CACHE_MAX * 2);
+            Some(vec![r.read(agy_child_cache(), |r, c| r.entries(c.descs.len() + c.heads.len()))])
+        });
+        Mutex::new(AgyChildCache::default())
+    })
+}
+
+fn read_agy_desc_cached(desc_path: &Path) -> Option<(String, String, Vec<String>)> {
+    let pre = fleetd_infra::filecache::FileStamp::of_file(desc_path)?;
+    if pre.settled() {
+        if let Ok(mut guard) = agy_child_cache().lock() {
+            if guard.descs.get(desc_path).is_some_and(|e| e.stamp == pre) {
+                guard.tick = guard.tick.wrapping_add(1);
+                let tick = guard.tick;
+                if let Some(entry) = guard.descs.get_mut(desc_path) {
+                    entry.tick = tick;
+                    return Some((entry.desc.clone(), entry.prompt.clone(), entry.workspace_rows.clone()));
+                }
+            }
+        }
+    }
+    let bytes = read_head_prefix(desc_path, 16 * 1024).ok()??;
+    let doc = fleetd_infra::json::decode::<Value>(&bytes).ok()?;
+    let mut desc = String::new();
+    let mut prompt = String::new();
+    let mut workspace_rows = Vec::new();
+    if let Some(s) = doc.pointer("/subagentDescriptor/role").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        desc = s.to_owned();
+    } else if let Some(obj) = doc.as_object() {
+        for key in ["role", "Role", "description", "title"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                desc = s.to_owned();
+                break;
+            }
+        }
+    }
+    if let Some(obj) = doc.as_object() {
+        for key in ["prompt", "Prompt"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                prompt = s.split(FLEET_TRAILER).next().unwrap_or(s).to_owned();
+                break;
+            }
+        }
+    }
+    if let Some(uris) = doc.get("workspaceUris").and_then(Value::as_array) {
+        for uri in uris.iter().filter_map(Value::as_str) {
+            let trimmed = uri.trim_end_matches('/');
+            if let Some(base) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
+                for id in crate::custody::lane_task_ids(base) {
+                    if !workspace_rows.contains(&id) {
+                        workspace_rows.push(id);
+                    }
+                }
+            }
+        }
+    }
+    if pre.settled() && fleetd_infra::filecache::FileStamp::of_file(desc_path) == Some(pre) {
+        if let Ok(mut guard) = agy_child_cache().lock() {
+            if !guard.descs.contains_key(desc_path) && guard.descs.len() >= AGY_CHILD_HEAD_CACHE_MAX {
+                if let Some(oldest) = guard.descs.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+                    guard.descs.remove(&oldest);
+                }
+            }
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            guard.descs.insert(
+                desc_path.to_path_buf(),
+                AgyDescCached { stamp: pre, desc: desc.clone(), prompt: prompt.clone(), workspace_rows: workspace_rows.clone(), tick },
+            );
+        }
+    }
+    Some((desc, prompt, workspace_rows))
+}
+
+fn read_agy_tx_brief_cached(child_tx: &Path, max_bytes: u64) -> String {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut file = match open_no_follow(child_tx, &mut opts, true) {
+        Ok(f) => f,
+        Err(_) => return String::new(),
+    };
+    let Ok(meta) = file.metadata() else { return String::new() };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let stamp = fleetd_infra::filecache::FileStamp::from_meta(&meta);
+    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+
+    // Fast path: verify only the first <= 128 bytes against the cached byte-0 prefix.
+    // Once a non-empty brief is parsed from byte 0 of an append-only JSONL transcript, later appends
+    // never alter byte 0; a truncation or rewrite changes the inode/len/prefix and invalidates immediately.
+    let cached = agy_child_cache().lock().ok().and_then(|g| g.heads.get(child_tx).cloned());
+    if let Some(entry) = cached {
+        let same_file = entry.dev == dev && entry.ino == ino && entry.max_bytes == max_bytes;
+        let reusable = if !entry.prompt.is_empty() {
+            same_file && !entry.proof.is_empty() && len >= entry.proof.len() as u64
+        } else {
+            same_file && stamp.settled() && entry.stamp == stamp
+        };
+        if reusable {
+            let mut prefix = vec![0u8; entry.proof.len()];
+            if file.read_exact(&mut prefix).is_ok() && prefix == entry.proof {
+                if let Ok(mut guard) = agy_child_cache().lock() {
+                    guard.tick = guard.tick.wrapping_add(1);
+                    let tick = guard.tick;
+                    if let Some(e) = guard.heads.get_mut(child_tx) {
+                        e.tick = tick;
+                    }
+                }
+                return entry.prompt;
+            }
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return String::new();
+            }
+        }
+    }
+
+    let mut bytes = Vec::new();
+    if file.take(max_bytes).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let proof_len = bytes.len().min(AGY_CHILD_PROOF_BYTES);
+    let proof = bytes[..proof_len].to_vec();
+    let truncated = bytes.len() as u64 == max_bytes && !bytes.ends_with(b"\n");
+    let head_slice = if truncated {
+        bytes.iter().rposition(|&b| b == b'\n').map_or(&[][..], |nl| &bytes[..=nl])
+    } else {
+        &bytes[..]
+    };
+    let mut prompt = String::new();
+    for raw_line in head_slice.split(|&b| b == b'\n').take(32) {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(trimmed) else { continue };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let source = obj.get("source").and_then(Value::as_str).unwrap_or("");
+        let is_brief = kind == "USER_INPUT" || (kind == "SYSTEM_MESSAGE" && source != "SYSTEM_SDK");
+        if is_brief {
+            if let Some(c) = obj.get("content").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                prompt = c.split(FLEET_TRAILER).next().unwrap_or(c).to_owned();
+                break;
+            }
+        }
+    }
+    let should_cache = !prompt.is_empty() || stamp.settled();
+    if should_cache {
+        if let Ok(mut guard) = agy_child_cache().lock() {
+            if !guard.heads.contains_key(child_tx) && guard.heads.len() >= AGY_CHILD_HEAD_CACHE_MAX {
+                if let Some(oldest) = guard.heads.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+                    guard.heads.remove(&oldest);
+                }
+            }
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            guard.heads.insert(
+                child_tx.to_path_buf(),
+                AgyTxHeadCached { dev, ino, proof, stamp, max_bytes, prompt: prompt.clone(), tick },
+            );
+        }
+    }
+    prompt
+}
+
+/// Extract target task row IDs (`task/N`) for one Antigravity child conversation from its descriptor
+/// (`<parent>/.system_generated/subagents/<cid>.json`: nested `/subagentDescriptor/role` + `workspaceUris`) and
+/// its first brief line in the transcript head (`USER_INPUT` or non-`SYSTEM_SDK` `SYSTEM_MESSAGE`, stripping
+/// `FLEET_TRAILER`). Uses [`crate::custody::brief_task_ids`] so descriptor roles scope the target row without
+/// leaking unrelated context rows from the prompt; an unreadable, oversize, or symlinked child transcript isolates
+/// its own row via the descriptor instead of failing the seat.
+fn agy_child_rows(parent_dir: Option<&Path>, child_tx: &Path, cid: Option<&str>, max_bytes: u64) -> Vec<String> {
+    let (mut desc, mut prompt, mut workspace_rows) = (String::new(), String::new(), Vec::new());
+    if let (Some(pdir), Some(cid)) = (parent_dir, cid) {
+        let desc_path = pdir.join(".system_generated/subagents").join(format!("{cid}.json"));
+        if let Some((d, p, w)) = read_agy_desc_cached(&desc_path) {
+            desc = d;
+            prompt = p;
+            workspace_rows = w;
+        }
+    }
+    if prompt.is_empty() {
+        prompt = read_agy_tx_brief_cached(child_tx, max_bytes);
+    }
+    let mut rows = crate::custody::brief_task_ids(&desc, &prompt);
+    for id in workspace_rows {
+        if !rows.contains(&id) {
+            rows.push(id);
+        }
+    }
+    rows
+}
+
+/// Lightweight Claude subagent running check when no planner `running` reader is bound: `meta.json` `finished: true`
+/// is not running; otherwise inspect the transcript tail for a finished tool-free assistant `end_turn`.
+fn claude_is_running(path: &Path, k: &Knobs) -> Option<bool> {
+    let meta_path = path.with_extension("meta.json");
+    if let Some(bytes) = read_head_prefix(&meta_path, 16 * 1024).ok()? {
+        if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&bytes) {
+            if doc.get("finished").and_then(Value::as_bool) == Some(true) {
+                return Some(false);
+            }
+        }
+    }
+    let (bytes, cut) = fs::read_no_follow(path, k.tail_bytes, true).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if cut && !lines.is_empty() {
+        lines.remove(0);
+    }
+    for line in lines.iter().rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { continue };
+        if obj.get("type").and_then(Value::as_str) == Some("assistant") {
+            let msg = obj.get("message").and_then(Value::as_object);
+            let stop = msg.and_then(|m| m.get("stop_reason")).and_then(Value::as_str);
+            let has_tool = msg
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")));
+            return Some(!(stop == Some("end_turn") && !has_tool));
+        }
+    }
+    Some(true)
+}
+
+/// [`running_helper_rows`] for a Devin seat, whose memo names its session and store instead of a transcript
+/// (`{session_id: "devin:<name>", store, since}`). None: the session is not Devin's. A half brief read fails closed
+/// (`Err`) naming the unread helpers so callers never mistake an incomplete scan for a complete set.
+fn devin_helper_rows(session: &Value, seat: &str, state_dir: Option<&Path>) -> Result<Option<BTreeMap<String, String>>, String> {
+    let (Some(id), Some(store)) = (
+        session.get("session_id").and_then(Value::as_str).and_then(|s| s.strip_prefix("devin:")),
+        session.get("store").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let since = session.get("since").and_then(Value::as_f64);
+    let got = fleetd_seats::devinlive::briefs_of(Path::new(store), id, since, state_dir)?;
+    if !got.is_complete() {
+        return Err(format!(
+            "devin store {store} session {id} brief read incomplete ({} read, unread: {})",
+            got.briefs.len(),
+            got.unread.join(", "),
+        ));
+    }
+    let mut owners = BTreeMap::new();
+    for h in got.briefs {
+        let task = h.task.split(FLEET_TRAILER).next().unwrap_or(&h.task);
+        for row in crate::custody::brief_task_ids(&h.title, task) {
+            owners.entry(row).or_insert_with(|| format!("in-agent helper {} of {seat}", h.agent));
+        }
+    }
+    Ok(Some(owners))
+}
+
+pub fn running_helper_rows(
+    session: Option<&Value>,
+    seat: &str,
+    now: f64,
+    k: &Knobs,
+    running: Option<&Running<'_>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let Some(session) = session else { return Ok(BTreeMap::new()) };
+    if let Some(rows) = devin_helper_rows(session, seat, None)? {
+        return Ok(rows);
+    }
+    let path = session.get("transcript_path").and_then(Value::as_str).unwrap_or("");
+    if path.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut owners = BTreeMap::new();
+    if is_agy(path) {
+        let normalized = agy_transcript_of(path);
+        let root_path = normalized.as_deref().unwrap_or(path);
+        let parent = Path::new(root_path);
+        let Some(parent_dir) = parent.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) else {
+            return Ok(owners);
+        };
+        let Some(brain) = parent_dir.parent() else {
+            return Ok(owners);
+        };
+        let verdicts = match running {
+            Some(read) => Some(read(session, now)?),
+            None => None,
+        };
+        let started = std::cell::LazyCell::new(|| agy_process(root_path).map(|(_, at, _)| at));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![(parent.to_path_buf(), parent_dir.to_path_buf(), 0usize)];
+        while let Some((cur_tx, cur_dir, depth)) = stack.pop() {
+            let ids = agy_ids_kept(&cur_tx, k)
+                .map_err(|why| format!("the agy subagent transcripts did not read ({why})"))?;
+            for cid in ids {
+                if !seen.insert(cid.clone()) {
+                    continue;
+                }
+                let child = brain.join(&cid).join(".system_generated/logs/transcript.jsonl");
+                let st = match std::fs::symlink_metadata(&child) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("the agy subagent transcripts did not read ({e})")),
+                    Ok(st) => st,
+                };
+                if now - mtime_of(&st) >= k.live_max_age_s {
+                    continue;
+                }
+                if depth < 4 && brain.join(&cid).join(".system_generated/subagents").is_dir() {
+                    stack.push((child.clone(), brain.join(&cid), depth + 1));
+                }
+                let alive = match &verdicts {
+                    Some(map) => map.get(&cid).is_some_and(|v| *v != Some(false)),
+                    None => agy_verdict(&cur_dir, &cid, &child, &st, *started, k) != Some(false),
+                };
+                if !alive {
+                    continue;
+                }
+                let head_cap = k.head_bytes.clamp(65_536, 131_072);
+                for row in agy_child_rows(Some(&cur_dir), &child, Some(&cid), head_cap) {
+                    owners.entry(row).or_insert_with(|| format!("in-agent helper {cid} of {seat}"));
+                }
+            }
+        }
+        return Ok(owners);
+    }
+    let Some(sess) = session_dir(session) else {
+        return Ok(owners);
+    };
+    let found = transcripts(&sess, now, k)?;
+    if found.is_empty() {
+        return Ok(owners);
+    }
+    let verdicts = match running {
+        Some(read) => Some(read(session, now)?),
+        None => None,
+    };
+    for f in found {
+        let alive = match &verdicts {
+            Some(map) => map.get(&f.id).copied().flatten() == Some(true),
+            None => claude_is_running(&f.path, k) == Some(true),
+        };
+        if !alive {
+            continue;
+        }
+        let mut desc = String::new();
+        let meta_path = f.path.with_extension("meta.json");
+        if let Some(bytes) = read_head_prefix(&meta_path, 16 * 1024)
+            .map_err(|e| format!("{} did not read ({e})", meta_path.display()))?
+        {
+            if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&bytes) {
+                if let Some(d) = doc.get("description").and_then(Value::as_str).map(str::trim) {
+                    desc = d.to_owned();
+                }
+            }
+        }
+        let prompt = read_head_prefix(&f.path, 32 * 1024)
+            .map_err(|e| format!("{} did not read ({e})", f.path.display()))?
+            .map(|b| {
+                let text = String::from_utf8_lossy(&b);
+                let first = text.lines().next().unwrap_or("");
+                fleetd_infra::json::decode::<Value>(first.as_bytes())
+                    .ok()
+                    .filter(Value::is_object)
+                    .map(|rec| brief_of(&rec))
+                    .unwrap_or_else(|| first.to_owned())
+            })
+            .unwrap_or_default();
+        let caller_prompt = prompt.split(FLEET_TRAILER).next().unwrap_or(&prompt);
+        for row in crate::custody::brief_task_ids(&desc, caller_prompt) {
+            owners.entry(row).or_insert_with(|| format!("in-agent helper {} of {seat}", f.id));
+        }
+    }
+    Ok(owners)
+}
 
 /// `(rows, why)` for one seat's session. `why` set means nothing could be read. Rows are newest spawn first.
 ///
@@ -512,24 +829,7 @@ pub fn seat_rows(
         .and_then(Value::as_str)
         .unwrap_or("");
     if is_agy(path) {
-        let (mut rows, why) = agy(path, now, k);
-        if why.is_some() {
-            return (rows, why);
-        }
-        // The verdicts the board, the spawn door and lane-fill count by: a helper waiting on its own task still runs.
-        let verdicts = match running(session, now) {
-            Ok(verdicts) => verdicts,
-            Err(why) => return (Vec::new(), Some(why)),
-        };
-        for row in &mut rows {
-            let Some(verdict) = row["id"].as_str().and_then(|id| verdicts.get(id).copied()) else { continue };
-            let (state, state_why) = agy_state(verdict);
-            row["running"] = json!(verdict);
-            row["ended_at"] = if verdict == Some(false) { row["mtime"].clone() } else { Value::Null };
-            row["state"] = json!(state);
-            row["state_why"] = json!(state_why);
-        }
-        return (rows, None);
+        return agy_with_running(path, now, k, Some((running, session)));
     }
     let Some(sess) = session_dir(session) else {
         return (
@@ -646,7 +946,7 @@ fn session_dir(payload: &Value) -> Option<PathBuf> {
     {
         return Some(here.join(sid));
     }
-    path.strip_suffix(".jsonl").map(PathBuf::from)
+    path.strip_suffix(".zst").unwrap_or(path).strip_suffix(".jsonl").map(PathBuf::from)
 }
 
 /// The transcript agy writes of the conversation `path` belongs to
@@ -699,6 +999,28 @@ pub fn normalize_agy_transcript_path(path: &str) -> std::borrow::Cow<'_, str> {
 
 fn is_agy(path: &str) -> bool {
     agy_transcript_of(path).is_some()
+}
+
+/// The process agy conversation `transcript` is open in, as (pid, epoch it started, its start ticks): the one that holds the
+/// flock on `<agy home>/presence/<id>.lock`. Its helpers live inside it and end with it, and agy writes no record of that:
+/// one that last wrote before this start runs nowhere. None when no process is proved to hold it.
+pub fn agy_process(transcript: &str) -> Option<(i64, f64, String)> {
+    use fleetd_seats::census::{started_at, ProcFs, RealProc};
+    let own = agy_transcript_of(transcript)?;
+    let folder = Path::new(&own).ancestors().nth(3)?;
+    let lock = folder.parent()?.parent()?.join("presence").join(format!("{}.lock", folder.file_name()?.to_str()?));
+    let pid = i32::try_from(fs::flock_holder(&lock)?).ok()?;
+    let proc = RealProc::default();
+    let ticks = proc.stat(pid).ok()??.starttime;
+    Some((i64::from(pid), started_at(&proc.root, ticks)?, ticks.to_string()))
+}
+
+/// An agy helper's running verdict where no census gave one: killed, ended with the process before `started`, or its tail's.
+fn agy_verdict(parent_dir: &Path, cid: &str, child: &Path, st: &std::fs::Metadata, started: Option<f64>, k: &Knobs) -> Option<bool> {
+    if agy_killed(parent_dir, cid, k) || started.is_some_and(|at| mtime_of(st) < at) {
+        return Some(false);
+    }
+    agy_is_running_kept(child, st, k)
 }
 
 const AGY_MAX_BYTES: u64 = 16 << 20;
@@ -754,20 +1076,43 @@ fn agy_is_running_kept(child_path: &Path, st: &std::fs::Metadata, k: &Knobs) -> 
     Some(running)
 }
 
+/// Progressive tail probe sizes for [`agy_is_running`] when caching is enabled (`read_cache_bytes > 0`):
+/// most AGY transcript records sit well inside 4 KiB, so probing 4 KiB -> 16 KiB -> `k.tail_bytes` cuts
+/// active append reads by up to 16x while returning the mathematically identical last complete JSON object.
+const AGY_TAIL_STEPS: [u64; 2] = [4 * 1024, 16 * 1024];
+
 fn agy_is_running(child_path: &Path, k: &Knobs) -> Option<bool> {
-    let (bytes, cut) = fs::read_no_follow(child_path, k.tail_bytes, true).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if cut && !lines.is_empty() {
-        lines.remove(0);
-    }
-    let mut last: Option<Map<String, Value>> = None;
-    for line in lines.iter().rev() {
-        if line.trim().is_empty() {
-            continue;
+    let mut steps = [0u64; 3];
+    let mut n_steps = 0usize;
+    if k.read_cache_bytes > 0 {
+        for &s in &AGY_TAIL_STEPS {
+            if s < k.tail_bytes {
+                steps[n_steps] = s;
+                n_steps += 1;
+            }
         }
-        if let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) {
-            last = Some(obj);
+    }
+    steps[n_steps] = k.tail_bytes;
+    n_steps += 1;
+
+    let mut last: Option<Map<String, Value>> = None;
+    for &step in &steps[..n_steps] {
+        let (bytes, cut) = fs::read_no_follow(child_path, step, true).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if cut && !lines.is_empty() {
+            lines.remove(0);
+        }
+        for line in lines.iter().rev() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) {
+                last = Some(obj);
+                break;
+            }
+        }
+        if last.is_some() || !cut {
             break;
         }
     }
@@ -790,6 +1135,18 @@ fn agy_state(running: Option<bool>) -> (&'static str, Option<&'static str>) {
 }
 
 fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
+    agy_with_running(path, now, k, None)
+}
+
+/// Shared AGY row builder: when `running` (`duty 10`'s incremental census) is provided, its verdict map is
+/// consulted first so children already judged by `running` skip redundant `agy_killed` and 64 KiB tail reads;
+/// any child absent from `verdicts` falls back to `agy_killed` / `agy_is_running_kept`.
+fn agy_with_running(
+    path: &str,
+    now: f64,
+    k: &Knobs,
+    running: Option<(&Running<'_>, &Value)>,
+) -> (Vec<Value>, Option<String>) {
     let normalized = agy_transcript_of(path);
     let path = normalized.as_deref().unwrap_or(path);
     let parent = Path::new(path);
@@ -810,7 +1167,7 @@ fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
             )
         }
     };
-    let mut out = Vec::new();
+    let mut recent = Vec::new();
     for id in ids {
         let (Some(parent_dir), Some(brain)) = (parent_dir, brain) else { continue };
         let child = brain
@@ -827,23 +1184,35 @@ fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
         if now - mtime >= k.live_max_age_s {
             continue;
         }
-        let running = if agy_killed(parent_dir, &id, k) {
-            Some(false)
-        } else {
-            agy_is_running_kept(&child, &st, k)
-        };
+        recent.push((id, parent_dir, child, st, mtime));
+    }
+    // The verdicts the board, the spawn door and lane-fill count by: a helper waiting on its own task still runs.
+    let verdicts = match running {
+        Some((read_running, session)) => match read_running(session, now) {
+            Ok(v) => Some(v),
+            Err(why) => return (Vec::new(), Some(why)),
+        },
+        None => None,
+    };
+    let started = std::cell::LazyCell::new(|| agy_process(path).map(|(_, at, _)| at));
+    let mut out = Vec::with_capacity(recent.len());
+    for (id, parent_dir, child, st, mtime) in recent {
+        let verdict = verdicts
+            .as_ref()
+            .and_then(|map| map.get(&id).copied())
+            .unwrap_or_else(|| agy_verdict(parent_dir, &id, &child, &st, *started, k));
         let spawned_at = st.ctime() as f64 + st.ctime_nsec() as f64 / 1e9;
         let age_s = (now - mtime).max(0.0) as i64;
-        let (state, state_why) = agy_state(running);
+        let (state, state_why) = agy_state(verdict);
         out.push(json!({
             "id": id,
             "agent": id,
             "label": id,
             "path": child.to_string_lossy(),
-            "running": running,
+            "running": verdict,
             "spawned_at": spawned_at,
             "mtime": mtime,
-            "ended_at": (running == Some(false)).then_some(mtime),
+            "ended_at": (verdict == Some(false)).then_some(mtime),
             "age_s": age_s,
             "age_min": mins(now - spawned_at),
             "lane": true,
@@ -1049,6 +1418,7 @@ fn transcripts(sess: &Path, now: f64, k: &Knobs) -> Result<Vec<Found>, String> {
                 ))
             }
         };
+        let mut by_id: BTreeMap<String, (PathBuf, std::fs::Metadata, bool)> = BTreeMap::new();
         for e in rd {
             let e = e.map_err(|err| {
                 format!(
@@ -1057,9 +1427,10 @@ fn transcripts(sess: &Path, now: f64, k: &Knobs) -> Result<Vec<Found>, String> {
                 )
             })?;
             let name = e.file_name().to_string_lossy().into_owned();
-            if !(name.starts_with("agent-") && name.ends_with(".jsonl")) {
+            let Some(stem) = fleetd_infra::transcript::stem(&name).and_then(|s| s.strip_prefix("agent-")) else {
                 continue;
-            }
+            };
+            let packed = name.ends_with(".zst");
             let meta = match e.metadata() {
                 Ok(meta) => meta,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -1073,8 +1444,17 @@ fn transcripts(sess: &Path, now: f64, k: &Knobs) -> Result<Vec<Found>, String> {
             if now - mtime_of(&meta) >= k.live_max_age_s {
                 continue;
             }
+            let id = format!("{prefix}{stem}");
+            match by_id.get(&id) {
+                Some((_, _, false)) if packed => continue,
+                _ => {
+                    by_id.insert(id, (e.path(), meta, packed));
+                }
+            }
+        }
+        for (id, (path, meta, _)) in by_id {
             let ident = if meta.ino() == 0 {
-                e.path().to_string_lossy().into_owned()
+                path.to_string_lossy().into_owned()
             } else {
                 format!("{}:{}", meta.dev(), meta.ino())
             };
@@ -1082,15 +1462,7 @@ fn transcripts(sess: &Path, now: f64, k: &Knobs) -> Result<Vec<Found>, String> {
                 continue;
             }
             seen.insert(ident, ());
-            let id = format!(
-                "{prefix}{}",
-                &name["agent-".len()..name.len() - ".jsonl".len()]
-            );
-            out.push(Found {
-                id,
-                path: e.path(),
-                meta,
-            });
+            out.push(Found { id, path, meta });
         }
     }
     Ok(out)
@@ -1119,7 +1491,7 @@ struct HeadProof {
 }
 
 fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool, HeadProof) {
-    let meta_path = path.with_extension("meta.json"); // agent-x.jsonl -> agent-x.meta.json
+    let meta_path = fleetd_infra::transcript::plain_name(path).with_extension("meta.json"); // agent-x.jsonl[.zst] -> agent-x.meta.json
     let mut whole = true;
     let doc = match read_capped(&meta_path, 65536) {
         Ok(Some(b)) => fleetd_infra::json::decode::<Value>(&b).unwrap_or_else(|_| {
@@ -1144,16 +1516,27 @@ fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool, HeadProof) {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let packed = fleetd_infra::transcript::is_packed(path);
     let mut over_cap = false;
-    let head = match read_capped(path, head_bytes) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            over_cap = true;
-            Vec::new()
+    let head = if packed {
+        match fleetd_infra::transcript::head(path, head_bytes) {
+            Ok(b) => b,
+            Err(_) => {
+                whole = false;
+                Vec::new()
+            }
         }
-        Err(_) => {
-            whole = false;
-            Vec::new()
+    } else {
+        match read_capped(path, head_bytes) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                over_cap = true;
+                Vec::new()
+            }
+            Err(_) => {
+                whole = false;
+                Vec::new()
+            }
         }
     };
     let first_nl = head.iter().position(|&b| b == b'\n');
@@ -1193,7 +1576,7 @@ fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool, HeadProof) {
     } else {
         head.len() as u64
     };
-    let append_stable = whole && (over_cap || (first_nl.is_some() && first_line_ts));
+    let append_stable = !packed && whole && (over_cap || (first_nl.is_some() && first_line_ts));
     let prefix_usize = (prefix_len as usize).min(head.len());
     let head_take = prefix_usize.min(HEAD_PROOF_HEAD_BYTES);
     let proof_head = head[..head_take].to_vec();
@@ -1955,7 +2338,7 @@ fn kept_agent(id: &str, path: &Path, ident: Ident, k: &Knobs) -> Arc<Agent> {
     if cap == 0 {
         return Arc::new(load(id, path, k.head_bytes).0);
     }
-    let meta = match std::fs::symlink_metadata(path.with_extension("meta.json")) {
+    let meta = match std::fs::symlink_metadata(fleetd_infra::transcript::plain_name(path).with_extension("meta.json")) {
         Ok(m) => Some(Some(Ident::of(&m))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
         Err(_) => None,
@@ -1999,6 +2382,22 @@ fn kept_agent(id: &str, path: &Path, ident: Ident, k: &Knobs) -> Arc<Agent> {
 }
 
 fn tail_facts_full(path: &Path, k: &Knobs) -> Option<TailRead> {
+    if fleetd_infra::transcript::is_packed(path) {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let (bytes, cut) = fleetd_infra::transcript::tail(path, k.tail_bytes).ok()?;
+        let (facts, text_off, at_off) = tail_walk_offsets(&bytes, 0, cut);
+        return Some(TailRead {
+            facts: Arc::new(facts),
+            ident: Ident::of(&meta),
+            cursor: 0,
+            proof: Vec::new(),
+            text_off,
+            at_off,
+        });
+    }
     let (bytes, cut, meta) = fs::read_no_follow_meta(path, k.tail_bytes, true).ok()?;
     let fend = meta.len();
     let read_start = if cut { fend.saturating_sub(k.tail_bytes) } else { 0 };
@@ -2558,19 +2957,10 @@ fn ref_sha(common: &Path, reference: &str) -> Option<String> {
             return Some(loose.to_owned());
         }
     }
-    let packed = read_text(&common.join("packed-refs"), 1 << 20).unwrap_or_default();
-    for line in packed.lines() {
-        let mut parts = line.splitn(2, ' ');
-        let sha = parts.next().unwrap_or("");
-        let name = parts.next().unwrap_or("").trim();
-        if name == reference
-            && (40..=64).contains(&sha.len())
-            && sha.chars().all(|c| c.is_ascii_hexdigit())
-        {
-            return Some(sha.to_owned());
-        }
+    match fleetd_infra::revlist_cache::lookup_packed_ref_status(common, reference) {
+        fleetd_infra::revlist_cache::PackedRefStatus::Resolved(sha) => Some(sha),
+        _ => None,
     }
-    None
 }
 
 fn reflog(path: &Path) -> Vec<(f64, String, String, String)> {
@@ -3530,6 +3920,24 @@ mod hardening_tests {
         assert_eq!(by_id["c-unread"]["running"], Value::Null, "{by_id:?}");
         assert_eq!(by_id["c-unread"]["state"], json!(UNKNOWN));
 
+        // danger: refusal: a row whose helper ended with its agy process is "already worked" to nobody. This test's own
+        // process holds the conversation's lock, and c-working last wrote before it started.
+        let brief = json!({"type": "USER_INPUT", "content": "Work on task/31234"});
+        let step = json!({"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run"}]});
+        let cut = mk_child("c-working", &format!("{brief}\n{step}\n"));
+        let session = json!({"transcript_path": canonical.to_string_lossy()});
+        let held_rows = || running_helper_rows(Some(&session), "neon", now, &k, None).unwrap().into_keys().collect::<Vec<_>>();
+        std::fs::File::options().write(true).open(&cut).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10_800)).unwrap();
+        assert_eq!(held_rows(), ["task/31234"], "whose process it was is not known: it holds its row");
+        std::fs::create_dir_all(dir.join("presence")).unwrap();
+        let lock = fs::LockGuard::try_exclusive(&dir.join("presence/parent-cid.lock")).unwrap();
+        assert!(held_rows().is_empty(), "it ended with the process before this one");
+        let (rows, _) = seat_rows(Some(&session), "neon", now, &k, false, &running);
+        assert!(rows.iter().any(|r| r["id"] == "c-working" && r["running"] == false), "{rows:?}");
+        std::fs::write(&cut, format!("{brief}\n{step}\n")).unwrap();
+        assert_eq!(held_rows(), ["task/31234"], "a helper of the living process holds its row");
+        drop(lock);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3581,6 +3989,173 @@ mod hardening_tests {
             assert_eq!(rows[0]["running"], json!(true));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: reached-people: a seat is told over and over to start a second helper on a row its helper works.
+    #[test]
+    fn a_devin_seats_running_helpers_hold_the_rows_their_spawn_names() {
+        let dir = std::env::temp_dir().join(format!("g5-lane-census-devin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let store = dir.join("sessions.db");
+        let con = rusqlite::Connection::open(&store).unwrap();
+        con.execute_batch(
+            "create table sessions (id text primary key);
+             create table subagent_heads (session_id text, agent_id text, chain_node_id integer, updated_at integer,
+                 primary key (session_id, agent_id));
+             create table message_nodes (session_id text, node_id integer, chat_message text, unique (session_id, node_id));
+             create table tool_call_state (session_id text, tool_call_id text, tool_call_json text,
+                 primary key (session_id, tool_call_id));",
+        )
+        .unwrap();
+        let node = |n: i64, msg: Value| {
+            con.execute("insert into message_nodes values ('metal', ?1, ?2)", rusqlite::params![n, msg.to_string()]).unwrap();
+        };
+        let spawn = |n: i64, agent: &str, title: &str, task: &str| {
+            let call = format!("call-{agent}");
+            let doc = json!({"toolCallId": call, "rawInput": {"title": title, "task": task, "is_background": true}});
+            con.execute("insert into tool_call_state values ('metal', ?1, ?2)", rusqlite::params![call, doc.to_string()]).unwrap();
+            node(n, json!({"role": "tool", "tool_call_id": call, "content": format!("Background subagent started with agent_id={agent}")}));
+        };
+        let head = |agent: &str, n: i64| {
+            con.execute("insert into subagent_heads values ('metal', ?1, ?2, 2000)", rusqlite::params![agent, n]).unwrap();
+            node(n, json!({"role": "assistant", "tool_calls": [{"id": "x"}]}));
+        };
+        let tx = con.unchecked_transaction().unwrap();
+        spawn(1, "a1", "14871 edit-blind-spot cure", "Mend the edit guard.");
+        spawn(2, "a2", "14900 finished one", "Done work.");
+        spawn(3, "a3", "cure the census", &format!("Work row task/24802.\n{FLEET_TRAILER}\ntask/14999"));
+        node(4, json!({"role": "system", "content": "<subagent_completion_notification> [Background subagent with agent_id=a2 completed]"}));
+        // The parent has talked on since, so the start notices are many steps back.
+        for n in 100..2100 {
+            node(n, json!({"role": "user", "content": "Background subagent started with agent_id=a1 (quoted, not a result)"}));
+        }
+        head("a1", 2100);
+        head("a3", 2101);
+        con.execute("update message_nodes set chat_message = ?1 where node_id = 4", [json!({"role": "system", "content": "Subagent agent_id=a2 completed"}).to_string()]).unwrap();
+        con.execute("insert into subagent_heads values ('metal', 'a2', 3, 2000)", []).unwrap();
+        tx.commit().unwrap();
+
+        let session = json!({"session_id": "devin:metal", "store": store.to_string_lossy(), "since": 1000.0});
+        let k = Knobs::of(&Map::new()).unwrap();
+        let mut got = BTreeMap::new();
+        for _ in 0..20 {
+            got = running_helper_rows(Some(&session), "dv", 2000.0, &k, None).unwrap();
+            if got.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), vec!["task/24802", "task/24871"], "{got:?}");
+        assert_eq!(got["task/24871"], "in-agent helper a1 of dv");
+
+        // The lane-fill read, from the seat's memo.
+        let memo = json!({"v": 1, "seat": "dv", "at": 2000.0, "subagents": session});
+        std::fs::write(dir.join(".state/stopguard-slots-dv.json"), memo.to_string()).unwrap();
+        let rows = living_in_app_helper_rows(&dir, "dv", 2001.0, None).unwrap();
+        assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec!["task/24802".to_owned(), "task/24871".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: reached-people: crashed pre-restart Devin helpers hold rows forever when memo_state drops top-level since.
+    #[test]
+    fn devin_top_level_since_drops_pre_restart_helpers_and_half_read_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("g5-lane-census-devin-14843-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let store = dir.join("sessions.db");
+        let con = rusqlite::Connection::open(&store).unwrap();
+        con.execute_batch(
+            "create table sessions (id text primary key);
+             create table subagent_heads (session_id text, agent_id text, chain_node_id integer, updated_at real,
+                 primary key (session_id, agent_id));
+             create table message_nodes (session_id text, node_id integer, parent_node_id integer, chat_message text,
+                 unique (session_id, node_id));
+             create table tool_call_state (session_id text, tool_call_id text, tool_call_json text,
+                 primary key (session_id, tool_call_id));",
+        )
+        .unwrap();
+        let tx = con.unchecked_transaction().unwrap();
+        tx.execute("insert into tool_call_state values ('metal', 'call-old', ?)", [json!({"rawInput": {"title": "task/24111", "task": "Old."}}).to_string()]).unwrap();
+        tx.execute("insert into message_nodes values ('metal', 10, null, ?)", [json!({"role": "system", "content": "subagent"}).to_string()]).unwrap();
+        tx.execute("insert into message_nodes values ('metal', 15, 9, ?)", [json!({"role": "tool", "tool_call_id": "call-old", "content": "Background subagent started with agent_id=dead_old"}).to_string()]).unwrap();
+        tx.execute("insert into message_nodes values ('metal', 20, 10, ?)", [json!({"role": "tool", "content": "crash"}).to_string()]).unwrap();
+        tx.execute("insert into subagent_heads values ('metal', 'dead_old', 20, 1000.0)", []).unwrap();
+        tx.execute("insert into tool_call_state values ('metal', 'call-new', ?)", [json!({"rawInput": {"title": "task/24222", "task": "New."}}).to_string()]).unwrap();
+        tx.execute("insert into message_nodes values ('metal', 30, null, ?)", [json!({"role": "system", "content": "subagent"}).to_string()]).unwrap();
+        tx.execute("insert into message_nodes values ('metal', 35, 29, ?)", [json!({"role": "tool", "tool_call_id": "call-new", "content": "Background subagent started with agent_id=live_new"}).to_string()]).unwrap();
+        tx.execute("insert into message_nodes values ('metal', 40, 30, ?)", [json!({"role": "tool", "content": "work"}).to_string()]).unwrap();
+        tx.execute("insert into subagent_heads values ('metal', 'live_new', 40, 1900.0)", []).unwrap();
+        tx.commit().unwrap();
+        let memo = json!({"v": 1, "seat": "dv", "at": 2000.0, "since": 1500.0, "subagents": {"session_id": "devin:metal", "store": store.to_string_lossy()}});
+        std::fs::write(dir.join(".state/stopguard-slots-dv.json"), memo.to_string()).unwrap();
+        let rows = living_in_app_helper_rows(&dir, "dv", 2001.0, None).unwrap();
+        assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec!["task/24222".to_owned()]);
+        // Missing tool_call_state row on a minimal schema (no parent_node_id) must fail closed, never silent empty.
+        let half_store = dir.join("half.db");
+        let con2 = rusqlite::Connection::open(&half_store).unwrap();
+        con2.execute_batch(
+            "create table subagent_heads (session_id text, agent_id text, chain_node_id integer, updated_at real);
+             create table message_nodes (session_id text, node_id integer, chat_message text, unique (session_id, node_id));
+             create table tool_call_state (session_id text, tool_call_id text, tool_call_json text);",
+        ).unwrap();
+        con2.execute("insert into message_nodes values ('m', 1, ?)", [json!({"role": "tool", "tool_call_id": "missing-tc", "content": "Background subagent started with agent_id=a1"}).to_string()]).unwrap();
+        con2.execute("insert into message_nodes values ('m', 2, ?)", [json!({"role": "tool", "content": "run"}).to_string()]).unwrap();
+        con2.execute("insert into subagent_heads values ('m', 'a1', 2, 2000.0)", []).unwrap();
+        let sess = json!({"session_id": "devin:m", "store": half_store.to_string_lossy()});
+        let err = running_helper_rows(Some(&sess), "dv", 2001.0, &Knobs::of(&Map::new()).unwrap(), None).unwrap_err();
+        assert!(err.contains("incomplete") && err.contains("a1"), "half read must fail closed naming a1: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_zst_subagent_transcript_reads_agent_and_tail_14274() {
+        use fleetd_infra::transcript::stored_frame;
+        let dir = std::env::temp_dir().join(format!("g5-lane-census-zst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sess = dir.join("sess-1");
+        let sub = sess.join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            session_dir(&json!({"transcript_path": dir.join("sess-1.jsonl.zst")})),
+            Some(sess.clone()),
+            "session_dir must strip .jsonl.zst when session_id is omitted"
+        );
+        std::fs::write(
+            sub.join("agent-p1.meta.json"),
+            json!({"description": "packed helper", "agentType": "builder"}).to_string(),
+        )
+        .unwrap();
+        let first = json!({
+            "type": "user",
+            "timestamp": "2026-12-25T10:00:00Z",
+            "cwd": "/tmp/work",
+            "message": {"content": "Fix task/24274 on lane/zst-test"}
+        });
+        let last = json!({
+            "type": "assistant",
+            "timestamp": "2026-12-25T10:05:00Z",
+            "message": {"content": [{"type": "text", "text": "packed answer"}]}
+        });
+        let plain = format!("{first}\n{last}\n");
+        let packed = sub.join("agent-p1.jsonl.zst");
+        std::fs::write(&packed, stored_frame(plain.as_bytes())).unwrap();
+        let k = Knobs::of(&Map::new()).unwrap();
+        let now = mtime_of(&std::fs::metadata(&packed).unwrap()) + 10.0;
+        let found = transcripts(&sess, now, &k).expect("transcripts");
+        assert_eq!(found.len(), 1, "packed subagent must be discovered: {}", found.len());
+        assert_eq!(found[0].id, "p1");
+        let agent = kept_agent(&found[0].id, &found[0].path, Ident::of(&found[0].meta), &k);
+        assert_eq!(agent.label, "packed helper");
+        assert_eq!(agent.row.as_deref(), Some("14274"));
+        let facts = kept_facts(&found[0].path, Ident::of(&found[0].meta), &k).expect("tail facts");
+        assert_eq!(facts.text.as_deref(), Some("packed answer"));
+        assert_eq!(facts.at.as_deref(), Some("2026-12-25T10:05:00Z"));
+        // Corrupt packed transcript must fail closed (None tail, whole=false) instead of silent wrong text.
+        std::fs::write(&packed, b"corrupt-zst").unwrap();
+        let (_, whole, _) = load("p1", &packed, k.head_bytes);
+        assert!(!whole, "corrupt packed head must mark whole=false");
+        assert!(tail_facts_full(&packed, &k).is_none(), "corrupt packed tail must fail closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

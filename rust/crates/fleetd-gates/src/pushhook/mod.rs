@@ -1,6 +1,5 @@
-//! The push-tests rung as the pre-push hook runs it (`push-tests`), and the fix-door custody grammar.
+//! The push-tests rung as the pre-push hook runs it (`push-tests`).
 
-pub mod custody;
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};

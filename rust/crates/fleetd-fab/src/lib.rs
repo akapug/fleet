@@ -15,15 +15,15 @@ mod testwait;
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fab: jobs, nodes, placement, execution";
 
-pub mod accepts; pub mod client_cli; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
+pub mod accepts; pub mod client_cli; pub mod cold_outputs; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
 pub mod write_rate;
-pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod incremental; pub mod job_tmp; pub mod jobmeter; pub mod kind_identity; pub mod programs;
+pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod fabtest_trial; pub mod incremental; pub mod job_tmp; pub mod job_view; pub mod jobmeter; pub mod kind_identity; pub mod programs;
 pub mod measured_speed;
 mod node_defaults;
 mod own_cores;
 pub mod node_gc;
 pub mod node_gc_classes;
-pub mod event_ledger; pub mod gate_calm; pub mod job_kinds; pub mod grant_release; pub mod reserves; pub mod light_node; pub mod land_bridge;
+pub mod event_ledger; pub mod gate_calm; pub mod job_kinds; pub mod grant_release; pub mod reserves; pub mod light_node;
 pub mod run_history;
 pub mod pass_overs;
 pub mod queue_waits;
@@ -32,11 +32,10 @@ pub mod retention; pub mod rows; pub mod spec_text;
 mod requirements;
 pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_reboot; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
 pub mod policy_file; pub mod project_config; pub mod site_settings; pub mod relay; pub mod route_read; pub mod scoreboard; pub mod server; pub mod sources; pub mod sqlite_store;
-mod reds_first; pub mod start_use; pub mod storage; pub mod store; pub mod test_options; pub mod wire;
+mod reds_first; pub mod start_use; pub(crate) mod visit; pub mod storage; pub mod store; pub mod test_options; pub mod wire;
 
 pub use fleetd_infra::crypto::base64_encode;
 use crate::engine::{Executor, JobEngine, LocalProcessExecutor};
-pub use crate::land_bridge::GateLandBridge;
 use crate::policy::PolicyEngine;
 use crate::probe::{LocalHostProber, NodeProbeRunner, NodeProber};
 use crate::server::{RpcContext, RpcDispatcher};
@@ -234,7 +233,15 @@ pub fn priority_rank(priority: &str) -> usize {
     PRIORITY_ORDER.iter().position(|c| *c == p).unwrap_or(PRIORITY_ORDER.len())
 }
 
+/// The made clock of tests/placement_day.rs, in epoch ms; 0: the real one. A release build reads the real one alone.
+#[doc(hidden)]
+pub static MADE_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn now_ms() -> u64 {
+    if cfg!(debug_assertions) {
+        let made = MADE_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if made > 0 { return made; }
+    }
     fleetd_infra::time::unix_now_ns()
         .filter(|&ns| ns > 0)
         .map(|ns| (ns / 1_000_000) as u64)
@@ -491,9 +498,16 @@ impl FabConfig {
         self.extra.get("node.scheduler_reserve_threads").or_else(|| self.extra.get("scheduler_reserve_threads"))
             .and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(self.scheduler_reserve_threads)
     }
-    /// Resolve core reserve for `host` from `fab.land_reserve` (exact host, then `*`,
-    /// falling back to `land_reserve_cores` when `land_reserve` is empty).
-    pub fn land_reserve_cores_for(&self, host: &str) -> u32 {
+    /// `fab.land_reserve` or `fab.land_disk_reserve_gb` as config.set holds it now; None: as fabd started with it.
+    pub(crate) fn live_reserve_words<T: std::str::FromStr + PartialOrd + From<u8>>(settings: &BTreeMap<String, Value>, key: &str) -> Option<BTreeMap<String, T>> {
+        settings.get(key).and_then(|v| daemon::parse_reserve_words(key, v).ok())
+    }
+    /// Resolve core reserve for `host` from `fab.land_reserve`, live (exact host, then `*`, else none),
+    /// falling back to `land_reserve_cores` when `land_reserve` is empty at start.
+    pub fn land_reserve_cores_for(&self, settings: &BTreeMap<String, Value>, host: &str) -> u32 {
+        if let Some(words) = Self::live_reserve_words::<u32>(settings, "fab.land_reserve") {
+            return words.get(host).or_else(|| words.get(LAND_RESERVE_WILDCARD_HOST)).copied().unwrap_or(0);
+        }
         if self.land_reserve.is_empty() { self.land_reserve_cores }
         else { self.land_reserve.get(host).or_else(|| self.land_reserve.get(LAND_RESERVE_WILDCARD_HOST)).copied().unwrap_or(0) }
     }
@@ -501,9 +515,11 @@ impl FabConfig {
     /// Explicit `<host>=<gb>` matches its node directly; wildcard `*=<gb>` applies
     /// only to nodes holding a nonzero `fab.land_reserve` core hold; empty disables. Placement holds the largest end
     /// use the scratch book measured of a land-class kind under it, capped at half the disk above the floor (engine land_disk_reserve_on).
-    pub fn land_disk_reserve_gb_for(&self, host: &str) -> u64 {
-        if let Some(&gb) = self.land_disk_reserve_gb.get(host) { return gb; }
-        if self.land_reserve_cores_for(host) > 0 { if let Some(&gb) = self.land_disk_reserve_gb.get(LAND_RESERVE_WILDCARD_HOST) { return gb; } }
+    pub fn land_disk_reserve_gb_for(&self, settings: &BTreeMap<String, Value>, host: &str) -> u64 {
+        let live = Self::live_reserve_words::<u64>(settings, "fab.land_disk_reserve_gb");
+        let words = live.as_ref().unwrap_or(&self.land_disk_reserve_gb);
+        if let Some(&gb) = words.get(host) { return gb; }
+        if self.land_reserve_cores_for(settings, host) > 0 { if let Some(&gb) = words.get(LAND_RESERVE_WILDCARD_HOST) { return gb; } }
         0
     }
     pub fn for_dir(data_dir: impl Into<PathBuf>) -> Self { let dir = data_dir.into(); Self { socket_path: dir.join(DEFAULT_SOCKET_FILE_NAME), data_dir: dir, ..Self::default() } }
@@ -623,57 +639,6 @@ impl From<serde_json::Error> for FabError { fn from(err: serde_json::Error) -> S
 impl From<WireFrameError> for FabError { fn from(err: WireFrameError) -> Self { Self::bad_request(format!("wire error: {err}")) } }
 
 // ---------------------------------------------------------------------------
-// Duty 4 LandBridge seam
-// ---------------------------------------------------------------------------
-
-/// Trait seam implemented by Duty 4 (gates, land, Judge, keeper, pushhook).
-/// All land/PR/agreement/trunk/module/select/patch RPCs (and `job.submit kind=LAND`) delegate here.
-pub trait LandBridge: Send + Sync {
-    fn handle(&self, op: &str, actor: &str, params: &Value) -> Result<Value, FabError>;
-
-    /// Execute an already-authorized Duty 4 op bound to the `(declaration_version, scope)`
-    /// snapshot observed at authorization time.
-    fn handle_bound(
-        &self,
-        op: &str,
-        actor: &str,
-        params: &Value,
-        _expected_declaration_version: Option<u64>,
-        _expected_scope: Option<(String, String)>,
-    ) -> Result<Value, FabError> {
-        self.handle(op, actor, params)
-    }
-
-    /// Server-owned `(project, repo)` scope for a declared trunk, if known to this bridge.
-    fn trunk_scope(&self, _trunk: &str) -> Option<(String, String)> {
-        None
-    }
-
-    /// Server-owned `(project, repo, declaration_version)` binding for a declared trunk.
-    fn trunk_scope_version(&self, trunk: &str) -> Option<(String, String, u64)> {
-        self.trunk_scope(trunk).map(|(p, r)| (p, r, 0))
-    }
-
-    /// Execute a commandless `job.submit` with `kind == "LAND"` directly through the land coordinator.
-    #[allow(clippy::too_many_arguments)] // each argument is a distinct binding from the RPC layer
-    fn submit_land_job(
-        &self,
-        _actor: &str,
-        _project: &str,
-        _repo: &str,
-        _tip: &str,
-        _attempt: &str,
-        _source_bare_path: Option<PathBuf>,
-        _params: &Value,
-    ) -> Result<Value, FabError> {
-        Err(FabError::new(
-            ErrorCode::Unavailable,
-            "land bridge does not support job.submit kind=LAND",
-        ))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // FabService: lifecycle (init / serve / drain / RPC dispatch)
 // ---------------------------------------------------------------------------
 
@@ -715,7 +680,7 @@ enum ConnCred {
 pub struct FabService {
     config: FabConfig, store: Arc<Mutex<Box<dyn FabStore>>>, policy: Arc<PolicyEngine>, engine: Arc<JobEngine>,
     sources: Arc<SourceStore>, storage: Arc<StorageManager>,
-    land_bridge: Option<Arc<dyn LandBridge>>, probe_runner: Arc<NodeProbeRunner>, node_runner: Arc<node_runner::NodeRunner>,
+    probe_runner: Arc<NodeProbeRunner>, node_runner: Arc<node_runner::NodeRunner>,
     draining: Arc<AtomicBool>, draining_refusals: Arc<(Mutex<u64>, Condvar)>,
     inventory_error: Mutex<Option<(String, String)>>,
     admission_closed: Arc<AtomicBool>, admission_reason: Arc<Mutex<Option<String>>>,
@@ -738,7 +703,7 @@ pub struct FabService {
 }
 
 impl FabService {
-    fn default_parts(config: &FabConfig, snapshot: &crate::store::StoreSnapshot) -> Result<(Arc<dyn Executor>, Arc<GateLandBridge>), FabError> {
+    fn default_executor(config: &FabConfig, snapshot: &crate::store::StoreSnapshot) -> Arc<dyn Executor> {
         let art_err_exit = effective_artifact_error_exit(
             snapshot.settings.get("artifact.error_exit"),
             config.extra.get("artifact.error_exit"),
@@ -752,8 +717,16 @@ impl FabService {
                 .with_local_host_only(config.local_executor_host.clone())
                 .with_artifact_error_exit(art_err_exit),
         );
+        let local = match visit::VisitExecutor::from_config(config) {
+            Some(visits) => {
+                let both = node_runner::CompositeExecutor::new(local, Some(Arc::new(visits)));
+                for node in snapshot.nodes.values() { let _ = both.handles_node(node); }
+                Arc::new(both) as Arc<dyn Executor>
+            }
+            None => local,
+        };
         let nr_cfg = node_runner::NodeRunnerConfig::from_fab_config(config);
-        let executor: Arc<dyn Executor> = if !nr_cfg.ssh_cmd.is_empty() {
+        if !nr_cfg.ssh_cmd.is_empty() {
             let remote: Arc<dyn Executor> = Arc::new(node_runner::NodeRunnerExecutor::from_fab_config(
                 config,
                 nr_cfg,
@@ -766,9 +739,7 @@ impl FabService {
             Arc::new(comp)
         } else {
             local
-        };
-        let land_bridge = Arc::new(GateLandBridge::with_receipt_store(config.data_dir.join("land_receipts.json"))?);
-        Ok((executor, land_bridge))
+        }
     }
 
     pub fn open(mut config: FabConfig) -> Result<Self, FabError> {
@@ -788,30 +759,23 @@ impl FabService {
     }
 
     pub fn with_store(config: FabConfig, store: Box<dyn FabStore>) -> Result<Self, FabError> {
-        let (executor, land_bridge) = Self::default_parts(&config, store.snapshot())?;
-        Self::with_components(config, store, executor, land_bridge)
+        let executor = Self::default_executor(&config, store.snapshot());
+        Self::with_components(config, store, executor)
     }
 
-    /// Construct a `FabService` with custom store, executor, or Duty 4 `LandBridge`.
-    pub fn with_components(config: FabConfig, store: Box<dyn FabStore>, executor: Arc<dyn Executor>, land_bridge: Arc<dyn LandBridge>) -> Result<Self, FabError> {
+    /// Construct a `FabService` with custom store and executor.
+    pub fn with_components(config: FabConfig, store: Box<dyn FabStore>, executor: Arc<dyn Executor>) -> Result<Self, FabError> {
         let prober: Arc<dyn NodeProber> = Arc::new(LocalHostProber::for_config(&config));
-        Self::with_optional_bridge_and_prober(config, store, executor, Some(land_bridge), prober)
+        Self::with_executor_and_prober(config, store, executor, prober)
     }
 
     /// Construct a `FabService` on `store` with a custom `NodeProber` (e.g. remote/test prober).
     pub fn with_prober(config: FabConfig, store: Box<dyn FabStore>, prober: Arc<dyn NodeProber>) -> Result<Self, FabError> {
-        let (executor, land_bridge) = Self::default_parts(&config, store.snapshot())?;
-        Self::with_optional_bridge_and_prober(config, store, executor, Some(land_bridge), prober)
+        let executor = Self::default_executor(&config, store.snapshot());
+        Self::with_executor_and_prober(config, store, executor, prober)
     }
 
-    /// Construct a `FabService` with no Duty 4 `LandBridge` attached; any land RPC
-    /// refuses explicitly by name (`missing_land_bridge` / `Unavailable`).
-    pub fn without_land_bridge(config: FabConfig, store: Box<dyn FabStore>, executor: Arc<dyn Executor>) -> Result<Self, FabError> {
-        let prober: Arc<dyn NodeProber> = Arc::new(LocalHostProber::for_config(&config));
-        Self::with_optional_bridge_and_prober(config, store, executor, None, prober)
-    }
-
-    fn with_optional_bridge_and_prober(config: FabConfig, store: Box<dyn FabStore>, executor: Arc<dyn Executor>, land_bridge: Option<Arc<dyn LandBridge>>, prober: Arc<dyn NodeProber>) -> Result<Self, FabError> {
+    fn with_executor_and_prober(config: FabConfig, store: Box<dyn FabStore>, executor: Arc<dyn Executor>, prober: Arc<dyn NodeProber>) -> Result<Self, FabError> {
         std::fs::create_dir_all(&config.data_dir)?;
         let sources = Arc::new(SourceStore::new(config.data_dir.join("repos"), config.data_dir.join("inputs"), config.input_blob_store_max_bytes, config.state_file_mode)?
             .with_input_limits(config.input_max_bytes, config.input_retention_min, config.input_store_min_free_gb));
@@ -846,7 +810,7 @@ impl FabService {
         let node_gc = Arc::new(node_gc::NodeGcBook::new(&config));
         let retention = Arc::new(retention::Retention::new(&config, Arc::clone(&store_arc), Arc::clone(&sources), fleetd_infra::time::clock_synced));
         let mut svc = Self {
-            config, store: store_arc, policy, engine, sources, storage, land_bridge, probe_runner, node_runner,
+            config, store: store_arc, policy, engine, sources, storage, probe_runner, node_runner,
             draining: Arc::new(AtomicBool::new(false)), draining_refusals: Arc::new((Mutex::new(0), Condvar::new())),
             inventory_error: Mutex::new(None),
             admission_closed: Arc::new(AtomicBool::new(false)), admission_reason: Arc::new(Mutex::new(None)),
@@ -961,7 +925,6 @@ impl FabService {
             engine: &self.engine,
             sources: &self.sources,
             storage: &self.storage,
-            land_bridge: self.land_bridge.as_ref(),
             conn_accounting: &self.conn_accounting,
             writes_under_way: &self.writes_under_way,
             admission_closed: &self.admission_closed,
@@ -1292,7 +1255,9 @@ impl FabService {
             if turn.over || self.is_draining() || (members.is_empty() && turn.frames.is_empty() && now >= idle_until) { return Ok(()); }
             let mut look: std::collections::BTreeSet<u64> = members.iter().filter(|(id, m)| m.until <= now || turn.ready.contains(*id)).map(|(id, _)| *id).collect();
             let mut answers: Vec<(u64, Result<Value, FabError>)> = Vec::new();
-            let as_job = |job: &crate::store::JobRecord| json!({"job": crate::server::job_doc(job)});
+            let as_job = |job: &crate::store::JobRecord, view: &crate::store::StoreSnapshot| {
+                json!({"job": crate::server::job_doc_with_snapshot(&self.engine, job, view)})
+            };
             for frame in turn.frames {
                 let Some(id) = frame.get("id").and_then(Value::as_u64).filter(|i| *i > 0) else { return Ok(()) };
                 match frame.get("op").and_then(Value::as_str) {
@@ -1337,12 +1302,13 @@ impl FabService {
                     let answer = match read {
                         Err(e) => Err(e),
                         Ok(beyond) => {
-                            match beyond.as_ref().unwrap_or(guard.snapshot()).jobs.get(job_id) {
+                            let view = beyond.as_ref().unwrap_or_else(|| guard.snapshot());
+                            match view.jobs.get(job_id) {
                                 None => Err(FabError::forbidden("DENIED")),
                                 Some(job) if job.state.is_terminal() => {
                                     if let Some(follower) = &mut m.follower { follower.terminal = true; }
                                     if let Some(log) = &mut m.log { log.job = Some(job.clone()); continue; }
-                                    Ok(as_job(job))
+                                    Ok(as_job(job, view))
                                 }
                                 Some(job) => {
                                     m.follower.get_or_insert_with(|| self.engine.follow(job_id));
@@ -1357,7 +1323,7 @@ impl FabService {
                                         waiter.watch(guard.snapshot(), id, job_id, m.seen);
                                         continue;
                                     }
-                                    Ok(as_job(job))
+                                    Ok(as_job(job, view))
                                 }
                             }
                         }

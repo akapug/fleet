@@ -1,0 +1,402 @@
+
+use super::{booking_notice, JobEngine, SubmitRequest, REFUSE_UNPLACEABLE};
+use crate::grant_release::GrantReleasePolicy;
+use crate::requirements::{self, Evidence};
+use crate::store::{JobRecord, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Job extra key recording the one-line slower note when an unasked minimum was clamped.
+pub(super) const SMALL_BOX_CORES_NOTE_KEY: &str = "small_box_cores_note";
+
+pub(super) fn small_box_note(extra: &BTreeMap<String, Value>) -> Option<String> {
+    extra
+        .get(SMALL_BOX_CORES_NOTE_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// The local host's real usable core count: `cpuset.cpus.effective` under `local_cgroup_root` when
+/// readable, else `isolation::effective_cpus()`, else `std::thread::available_parallelism()`, at
+/// least 1. Never inflated past what `LocalProcessExecutor::effective_cpu_set` can actually reserve.
+pub(crate) fn local_host_cores(local_cgroup_root: Option<&Path>) -> u32 {
+    if let Some(cg_root) = local_cgroup_root
+        .filter(|p| fleetd_infra::isolation::is_cgroup2_dir(p).unwrap_or(false))
+    {
+        let eff_path = cg_root.join("cpuset.cpus.effective");
+        if let Ok(bytes) = fleetd_infra::fs::read_regular(&eff_path) {
+            if let Ok(raw) = String::from_utf8(bytes) {
+                if let Ok(cpus) = fleetd_infra::isolation::parse_cpu_list(&raw) {
+                    if !cpus.is_empty() {
+                        return u32::try_from(cpus.len()).unwrap_or(u32::MAX);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(cpus) = fleetd_infra::isolation::effective_cpus() {
+        if !cpus.is_empty() {
+            return u32::try_from(cpus.len()).unwrap_or(u32::MAX);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+        .unwrap_or(1)
+        .max(1)
+}
+
+impl JobEngine {
+    /// Largest `total_cores` among candidate boxes of this installation for `req` (ignoring live
+    /// load, claims, and holds so a box that is only busy now changes nothing). Returns `None` if
+    /// no candidate box exists or any candidate has unknown core count (`total_cores == 0`).
+    pub(super) fn installation_max_cores(&self, snap: &StoreSnapshot, req: &SubmitRequest) -> Option<u32> {
+        let executor = req.extra.get("executor").and_then(Value::as_str);
+        let local_fallback = (snap.nodes.is_empty()
+            && self.allows_local_fallback(executor)
+            && req.pin_host.is_none())
+        .then(|| self.synthetic_local_node());
+        let mut largest = 0u32;
+        let mut saw_any = false;
+        for node in snap.nodes.values().chain(local_fallback.iter()) {
+            let matched = req.pin_host.as_deref() == Some(node.host.as_str())
+                || (Self::node_auto_place(node) && Self::node_matches_executor(&self.config, node, executor));
+            if !matched {
+                continue;
+            }
+            saw_any = true;
+            if node.total_cores == 0 {
+                return None;
+            }
+            largest = largest.max(node.total_cores);
+        }
+        (saw_any && largest > 0).then_some(largest)
+    }
+
+    /// True when this installation has only local-process execution (no remote executor configured),
+    /// so no larger remote node can join later to satisfy an impossible named core minimum.
+    pub(super) fn is_local_only_installation(&self, snap: &StoreSnapshot, req: &SubmitRequest) -> bool {
+        if Self::has_non_local_executor_cfg(&self.config) {
+            return false;
+        }
+        let executor = req.extra.get("executor").and_then(Value::as_str);
+        if snap.nodes.is_empty() {
+            return self.allows_local_fallback(executor)
+                && req.pin_host.is_none()
+                && crate::daemon::default_executor_is_local(&self.config);
+        }
+        let mut saw_any = false;
+        for node in snap.nodes.values() {
+            let matched = req.pin_host.as_deref() == Some(node.host.as_str())
+                || (Self::node_auto_place(node) && Self::node_matches_executor(&self.config, node, executor));
+            if !matched {
+                continue;
+            }
+            saw_any = true;
+            if !self.is_local_process_node(node) {
+                return false;
+            }
+        }
+        saw_any
+    }
+
+    /// Why a strict pin's node (or a local-only installation) could never start this ask, by thread count alone, or None.
+    pub(super) fn unplaceable_cores(
+        &self,
+        snap: &StoreSnapshot,
+        req: &SubmitRequest,
+        min_cores: u32,
+        max_cores: u32,
+        strict: bool,
+    ) -> Option<(String, Value)> {
+        if !self.live_setting(snap, REFUSE_UNPLACEABLE).and_then(Value::as_bool).unwrap_or(true) {
+            return None;
+        }
+        if let Some(node) = req.pin_host.as_deref().filter(|_| strict).and_then(|h| snap.nodes.get(h)) {
+            if Self::too_small(node, min_cores) {
+                let (host, threads) = (node.host.as_str(), node.total_cores);
+                let words = format!("{host} has {threads} threads, under this job's least {min_cores} cores (ask {min_cores}:{max_cores}): a strict pin to it can never start. Ask at most {threads} cores (--cores N, or MIN:MAX with MIN at most {threads}) or pin another node; {REFUSE_UNPLACEABLE} false queues it instead");
+                return Some((words, json!({ "host": host, "total_cores": threads, "min_cores": min_cores, "max_cores": max_cores, "setting": REFUSE_UNPLACEABLE })));
+            }
+        }
+        if self.is_local_only_installation(snap, req) {
+            if let Some(threads) = self.installation_max_cores(snap, req).filter(|&c| c < min_cores) {
+                let words = format!("local has {threads} threads, under this job's least {min_cores} cores (ask {min_cores}:{max_cores}): this machine can never start it. Ask at most {threads} cores (--cores N, or MIN:MAX with MIN at most {threads}); {REFUSE_UNPLACEABLE} false queues it instead");
+                return Some((words, json!({ "host": "local", "total_cores": threads, "min_cores": min_cores, "max_cores": max_cores, "setting": REFUSE_UNPLACEABLE })));
+            }
+        }
+        None
+    }
+
+    /// Resolve `(min_cores, max_cores)` for a submit/preview, clamping an unasked minimum down to
+    /// the largest box of the installation when no box has that many cores in all. A named
+    /// `--cores` from a person is never clamped, and a larger box that is only busy now changes nothing.
+    pub(super) fn effective_submit_core_bounds(
+        &self,
+        snap: &StoreSnapshot,
+        policy: &GrantReleasePolicy,
+        req: &SubmitRequest,
+        unasked: Option<u32>,
+    ) -> (u32, u32, Option<String>) {
+        let (mut min_cores, max_cores) = self.submit_core_bounds(policy, req, unasked);
+        let cores_named = req.min_cores.is_some() || req.max_cores.is_some();
+        let mut note = None;
+        if !cores_named {
+            if let Some(largest) = self.installation_max_cores(snap, req).filter(|&c| c < min_cores) {
+                let wanted = min_cores;
+                min_cores = largest;
+                note = Some(format!("runs on {largest} of {wanted} cores, slower"));
+            }
+        }
+        (min_cores, max_cores, note)
+    }
+
+    /// Plain-English description of a live node hold naming its holder, end wall-clock time (`booking_notice::said`),
+    /// and reason so a strictly pinned job that waits on a held box tells the caller until when it is held.
+    pub(super) fn format_hold_until(hold: &NodeHold) -> String {
+        let who = if hold.holder.is_empty() { String::new() } else { format!(" by {}", hold.holder) };
+        let until = match hold.expires_ms {
+            Some(exp) if exp / 1000 < crate::node_drain::NO_END_S => format!("until {}", booking_notice::said(exp / 1000)),
+            _ => "with no end set".to_owned(),
+        };
+        let why = hold.reason.trim();
+        if why.is_empty() {
+            format!("held{who} {until}")
+        } else {
+            format!("held{who} {until} ({why})")
+        }
+    }
+
+    /// Overflow volume total bytes for static feasibility checks (`WORK_DISK_KEY`), when probed.
+    fn node_overflow_total(n: &NodeRecord) -> Option<u64> {
+        let w = n.extra.get(crate::probe::WORK_DISK_KEY)?;
+        w.get("size_bytes").or_else(|| w.get("avail_bytes")).and_then(Value::as_u64).filter(|&b| b > 0)
+    }
+
+    /// Whether a volume of `n` could hold `ask`. Judge scratch only after a probe has answered with a measured
+    /// hot-disk total (`probe::SLOT_NOW_KEY` present and not `DISK_UNREAD_KEY`): after a `fabd` restart before
+    /// the first probe, `disk_total_bytes` is only the inventory's old `disk_free_gb` (`daemon.rs:1635, 1722`),
+    /// and unknown is never "no". Likewise, a hot store in memory stands beside an overflow volume whose reading
+    /// one probe answer may lack (`probe.rs` drops it then): unread is no evidence that it is too small.
+    fn scratch_may_fit(n: &NodeRecord, ask: u64) -> bool {
+        if ask == 0 {
+            return true;
+        }
+        let probed_hot = n.disk_total_bytes > 0
+            && n.extra.contains_key(crate::probe::SLOT_NOW_KEY)
+            && !n.extra.get(crate::probe::DISK_UNREAD_KEY).and_then(Value::as_bool).unwrap_or(false);
+        if !probed_hot {
+            return true;
+        }
+        ask <= n.disk_total_bytes
+            || Self::node_overflow_total(n).map_or_else(|| crate::node_gc::memory_backed(n), |ov| ask <= ov)
+    }
+
+    /// Whether `n` can statically ever take `req` by host selection, auto-place, and executor wiring
+    /// (ignoring transient availability such as holds, bookings, load, or offline/down status).
+    /// `require_wired` checks `self.executor.handles_node(n)` (true for `preview_placement`, false for
+    /// `unplaceable_submit` so runtime-unwired executor checks still surface `no_executor_for_host` / `QueueBlocked`).
+    fn node_static_eligible(
+        &self,
+        n: &NodeRecord,
+        req: &SubmitRequest,
+        hard: bool,
+        req_exec: Option<&str>,
+        require_wired: bool,
+    ) -> bool {
+        !req.exclude_hosts.contains(&n.host)
+            && req.pin_host.as_deref().is_none_or(|p| !hard || p == n.host)
+            && (req.pin_host.as_deref() == Some(n.host.as_str()) || Self::node_auto_place(n))
+            && ((req.pin_host.as_deref() == Some(n.host.as_str()) && req_exec.is_none())
+                || Self::node_matches_executor(&self.config, n, req_exec))
+            && (!require_wired || self.executor.handles_node(n))
+    }
+
+    /// Whether `n` can statically ever satisfy `req`'s cores, RAM, scratch, and requirements ceilings
+    /// (shared predicate for both `preview_placement` and `submit_job_with_gate_auth`).
+    #[allow(clippy::too_many_arguments)]
+    fn node_static_fits(
+        &self,
+        n: &NodeRecord,
+        req: &SubmitRequest,
+        min_cores: u32,
+        mem_need: u64,
+        scratch_ask: u64,
+        requires: &[String],
+        hard: bool,
+        req_exec: Option<&str>,
+        require_wired: bool,
+    ) -> bool {
+        self.node_static_eligible(n, req, hard, req_exec, require_wired)
+            && (n.total_cores == 0 || n.total_cores >= min_cores)
+            && (n.memory_total_bytes == 0 || mem_need <= n.memory_total_bytes)
+            && Self::scratch_may_fit(n, scratch_ask)
+            && requires.iter().all(|r| requirements::evidence(n, r) != Evidence::Unsupported)
+    }
+
+    /// Shared `any_possible` predicate: true when at least one configured (or synthetic local) node
+    /// can statically satisfy `req` regardless of current load, holds, or offline/down status.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn any_possible_node(
+        &self,
+        snap: &StoreSnapshot,
+        req: &SubmitRequest,
+        min_cores: u32,
+        mem_need: u64,
+        scratch_ask: u64,
+        requires: &[String],
+        hard: bool,
+        req_exec: Option<&str>,
+    ) -> bool {
+        let local = (snap.nodes.is_empty() && self.allows_local_fallback(req_exec) && req.pin_host.is_none())
+            .then(|| self.synthetic_local_node());
+        snap.nodes
+            .values()
+            .chain(local.iter())
+            .any(|n| self.node_static_fits(n, req, min_cores, mem_need, scratch_ask, requires, hard, req_exec, true))
+    }
+
+    /// Submit-time static unsatisfiability check built on the same `any_possible` rules as `preview_placement`.
+    /// Returns `Some((words, details))` when no node can ever start `req` (missing/excluded/mismatched pin,
+    /// empty eligible set, or cores/memory/scratch ceilings exceeding every eligible node). A strict pin to a
+    /// known held or down/offline box is NOT refused here: it queues and reports when the hold ends.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unplaceable_submit(
+        &self,
+        snap: &StoreSnapshot,
+        req: &SubmitRequest,
+        min_cores: u32,
+        max_cores: u32,
+        mem_need: u64,
+        scratch_ask: u64,
+        requires: &[String],
+        hard: bool,
+    ) -> Option<(String, Value)> {
+        if !self.live_setting(snap, REFUSE_UNPLACEABLE).and_then(Value::as_bool).unwrap_or(true) {
+            return None;
+        }
+        let req_exec = req.extra.get("executor").and_then(Value::as_str).filter(|s| !s.is_empty());
+        if let Some(host) = req.pin_host.as_deref().filter(|_| hard) {
+            if req.exclude_hosts.iter().any(|h| h == host) {
+                let words = format!(
+                    "pinned_host_excluded: host '{host}' is both pinned and in exclude_hosts; drop it from exclude_hosts or pin another node; {REFUSE_UNPLACEABLE} false queues it instead"
+                );
+                return Some((words, json!({ "reason": "pinned_host_excluded", "host": host, "setting": REFUSE_UNPLACEABLE })));
+            }
+            if !snap.nodes.is_empty() {
+                let Some(node) = snap.nodes.get(host) else {
+                    let mut known: Vec<&str> = snap.nodes.keys().map(String::as_str).collect();
+                    known.sort_unstable();
+                    let listed = known.join(", ");
+                    let words = format!(
+                        "pinned_host_not_found: host '{host}' is not in fabd's node inventory (known: {listed}); pin a known node or drop --node; {REFUSE_UNPLACEABLE} false queues it instead"
+                    );
+                    return Some((words, json!({ "reason": "pinned_host_not_found", "host": host, "known": known, "setting": REFUSE_UNPLACEABLE })));
+                };
+                if let Some(exec_id) = req_exec {
+                    if !Self::node_matches_executor(&self.config, node, Some(exec_id)) {
+                        if let Some(os) = crate::visit::rows(&self.config).0.get(host).map(|v| v.os()) {
+                            let words = format!("no node offers os={os}; the computer {host} is registered but refused: {}", crate::visit::another_kind(host));
+                            return Some((words, json!({ "reason": "visit_refused", "host": host, "setting": REFUSE_UNPLACEABLE })));
+                        }
+                        let words = format!(
+                            "pinned_host_executor_mismatch: host '{host}' does not belong to executor '{exec_id}'; {REFUSE_UNPLACEABLE} false queues it instead"
+                        );
+                        return Some((words, json!({ "reason": "pinned_host_executor_mismatch", "host": host, "executor": exec_id, "setting": REFUSE_UNPLACEABLE })));
+                    }
+                }
+            }
+        }
+        // Boot-time empty inventory or a remote executor with zero registered nodes yet (e.g. only a migrated local
+        // row while default_executor is fab-nodes): let jobs queue until nodes register instead of refusing.
+        let has_matching_pool = snap.nodes.values().any(|n| {
+            (req.pin_host.as_deref() == Some(n.host.as_str()) || Self::node_auto_place(n))
+                && ((req.pin_host.as_deref() == Some(n.host.as_str()) && req_exec.is_none())
+                    || Self::node_matches_executor(&self.config, n, req_exec))
+        });
+        if !has_matching_pool {
+            return None;
+        }
+        let eligible: Vec<&NodeRecord> = snap
+            .nodes
+            .values()
+            .filter(|n| self.node_static_eligible(n, req, hard, req_exec, false))
+            .collect();
+        if eligible.is_empty() {
+            let excluded = if req.exclude_hosts.is_empty() {
+                String::new()
+            } else {
+                format!(" (exclude_hosts: {})", req.exclude_hosts.join(", "))
+            };
+            let words = format!(
+                "no_eligible_nodes: no configured node can take this job{excluded}; drop an --exclude-host or adjust executor; {REFUSE_UNPLACEABLE} false queues it instead"
+            );
+            return Some((words, json!({ "reason": "no_eligible_nodes", "exclude_hosts": req.exclude_hosts, "setting": REFUSE_UNPLACEABLE })));
+        }
+        let check_cores = hard || self.is_local_only_installation(snap, req);
+        let core_min = if check_cores { min_cores } else { 0 };
+        if eligible.iter().any(|n| self.node_static_fits(n, req, core_min, mem_need, scratch_ask, requires, hard, req_exec, false)) {
+            return None;
+        }
+        if check_cores && !eligible.iter().any(|n| n.total_cores == 0 || n.total_cores >= min_cores) {
+            let widest = eligible.iter().map(|n| n.total_cores).max().unwrap_or(0);
+            let words = format!(
+                "no eligible node has {min_cores} threads (ask {min_cores}:{max_cores}, largest eligible node has {widest} threads): this job can never start. Ask at most {widest} cores (--cores N, or MIN:MAX with MIN at most {widest}); {REFUSE_UNPLACEABLE} false queues it instead"
+            );
+            return Some((words, json!({ "reason": "insufficient_cores", "max_node_cores": widest, "min_cores": min_cores, "max_cores": max_cores, "setting": REFUSE_UNPLACEABLE })));
+        }
+        if mem_need > 0 && !eligible.iter().any(|n| n.memory_total_bytes == 0 || mem_need <= n.memory_total_bytes) {
+            let max_mem = eligible.iter().map(|n| n.memory_total_bytes).max().unwrap_or(0);
+            let need_gib = mem_need.div_ceil(crate::BYTES_PER_GIB);
+            let max_gib = max_mem / crate::BYTES_PER_GIB;
+            let words = format!(
+                "memory_bytes unsatisfiable: job needs {need_gib} GiB RAM, above every eligible node's total RAM (largest eligible node has {max_gib} GiB); lower --memory-gb or widen eligible nodes; {REFUSE_UNPLACEABLE} false queues it instead"
+            );
+            return Some((words, json!({ "reason": "memory_bytes", "memory_need_bytes": mem_need, "max_node_memory_bytes": max_mem, "setting": REFUSE_UNPLACEABLE })));
+        }
+        if scratch_ask > 0
+            && !eligible.iter().any(|n| Self::scratch_may_fit(n, scratch_ask))
+        {
+            let max_disk = eligible
+                .iter()
+                .map(|n| n.disk_total_bytes.max(Self::node_overflow_total(n).unwrap_or(0)))
+                .max()
+                .unwrap_or(0);
+            let ask_gib = scratch_ask.div_ceil(crate::BYTES_PER_GIB);
+            let max_gib = max_disk / crate::BYTES_PER_GIB;
+            let words = format!(
+                "scratch_bytes unsatisfiable: job asks for {ask_gib} GiB scratch, above every eligible node's total disk (largest eligible node has {max_gib} GiB); lower --scratch-gb or widen eligible nodes; {REFUSE_UNPLACEABLE} false queues it instead"
+            );
+            return Some((words, json!({ "reason": "scratch_bytes", "scratch_ask_bytes": scratch_ask, "max_node_disk_bytes": max_disk, "setting": REFUSE_UNPLACEABLE })));
+        }
+        let words = format!(
+            "no single eligible node satisfies all of this job's static resource and requirement ceilings together (cores {min_cores}:{max_cores}); relax one constraint or {REFUSE_UNPLACEABLE} false queues it instead"
+        );
+        Some((words, json!({ "reason": "no_eligible_nodes", "min_cores": min_cores, "max_cores": max_cores, "memory_need_bytes": mem_need, "scratch_ask_bytes": scratch_ask, "setting": REFUSE_UNPLACEABLE })))
+    }
+
+    /// One warning line for a queued strict pin targeting a known held or down/offline box: never refuses
+    /// (land-expert rooms pin on purpose), and tells the caller until when the box is held.
+    pub(super) fn pin_wait_note(&self, snap: &StoreSnapshot, req: &SubmitRequest, hard: bool, job: &JobRecord, now: u64) -> Option<String> {
+        let host = req.pin_host.as_deref().filter(|_| hard)?;
+        let node = snap.nodes.get(host)?;
+        let (canary, land) = (crate::node_drain::canary_of(job), self.job_class(job) != "bulk");
+        let reserves = crate::reserves::Policy::read(&snap.settings, &self.config.extra);
+        for hold in crate::node_drain::holds_on(snap, host, now) {
+            let game_reserve = reserves.lend && reserves.is_game_hold(hold);
+            if !game_reserve && crate::node_drain::fences(hold, canary, land, now) {
+                return Some(format!("strict pin to {host} queued: {}", Self::format_hold_until(hold)));
+            }
+        }
+        if node.status != NodeStatus::Online || crate::probe::unreachable(node) {
+            let status = if node.status != NodeStatus::Online { Self::status_word(node) } else { "unreachable".to_owned() };
+            let seen = if node.last_seen_ms > 0 {
+                format!(" (last seen {})", booking_notice::said(node.last_seen_ms / 1000))
+            } else {
+                String::new()
+            };
+            return Some(format!("strict pin to {host} queued: {status}{seen}"));
+        }
+        None
+    }
+}

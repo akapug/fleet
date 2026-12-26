@@ -171,7 +171,12 @@ pub(crate) fn agy_signin_line_refusal(line: &str) -> Option<String> {
 }
 
 /// Whether `row` is `agy`'s own working line (spinner line or `esc to cancel` / `esc to interrupt`
-/// working footer), never drawn by a sign-in prompt.
+/// working footer), never drawn by a sign-in prompt. `host::agy_at_work` asks the same question of a screen
+/// read before it calls a pane busy, so the two never disagree.
+pub fn working_line(row: &str) -> bool {
+    is_agy_working_line(row)
+}
+
 fn is_agy_working_line(row: &str) -> bool {
     let trimmed = row.trim();
     if trimmed.is_empty() {

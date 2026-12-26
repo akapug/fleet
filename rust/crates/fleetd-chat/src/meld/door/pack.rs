@@ -297,7 +297,7 @@ impl Door<'_> {
         let end = seeds.get(n + 1).map_or(rows.len(), |s| s.3);
         let mut parties = vec![convener.clone()];
         parties.extend(invited(&seed).into_iter().filter(|p| *p != convener));
-        let low: BTreeSet<String> = parties.iter().filter(|p| !p.is_empty()).map(|p| cf(p)).collect();
+        let mut low: BTreeSet<String> = parties.iter().filter(|p| !p.is_empty()).map(|p| cf(p)).collect();
         let blind = converge::blind_window(&seed).is_some_and(|w| w != 0);
         let markers = self.owner_markers();
         let (mut owner, mut takes, mut bounds, mut seen_tips, mut revealed) = (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new(), !blind);
@@ -307,6 +307,13 @@ impl Door<'_> {
             if row.get("foreign").is_some_and(|f| !f.is_null()) || crate::render::truthy(row.get("react")) { continue; }
             let (from, text) = (rows_text(row, "from"), rows_text(row, "text"));
             if from.is_empty() || text.is_empty() || any_epoch(&text).is_some_and(|e| e != epoch) { continue; }
+            if ready_stamp(&text) == Some(epoch) && marker_of(row).is_none() {
+                if !has(&parties, &from) {
+                    parties.push(from.clone());
+                    low.insert(cf(&from));
+                }
+                continue;
+            }
             if converge::is_reveal(&text, epoch) && (low.contains(&cf(&from)) || from == converge::SENDER) {
                 if !revealed { revealed = true; bounds.push(Bound { i, tip: None }); }
                 continue;

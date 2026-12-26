@@ -452,9 +452,13 @@ pub(crate) struct Ending {
     pub(crate) block: Option<String>,
     pub(crate) memo: Option<Value>,
     pub(crate) over_budget: Option<usize>,
+    /// A quiet seat's ending in short, when this context has heard the whole: said again only behind the owner's
+    /// standing notice, whose words ask every seat for a headline.
+    pub(crate) short: Option<String>,
 }
 
 /// `arrival` is checked in active modes even without a face: only proven owner prompts get PRESENT.
+/// `quiet` ([`crate::away_ending::owner_quiet`]) is asked of every turn not proven his: the marker mode is then its passive ending.
 /// `heard` is checked only when a passive directive exists and returns the pair the context last recorded
 /// (`settle::prompt::heard_ending`).
 #[allow(clippy::too_many_arguments)]
@@ -466,6 +470,7 @@ pub(crate) fn ending_lane(
     session: Option<&str>,
     arrival: impl FnOnce() -> Arrival,
     heard: impl FnOnce() -> Result<Option<Value>, String>,
+    quiet: impl FnOnce() -> bool,
     budget: usize,
 ) -> Ending {
     if budget == 0 || session.is_none_or(str::is_empty) { return Ending::default(); }
@@ -477,7 +482,7 @@ pub(crate) fn ending_lane(
         .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(entry)));
     if !entry.is_empty() && headless { return Ending::default(); }
     let render = |line: String, memo| {
-        Ending { block: join_within_budget(&[line], budget), memo: Some(memo), over_budget: None }
+        Ending { block: join_within_budget(&[line], budget), memo: Some(memo), ..Ending::default() }
     };
     let arrival = arrival();
     if arrival == Arrival::Present {
@@ -486,6 +491,16 @@ pub(crate) fn ending_lane(
             serde_json::json!(["present", null]),
         );
     }
+    // On Pending too, whose line first says to answer him if the words are his: "otherwise a headline" was read as the
+    // rule of every later turn.
+    let quieted;
+    let is_quiet = quiet();
+    let (settings, mode) = if is_quiet {
+        quieted = crate::away_ending::as_marker(settings);
+        (&quieted, "marker")
+    } else {
+        (settings, mode)
+    };
     let face = seat.filter(|_| identity::shown(&MapRef(settings), "face.show_away")).and_then(|name| {
         let path = identity::path_for(&identity::state_dir_of(global_dir));
         identity::worn_for_display(identity::faces_read(&path), name)
@@ -494,8 +509,8 @@ pub(crate) fn ending_lane(
         crate::away_ending::ending_directive(settings, face.as_deref())
     } else {
         match (mode, face.as_deref()) {
-            ("headline", Some(f)) => format!("End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face {f}"),
-            ("headline", None) => "End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face".to_string(),
+            ("headline", Some(f)) => format!("End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face {f}; no text between tools"),
+            ("headline", None) => "End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face; no text between tools".to_string(),
             (_, Some(f)) => format!("A passive turn's ending line ends with your face {f}."),
             _ => return Ending::default(),
         }
@@ -517,7 +532,10 @@ pub(crate) fn ending_lane(
     let fp = fleetd_infra::crypto::sha256_hex(format!("{mode}\0{directive}{cut}").as_bytes())[..16].to_string();
     let memo = serde_json::json!(["passive", fp]);
     if matches!(heard(), Ok(Some(ref prior)) if *prior == memo) {
-        return Ending { block: None, memo: Some(memo), over_budget: None };
+        let short = is_quiet
+            .then(|| format!("{POSTURE_TAG}passive ending: {}", crate::away_ending::ending_short(settings, face.as_deref())))
+            .and_then(|line| join_within_budget(&[line], budget));
+        return Ending { memo: Some(memo), short, ..Ending::default() };
     }
     let past = crate::hooktext::over(&line, crate::hooktext::posture_line_chars(settings));
     let mut out = render(line, memo);
@@ -681,7 +699,7 @@ mod tests {
         let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!("headline"))]);
         let render = |budget, prior| ending_lane(
             Path::new("."), &settings, &BTreeMap::new(), None, Some("test-session"),
-            || Arrival::Passive, || Ok(prior), budget,
+            || Arrival::Passive, || Ok(prior), || false, budget,
         );
         let clipped = render(16, None);
         assert_eq!(clipped.block.as_deref(), Some("[fleet posture]"));
@@ -698,7 +716,7 @@ mod tests {
             let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!(mode))]);
             let render = |arrival| ending_lane(
                 Path::new("."), &settings, &BTreeMap::new(), None, Some("test-session"),
-                || arrival, || panic!("this arm has no passive directive to compare"), 640,
+                || arrival, || panic!("this arm has no passive directive to compare"), || false, 640,
             );
             let present = render(Arrival::Present);
             assert!(present.block.as_deref().is_some_and(|s| s.starts_with("[fleet posture] PRESENT:")), "{mode}");

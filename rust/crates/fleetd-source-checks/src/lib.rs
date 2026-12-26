@@ -1,1 +1,2 @@
-//! Leaf crate holding Class A source- and docs-reading integration tests with zero workspace dependencies.
+//! This crate holds tests only. The published copy leaves the tests out, and cargo refuses a whole workspace in which one
+//! crate has no target at all, so this empty library stays.

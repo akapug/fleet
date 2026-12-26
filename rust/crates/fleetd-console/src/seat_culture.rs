@@ -1,6 +1,6 @@
 
 use crate::backing::{settled_dir_stamp, settled_link_stamp, FileStamp};
-use crate::seat_card::{badge, badge_standing, non_empty_len, read_file_bounded, read_json_doc, str_opt, SettingsRead};
+use crate::seat_card::{badge, badge_absent, badge_standing, non_empty_len, read_file_bounded, read_json_doc, str_opt, SettingsRead};
 use fleetd_seats::seathooks::{HookRows, OPENCODE_PLUGIN};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -137,9 +137,17 @@ pub(crate) fn launch_dir(rec: &Map<String, Value>, key: &str) -> Option<PathBuf>
     env.into_iter().rev().find(|(k, v)| k == key && v.starts_with('/') && !v.contains('\0')).map(|(_, v)| PathBuf::from(v))
 }
 
-/// The launch `$HOME` for a seat: an absolute `HOME=` assignment in `agent_cmd` if present, else `user_home`.
+/// The launch `$HOME` for a seat: a `HOME=` assignment in `agent_cmd` (absolute or `~`-prefixed) if present, else `user_home`.
 pub(crate) fn effective_home(rec: &Map<String, Value>, user_home: Option<&Path>) -> Option<PathBuf> {
-    launch_dir(rec, "HOME").or_else(|| user_home.map(Path::to_path_buf))
+    if let Some(dir) = launch_dir(rec, "HOME") {
+        return Some(dir);
+    }
+    if let (Some(cmd), Some(uh)) = (str_opt(rec, "agent_cmd"), user_home) {
+        if let Some(dir) = fleetd_seats::foldcarry::launch_home_for(cmd, uh) {
+            return Some(dir);
+        }
+    }
+    user_home.map(Path::to_path_buf)
 }
 
 /// Where an OpenCode v2 seat keeps its own files. Its launch line (`seats.vendor_cli_cmd`) gives each seat its own
@@ -241,9 +249,13 @@ impl Culture {
     }
 
     pub(crate) fn skills_home(&self, rec: &Map<String, Value>) -> Option<PathBuf> {
-        let home = self.user_home.as_deref()?;
         let cli = vendor_cli_word(rec)?;
-        vendor_skills_home(&self.vendor_words, cli, home)
+        let home = if cli == "agy" {
+            effective_home(rec, self.user_home.as_deref())?
+        } else {
+            self.user_home.as_deref()?.to_path_buf()
+        };
+        vendor_skills_home(&self.vendor_words, cli, &home)
     }
 
     /// Where a seat's `settings.json` reads: a vendor CLI seat's own CLI home, else its `config_home`.
@@ -398,25 +410,36 @@ fn inspect_hooks(map: &Map<String, Value>, allow_grouped: bool) -> (usize, Optio
     (0, None)
 }
 
-/// One hook file's badge. `hook_home` is the kind of file it is (`fleetd_seats::recipe`), and `rows` what fleet would
-/// write into it now: the file is red when the writer would change it, and the badge says the first change.
+/// One hook file's badge.
 fn hook_badge_from_doc(map: &Map<String, Value>, (label, hook_home): (&str, &str), hookless: bool, rows: Option<&HookRows>) -> Value {
     let (n, cmd) = inspect_hooks(map, !matches!(hook_home, "claude-settings" | "devin-config" | "codex-hooks"));
     if n == 0 {
         return if hookless {
-            badge_standing("hookless harness")
+            badge_absent("hookless harness")
         } else {
             badge("red", format!("no hooks configured in {label}"))
         };
     }
     match rows.and_then(|rows| rows.differences(hook_home, map)) {
-        Some(Ok(differences)) => return match &differences[..] {
-            // Devin reads its hooks only as it starts, and the file does not say whether that was before its last write.
-            [] if hook_home == "devin-config" => badge_standing(format!("{n} hook entry(s) in {label}, as fleet writes them now; new at its next start")),
-            [] => badge("green", format!("{n} hook entry(s) in {label}, as fleet writes them now")),
-            [only] => badge("red", format!("{label}: {only}")),
-            [first, rest @ ..] => badge("red", format!("{label}: {first}; {} more", rest.len())),
-        },
+        Some(Ok(found)) => {
+            let said = |of: &[String]| match of {
+                [] => None,
+                [only] => Some(format!("{label}: {only}")),
+                [first, rest @ ..] => Some(format!("{label}: {first}; {} more", rest.len())),
+            };
+            return if found.no_row {
+                badge("red", format!("{label}: no row of fleet's"))
+            } else if let Some(unasked) = said(&found.unasked) {
+                badge("yellow", unasked)
+            } else if let Some(other) = said(&found.other) {
+                badge_standing(other)
+            } else if hook_home == "devin-config" {
+                // Devin reads its hooks only as it starts, and the file does not say whether that was before its last write.
+                badge_standing(format!("{n} hook entry(s) in {label}, as fleet writes them now; new at its next start"))
+            } else {
+                badge("green", format!("{n} hook entry(s) in {label}, as fleet writes them now"))
+            };
+        }
         Some(Err(why)) => return badge("unknown", format!("not read: {n} hook entry(s) in {label}; what fleet writes now did not read: {why}")),
         None => {}
     }
@@ -474,7 +497,7 @@ pub(crate) fn eval_hooks(
     let family = fleetd_seats::recipe::program_row(rec);
     // A CLI whose catalog row has no hook home runs none: the vendor home's settings.json is Claude's, not its own.
     if let Some(cli) = family.filter(|f| f.hooks.is_none()).and_then(|f| f.cli) {
-        return badge_standing(format!("hookless harness: {cli} has no fleet hooks"));
+        return badge_absent(format!("hookless harness: {cli} has no fleet hooks"));
     }
     let hookless = rec.get("hookless") == Some(&Value::Bool(true))
         || named_family.is_some_and(|f| f.hooks.is_none());
@@ -499,7 +522,24 @@ pub(crate) fn eval_hooks(
     const CLAUDE: (&str, &str) = ("settings.json", "claude-settings");
     if let Some((path, file)) = family_hook_file {
         let label = file.0;
-        match read_json_doc(&path, max_bytes) {
+        // For an isolated agy account home, a `hooks.json` symlink pointing directly to the host's shared
+        // `<user_home>/.gemini/config/hooks.json` is Fleet's own link; any other symlink still fails closed.
+        let read_path = if file.1 == "gemini-hooks"
+            && fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            let shared = culture
+                .user_home
+                .as_deref()
+                .and_then(|u| vendor_skills_home(&culture.vendor_words, "agy", u))
+                .map(|d| d.join("hooks.json"));
+            match shared.and_then(|s| Some((fs::canonicalize(&path).ok()?, fs::canonicalize(&s).ok()?))) {
+                Some((got, exp)) if got == exp => got,
+                _ => path.clone(),
+            }
+        } else {
+            path.clone()
+        };
+        match read_json_doc(&read_path, max_bytes) {
             Ok(Some(map)) => return hook_badge_from_doc(&map, file, hookless, rows),
             Err(why) => return unreadable_hook_badge(label, &why),
             Ok(None) => {
@@ -509,7 +549,7 @@ pub(crate) fn eval_hooks(
                     SettingsRead::Broken(why) => return unreadable_hook_badge("settings.json", why),
                     SettingsRead::Missing(_) | SettingsRead::NoHome => {
                         return if hookless {
-                            badge_standing("hookless harness")
+                            badge_absent("hookless harness")
                         } else {
                             badge("red", format!("{label} missing"))
                         };
@@ -522,13 +562,13 @@ pub(crate) fn eval_hooks(
     match settings {
         SettingsRead::Broken(why) => unreadable_hook_badge("settings.json", why),
         SettingsRead::Ready(_, map) => hook_badge_from_doc(map, CLAUDE, hookless, rows),
-        SettingsRead::Missing(_) if hookless => badge_standing("hookless harness"),
+        SettingsRead::Missing(_) if hookless => badge_absent("hookless harness"),
         SettingsRead::Missing(_) => badge("red", "settings.json missing in config_home"),
         SettingsRead::NoHome => {
             if rec.get("hooks") == Some(&Value::Bool(true)) || non_empty_len(rec.get("hooks")).is_some() {
                 badge("green", "hooks declared on seat record")
             } else if hookless {
-                badge_standing("hookless harness")
+                badge_absent("hookless harness")
             } else {
                 badge("yellow", "unproven: no config_home set")
             }
@@ -738,7 +778,7 @@ pub(crate) fn eval_mcps(
             })?
         });
     if let Some(why) = family.and_then(|f| f.mcp).and_then(|m| m.none) {
-        return badge_standing(format!("{why}{}", assistant_suffix(false, culture)));
+        return badge_absent(format!("{why}{}", assistant_suffix(false, culture)));
     }
     let ctx = McpCtx { rec, config_home, worktree, max_bytes, culture };
     match settings {
@@ -765,8 +805,46 @@ pub(crate) fn eval_mcps(
     }
 }
 
+/// What [`check_claude_json`] reads of a `.claude.json`: the names of its servers and of its projects' that have some.
+fn server_names(map: &Map<String, Value>) -> Map<String, Value> {
+    let names = |servers: Option<&Value>| match servers {
+        Some(Value::Object(m)) if !m.is_empty() => Some(Value::Object(m.keys().map(|k| (k.clone(), Value::Null)).collect())),
+        Some(Value::Array(a)) if !a.is_empty() => Some(Value::Array(vec![Value::Null; a.len()])),
+        _ => None,
+    };
+    let mut out: Map<String, Value> = names(map.get("mcpServers")).map(|n| ("mcpServers".to_owned(), n)).into_iter().collect();
+    let projects: Map<String, Value> = map.get("projects").and_then(Value::as_object).into_iter().flatten()
+        .filter_map(|(at, p)| Some((at.clone(), serde_json::json!({ "mcpServers": names(p.get("mcpServers"))? })))).collect();
+    if !projects.is_empty() {
+        out.insert("projects".to_owned(), Value::Object(projects));
+    }
+    out
+}
+
+/// [`server_names`] of the file at `path`, held by its stamp.
+fn claude_json_names(path: &Path, max_bytes: usize) -> Result<Option<Arc<Map<String, Value>>>, String> {
+    type Names = std::collections::HashMap<PathBuf, (FileStamp, Arc<Map<String, Value>>)>;
+    static HELD: OnceLock<Mutex<Names>> = OnceLock::new();
+    let held = || HELD.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    let before = FileStamp::of_file(path).filter(|s| s.len <= max_bytes as u64);
+    if let Some((_, names)) = held().get(path).filter(|(s, _)| Some(*s) == before) {
+        return Ok(Some(Arc::clone(names)));
+    }
+    let Some(map) = crate::seat_card::read_json_unheld(path, max_bytes)? else { return Ok(None) };
+    let names = Arc::new(server_names(&map));
+    if let Some(stamp) = before.filter(|s| FileStamp::of_file(path) == Some(*s)) {
+        let mut held = held();
+        if held.len() >= CLAUDE_JSON_HELD && !held.contains_key(path) {
+            held.clear();
+        }
+        held.insert(path.to_path_buf(), (stamp, Arc::clone(&names)));
+    }
+    Ok(Some(names))
+}
+const CLAUDE_JSON_HELD: usize = 2048;
+
 fn check_claude_json(ctx: &McpCtx<'_>, path: &Path, label: &str, any_present: &mut bool) -> Option<Value> {
-    match read_json_doc(path, ctx.max_bytes) {
+    match claude_json_names(path, ctx.max_bytes) {
         Ok(Some(map)) => {
             *any_present = true;
             if let Some(n) = non_empty_len(map.get("mcpServers")) {
@@ -1003,5 +1081,66 @@ mod hub_cache_tests {
         assert_eq!(after_rm.expect("post-remove snapshot").names.len(), 3);
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod claude_json_held_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn rchar() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .expect("/proc/thread-self/io")
+            .lines()
+            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+            .expect("rchar")
+    }
+
+    // danger: revert: without it the per-fill `.claude.json` re-read returns unseen — the fleetd-console-fill lever.
+    #[test]
+    fn claude_json_names_holds_an_unsettled_file_by_stamp() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fleet-demorb-claude-json-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".claude.json");
+        // ~256 KiB around two named servers: big enough that one whole-file read shows plainly in rchar.
+        let doc = serde_json::json!({
+            "mcpServers": {"alpha": {}, "beta": {}},
+            "projects": {"/w": {"mcpServers": {"gamma": {}}}},
+            "pad": "x".repeat(256 * 1024),
+        });
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        assert!(size > 200 * 1024, "the fixture .claude.json is {size} B");
+
+        // Seconds old: inside the racy window, unsettled — the state every live account home is in on a fill.
+        let first = claude_json_names(&path, 8 << 20).unwrap().expect("names");
+        assert!(first.get("mcpServers").and_then(Value::as_object).is_some_and(|m| m.len() == 2), "{first:?}");
+
+        // Repeat calls on the unchanged file pay no read at all.
+        let before = rchar();
+        for _ in 0..5 {
+            let again = claude_json_names(&path, 8 << 20).unwrap().expect("names");
+            assert_eq!(again, first);
+        }
+        let held = rchar().saturating_sub(before);
+        assert!(held < 32 * 1024, "repeat calls on an unchanged {size} B .claude.json read {held} B");
+
+        // Control: a rewrite moves the stamp and is read again — real input, not a dead hold.
+        let mut moved = doc.clone();
+        moved["mcpServers"]["delta"] = serde_json::json!({});
+        fs::write(&path, serde_json::to_vec(&moved).unwrap()).unwrap();
+        let before = rchar();
+        let names = claude_json_names(&path, 8 << 20).unwrap().expect("names");
+        let reread = rchar().saturating_sub(before);
+        assert!(reread > size / 2, "control: a rewritten {size} B .claude.json read only {reread} B");
+        let servers = names.get("mcpServers").and_then(Value::as_object).expect("mcpServers");
+        assert!(servers.contains_key("delta"), "{names:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

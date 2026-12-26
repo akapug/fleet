@@ -3,7 +3,7 @@
 //! `disabled:` line is never removed or doubled. A close needs no clock proof. An open does: a vendor clock that
 //! cannot be proved leaves the block CLOSED and the pass exits 2.
 
-use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{replace_in_place, ReplaceOptions};
 use serde_json::{json, Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,9 @@ const REQUIRED: [&str; 6] = [
     "guard_lag_s",
     "clock_max_skew_s",
 ];
-const CATALOG: &str = include_str!("../../fleetd-housekeeping/src/settings/proxy-address.json");
+fn catalog(key: &str) -> &'static Value {
+    &fleetd_infra::json::compiled_in(fleetd_store::settings::catalog::shipped_fleet_json())["keys"][key]["default"]
+}
 
 pub fn verb(root: &Path, words: &[String]) -> fleetd_infra::duty::CliAnswer {
     let now = std::time::SystemTime::now()
@@ -254,7 +256,7 @@ fn apply_pass(
                 continue;
             }
         };
-        if let Err(e) = replace_atomic(&path, desired.as_bytes(), ReplaceOptions { mode: 0o644 }) {
+        if let Err(e) = replace_in_place(&path, desired.as_bytes(), ReplaceOptions { mode: 0o644 }) {
             let mut failed = row;
             failed["state"] = json!("FAILED");
             failed["detail"] = json!(e.to_string());
@@ -444,17 +446,14 @@ fn providers(settings: &crate::settings::Settings) -> std::collections::BTreeMap
 }
 
 fn catalog_object(key: &str) -> Map<String, Value> {
-    let doc: Value = serde_json::from_str(CATALOG).unwrap_or(Value::Null);
-    let raw = doc["keys"][key]["default"].as_str().unwrap_or("{}");
-    serde_json::from_str(raw).unwrap_or_default()
+    serde_json::from_str(catalog(key).as_str().unwrap_or("{}")).unwrap_or_default()
 }
 
 /// A scalar key's shipped catalog default, for a reader that holds no `Settings` of its own. The object siblings reach
-/// the catalog through `catalog_object`; this is its int twin, so an int setting declared in `proxy-address.json` is
+/// the catalog through `catalog_object`; this is its int twin, so an int setting declared in the shipped catalog is
 /// load-bearing (a change to its default moves the reader) rather than a compiled literal the catalog can never reach.
 fn catalog_int(key: &str) -> Option<i64> {
-    let doc: Value = serde_json::from_str(CATALOG).unwrap_or(Value::Null);
-    doc["keys"][key]["default"].as_i64()
+    catalog(key).as_i64()
 }
 
 fn window_error(window: Option<&Value>) -> Option<String> {
@@ -682,7 +681,8 @@ struct Clock {
 impl Clock {
     fn from_settings(settings: &crate::settings::Settings) -> Clock {
         let mut urls = std::collections::BTreeMap::new();
-        match settings.get("offpeak.clock_urls") {
+        let raw = settings.get(fleetd_infra::settings_spec::planner::OFFPEAK_CLOCK_URLS.key);
+        match raw {
             Value::Object(map) => {
                 for (k, v) in map {
                     if let Some(url) = v.as_str() {
@@ -690,18 +690,20 @@ impl Clock {
                     }
                 }
             }
-            Value::String(text) if !text.is_empty() => {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
+            _ => {
+                let text = settings
+                    .spec()
+                    .text(&fleetd_infra::settings_spec::planner::OFFPEAK_CLOCK_URLS);
+                if text.is_empty() {
+                    for (vendor, url) in CLOCK_URLS {
+                        urls.insert((*vendor).to_owned(), (*url).to_owned());
+                    }
+                } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
                     for (k, v) in map {
                         if let Some(url) = v.as_str() {
                             urls.insert(k, url.to_owned());
                         }
                     }
-                }
-            }
-            _ => {
-                for (vendor, url) in CLOCK_URLS {
-                    urls.insert((*vendor).to_owned(), (*url).to_owned());
                 }
             }
         }

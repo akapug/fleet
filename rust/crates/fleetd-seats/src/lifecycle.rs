@@ -309,7 +309,7 @@ pub fn rest_dir_at(global_dir: &Path, setting: Option<&str>) -> PathBuf {
 /// fleetd-seats stays off the store's settings engine (duty2_naming_canon case 14: the crate stays light); the
 /// store's catalog holds the key so `fleet settings` names and validates it.
 fn rest_dir_setting(global_dir: &Path) -> String {
-    crate::duty::read_settings_map(global_dir)
+    crate::duty::read_settings_cached(global_dir)
         .ok()
         .and_then(|map| map.get(REST_DIR_KEY).and_then(serde_json::Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| REST_DIR_DEFAULT.to_owned())

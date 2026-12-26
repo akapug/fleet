@@ -5,7 +5,7 @@ use super::boxes::Boxes;
 use super::duty::LandDuty;
 use super::stand::{self, Asks};
 use super::{alone, git, github, handed_in, shared_ff};
-use super::lead::{land_lead, leads};
+use super::lead::{land_told, leads};
 use super::shared::{lane_holder, now};
 use fleetd_infra::argv::asks_help;
 use fleetd_infra::child::{bounded, Bounded};
@@ -32,16 +32,72 @@ use std::time::{Duration, Instant};
 
 /// One look at a folder's own repository.
 const GIT_BOUND: Duration = Duration::from_secs(30);
+/// So often a shared folder that did not follow is asked at every pass, and from then on once in FOLDER_AGAIN_S.
+const FOLDER_EAGER: u32 = 3;
+const FOLDER_AGAIN_S: f64 = 60.0;
+/// So long main may fail to be fetched into a shared folder before the project's room hears it.
+const FOLDER_TOLD_AFTER_S: f64 = 300.0;
 /// So many letters of a change's own commit messages go with its files to a check.
 const OWN_WORDS: usize = 20_000;
 
+/// Stat stamp of `repo`'s `.git/config` when `.git` is a direct directory (zero file reads on steady state).
+fn direct_git_config_stamp(repo: &Path) -> Option<(fleetd_infra::filecache::FileStamp, bool)> {
+    let dot_git = repo.join(".git");
+    std::fs::symlink_metadata(&dot_git).ok().filter(|m| m.is_dir())?;
+    fleetd_infra::filecache::settled_file(&dot_git.join("config"))
+}
+
 /// The stack's land reading: how changes of the project in folder `repo` land, from the landing system's log.
+/// Caches the `registry.json` -> project name resolution against settled `FileStamp`s of `registry.json` (and
+/// `repo/.git/config` when direct) so steady-state 60s `stack-fab` ticks never re-read and JSON-parse the
+/// ~70 KiB registry file, while edits, atomic renames, symlink swaps, or deletions invalidate immediately.
 pub fn stack_pace(fleet_home: PathBuf, repo: PathBuf) -> fleetd_bones::stack_pass::layers::Read<fleetd_bones::stack_pass::layers::LandPace> {
+    type ProjectCache = Option<(fleetd_infra::filecache::FileStamp, Option<fleetd_infra::filecache::FileStamp>, String)>;
     let reader = std::sync::Mutex::new(pace::Reader::default());
+    let project_cache: std::sync::Mutex<ProjectCache> = std::sync::Mutex::new(None);
     fleetd_bones::stack_pass::layers::source(move |_, now| {
         if repo.as_os_str().is_empty() { return Err(fleetd_bones::stack_pass::layers::NO_CHECKOUT_NAMED.into()); }
-        let name = fleetd_infra::routeread::project_of(&repo, &fleet_home.join("_global/registry.json"))?
-            .ok_or_else(|| format!("no source: {} is no registered project's folder", repo.display()))?;
+        let registry = fleet_home.join("_global/registry.json");
+        let reg_before = fleetd_infra::filecache::settled_file(&registry);
+        let cfg_before = direct_git_config_stamp(&repo);
+        let cached = match (&reg_before, &cfg_before) {
+            (Some((rs, true)), Some((cs, true))) => {
+                project_cache.lock().unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .filter(|(crs, ccs, _)| crs == rs && ccs.as_ref() == Some(cs))
+                    .map(|(_, _, name)| name.clone())
+            }
+            (Some((rs, true)), None) if !repo.join(".git").is_file() => {
+                project_cache.lock().unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .filter(|(crs, ccs, _)| crs == rs && ccs.is_none())
+                    .map(|(_, _, name)| name.clone())
+            }
+            _ => None,
+        };
+        let name = match cached {
+            Some(name) => name,
+            None => {
+                let resolved = fleetd_infra::routeread::project_of(&repo, &registry)?
+                    .ok_or_else(|| format!("no source: {} is no registered project's folder", repo.display()))?;
+                if let Some((rs, true)) = reg_before {
+                    let reg_after = fleetd_infra::filecache::settled_file(&registry);
+                    let cfg_after = direct_git_config_stamp(&repo);
+                    let cfg_ok = match (&cfg_before, &cfg_after) {
+                        (Some((c1, true)), Some((c2, true))) if c1 == c2 => Some(Some(*c1)),
+                        (None, None) if !repo.join(".git").is_file() => Some(None),
+                        _ => None,
+                    };
+                    if let (Some((rs2, true)), Some(cfg_stamp)) = (reg_after, cfg_ok) {
+                        if rs2 == rs {
+                            *project_cache.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some((rs, cfg_stamp, resolved.clone()));
+                        }
+                    }
+                }
+                resolved
+            }
+        };
         let log = desk::log_of(&fleet_home, &name);
         let now_ms = (now * 1000.0) as u64;
         let p = reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read(&log, now_ms).map_err(|e| e.0)?;
@@ -147,8 +203,18 @@ impl LandDuty {
         let Some(name) = &entry.project else {
             return Err(Fault(format!("{} is no registered project. Next: fleet projects add {} --apply", entry.root.display(), entry.root.display())));
         };
-        let rows = words_of(&self.next_settings(), project::PROJECTS)?;
+        let fleet = self.next_settings();
+        let rows = words_of(&fleet, project::PROJECTS)?;
         if !rows.iter().filter_map(|row| row.split_once('=')).any(|(named, _)| named.trim() == name) {
+            if words_of(&fleet, project::ON)?.iter().any(|n| n.trim() == name) {
+                return Err(Fault(format!(
+                    "project {name} stands in {}, but has no entry in {}; refusing to fall back to landing alone. Next: add its row to {} or remove it from {}",
+                    project::ON,
+                    project::PROJECTS,
+                    project::PROJECTS,
+                    project::ON,
+                )));
+            }
             let project = self.facts(|facts| alone::project(name, &entry, self.fleet_home(), facts))?;
             return Ok((entry, project));
         }
@@ -472,22 +538,30 @@ impl LandDuty {
             }
         }
         // A change that landed closes the room's open [ACT] rows of its lane: a refusal told and never taken back.
-        // Its project's shared folder then follows main, once a pass however many landed.
-        let mut moved = BTreeSet::new();
+        // Its project's shared folder then follows main, once a pass however many landed, and is asked until it has.
         for l in stand::landed(home) {
             let closed = self.facts(|facts| right::checkout(&l.project, facts))
                 .and_then(|root| self.room(&root))
                 .and_then(|room| self.close_acts(&room, &l.project, &l.lane, &l.sha));
-            match closed {
-                Ok(()) => {
-                    drop(std::fs::remove_file(&l.file)); // fail-open-allow: closed or nothing to close with
-                    moved.insert(l.project);
-                }
+            // The folder is noted as behind before the marker goes, so no landing is lost in between.
+            match closed.and_then(|()| stand::follow_now(home, &l.project)) {
+                Ok(()) => drop(std::fs::remove_file(&l.file)), // fail-open-allow: closed or nothing to close with
                 Err(why) => failed = failed.or(Some(format!("{}: {why}", l.file.display()))),
             }
         }
-        for project in moved {
-            if let Err(why) = self.follow(&project) {
+        for (project, mut behind) in stand::behind(home) {
+            if behind.next_s > now() {
+                continue;
+            }
+            let there = self.follow(&project, &mut behind);
+            if matches!(there, Ok(true)) {
+                stand::caught_up(home, &project);
+                continue;
+            }
+            behind.tries = behind.tries.saturating_add(1);
+            behind.next_s = if behind.tries < FOLDER_EAGER { 0.0 } else { now() + FOLDER_AGAIN_S };
+            let kept = stand::keep_behind(home, &project, &behind);
+            if let Err(why) = there.and(kept) {
                 failed = failed.or(Some(format!("shared folder of {project}: {why}")));
             }
         }
@@ -495,17 +569,35 @@ impl LandDuty {
     }
 
     /// The old lander's last step, for a landing by `land enter`: the folder the registry names for the project moves to
-    /// main. One that may not move is told to the project's room, once for each commit it stands at.
-    fn follow(&self, name: &str) -> Result<(), String> {
+    /// main. `Ok(false)`: it is not there yet. Its room hears of one that may not move, and of a main that could not be
+    /// fetched for some minutes, once for each commit the folder stands at.
+    fn follow(&self, name: &str, behind: &mut stand::Behind) -> Result<bool, String> {
         let home = self.fleet_home();
         let rows = words_of(&self.next_settings(), project::PROJECTS).map_err(|e| e.0)?;
         // No row, so no main is named for it (alone.rs).
-        let Ok(named) = project::named(name, &rows) else { return Ok(()) };
+        let Ok(named) = project::named(name, &rows) else { return Ok(true) };
         let root = self.facts(|facts| right::checkout(name, facts))?;
-        let Some((at, line)) = shared_ff::follow(home, &root, &named.trunk)? else { return Ok(()) };
-        let lead = land_lead(home, &fabhome::beside(home), &root, now()).map_or_else(String::new, |(seat, _)| format!("@{seat} "));
-        let row = format!("{lead}fleet land, {name}: the shared folder stays behind main: {line}. Clear that there; the next landing moves it.");
-        self.tell_room(&root, &row, &format!("folder-behind/{name}/{at}")).map(drop)
+        let (kind, at, said, failed) = match shared_ff::follow(home, &root, &named.trunk, &named.url) {
+            Ok(None) => return Ok(true),
+            Ok(Some((at, line))) => {
+                behind.failing_since_s = None;
+                ("folder-behind", at, format!("the shared folder stays behind main: {line}. Clear that there; it then moves by itself."), None)
+            }
+            Err(why) => {
+                if now() - *behind.failing_since_s.get_or_insert_with(now) < FOLDER_TOLD_AFTER_S {
+                    return Err(why);
+                }
+                let said = format!("the shared folder could not be brought to main for some minutes: {why}. It is asked until it can.");
+                ("folder-unfetched", shared_ff::stands_at(&root), said, Some(why))
+            }
+        };
+        let key = format!("{kind}/{name}/{at}");
+        if behind.told != key {
+            let lead = land_told(home, &fabhome::beside(home), &root).map_or_else(String::new, |seat| format!("@{seat} "));
+            self.tell_room(&root, &format!("{lead}fleet land, {name}: {said}"), &key)?;
+            behind.told = key;
+        }
+        failed.map_or(Ok(false), Err)
     }
 
     fn family(&self, seat: &str, call: &Call<'_>, caller: &Value) -> Option<String> {
@@ -629,23 +721,8 @@ impl LandDuty {
             })
             .ok_or_else(|| Fault(format!("{rev:?} is not a commit in {}", project.name)))?;
         let log_path = desk::log_of(self.fleet_home(), &project.name);
-        // Batch all ancestry checks into ONE `git rev-list <target_oid>` (called only when unread candidates exist).
         let ancestors = |need: &[&Oid]| -> Result<std::collections::HashSet<Oid>, Fault> {
-            let wanted: std::collections::HashSet<&str> = need.iter().map(|o| o.as_str()).collect();
-            let ran = git::run(&repo, &["rev-list", target_oid.as_str()], GIT_BOUND, &[]);
-            if !ran.ok() {
-                return Err(Fault(format!("git rev-list {} failed in {}: {}", target_oid, project.name, ran.err.trim())));
-            }
-            let mut found = std::collections::HashSet::new();
-            for line in ran.out.lines() {
-                let s = line.trim();
-                if wanted.contains(s) {
-                    if let Ok(oid) = Oid::try_from(s.to_owned()) {
-                        found.insert(oid);
-                    }
-                }
-            }
-            Ok(found)
+            unread_ancestors(&repo, &project.name, &target_oid, need)
         };
         let family_of = |seat: &str| self.family(seat, call, caller);
         let found = fleetd_land::unread::flagged_in_log(&log_path, &ancestors, &family_of, project)?;
@@ -716,6 +793,67 @@ impl LandDuty {
             Ok(said)
         };
         answer("undo", undo())
+    }
+
+    /// Says that a refused change on `LANE` is given up so nobody is rung about it any more.
+    pub(super) fn next_giveup(&self, rest: &[String], call: &Call<'_>, caller: &Value) -> CliAnswer {
+        if asks_help(rest) {
+            return CliAnswer::out(0, words::GIVEUP.split('\n').map(String::from).collect());
+        }
+        let (options, text) = rest.split_at(rest.iter().position(|w| w == "--").unwrap_or(rest.len()));
+        let Ok((folder, mut said)) = folder(&options.iter().collect::<Vec<_>>(), call) else {
+            return CliAnswer::refuse(2, words::GIVEUP.into());
+        };
+        said.extend(text);
+        let Some((said, _)) = stand::plain(&said.iter().map(|w| w.as_str()).collect::<Vec<_>>(), None) else {
+            return CliAnswer::refuse(2, words::GIVEUP.into());
+        };
+        let [lane, why @ ..] = said.as_slice() else {
+            return CliAnswer::refuse(2, words::GIVEUP.into());
+        };
+        let why = why.join(" ");
+        if lane.starts_with('-') || !why.chars().any(char::is_alphanumeric) {
+            return CliAnswer::refuse(2, words::GIVEUP.into());
+        }
+        let ask = || {
+            let is_owner = fleetd_store::caller_is_owner(call);
+            let (entry, project) = self.next_project(if is_owner { To::OwnerUndo } else { To::Land }, &folder, call, caller)?;
+            let by = Named::try_from(call.caller_text("name").unwrap_or("").to_owned()).map_err(Fault)?;
+            let is_lead = is_owner || leads(self.fleet_home(), self.fab_home(), &entry.root, by.as_str());
+            if let Some(said) = self.handed(&project, call, || Asks::GiveUp {
+                project: project.name.clone(),
+                lane: (*lane).to_owned(),
+                by: by.as_str().to_owned(),
+                why: why.clone(),
+                is_lead,
+            }) {
+                return said;
+            }
+            Ok((true, vec![self.desk.giveup(&project, lane, by.as_str(), is_lead, &why, &Clock)?]))
+        };
+        answer("giveup", ask())
+    }
+
+    /// Whether HEAD, or the commit named, builds on main as it is now. Nothing lands.
+    pub(super) fn next_try(&self, rest: &[String], call: &Call<'_>, caller: &Value) -> CliAnswer {
+        if asks_help(rest) {
+            return CliAnswer::out(0, words::TRY.split('\n').map(String::from).collect());
+        }
+        let commit = match folder(&rest.iter().collect::<Vec<_>>(), call).as_ref().map(|(at, said)| (at.clone(), said.as_slice())) {
+            Ok((at, [])) => (at, "HEAD".to_owned()),
+            Ok((at, [sha])) if !sha.starts_with('-') => (at, (*sha).clone()),
+            _ => return CliAnswer::refuse(2, words::TRY.into()),
+        };
+        let ask = || {
+            let (entry, project) = self.next_project(To::Land, &commit.0, call, caller)?;
+            let seen = git::run(&entry.lane, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{}^{{commit}}", commit.1)], GIT_BOUND, &[]);
+            let tip = Oid::try_from(seen.out.trim().to_owned()).map_err(|_| Fault(format!("{} is no commit of {}", commit.1, entry.lane.display())))?;
+            let by = call.caller_text("name").unwrap_or("").to_owned();
+            let ask = || Asks::Try { project: project.name.clone(), tip, from: entry.lane.clone(), by };
+            let (_, lines) = self.handed(&project, call, ask).unwrap_or_else(|| Err(Fault(format!("no engine stands for {}, and only one has warm rooms", project.name))))?;
+            Ok((lines.first().is_some_and(|l| words::read_tried(l).builds == Some(true)), lines))
+        };
+        answer("try", ask())
     }
 
     /// Reads only, so any caller may ask of any project.
@@ -957,6 +1095,42 @@ fn parse_in_flag(words: &[&str]) -> Option<Result<String, ()>> {
     }
 }
 
+/// Which commits in `need` are ancestors of `target_oid` in `repo`, checked per candidate through
+/// `fleetd_infra::revlist_cache::is_ancestor` (`git merge-base --is-ancestor`, 0 B stdout) instead of
+/// dumping the full history via `git rev-list <target_oid>` (~1.62 MiB/call on fleet).
+fn unread_ancestors(repo: &Path, project_name: &str, target_oid: &Oid, need: &[&Oid]) -> Result<std::collections::HashSet<Oid>, Fault> {
+    let mut found = std::collections::HashSet::new();
+    for cand in need {
+        if *cand == target_oid {
+            found.insert(target_oid.clone());
+            continue;
+        }
+        let is_anc = fleetd_infra::revlist_cache::is_ancestor(repo, cand.as_str(), target_oid.as_str(), || {
+            let ran = git::run(
+                repo,
+                &["merge-base", "--is-ancestor", cand.as_str(), target_oid.as_str()],
+                GIT_BOUND,
+                &[],
+            );
+            match ran.code {
+                0 => Ok(true),
+                1 => Ok(false),
+                _ => Err(Fault(format!(
+                    "git merge-base --is-ancestor {} {} failed in {}: {}",
+                    cand,
+                    target_oid,
+                    project_name,
+                    ran.err.trim()
+                ))),
+            }
+        })?;
+        if is_anc {
+            found.insert((*cand).clone());
+        }
+    }
+    Ok(found)
+}
+
 /// The folder asked about (--repo DIR, else the caller's own) and the words left. Err: no folder is named.
 pub(super) fn folder<'a>(rest: &[&'a String], call: &Call<'_>) -> Result<(PathBuf, Vec<&'a String>), ()> {
     let here = cwd(call).ok_or(())?;
@@ -998,6 +1172,21 @@ pub(super) fn folder_head(entry: &right::Entry) -> Result<(String, Place, usize)
     Ok((branch, Place { commit: oid(tip)?, tree: oid(tree)?, parent: oid(&base)? }, loose))
 }
 
+/// The kept jobs that the stop word called off; None while no stop was asked. Of the process, which serves one project. A
+/// restart never sets it, and its jobs stay for the next process.
+static STOP: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
+const WHY_STOPPED: &str = "fleet-land stop: the engine that sent it was stopped";
+
+/// The stop word was given.
+pub(super) fn stop_word() {
+    STOP.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default();
+}
+
+/// The jobs that the stop word has called off. None: nobody said it.
+pub(super) fn called_off_by_stop() -> Option<Vec<String>> {
+    STOP.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|jobs| jobs.iter().cloned().collect())
+}
+
 /// Runs a project's own commands as jobs on exactly the commit asked about. `repo` is a checkout or a project's store
 /// (fleetd-land desk.rs): the client sends that commit from there, and no folder's state counts.
 #[derive(Clone)]
@@ -1015,7 +1204,11 @@ pub struct ByFab {
 const LOOK: Duration = Duration::from_millis(100);
 /// So many ended jobs of one check are passed over in one go.
 const KEPT_ENDS: u32 = 8;
+/// So many pages of live jobs are read for the one that holds a key.
+const LIVE_PAGES: u32 = 16;
 const CALLED_OFF: Duration = Duration::from_secs(20);
+/// Why a job is cancelled that the engine gave up while it goes on.
+const WHY_GIVEN_UP: &str = "the landing engine no longer waits for its answer";
 
 /// What comes through a pipe, line by line, until it is closed at its other end.
 fn reads(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
@@ -1032,6 +1225,46 @@ fn reads(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<
         });
     });
     hear
+}
+
+/// The log of a job that runs, on one client held from this byte to the job's end.
+pub(super) struct HeldLog {
+    child: std::process::Child,
+    out: std::sync::mpsc::Receiver<Vec<u8>>,
+    err: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+pub(super) enum Goes {
+    On,
+    /// The client left: the job ended, or the log did not read.
+    Over,
+    /// The job began again, and its log with it.
+    Anew,
+}
+
+impl HeldLog {
+    /// What came since the last look.
+    pub(super) fn more(&self) -> (Vec<u8>, Goes) {
+        use std::sync::mpsc::TryRecvError;
+        if self.err.try_iter().any(|line| String::from_utf8_lossy(&line).contains(" began again as ")) {
+            return (Vec::new(), Goes::Anew);
+        }
+        let mut out = Vec::new();
+        loop {
+            match self.out.try_recv() {
+                Ok(line) => out.extend(line),
+                Err(TryRecvError::Empty) => return (out, Goes::On),
+                Err(TryRecvError::Disconnected) => return (out, Goes::Over),
+            }
+        }
+    }
+}
+
+impl Drop for HeldLog {
+    fn drop(&mut self) {
+        proc::signal_group(i32::try_from(self.child.id()).unwrap_or(0), proc::SIGKILL);
+        let _ = self.child.wait(); // fail-open-allow: it only read
+    }
 }
 
 impl Run for ByFab {
@@ -1121,6 +1354,17 @@ impl ByFab {
         self.look(&["job", "log", job, "--offset", &from.to_string()], "output", job)
     }
 
+    /// The same while it runs, held: see [HeldLog].
+    pub(super) fn held_log(&self, job: &str, from: u64) -> std::io::Result<HeldLog> {
+        let mut cmd = Command::new(&self.fab);
+        cmd.args(["job", "log", job, "--offset", &from.to_string(), "--follow"]);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+        proc::configure_pdeathsig_term(&mut cmd);
+        let mut child = cmd.spawn()?;
+        let (out, err) = (reads(child.stdout.take()), reads(child.stderr.take()));
+        Ok(HeldLog { child, out, err })
+    }
+
     /// The record of a job that did not end, or not by itself, where it is the one this ask sent with this file, on the asked
     /// tree. Answers its cores.
     pub(super) fn sent_with(&self, ask: &Ask, data: &Path, said: &mut Proof) -> Result<u64, Fault> {
@@ -1143,10 +1387,100 @@ impl ByFab {
         if ran.ok() { Ok(ran.out) } else { Err(Fault(format!("the {what} of job {job}: {}", ran.err_text().trim()))) }
     }
 
+    /// Fab holds `key` for a job sent with other words: the program that lands was swapped while it ran, and its words carry
+    /// that program's own test lister. The job asks the same of the same commit, so it is heard to its end. None: fab lists it
+    /// no more, it ended without an answer or it stands on another tree, and nothing of it runs, so the next key may be sent.
+    fn taken_over(&self, key: &str, ask: &Ask, off: &[&AtomicBool], tracked: Option<&Tracked<'_>>, said: &mut Proof) -> Option<Answer> {
+        let found = match self.holder(key) {
+            Ok(found) => found?,
+            Err(Fault(why)) => return Some(Answer::NotAnswered(why)),
+        };
+        let id = found.get("job_id").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let here = found.get("tree").and_then(Value::as_str) == Some(ask.place.tree.as_str());
+        let ended = found.get("terminal").and_then(Value::as_bool) == Some(true);
+        let hear = |said: &mut Proof| {
+            if let Some(tracked) = tracked {
+                *tracked.job.lock().unwrap_or_else(PoisonError::into_inner) = id.clone();
+                tracked.on_taken.inspect(|taken| taken());
+            }
+            said.job.clone_from(&id);
+        };
+        if ended {
+            let mut was = said.clone();
+            let answer = read_job(&found, ask, key, &mut was);
+            // A check's red that ended under other words is asked again: the words may have been changed to cure it.
+            if !here || matches!(answer, Answer::NotAnswered(_)) || (tracked.is_none() && answer != Answer::Passed) {
+                return None;
+            }
+            *said = was;
+            hear(said);
+            return Some(answer);
+        }
+        let mut wait = Command::new(&self.fab);
+        wait.args(["job", "wait", &id]).env_remove("FAB_CANCEL_ON_EXIT");
+        if here {
+            hear(said);
+            match self.until_over(wait, Duration::from_millis(ask.wall_ms), true, off, None, Some(&id)) {
+                Err(e) => return Some(Answer::NotAnswered(format!("job {id} was not heard: {e}"))),
+                Ok(ran) if !ran.finished() => return Some(Answer::NotAnswered(format!("no answer in {} ms", ask.wall_ms))),
+                Ok(_) => {}
+            }
+        } else {
+            self.call_off(&id);
+            let _ = bounded(&mut wait, None, CALLED_OFF); // fail-open-allow: its record says whether it ended
+        }
+        let record = self.look(&["job", "get", &id], "record", &id).map(|out| crate::gate_run::last_json(&String::from_utf8_lossy(&out)));
+        let record = match record {
+            Ok(Some(record)) if record.get("terminal").and_then(Value::as_bool) == Some(true) => record,
+            Ok(_) => return Some(Answer::NotAnswered(format!("job {id} holds key {key} and still runs"))),
+            Err(Fault(why)) => return Some(Answer::NotAnswered(why)),
+        };
+        if !here {
+            return None;
+        }
+        let mut was = said.clone();
+        let answer = read_job(&record, ask, key, &mut was);
+        if matches!(answer, Answer::NotAnswered(_)) || (tracked.is_none() && answer != Answer::Passed) {
+            return None;
+        }
+        *said = was;
+        Some(answer)
+    }
+
+    /// The record of the job sent for `key`: of all that are live, then of the newest of the project. None: in neither.
+    fn holder(&self, key: &str) -> Result<Option<Map<String, Value>>, Fault> {
+        /// The job of one page that holds the key, and where the next page goes on.
+        type Page = (Option<Map<String, Value>>, Option<u64>);
+        let list = |words: &[&str]| -> Result<Page, Fault> {
+            let unread = |why: String| Fault(format!("the jobs were not listed to find key {key}: {why}"));
+            let mut cmd = Command::new(&self.fab);
+            // The list is of the project whose checkout it is asked in.
+            cmd.args(["job", "list", "--json"]).args(words).current_dir(&self.repo);
+            for name in git::SELECTION_ENV {
+                cmd.env_remove(name);
+            }
+            let ran = bounded(&mut cmd, None, OUTPUT_WALL).map_err(|e| unread(e.to_string()))?;
+            let doc = ran.ok().then(|| crate::gate_run::last_json(&ran.out_text())).flatten().ok_or_else(|| unread(ran.err_text().trim().to_owned()))?;
+            let jobs = doc.get("jobs").and_then(Value::as_array).ok_or_else(|| unread("the list has no jobs".into()))?;
+            let found = jobs.iter().filter_map(Value::as_object).find(|j| j.get("idempotency_key").and_then(Value::as_str) == Some(key));
+            Ok((found.cloned(), doc.get("next_before").and_then(Value::as_u64)))
+        };
+        let mut before = None::<String>;
+        for _ in 0..LIVE_PAGES {
+            let (found, next) = list(&before.as_deref().map_or_else(|| vec!["--running"], |b| vec!["--running", "--before", b]))?;
+            if found.is_some() {
+                return Ok(found);
+            }
+            let Some(next) = next else { return list(&["--limit", "200"]).map(|(found, _)| found) };
+            before = Some(next.to_string());
+        }
+        Err(Fault(format!("more than {LIVE_PAGES} pages of live jobs, so whether key {key} is held by one is not known")))
+    }
+
     /// Sends the job and waits for it. When the time is over, or the one who asks ends, the client is told to call its job off:
     /// not one that `stays` for the next one who asks. One whose answer came from elsewhere (`off`) stays for nobody.
-    /// The job goes to `job` as soon as the client has named it.
-    fn until_over(&self, mut cmd: Command, wall: Duration, stays: bool, off: &[&AtomicBool], tracked: Option<&Tracked<'_>>) -> std::io::Result<Bounded> {
+    /// The job goes to `job` as soon as the client has named it. `known` is the job of a client that only waits for it.
+    fn until_over(&self, mut cmd: Command, wall: Duration, stays: bool, off: &[&AtomicBool], tracked: Option<&Tracked<'_>>, known: Option<&str>) -> std::io::Result<Bounded> {
         let (over, off) = (|| self.over.load(Ordering::SeqCst), || off.iter().any(|o| o.load(Ordering::SeqCst)));
         if over() || off() {
             return Err(std::io::Error::other("whoever asked is ending"));
@@ -1162,6 +1496,8 @@ impl ByFab {
         let (mut out_text, mut err_text) = (Vec::new(), Vec::new());
         let (from, group) = (Instant::now(), i32::try_from(child.id()).unwrap_or(0));
         let mut told: Option<Instant> = None;
+        // Its job was to be left for the next process, and there may be none: see [Self::call_off].
+        let mut left = false;
         let status = loop {
             for line in err.try_iter() {
                 if let (Some(tracked), Some(id)) = (tracked, sent_as(&String::from_utf8_lossy(&line))) {
@@ -1177,7 +1513,8 @@ impl ByFab {
             }
             match told {
                 None if over() || off() || from.elapsed() > wall => {
-                    proc::signal_group(group, if stays && over() && !off() { proc::SIGKILL } else { proc::SIGTERM });
+                    left = stays && over() && !off();
+                    proc::signal_group(group, if left { proc::SIGKILL } else { proc::SIGTERM });
                     told = Some(Instant::now());
                 }
                 Some(at) if at.elapsed() > CALLED_OFF => {
@@ -1194,7 +1531,27 @@ impl ByFab {
                 text.extend(line);
             }
         }
+        // The client of a job that stays calls nothing off, so who gives its job up does: not one left for the next process.
+        if told.is_some() && stays && (!left || called_off_by_stop().is_some()) {
+            if let Some(job) = known.map(str::to_owned).or_else(|| sent_as(&String::from_utf8_lossy(&err_text))) {
+                self.call_off(&job);
+            }
+        }
         Ok(Bounded { status: told.is_none().then_some(status), out: out_text, err: err_text })
+    }
+
+    /// Cancels a job that this process's own submit named, and notes it as called off when fab took the word.
+    /// Fab refuses one that has ended, which the line below then says.
+    fn call_off(&self, job: &str) {
+        let mut cmd = Command::new(&self.fab);
+        let why = if called_off_by_stop().is_some() { WHY_STOPPED } else { WHY_GIVEN_UP };
+        cmd.args(["job", "cancel", job, "--reason", why]);
+        match bounded(&mut cmd, None, CALLED_OFF) {
+            // Noted only under the stop word, which is what reads the note.
+            Ok(ran) if ran.ok() => drop(STOP.lock().unwrap_or_else(PoisonError::into_inner).as_mut().map(|jobs| jobs.insert(job.to_owned()))),
+            Ok(ran) => eprintln!("job {job} was not called off: {}. Next: fab job cancel {job} --reason TEXT", ran.err_text().trim()),
+            Err(e) => eprintln!("job {job} was not called off: {e}. Next: fab job cancel {job} --reason TEXT"),
+        }
     }
 
     /// A commit of the same files on the same parent that has the same id whenever it is made. A merge has a new one each time.
@@ -1225,12 +1582,13 @@ impl ByFab {
         let Hosts { not_on, avoid } = hosts;
         // The same check of the same files is one job, whoever asks: a process that starts again takes over what the one before
         // it asked, running or done. Not so the tests, where asked again is run again: a job with a file is the same one only when it
-        // comes from the same folder.
+        // comes from the same folder. Words that only place a job are no part of its key: fab refuses the key with other words,
+        // and [Self::taken_over] hears the job that holds it.
         let same = if data.is_none() && !matches!(ask.check, Check::Test(_)) { self.same_commit(&ask.place) } else { None };
         let at = same.as_deref().unwrap_or(ask.place.commit.as_str());
         let command: Vec<String> = command.iter().map(|w| w.replace(ask.place.commit.as_str(), at)).collect();
         let wall_min = ask.wall_ms.div_ceil(60_000).max(1).to_string();
-        let key = same.is_some().then(|| fleetd_infra::crypto::sha256_hex(format!("{} {at} {wall_min} {words:?} {not_on:?} {command:?}", self.repo.display()).as_bytes())[..24].to_owned());
+        let key = same.is_some().then(|| fleetd_infra::crypto::sha256_hex(format!("{} {at} {wall_min} {:?} {not_on:?} {command:?}", self.repo.display(), asked_of(words)).as_bytes())[..24].to_owned());
         let data_file = data.as_ref().map(|t| t.file);
         let key = key.or_else(|| folder_key(data_file?));
         static ONCE: AtomicU64 = AtomicU64::new(0);
@@ -1244,7 +1602,14 @@ impl ByFab {
             };
             let mut cmd = Command::new(&self.fab);
             cmd.args(["test", "--repo"]).arg(&self.repo);
-            cmd.args(["--ref", at, "--tree", ask.place.tree.as_str(), "--json", "--cancel-on-exit"]);
+            cmd.args(["--ref", at, "--tree", ask.place.tree.as_str(), "--json"]);
+            // A job that stays is not its client's to cancel: the unit's stop sends TERM to every process of the engine. Only
+            // one that nobody asks for again is cancelled with its client.
+            if key.is_some() {
+                cmd.env_remove("FAB_CANCEL_ON_EXIT");
+            } else {
+                cmd.arg("--cancel-on-exit");
+            }
             cmd.args(["--wall-min", &wall_min]).args(words);
             cmd.args(["--key", &submit_key]);
             if !not_on.is_empty() {
@@ -1264,8 +1629,20 @@ impl ByFab {
             for name in git::SELECTION_ENV {
                 cmd.env_remove(name);
             }
-            let ran = self.until_over(cmd, Duration::from_millis(ask.wall_ms), key.is_some(), off, data.as_ref());
+            let ran = self.until_over(cmd, Duration::from_millis(ask.wall_ms), key.is_some(), off, data.as_ref(), None);
             said.ended_ms = Clock.now_ms();
+            let held = format!("fab: REFUSED PAYLOAD_CONFLICT: idempotency_key '{submit_key}'");
+            if let (Some(key), Some(refused)) = (&key, ran.as_ref().ok().and_then(|ran| ran.err_text().lines().find(|l| l.starts_with(&held)).map(str::to_owned))) {
+                match self.taken_over(&submit_key, ask, off, data.as_ref(), &mut said) {
+                    Some(answer) => said.answer = answer,
+                    None => {
+                        said.answer = Answer::NotAnswered(refused);
+                        *self.lost.lock().unwrap_or_else(PoisonError::into_inner).entry(key.clone()).or_default() += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
             // The client names its job when it is sent, so that one that is cut can still be read.
             if let (Ok(ran), Some(_)) = (&ran, data_file) {
                 said.job = sent_as(&ran.err_text()).unwrap_or_default();
@@ -1291,6 +1668,25 @@ impl ByFab {
         }
         said
     }
+}
+
+/// The job words without those that only say where and how soon it runs: they change no answer.
+fn asked_of(words: &[String]) -> Vec<&String> {
+    let mut words = words.iter();
+    let mut asked = Vec::new();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--cores" | "--cores-max" | "--host" | "--exclude-host" | "--priority" => drop(words.next()),
+            "--p0" | "--research" => {}
+            w if w.starts_with("--cores=")
+                || w.starts_with("--cores-max=")
+                || w.starts_with("--host=")
+                || w.starts_with("--exclude-host=")
+                || w.starts_with("--priority=") => {}
+            _ => asked.push(word),
+        }
+    }
+    asked
 }
 
 /// A file's job is told by the folder the file lies in.
@@ -1441,5 +1837,159 @@ mod incremental_log_tests {
             Some("its tests run behind it; if one turns red you hear it in proj")
         );
         assert_eq!(behind_room_line(&base, false, Some("proj".into())), None);
+    }
+
+    /// danger: stuck: stack-fab calls stack_pace every 60s; settled unchanged registry.json must not be re-read and parsed on every tick.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stack_pace_caches_settled_registry_lookup_and_invalidates_on_edit() {
+        let root = std::env::temp_dir().join(format!(
+            "fleet-gates-stack-pace-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fleet = root.join("fleet");
+        let global = fleet.join("_global");
+        let land_dir = global.join("land");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&land_dir).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = https://example.invalid/shop.git\n").unwrap();
+
+        let make_reg = |proj: &str| {
+            let mut projects = serde_json::Map::new();
+            projects.insert(
+                proj.into(),
+                json!({"name": proj, "kind": "git", "path": repo.to_string_lossy()}),
+            );
+            let pad = "p".repeat(200);
+            for i in 0..400 {
+                projects.insert(
+                    format!("other-{i:04}"),
+                    json!({"name": format!("other-{i:04}"), "kind": "git", "path": format!("/nonexistent/{i:04}"), "note": &pad}),
+                );
+            }
+            serde_json::to_vec(&json!({"projects": projects})).unwrap()
+        };
+        let reg_path = global.join("registry.json");
+        let reg_bytes = make_reg("shop");
+        assert!(reg_bytes.len() > 80 * 1024);
+        std::fs::write(&reg_path, &reg_bytes).unwrap();
+
+        let now_s = 1_798_000_000.0;
+        let at_ms = (now_s * 1000.0) as u64 - 60_000;
+        let oid = |c: char| std::iter::repeat_n(c, 40).collect::<String>();
+        let write_log = |name: &str, head_c: char| {
+            let base = oid('a');
+            let asked = json!({
+                "seq": 1, "at_ms": at_ms - 10_000,
+                "event": {"asked": {
+                    "id": "lane/one", "project": name, "author": "ann", "author_family": "x",
+                    "tip": oid(head_c), "base": &base, "asked_at_ms": at_ms - 10_000
+                }}
+            });
+            let landed = json!({
+                "seq": 2, "at_ms": at_ms,
+                "event": {"landed": {
+                    "change": "lane/one", "author": "ann",
+                    "place": {"commit": oid(head_c), "tree": oid('8'), "parent": &base},
+                    "touched": {"paths": [], "parts": [], "dangers": []}, "chosen": [],
+                    "asked_at_ms": at_ms - 10_000, "waited": []
+                }}
+            });
+            std::fs::write(land_dir.join(format!("{name}.jsonl")), format!("{asked}\n{landed}\n")).unwrap();
+        };
+        write_log("shop", '2');
+        write_log("shop2", '3');
+
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let reader = stack_pace(fleet.clone(), repo.clone());
+        let settings = fleetd_bones::stack_pass::layers::LayerSettings::defaults();
+        let cold = reader(&settings, now_s).expect("cold stack_pace");
+        assert_eq!(cold.landed_1h, 1);
+        assert!(cold.source.ends_with("shop.jsonl"), "{cold:?}");
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..10 {
+            let warm = reader(&settings, now_s).expect("warm stack_pace");
+            assert_eq!(warm.landed_1h, 1);
+        }
+        let warm_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(
+            warm_bytes < 16 * 1024,
+            "10 warm stack_pace calls on settled unchanged registry.json must read < 16 KiB (read {warm_bytes} B)"
+        );
+
+        let stage = global.join("registry.json.tmp");
+        std::fs::write(&stage, make_reg("shop2")).unwrap();
+        std::fs::rename(&stage, &reg_path).unwrap();
+        let after = reader(&settings, now_s).expect("after registry rename");
+        assert!(after.source.ends_with("shop2.jsonl"), "registry rename must invalidate stack_pace cache: {after:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: `fleet land unread --in SHA` dumped the entire repository history via `git rev-list <target>`
+    /// (~1.62 MiB/call on fleet) instead of checking just the few candidate OIDs through `revlist_cache::is_ancestor`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unread_in_ancestors_does_not_dump_full_rev_list() {
+        let root = std::env::temp_dir().join(format!(
+            "fleet-gates-unread-ancestors-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_cmd = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git_cmd(&["init", "-b", "main"]);
+        // Build 400 commits on main plus 1 side branch commit via fast-import (fast, ~16.4 KiB per full rev-list).
+        let mut stream = String::new();
+        for i in 1..=400usize {
+            stream.push_str(&format!(
+                "commit refs/heads/main\nmark :{i}\ncommitter Test <t@example.invalid> {} +0000\ndata 5\nc{i:04}\n",
+                1_700_000_000 + i
+            ));
+            if i > 1 {
+                stream.push_str(&format!("from :{}\n", i - 1));
+            }
+        }
+        stream.push_str("commit refs/heads/side\nmark :401\ncommitter Test <t@example.invalid> 1700000999 +0000\ndata 4\nside\nfrom :1\n");
+        let mut child = std::process::Command::new("git")
+            .arg("-C").arg(&repo).arg("fast-import").arg("--quiet")
+            .stdin(std::process::Stdio::piped())
+            .spawn().unwrap();
+        use std::io::Write;
+        child.stdin.as_mut().unwrap().write_all(stream.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let target = Oid::try_from(git_cmd(&["rev-parse", "refs/heads/main"]).trim().to_owned()).unwrap();
+        let anc = Oid::try_from(git_cmd(&["rev-parse", "refs/heads/main~250"]).trim().to_owned()).unwrap();
+        let side = Oid::try_from(git_cmd(&["rev-parse", "refs/heads/side"]).trim().to_owned()).unwrap();
+        let need = [&anc, &side];
+
+        let cold = unread_ancestors(&repo, "shop", &target, &need).unwrap();
+        assert!(cold.contains(&anc), "ancestor must be found");
+        assert!(!cold.contains(&side), "non-ancestor must not be found");
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..5 {
+            let got = unread_ancestors(&repo, "shop", &target, &need).unwrap();
+            assert_eq!(got, cold);
+        }
+        let warm_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            warm_bytes < 8 * 1024,
+            "5 warm unread_ancestors calls on a 400-commit repo must read < 8 KiB (read {warm_bytes} B)"
+        );
     }
 }

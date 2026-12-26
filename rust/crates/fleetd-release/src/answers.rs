@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 /// A release that lacks more than this was never tested as a whole, or is broken, and the next one will be sooner.
 pub(crate) const MOST: usize = 40;
@@ -97,7 +97,7 @@ fn ask(settings: &ReleaseSettings, launch: &Launch, sha: &str, now_secs: u64) ->
     };
     let owed = source::few(&stand).ok_or_else(|| format!("{sha} does not lack from 1 to {MOST} answers that a run may ask"))?;
     let place = place(&repo, sha)?;
-    let mut asked = run(launch, &kept, &repo, &place, &owed);
+    let mut asked = run(launch, &kept, &repo, &place, &owed)?;
     asked.at = now_secs;
     write(receipt(global, sha), serde_json::to_vec(&asked))?;
     Ok(asked.answers.iter().map(|(test, said)| format!("{test}: {said:?}")).collect())
@@ -112,14 +112,15 @@ fn ask_whole(launch: &Launch, kept: &Kept, repo: &Path, place: Place, now_secs: 
         return Err(format!("the row of {} names no tests_parts, so nothing lists a whole commit", kept.project.name));
     }
     project::check_tests_parts(parts).map_err(|e| e.0)?;
-    // As a test asked alone is sent, and not in front of what main waits for, as a round of main is.
+    // As a test asked alone is sent.
     let words = kept.project.jobs.test.as_ref().unwrap_or(&kept.project.job);
     let mut tests: BTreeMap<_, (Option<String>, Option<bool>)> = BTreeMap::new();
     for part in parts {
-        let mut cmd = Command::new(&launch.fab[0]);
-        cmd.args(&launch.fab[1..]).arg("test").arg("--repo").arg(repo).args(["--ref", place.commit.as_str(), "--priority", "background"]);
-        cmd.args(words).arg("--").args(project::splice_lister(part.clone()));
-        let out = cmd.current_dir(repo).stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", launch.fab[0]))?;
+        let mut cmd = job(launch, repo, &place, words);
+        let out = cmd.arg("--").args(project::splice_lister(part.clone())).output().map_err(|e| format!("{}: {e}", launch.fab[0]))?;
+        if job_named(&out).is_none() {
+            return Err(format!("no job began: {}", last_words(&out)));
+        }
         let (said, by) = (String::from_utf8_lossy(&out.stdout), format!("the job of {}", part.last().map_or("a part", String::as_str)));
         for row in project::listed_rows(&by, &said).map_err(|e| e.0)? {
             tests.entry(row.test).or_insert((row.reads, None));
@@ -137,6 +138,35 @@ fn ask_whole(launch: &Launch, kept: &Kept, repo: &Path, place: Place, now_secs: 
     Ok(OwnRun { at_ms: now_secs.saturating_mul(1000), place, tests })
 }
 
+/// A job at this commit, asked for as the project's words say but for their rank: they are for a round of main, and
+/// what a release still lacks never goes in front of what main waits for. fab takes one rank, and refused every run
+/// that named two.
+fn job(launch: &Launch, repo: &Path, place: &Place, words: &[String]) -> Command {
+    let mut cmd = Command::new(&launch.fab[0]);
+    cmd.args(&launch.fab[1..]).arg("test").arg("--repo").arg(repo).args(["--ref", place.commit.as_str(), "--priority", "background"]);
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--p0" | "--research" => {}
+            "--priority" => drop(words.next()),
+            _ => drop(cmd.arg(word)),
+        }
+    }
+    cmd.current_dir(repo).stdin(Stdio::null());
+    cmd
+}
+
+/// The job fab made of what was asked. None: it refused, and nothing ran.
+fn job_named(out: &Output) -> Option<String> {
+    let named = |raw: &[u8]| String::from_utf8_lossy(raw).split(|c: char| !c.is_ascii_alphanumeric() && c != '_').find(|w| w.starts_with("job_")).map(str::to_owned);
+    named(&out.stderr).or_else(|| named(&out.stdout))
+}
+
+fn last_words(out: &Output) -> String {
+    let (told, said) = (String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    told.lines().chain(said.lines()).rfind(|l| !l.trim().is_empty()).unwrap_or("fab said nothing").to_owned()
+}
+
 fn place(repo: &Path, sha: &str) -> Result<Place, String> {
     let ran = crate::export::git_cmd(repo, &["rev-parse", sha, &format!("{sha}^{{tree}}"), &format!("{sha}^1")], None, &[]);
     let said = ran.map_err(|e| e.to_string())?.out_text();
@@ -148,7 +178,7 @@ fn place(repo: &Path, sha: &str) -> Result<Place, String> {
 /// One job of fab runs them one after the other, each by the project's own command for a single test. What a test prints comes
 /// back with a mark before every line, so no line of it can be read as how a test ended, and each
 /// prints into a file of its own: a program it left running cannot speak for the next one.
-fn run(launch: &Launch, kept: &Kept, repo: &Path, place: &Place, owed: &[Owed]) -> Asked {
+fn run(launch: &Launch, kept: &Kept, repo: &Path, place: &Place, owed: &[Owed]) -> Result<Asked, String> {
     let asks: Vec<&Owed> = owed.iter().flat_map(|o| std::iter::repeat_n(o, if o.was_red { 2 } else { 1 })).collect();
     let quoted = |word: &String| format!("'{}'", word.replace('\'', r"'\''"));
     let mut script = "cd \"$(git rev-parse --show-toplevel)\" || exit 1\n".to_owned();
@@ -156,20 +186,14 @@ fn run(launch: &Launch, kept: &Kept, repo: &Path, place: &Place, owed: &[Owed]) 
         let words = project::command(&kept.project, &ask.check, place).unwrap_or_else(|| vec!["false".to_owned()]);
         script += &format!("said=$(mktemp) || exit 1; ( {} ) >\"$said\" 2>&1; rc=$?; sed 's/^/{PRINTED}/' \"$said\"; rm -f \"$said\"; echo; echo \"{LINE} {n} $rc\"\n", words.iter().map(quoted).collect::<Vec<_>>().join(" "));
     }
-    let mut cmd = Command::new(&launch.fab[0]);
-    cmd.args(&launch.fab[1..]).arg("test").arg("--repo").arg(repo).args(["--ref", place.commit.as_str(), "--priority", "background"]);
     // The job is a test's, or the lints' when they are asked too.
     let of = owed.iter().map(|o| &o.check).max_by_key(|c| match c { Check::Lints => 2, Check::Test(_) => 1, _ => 0 });
-    cmd.args(of.map_or(&[][..], |c| if *c == Check::Secrets { &kept.project.job } else { project::job(&kept.project, c) })).args(["--", "sh", "-c", &script]);
-    let (said, job, none) = match cmd.current_dir(repo).stdin(Stdio::null()).output() {
-        Ok(out) => {
-            let (said, beside) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-            let named = |text: &str| text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').find(|w| w.starts_with("job_")).map(str::to_owned);
-            let job = named(&beside).or_else(|| named(&said)).unwrap_or_default();
-            (said, job, "the job ended before it".to_owned())
-        }
-        Err(e) => (String::new(), String::new(), format!("{}: {e}", launch.fab[0])),
-    };
+    let words = of.map_or(&[][..], |c| if *c == Check::Secrets { &kept.project.job } else { project::job(&kept.project, c) });
+    let mut cmd = job(launch, repo, place, words);
+    let out = cmd.args(["--", "sh", "-c", &script]).output().map_err(|e| format!("{}: {e}", launch.fab[0]))?;
+    // What was never asked is not judged: it is asked again.
+    let job = job_named(&out).ok_or_else(|| format!("no job began: {}", last_words(&out)))?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut lines = said.lines();
     let mut answers = BTreeMap::new();
     for (n, ask) in asks.iter().enumerate() {
@@ -183,11 +207,11 @@ fn run(launch: &Launch, kept: &Kept, repo: &Path, place: &Place, owed: &[Owed]) 
             }
         }
         let answer = match ended {
-            None => Answer::NotAnswered(none.clone()),
+            None => Answer::NotAnswered("the job ended before it".to_owned()),
             Some("0") => project::passed(&kept.project, &ask.check, place, &printed),
             Some(_) => Answer::Failed,
         };
         answers.entry(ask.name.clone()).and_modify(|first| if *first == Answer::Passed || answer == Answer::Failed { *first = answer.clone(); }).or_insert(answer);
     }
-    Asked { at: 0, job, answers, were_red: owed.iter().filter(|o| o.was_red).map(|o| o.name.clone()).collect() }
+    Ok(Asked { at: 0, job, answers, were_red: owed.iter().filter(|o| o.was_red).map(|o| o.name.clone()).collect() })
 }

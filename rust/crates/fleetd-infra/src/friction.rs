@@ -59,6 +59,23 @@ pub fn excluded(row: &Value, prefixes: &[String]) -> bool {
             .is_some_and(|n| prefixes.iter().any(|p| n.starts_with(p.as_str())))
 }
 
+/// The harness's own throwaway TMPDIR, as fleetd-seats lays it down (`launch.workspace_tmpdir`, start/env.rs):
+/// `<workspace>/<uid>/scratch/fab/small/tmpdir`. A seat's `mktemp -d` lands under it.
+const DISPOSABLE_TMPDIR: [&str; 4] = ["scratch", "fab", "small", "tmpdir"];
+
+pub fn disposable_cwd(cwd: &str) -> bool {
+    let path = Path::new(cwd);
+    let mut names = Vec::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => names.push(name),
+            _ => return false,
+        }
+    }
+    path.is_absolute() && names.windows(DISPOSABLE_TMPDIR.len()).any(|w| w.iter().zip(DISPOSABLE_TMPDIR).all(|(a, b)| *a == b))
+}
+
 pub fn category(row: &Value, prefix: &str) -> Option<&'static str> {
     let kind = row.get("kind").and_then(Value::as_str);
     if kind == Some(DECLARED) {
@@ -125,4 +142,35 @@ pub fn generations(base: &Path, days: Option<i64>, now: f64, retain_days: i64) -
     out.extend((start..=today).map(generation).filter(|name| name.exists()));
     out.push(base.to_path_buf());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::disposable_cwd;
+
+    #[test]
+    fn only_a_path_inside_the_harness_tmpdir_is_disposable() {
+        for yes in [
+            "/srv/ws/1000/scratch/fab/small/tmpdir/install-guard-smoke.aB3dE",
+            "/srv/ws/1000/scratch/fab/small/tmpdir/x/y/z",
+            "/srv/ws/2001/scratch/fab/small/tmpdir",
+        ] {
+            assert!(disposable_cwd(yes), "{yes}");
+        }
+        for no in [
+            "/srv/checkouts/lane-x",
+            "/tmp/fabd-1000/t-0123456789",
+            "/var/tmp/x",
+            "/srv/ws/1000/scratch/fab/small/tmpdirs/x",
+            "/srv/ws/1000/scratch/fab/big/tmpdir/x",
+            "/srv/ws/1000/scratch/fab/small",
+            "/srv/ws/1000/cache/fab/small/tmpdir/x",
+            "scratch/fab/small/tmpdir/x",
+            "/srv/dev/../ws/1000/scratch/fab/small/tmpdir/x",
+            "/srv/dev/./x",
+            "",
+        ] {
+            assert!(!disposable_cwd(no), "{no:?}");
+        }
+    }
 }

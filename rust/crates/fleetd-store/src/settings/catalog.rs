@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use fleetd_infra::settings_spec::{self, Product as SpecProduct, SettingSpec};
+
 use super::hostbinding;
 use super::val::{self, Value};
 use super::wordgrammar;
@@ -17,7 +19,8 @@ pub fn shipped_fab_json() -> &'static str {
     fleetd_infra::tree_text!(include_str!("shipped_fab.json"))
 }
 
-pub const TYPES: [&str; 7] = ["int", "number", "bool", "text", "choice", "words", "ranks"];
+/// The catalog's types.
+pub const TYPES: [&str; 8] = ["int", "number", "bool", "text", "choice", "words", "ranks", "object"];
 pub const PROJECT_SCOPE: &str = "project";
 
 /// Loaded settings catalog for one product (`fleet` or `fab`).
@@ -39,14 +42,20 @@ impl Catalog {
     pub(crate) fn cached_fleet() -> &'static Arc<Self> {
         static CACHE: OnceLock<Arc<Catalog>> = OnceLock::new();
         CACHE.get_or_init(|| {
-            Arc::new(Self::from_json_str(shipped_fleet_json()).expect("shipped fleet catalog is valid JSON"))
+            let mut cat = Self::from_json_str(shipped_fleet_json()).expect("shipped fleet catalog is valid JSON");
+            cat.merge_specs(&settings_spec::shipped_specs(SpecProduct::Fleet))
+                .expect("shipped fleet SettingSpecs match shipped_fleet.json");
+            Arc::new(cat)
         })
     }
 
     pub(crate) fn cached_fab() -> &'static Arc<Self> {
         static CACHE: OnceLock<Arc<Catalog>> = OnceLock::new();
         CACHE.get_or_init(|| {
-            Arc::new(Self::from_json_str(shipped_fab_json()).expect("shipped fab catalog is valid JSON"))
+            let mut cat = Self::from_json_str(shipped_fab_json()).expect("shipped fab catalog is valid JSON");
+            cat.merge_specs(&settings_spec::shipped_specs(SpecProduct::Fab))
+                .expect("shipped fab SettingSpecs match shipped_fab.json");
+            Arc::new(cat)
         })
     }
 
@@ -144,6 +153,57 @@ impl Catalog {
         self.cross_read.extend(extra.cross_read.iter().cloned());
     }
 
+    /// Build a catalog directly from declarative `SettingSpec`s; refuses duplicate or conflicting specs.
+    pub fn from_specs(specs: &[&'static SettingSpec]) -> Result<Self, String> {
+        settings_spec::validate_specs(specs).map_err(|errs| errs.join("; "))?;
+        let mut out = Self::from_json_str("{}")?;
+        for &spec in specs {
+            let new_entry = val::from_serde(&spec.to_catalog_entry());
+            if let Some(why) = entry_error(spec.key, &new_entry) {
+                return Err(why);
+            }
+            register_was(spec.key, &new_entry, &mut out.aliases);
+            out.keys.insert(spec.key.to_owned(), new_entry);
+        }
+        Ok(out)
+    }
+
+    /// Fold declarative `SettingSpec`s into this catalog. Refuses any duplicate spec or any key whose
+    /// type, default, bounds, or choices disagree with an entry already present (never chooses silently).
+    pub fn merge_specs(&mut self, specs: &[&'static SettingSpec]) -> Result<(), String> {
+        let extra = Self::from_specs(specs)?;
+        for (key, new_entry) in extra.keys {
+            if let Some(existing) = self.keys.get_mut(&key) {
+                for field in ["type", "default", "min", "max", "choices"] {
+                    let old_v = existing.get(field).map(val::to_serde);
+                    let new_v = new_entry.get(field).map(val::to_serde);
+                    let same = match (&old_v, &new_v) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => fleetd_infra::settings_until::same_value(a, b),
+                        _ => false,
+                    };
+                    if !same {
+                        return Err(format!(
+                            "{key}: SettingSpec conflicts with catalog entry on {field} ({old_v:?} vs {new_v:?})"
+                        ));
+                    }
+                }
+                if new_entry.get("reads").and_then(Value::as_str) == Some("start") {
+                    if let Value::Object(pairs) = existing {
+                        if !pairs.iter().any(|(k, _)| k == "reads") {
+                            pairs.push(("reads".to_owned(), Value::Str("start".to_owned())));
+                        }
+                    }
+                }
+                register_was(&key, &new_entry, &mut self.aliases);
+                continue;
+            }
+            register_was(&key, &new_entry, &mut self.aliases);
+            self.keys.insert(key, new_entry);
+        }
+        Ok(())
+    }
+
     /// The keys a `defaults.d` directory declares: every `*.json` file in sorted filename order, each read as a
     /// regular file (a symlink is refused, never followed) and folded in under its own file name.
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
@@ -216,6 +276,14 @@ impl Catalog {
     /// host's override. None: the key is read here.
     pub fn fabd_reads(&self, key: &str) -> Option<&str> {
         self.entry(key).and_then(|e| e.get("fabd_reads")).and_then(Value::as_str)
+    }
+
+    /// True when the key is read once at process start (`reads: "start"` or `fabd_reads: "start"`).
+    pub fn read_at_start(&self, key: &str) -> bool {
+        self.entry(key).is_some_and(|e| {
+            e.get("reads").and_then(Value::as_str) == Some("start")
+                || e.get("fabd_reads").and_then(Value::as_str) == Some("start")
+        })
     }
 
     pub fn is_cross_read(&self, key: &str) -> bool {
@@ -369,6 +437,9 @@ pub fn entry_error(key: &str, entry: &Value) -> Option<String> {
     if entry.get("fabd_reads").is_some_and(|r| !matches!(r.as_str(), Some("live" | "start"))) {
         return Some(format!("{key} fabd_reads must be live or start"));
     }
+    if entry.get("reads").is_some_and(|r| !matches!(r.as_str(), Some("live" | "start"))) {
+        return Some(format!("{key} reads must be live or start"));
+    }
     let Some(default) = entry.get("default") else {
         return Some(format!("{key} is missing default"));
     };
@@ -512,32 +583,7 @@ fn type_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
                     val::repr_py(value)
                 ));
             }
-            let got = val::as_f64(value);
-            if let (Some(min_v), Some(got)) = (entry.get("min"), got) {
-                if let Some(floor) = val::as_f64(min_v) {
-                    if got < floor {
-                        return Some(format!(
-                            "{key} {} is under its floor of {}",
-                            val::repr_py(value),
-                            val::repr_py(min_v)
-                        ));
-                    }
-                }
-            }
-            if let (Some(max_v), Some(got)) = (entry.get("max"), got) {
-                if !matches!(max_v, Value::Null) {
-                    if let Some(ceil) = val::as_f64(max_v) {
-                        if got > ceil {
-                            return Some(format!(
-                                "{key} {} is over its ceiling of {}",
-                                val::repr_py(value),
-                                val::repr_py(max_v)
-                            ));
-                        }
-                    }
-                }
-            }
-            None
+            bounds_error(key, value, entry)
         }
         "bool" => match value {
             Value::Bool(_) => None,
@@ -583,12 +629,7 @@ fn type_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
                     val::repr_py(value)
                 ));
             };
-            let empty_ok = entry.get("empty_ok").and_then(val::as_bool) == Some(true)
-                || entry
-                    .get("default")
-                    .and_then(val::as_list)
-                    .is_some_and(|xs| xs.is_empty());
-            if items.is_empty() && !empty_ok {
+            if items.is_empty() && !empty_ok(entry) {
                 return Some(format!("{key} must be a non-empty list of words"));
             }
             for item in items {
@@ -625,8 +666,59 @@ fn type_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
             }
             None
         }
+        "object" => {
+            let Some(pairs) = val::as_map(value) else {
+                return Some(format!(
+                    "{key} must be a map of name -> number, not {}",
+                    val::repr_py(value)
+                ));
+            };
+            if pairs.is_empty() && !empty_ok(entry) {
+                return Some(format!("{key} must be a non-empty map of name -> number"));
+            }
+            let mut seen = BTreeSet::new();
+            for (k, v) in pairs {
+                if k.trim().is_empty() || !seen.insert(k.as_str()) {
+                    return Some(format!("{key} name {} is invalid", val::repr_py(&Value::Str(k.clone()))));
+                }
+                if let Some(why) = bounds_error(&format!("{key} {k}"), v, entry) {
+                    return Some(why);
+                }
+            }
+            None
+        }
         _ => Some(format!("{key} has unknown type {kind:?}")),
     }
+}
+
+/// Whether an entry takes an empty value: its own `empty_ok`, or a default that already ships empty.
+fn empty_ok(entry: &Value) -> bool {
+    entry.get("empty_ok").and_then(val::as_bool) == Some(true)
+        || match entry.get("default") {
+            Some(Value::Array(xs)) => xs.is_empty(),
+            Some(Value::Object(ps)) => ps.is_empty(),
+            _ => false,
+        }
+}
+
+/// A number inside the entry's `min` and `max`, the one law `int`, `number` and every value of an `object` share.
+fn bounds_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
+    let got = val::as_f64(value)?;
+    if let Some(min_v) = entry.get("min") {
+        if let Some(floor) = val::as_f64(min_v) {
+            if got < floor {
+                return Some(format!("{key} {} is under its floor of {}", val::repr_py(value), val::repr_py(min_v)));
+            }
+        }
+    }
+    if let Some(max_v) = entry.get("max").filter(|m| !matches!(m, Value::Null)) {
+        if let Some(ceil) = val::as_f64(max_v) {
+            if got > ceil {
+                return Some(format!("{key} {} is over its ceiling of {}", val::repr_py(value), val::repr_py(max_v)));
+            }
+        }
+    }
+    None
 }
 
 fn under_root(key: &str, raw: &str, root: &Path) -> Option<String> {

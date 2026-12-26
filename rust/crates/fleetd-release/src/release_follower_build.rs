@@ -412,6 +412,7 @@ pub(super) fn build(
         }
         let Some(job) = &receipt else { continue };
         if !succeeded {
+            let mut last = String::new();
             let (code, text) = run(&job.argv("get"), scratch);
             let mut state = (code == 0).then(|| terminal_state(job, &text)).flatten();
             if state.is_none() {
@@ -425,6 +426,8 @@ pub(super) fn build(
                 }
                 // wait returns the job's exit code, which can overlap a transport error.
                 // Only its typed job document (never the exit status itself) can settle it.
+                let word = text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("fab: job ")).unwrap_or_default();
+                last = format!(" (the wait's exit {code}: {})", word.chars().take(200).collect::<String>());
                 state = (code >= 0).then(|| terminal_state(job, &text)).flatten();
             }
             match state {
@@ -443,8 +446,7 @@ pub(super) fn build(
                 }
                 _ => {
                     detail =
-                        "fab job get/wait did not confirm a terminal state for the submitted job"
-                            .into();
+                        format!("fab job get/wait did not confirm a terminal state for the submitted job{last}");
                     continue;
                 }
             }

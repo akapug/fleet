@@ -30,7 +30,10 @@ pub const KEPT: &str = "placement.start_learned_kept";
 /// placement.start_quiet_pct: a start reading at most this percent of its grant is judged by the runs as quiet as it.
 pub const QUIET_PCT: &str = "placement.start_quiet_pct";
 const DEFAULT_LEARNED: bool = true;
-const DEFAULT_PCT: u64 = 90;
+/// The middle run: a box's starts add up, so what each may take at most kept 7.5 cores of 32 to 38 of 128 for a sum
+/// that rose by none to 4, and 77 % of the jobs refused cores on a box that would end them sooner were short of
+/// one.
+const DEFAULT_PCT: u64 = 50;
 const DEFAULT_RUNS: u64 = 20;
 const DEFAULT_KEPT: u64 = 200;
 const DEFAULT_QUIET_PCT: u64 = 10;
@@ -131,9 +134,9 @@ impl StartBook {
         book
     }
 
-    /// The share of its grant a start of `kind` is kept `age_s` after its start while it reads `now` of it; None with too few
-    /// runs. A quiet one with too few runs as quiet is kept what its kind uses at that age.
-    pub fn share(&self, kind: &str, age_s: f64, now: f64, rules: &Rules) -> Option<f64> {
+    /// The share of its grant a start of `kind` is kept `age_s` after its start while it reads `now` of it (None: not read
+    /// yet, so what its kind uses at that age); None with too few runs. A quiet one with too few runs as quiet is kept what its kind uses at that age.
+    pub fn share(&self, kind: &str, age_s: f64, now: Option<f64>, rules: &Rules) -> Option<f64> {
         if !rules.learned { return None; }
         let runs = &self.runs.get(kind)?[band(age_s)];
         let top = |mut v: Vec<f64>| {
@@ -141,7 +144,7 @@ impl StartBook {
             let i = (v.len() as u64 * rules.pct).div_ceil(100).max(1) as usize - 1;
             Some(*v.select_nth_unstable_by(i, f64::total_cmp).1)
         };
-        let quiet = if now <= rules.quiet { top(runs.iter().filter(|r| r.then <= rules.quiet).map(|r| r.later).collect()) } else { None };
+        let quiet = if now.is_some_and(|n| n <= rules.quiet) { top(runs.iter().filter(|r| r.then <= rules.quiet).map(|r| r.later).collect()) } else { None };
         // A run at its grant by then had ramped, and such a start is kept nothing more (JobEngine::ramp_of): it is no like of this one.
         quiet.or_else(|| top(runs.iter().filter(|r| r.then < 1.0).map(|r| r.then).collect()))
     }
@@ -157,7 +160,7 @@ mod tests {
     /// A run's readings become its record, and a book read back from the records says what the live one did.
     #[test]
     fn a_run_leaves_what_it_used_then_and_later_and_a_restart_keeps_it() {
-        let rules = Rules { runs: 2, kept: 3, ..Rules::read(|_| None) };
+        let rules = Rules { pct: 90, runs: 2, kept: 3, ..Rules::read(|_| None) };
         let mut book = StartBook::default();
         let mut records = Vec::new();
         for n in 0..5u64 {
@@ -179,16 +182,17 @@ mod tests {
         let back = StartBook::of(records.iter(), rules.kept);
         for b in [&book, &back] {
             assert_eq!(b.len(), 6, "3 kept at each of 2 ages");
-            assert_eq!(b.share("compile", 70.0, 0.05, &rules), Some(0.5), "quiet: what runs as quiet went on to use");
-            assert_eq!(b.share("compile", 70.0, 0.4, &rules), Some(0.05), "not quiet: what its kind uses at that age");
-            assert_eq!(b.share("compile", 200.0, 0.05, &rules), Some(0.5), "no run was quiet at that age: its kind's use there");
-            assert_eq!((b.share("compile", 10.0, 0.0, &rules), b.share("test", 70.0, 0.0, &rules)), (None, None));
-            assert_eq!(b.share("compile", 70.0, 0.05, &Rules { learned: false, ..rules }), None);
+            assert_eq!(b.share("compile", 70.0, Some(0.05), &rules), Some(0.5), "quiet: what runs as quiet went on to use");
+            assert_eq!(b.share("compile", 70.0, Some(0.4), &rules), Some(0.05), "not quiet: what its kind uses at that age");
+            assert_eq!(b.share("compile", 70.0, None, &rules), Some(0.05), "not read yet: the same");
+            assert_eq!(b.share("compile", 200.0, Some(0.05), &rules), Some(0.5), "no run was quiet at that age: its kind's use there");
+            assert_eq!((b.share("compile", 10.0, Some(0.0), &rules), b.share("test", 70.0, Some(0.0), &rules)), (None, None));
+            assert_eq!(b.share("compile", 70.0, Some(0.05), &Rules { learned: false, ..rules }), None);
         }
         // Runs at their whole grant by then are left out: two that were not say 0.4, though six others had ramped.
         let mut ramped = StartBook::default();
         for then in [0.4, 1.0, 1.0, 0.3, 1.0, 1.0, 1.0, 1.0] { ramped.learn("test", &json!([[2, then, 0.9]]), 10); }
-        assert_eq!(ramped.share("test", 70.0, 0.2, &rules), Some(0.4));
+        assert_eq!(ramped.share("test", 70.0, Some(0.2), &rules), Some(0.4));
         // A run whose CPU nobody counted, or whose readings were another attempt's, teaches nothing.
         book.note("x", "a1", 70.0, 0, 0, 0.0, 6);
         assert_eq!(book.finish("x", "a1", "compile", 90_000, None, 3), None);

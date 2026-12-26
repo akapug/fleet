@@ -13,6 +13,36 @@ use fleetd_infra::crypto::random_bytes;
 use fleetd_infra::spawnreserve::{under_lock, Take, ON_KEY, TTL_KEY};
 use serde_json::{Map, Value};
 
+/// Whether the payload carries a real harness `tool_use_id` that can be correlated with a subagent record or
+/// `PostToolUse`/`PostToolUseFailure` completion. Calls without one (e.g. dry policy probes) must not write an
+/// un-settleable row lock.
+pub fn has_tool_use_id(payload: &Map<String, Value>) -> bool {
+    payload
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && s.len() <= 128)
+}
+
+/// Check whether any live take currently holds a row in `rows`, without inserting a new take.
+pub fn busy_row(
+    state_root: &std::path::Path,
+    rows: &[String],
+    ttl: f64,
+    at: f64,
+) -> Result<Option<(String, String)>, String> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let live = fleetd_infra::spawnreserve::takes(state_root, ttl, at)?;
+    for row in rows {
+        if let Some(existing) = live.iter().find(|t| t.holds_row(row)) {
+            return Ok(Some((row.clone(), existing.owner_words())));
+        }
+    }
+    Ok(None)
+}
+
 /// This launch's take id: the harness's `tool_use_id` when it names one, else a random token.
 fn take_id(payload: &Map<String, Value>) -> String {
     payload
@@ -45,6 +75,87 @@ pub fn knobs(settings: &BTreeMap<String, Value>) -> (bool, f64) {
     (on, ttl)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReserveRowResult {
+    Reserved(Take),
+    RowBusy { row: String, holder: String },
+    Full,
+}
+
+/// One take of a lane, atomically: prune, check that no live take already holds any row in `rows`, sample the live
+/// count, and add this launch's while `live + takes` is under `cap`, all in one critical section under the record's
+/// lock.
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_with_rows(
+    state_root: &std::path::Path,
+    cap: i64,
+    census: impl FnOnce() -> Option<i64>,
+    payload: &Map<String, Value>,
+    seat: Option<&str>,
+    rows: &[String],
+    kind: Option<&str>,
+    ttl: f64,
+    at: f64,
+) -> Result<ReserveRowResult, String> {
+    reserve_counted(state_root, cap, |_| census(), payload, seat, rows, kind, ttl, at)
+}
+
+/// Pass the already-pruned count to the census so a shadow observer never reopens the book under its lock.
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_counted(
+    state_root: &std::path::Path,
+    cap: i64,
+    census: impl FnOnce(i64) -> Option<i64>,
+    payload: &Map<String, Value>,
+    seat: Option<&str>,
+    rows: &[String],
+    kind: Option<&str>,
+    ttl: f64,
+    at: f64,
+) -> Result<ReserveRowResult, String> {
+    let explicit_id = has_tool_use_id(payload);
+    let take = Take {
+        id: take_id(payload),
+        at,
+        session: payload.get("session_id").and_then(Value::as_str).map(str::to_owned),
+        seat: seat.map(str::to_owned),
+        root: session_root(payload),
+        // Only persist row ownership on takes with a real harness `tool_use_id` that can settle via transcript
+        // correlation or `PostToolUse`/`PostToolUseFailure`.
+        rows: if explicit_id { rows.to_vec() } else { Vec::new() },
+        kind: kind.map(str::to_owned),
+    };
+    under_lock(&fleetd_infra::spawnreserve::path(state_root), |takes| {
+        // Prune first: an expired or recorded take holds no lane, and this is what keeps the file from growing past
+        // one TTL's launches.
+        takes.retain(|_, t| t.holds(at, ttl));
+        // A row already held by another in-flight launch (in-agent or lane-fill) is never started a second time.
+        for row in rows {
+            if let Some(existing) = takes.values().find(|t| t.id != take.id && t.holds_row(row)) {
+                return Ok(ReserveRowResult::RowBusy { row: row.clone(), holder: existing.owner_words() });
+            }
+        }
+        // Disk-live subagents (`census()`) and unappeared takes belonging to THIS session/seat are disjoint once
+        // appeared takes are pruned above; add them so concurrent launches on top of existing disk-live children
+        // never overshoot the cap, and isolate different seats/sessions so one seat's takes never block another.
+        let own_held = takes
+            .values()
+            .filter(|t| t.belongs_to(take.session.as_deref(), take.seat.as_deref()))
+            .count() as i64;
+        let Some(live) = census(own_held) else { return Ok(ReserveRowResult::Full) };
+        // A second successful take would give two answers the same release effect.
+        // An undelivered retry could then free the original launch's lane.
+        if takes.contains_key(&take.id) {
+            return Ok(ReserveRowResult::Full);
+        }
+        if live.saturating_add(own_held) >= cap {
+            return Ok(ReserveRowResult::Full);
+        }
+        takes.insert(take.id.clone(), take.clone());
+        Ok(ReserveRowResult::Reserved(take))
+    })?
+}
+
 /// One take of a lane, atomically: prune, sample the live count, and add this launch's while `live + takes` is under
 /// `cap`, all in one critical section under the record's lock. `Ok(Some(take))` reserved; `Ok(None)` means
 /// no take (unread census, duplicate id or full cap). The hook distinguishes an unread sample from a refusal.
@@ -62,36 +173,10 @@ pub fn reserve(
     ttl: f64,
     at: f64,
 ) -> Result<Option<Take>, String> {
-    let take = Take {
-        id: take_id(payload),
-        at,
-        session: payload.get("session_id").and_then(Value::as_str).map(str::to_owned),
-        seat: seat.map(str::to_owned),
-        root: session_root(payload),
-    };
-    under_lock(&fleetd_infra::spawnreserve::path(state_root), |takes| {
-        // Prune first: an expired or recorded take holds no lane, and this is what keeps the file from growing past
-        // one TTL's launches.
-        takes.retain(|_, t| t.holds(at, ttl));
-        // Disk-live subagents (`census()`) and unappeared takes belonging to THIS session/seat are disjoint once
-        // appeared takes are pruned above; add them so concurrent launches on top of existing disk-live children
-        // never overshoot the cap, and isolate different seats/sessions so one seat's takes never block another.
-        let Some(live) = census() else { return Ok(None) };
-        // A second successful take would give two answers the same release effect.
-        // An undelivered retry could then free the original launch's lane.
-        if takes.contains_key(&take.id) {
-            return Ok(None);
-        }
-        let own_held = takes
-            .values()
-            .filter(|t| t.belongs_to(take.session.as_deref(), take.seat.as_deref()))
-            .count() as i64;
-        if live.saturating_add(own_held) >= cap {
-            return Ok(None);
-        }
-        takes.insert(take.id.clone(), take.clone());
-        Ok(Some(take))
-    })?
+    match reserve_with_rows(state_root, cap, census, payload, seat, &[], None, ttl, at)? {
+        ReserveRowResult::Reserved(take) => Ok(Some(take)),
+        ReserveRowResult::RowBusy { .. } | ReserveRowResult::Full => Ok(None),
+    }
 }
 
 /// Drop take `id`, once its answer has left. A take already gone (the TTL pruned it, or another release won) is not

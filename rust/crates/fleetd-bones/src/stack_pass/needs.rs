@@ -3,10 +3,12 @@
 //! never a fabricated `ok`. Each layer's bar and owner of record are settings ([`NeedsSettings`]).
 //!
 //! * TOKENS: per live seat, its pool is the one the account its process runs on spends: BROKEN when a seat with
-//!   work sits on a walled or spent pool and its work is not rerouted within `stack.tokens.wall_route_grace_s`,
-//!   when a seat's pool is walled with no reset stated, or when the account-switch pass is stale past twice its
-//!   interval (`autoswitch.every`); a pass with no log yet is UNMEASURED. A walled seat with no work and a
-//!   stated reset is resting (OK).
+//!   work sits on a walled or spent pool whose stated reset lies past `stack.tokens.wall_short_s` and its work is not
+//!   rerouted within `stack.tokens.wall_route_grace_s`, when a seat's pool is walled with no reset stated, or when the
+//!   account-switch pass is stale past three of its intervals (`autoswitch.every`); a pass with no log yet is
+//!   UNMEASURED, and reads "not set up" (OK) only where `nothing_to_switch` reads and no seat lives. A walled seat
+//!   with no work and a stated reset is resting (OK), and a dated wall that is already over or ends within
+//!   `stack.tokens.wall_short_s` is left alone (OK).
 //! * COMMS: per live seat: BROKEN when its wake path is DEAF (`fleetd-chat` `beacons::wake_path`) or a row
 //!   addressed to it sits unanswered past `stack.comms.unanswered_max_s`. An unproven wake path is UNMEASURED.
 //! * MEMORY: per session whose last compaction falls inside `stack.memory.window_s`: BROKEN when its carry
@@ -46,7 +48,10 @@ pub enum Read<T> {
 pub struct NeedsSettings {
     /// `stack.tokens.wall_route_grace_s`: how long a seat with work may sit on a walled pool before broken.
     pub wall_route_grace_s: f64,
-    /// `autoswitch.every`, in seconds: the account-switch pass's interval; stale past twice it reads broken.
+    /// `stack.tokens.wall_short_s`: seconds left to a wall's stated reset inside which moving work is not worth it.
+    pub wall_short_s: f64,
+    /// `autoswitch.every`, in seconds: the account-switch pass's interval; stale past three of its intervals it reads
+    /// broken ([`NeedsSettings::switch_stale_after_s`]).
     pub switch_every_s: f64,
     /// `stack.comms.unanswered_max_s`: the oldest a row addressed to a live seat may sit unanswered.
     pub unanswered_max_s: f64,
@@ -74,6 +79,7 @@ impl Default for NeedsSettings {
     fn default() -> Self {
         Self {
             wall_route_grace_s: 600.0,
+            wall_short_s: 3600.0,
             switch_every_s: 300.0,
             unanswered_max_s: 1800.0,
             memory_window_s: 86_400.0,
@@ -89,6 +95,11 @@ impl Default for NeedsSettings {
 }
 
 impl NeedsSettings {
+    /// When the account-switch pass reads broken: this many of its intervals (`autoswitch.every`) since its last run.
+    pub fn switch_stale_after_s(&self) -> f64 {
+        3.0 * self.switch_every_s
+    }
+
     /// Read the needs/esteem keys from a flat `{key: value}` settings map; absent or wrong-typed keys take defaults.
     pub fn from_values(values: &serde_json::Map<String, Value>) -> Self {
         let d = Self::default();
@@ -98,6 +109,7 @@ impl NeedsSettings {
         let count = |k: &str, dflt: u64| values.get(k).and_then(Value::as_u64).unwrap_or(dflt);
         Self {
             wall_route_grace_s: num("stack.tokens.wall_route_grace_s", d.wall_route_grace_s),
+            wall_short_s: num("stack.tokens.wall_short_s", d.wall_short_s),
             switch_every_s: values
                 .get("autoswitch.every")
                 .and_then(Value::as_str)
@@ -177,7 +189,9 @@ fn row(layer: &str, owner: &str, items: Vec<StackItem>, read_at: Option<f64>) ->
 #[derive(Clone, Debug, PartialEq)]
 pub enum PoolState {
     Room,
-    Walled { since: Option<f64>, reset_stated: bool },
+    /// Walled or spent pool: `since` dates when the wall began (if known); `until` is the stated reset instant
+    /// (epoch seconds), or `None` when no reset is stated (breaks the layer at once).
+    Walled { since: Option<f64>, until: Option<f64> },
 }
 
 /// One live seat's tokens reading.
@@ -231,13 +245,16 @@ fn judge_seat_tokens(s: &TokenSeat, set: &NeedsSettings, now: f64) -> Judged {
         Read::Known(a) => a,
         Read::Unread(why) => return Judged::Unmeasured(format!("{} account {why}", s.seat)),
     };
-    let (since, reset_stated) = match &s.pool {
+    let (since, until) = match &s.pool {
         Read::Unread(why) => return Judged::Unmeasured(format!("{} pool of {account} {why}", s.seat)),
         Read::Known(PoolState::Room) => return Judged::Ok,
-        Read::Known(PoolState::Walled { since, reset_stated }) => (*since, *reset_stated),
+        Read::Known(PoolState::Walled { since, until }) => (*since, *until),
     };
-    if !reset_stated {
+    let Some(until) = until.filter(|u| u.is_finite()) else {
         return Judged::Broken(format!("{} on {account}: walled with no reset stated", s.seat));
+    };
+    if until <= now || until - now <= set.wall_short_s {
+        return Judged::Ok;
     }
     match &s.has_work {
         Read::Unread(why) => return Judged::Unmeasured(format!("{} on walled {account}: work {why}", s.seat)),
@@ -264,7 +281,7 @@ fn judge_seat_tokens(s: &TokenSeat, set: &NeedsSettings, now: f64) -> Judged {
 /// The `tokens` layer: one sensor over every live seat's pool and the account-switch pass.
 pub fn tokens_row(r: &TokensReading, set: &NeedsSettings, now: f64) -> LayerRow {
     let mut judged: Vec<Judged> = r.seats.iter().map(|s| judge_seat_tokens(s, set, now)).collect();
-    let stale_after = 2.0 * set.switch_every_s;
+    let stale_after = set.switch_stale_after_s();
     let rests = r.nothing_to_switch && r.seats.is_empty();
     judged.push(match &r.switch_last {
         Read::Unread(why) => Judged::Unmeasured(format!("account-switch pass {why}")),
@@ -281,7 +298,7 @@ pub fn tokens_row(r: &TokensReading, set: &NeedsSettings, now: f64) -> LayerRow 
         fmt_g(stale_after)
     );
     let ok = if rests && r.switch_last == Read::Known(None) {
-        "none yet: no agent lives and there is no account to switch".to_owned()
+        "not set up: no agent lives and there is no account to switch".to_owned()
     } else {
         format!("{} live seat(s) on pools with room or resting; switch pass fresh", r.seats.len())
     };
@@ -336,7 +353,7 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
         judged.push(match &s.owed {
             Read::Known(Some((n, at, id))) if now - s.walled_until.map_or(*at, |until| at.max(until)) > set.unanswered_max_s => {
                 Judged::Broken(format!(
-                    "{} owes {} addressed row{} unanswered, oldest {} (row {id})",
+                    "{} owes {} addressed row{} unanswered, oldest {} (row {id}: answer it, or fleet chat ack {id} done)",
                     s.seat,
                     n,
                     if *n == 1 { "" } else { "s" },
@@ -1109,12 +1126,12 @@ pub fn read_memory(global_dir: &Path, set: &NeedsSettings, max_bytes: u64, now: 
             continue;
         }
         // The transcript may advance even when both cached files are unchanged.
-        let fold = if consumed
-            || checkpoint
-            || !witness
-            || (!past_capture_window && now - captured_at <= set.carry_grace_s)
-        {
+        // Inside grace the scan is skipped, but the carry is Pending, not AtCapture: AtCapture reads as a fold at
+        // `captured_at`, and a cached read judged after grace would then alarm on a seat that never compacted.
+        let fold = if consumed || checkpoint || !witness {
             CarryFold::AtCapture
+        } else if !past_capture_window && now - captured_at <= set.carry_grace_s {
+            CarryFold::Pending
         } else {
             fold_past_cut_cached(&cut, precompact_at, set.fold_scan_bytes)
         };
@@ -1397,6 +1414,95 @@ mod cache_tests {
     // Cache fixtures vary the window independently of the transcript grace and scan limits.
     fn read_memory(root: &Path, memory_window_s: f64, max_bytes: u64, now: f64) -> Read<Vec<Read<CarryRecord>>> {
         super::read_memory(root, &NeedsSettings { memory_window_s, ..Default::default() }, max_bytes, now)
+    }
+
+    // A PreCompact manifest whose transcript has not moved past the cut; `boundary` appends a real compact_boundary.
+    fn grace_fixture(tag: &str, captured_at: f64, boundary: Option<&str>, checkpoint: bool) -> PathBuf {
+        use std::io::Write as _;
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-bones-carry-grace-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let pc = root.join(".state").join("powercompact");
+        std::fs::create_dir_all(&pc).unwrap();
+        let tr = root.join("sess-grace.jsonl");
+        let head = format!("{}\n", serde_json::json!({"type": "assistant", "pad": "h".repeat(80)}));
+        let cap_size = head.len() as u64;
+        std::fs::write(&tr, head.as_bytes()).unwrap();
+        let stamp = FileStamp::from_meta(&std::fs::metadata(&tr).unwrap());
+        let anchor = fleetd_infra::crypto::sha256_hex(head.as_bytes());
+        // An agy checkpoint carries its step key alone as its generation.
+        let (family, epoch, attempt) = if checkpoint {
+            ("agy", "agy-step-3".to_owned(), "agy:3")
+        } else {
+            ("claude", format!("{captured_at}"), "a1")
+        };
+        let manifest = serde_json::json!({
+            "v": 1,
+            "family": family,
+            "session_id": "sess-grace",
+            "seat": "seat-grace",
+            "captured_at": captured_at,
+            "checkpoint_step": 3,
+            "compact_epoch": epoch,
+            "carry_attempt": attempt,
+            "witness_sha": "deadbeef",
+            "transcript_path": tr.to_string_lossy(),
+            "transcript_size": cap_size,
+            "transcript_cursor": {"offset": cap_size, "dev": stamp.dev, "ino": stamp.ino, "anchor": anchor},
+        });
+        std::fs::write(pc.join("sess-grace.manifest.json"), manifest.to_string()).unwrap();
+        if let Some(ts) = boundary {
+            let mut f = fleetd_infra::fs::open_no_follow(&tr, std::fs::OpenOptions::new().append(true), false).unwrap();
+            let cb = serde_json::json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "uuid": "cb-grace", "timestamp": ts});
+            writeln!(f, "{cb}").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn carry_read_just_inside_grace_does_not_alarm_once_grace_passes_in_cache_lifetime() {
+        let set = NeedsSettings::default();
+        let captured_at = 1_797_862_800.0 - 5.0;
+        let root = grace_fixture("pending", captured_at, None, false);
+        // read_memory ran 25 s before grace ended; memory_row judges the cached read 26 s later.
+        let snap = read_memory(&root, 86_400.0, 1 << 20, captured_at + set.carry_grace_s - 25.0);
+        let judged = memory_row(&snap, &set, captured_at + set.carry_grace_s + 1.0);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            judged.state,
+            LayerState::Ok,
+            "a PreCompact with no compact_boundary never compacted; no alarm: {:?}",
+            judged.items
+        );
+    }
+
+    #[test]
+    fn carry_past_grace_with_compact_boundary_still_alarms() {
+        let set = NeedsSettings::default();
+        let captured_at = 1_797_862_800.0 - 5.0;
+        let landed = 1_797_862_800.0;
+        let root = grace_fixture("landed", captured_at, Some("2026-12-21T14:20:00Z"), false);
+        let now = landed + set.carry_grace_s + 1.0;
+        let snap = read_memory(&root, 86_400.0, 1 << 20, now);
+        let judged = memory_row(&snap, &set, now);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(judged.state, LayerState::Broken, "{:?}", judged.items);
+    }
+
+    #[test]
+    fn checkpoint_carry_inside_grace_keeps_at_capture() {
+        let set = NeedsSettings::default();
+        let captured_at = 1_797_862_800.0;
+        let root = grace_fixture("checkpoint", captured_at, None, true);
+        let snap = read_memory(&root, 86_400.0, 1 << 20, captured_at + set.carry_grace_s - 25.0);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            matches!(snap, Read::Known(ref rows) if matches!(rows.as_slice(), [Read::Known(c)] if c.fold == CarryFold::AtCapture)),
+            "{snap:?}"
+        );
     }
 
     #[test]

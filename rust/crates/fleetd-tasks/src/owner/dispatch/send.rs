@@ -1,5 +1,5 @@
 use super::{
-    append_authorized, resolve, short, text, unavailable, Book, Rows, Say, Settings, Tasks, LEDGER, USAGE,
+    append_authorized, fnv1a_64, parse_sha1_hex, short, text, unavailable, Book, Say, Settings, Tasks, LEDGER, USAGE,
 };
 use crate::git::{Git, How};
 use crate::owner::{now_ts, say_line};
@@ -318,7 +318,7 @@ fn publish(
     t: &Tasks,
     call: &Call<'_>,
     bounds: Bounds,
-    prepare: impl FnOnce(&Rows, &Ledger) -> Result<Vec<u8>, Say>,
+    prepare: impl FnOnce(&Book, &Ledger) -> Result<Vec<u8>, Say>,
 ) -> Result<Result<(), Say>, Refusal> {
     let path = fabhome::for_global(t.root()).join("_global").join(LEDGER);
     if let Err(e) = fleetd_infra::fs::create_private_dirs(path.parent().expect("dispatch ledger directory")) {
@@ -338,7 +338,7 @@ fn publish(
         Ok(b) => b,
         Err(e) => return Ok(Err(refused(1, &e))),
     };
-    let bytes = match prepare(&book.rows, &book.ledger) {
+    let bytes = match prepare(book, &book.ledger) {
         Ok(b) => b,
         Err(e) => return Ok(Err(e)),
     };
@@ -579,25 +579,40 @@ impl Tasks {
 impl Tasks {
     /// Where review dispatch row `row` (an id or its prefix) stands for the review reroute (fleetd-chat reach.rs, through `Seams::review_standing`).
     pub fn review_standing(&self, row: &str, busy_s: f64, now: f64) -> Result<fleetd_chat::deafwake::ReviewStanding, String> {
-        self.with_dispatch_rows(|rows| standing(rows, row, busy_s, now))?
+        self.with_dispatch_book(|book, _| standing_book(book, row, busy_s, now))?
     }
 }
 
-/// [`Tasks::review_standing`] over the book's rows.
-fn standing(rows: &Rows, row: &str, busy_s: f64, now: f64) -> Result<fleetd_chat::deafwake::ReviewStanding, String> {
+/// [`Tasks::review_standing`] over the bounded dispatch book.
+fn standing_book(book: &Book, row: &str, busy_s: f64, now: f64) -> Result<fleetd_chat::deafwake::ReviewStanding, String> {
     use fleetd_infra::time::strict_ts_epoch;
-    let ask = resolve(rows, row)?;
-    let id = text(ask, "id");
-    let root = Some(text(ask, "chain_root")).filter(|r| !r.is_empty()).unwrap_or(id);
-    let (lane, tip, reader) = (text(ask, "lane"), text(ask, "tip"), text(ask, "recipient"));
-    let sent = strict_ts_epoch(text(ask, "ts"));
+    let ask = book.resolve_owned(row)?;
+    let id = text(&ask, "id");
+    let root = Some(text(&ask, "chain_root")).filter(|r| !r.is_empty()).unwrap_or(id);
+    let (lane, tip, reader) = (text(&ask, "lane"), text(&ask, "tip"), text(&ask, "recipient"));
+    let sent = strict_ts_epoch(text(&ask, "ts"));
     let in_chain = |r: &Value| Some(text(r, "chain_root")).filter(|c| !c.is_empty()).unwrap_or(text(r, "id")) == root;
     let same_tip = |r: &Value| {
         tip.is_empty() || (r["tip"] == tip && (text(r, "reviewed_tip").is_empty() || r["reviewed_tip"] == tip))
     };
-    let mut kin: Vec<&Value> = rows.values().filter(|r| {
-        in_chain(r) || (r["kind"] == "review" && !lane.is_empty() && !tip.is_empty() && r["lane"] == lane && r["tip"] == tip)
-    }).collect();
+    let root_hash = fnv1a_64(root);
+    let tip_sha1 = parse_sha1_hex(tip);
+    let tip_non_sha1 = !tip.is_empty() && tip_sha1.is_none();
+    let cold_kin = book.rehydrate_matching(|e| {
+        e.chain_root_hash == root_hash
+            || (e.is_review
+                && !lane.is_empty()
+                && !tip.is_empty()
+                && (e.tip_sha1 == tip_sha1 && tip_sha1.is_some() || (tip_non_sha1 && e.tip_non_sha1)))
+    })?;
+    let mut kin: Vec<&Value> = book
+        .rows
+        .values()
+        .chain(cold_kin.iter())
+        .filter(|r| {
+            in_chain(r) || (r["kind"] == "review" && !lane.is_empty() && !tip.is_empty() && r["lane"] == lane && r["tip"] == tip)
+        })
+        .collect();
     kin.sort_unstable_by(|a, b| {
         match (strict_ts_epoch(text(a, "ts")), strict_ts_epoch(text(b, "ts"))) {
             (Some(ta), Some(tb)) => ta.total_cmp(&tb),
@@ -652,17 +667,17 @@ fn standing(rows: &Rows, row: &str, busy_s: f64, now: f64) -> Result<fleetd_chat
     } else {
         None
     };
-    let settled = if !text(ask, "superseded_by").is_empty() {
-        let next = rows.get(text(ask, "superseded_by"));
-        Some(format!("row {} was carried on to {} as row {}", short(id), next.map_or("?", |r| text(r, "recipient")), short(text(ask, "superseded_by"))))
+    let settled = if !text(&ask, "superseded_by").is_empty() {
+        let next = book.get_owned(text(&ask, "superseded_by"))?;
+        Some(format!("row {} was carried on to {} as row {}", short(id), next.as_ref().map_or("?", |r| text(r, "recipient")), short(text(&ask, "superseded_by"))))
     } else {
-        (!matches!(text(ask, "status"), "open" | "held")).then(|| {
-            format!("row {} is {} ({})", short(id), text(ask, "status"), Some(text(ask, "close_reason")).filter(|w| !w.is_empty()).unwrap_or("no reason given"))
+        (!matches!(text(&ask, "status"), "open" | "held")).then(|| {
+            format!("row {} is {} ({})", short(id), text(&ask, "status"), Some(text(&ask, "close_reason")).filter(|w| !w.is_empty()).unwrap_or("no reason given"))
         })
     };
     // The repository under review (the reroute picks inside it): the git common directory of the row's repo_root, so
     // every checkout and worktree of one repository reads as one; a root that does not resolve reads as none.
-    let repo = Some(text(ask, "repo_root")).filter(|r| !r.trim().is_empty())
+    let repo = Some(text(&ask, "repo_root")).filter(|r| !r.trim().is_empty())
         .and_then(|r| fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(r.trim())))
         .map(|(_, common)| common.display().to_string());
     Ok(fleetd_chat::deafwake::ReviewStanding { verdict, busy, settled, read_first: ask["read_first"] == true, repo })
@@ -835,29 +850,36 @@ fn send_as(
         .filter(|s| !s.is_empty())
         .or(parent_id)
         .unwrap_or(&id);
-    let result = publish(t, call, bounds, |rows, ledger| {
+    let result = publish(t, call, bounds, |book, ledger| {
         if let Some(prefix) = a.parent {
-            if resolve(rows, prefix).ok() != parent {
+            if book.resolve_owned(prefix).ok().as_ref() != parent {
                 return Err(refused(1, "dispatch parent changed; nothing recorded"));
             }
         }
         // A delivery acknowledgement can race a second send, and the first reader may
         // already have answered. Neither is permission to redispatch the same ticket.
         if let Some((ticket, _)) = a.land {
-            if let Some(row) = rows.get(&id) {
+            if let Some(row) = book.get_owned(&id).map_err(|e| refused(1, &e))? {
                 if row["sender"] != sender || row["tip"] != a.tip || row["land_ticket"] != ticket || row["repo_id"].as_str() != repo_id {
                     return Err(refused(1, "land ticket already bound to another dispatch"));
                 }
-                return Err(say_line(&format!("land ticket {ticket} already recorded as dispatch {}", text(row, "id"))));
+                return Err(say_line(&format!("land ticket {ticket} already recorded as dispatch {}", text(&row, "id"))));
             }
             // One read per exact tip: a queue retry mints a new ticket for the same commit, and its reader's
             // attention is spent once. Reuse the standing ask, open or answered (standing_land_read); any other
             // ask is asked anew. A new tip has no such row and asks anew.
-            if let Some(row) = rows.values().find(|r| standing_land_read(r, sender, a.tip, repo_id)) {
+            let tip_sha1 = parse_sha1_hex(a.tip);
+            let tip_non_sha1 = !a.tip.is_empty() && tip_sha1.is_none();
+            let cold_tip = book
+                .rehydrate_matching(|e| {
+                    e.is_review && ((tip_sha1.is_some() && e.tip_sha1 == tip_sha1) || (tip_non_sha1 && e.tip_non_sha1))
+                })
+                .map_err(|e| refused(1, &e))?;
+            if let Some(row) = book.rows.values().chain(cold_tip.iter()).find(|r| standing_land_read(r, sender, a.tip, repo_id)) {
                 return Err(say_line(&format!("land ticket {ticket} reuses the read already asked of {} at {} (row {}, {})",
                     text(row, "recipient"), short(a.tip), short(text(row, "id")), text(row, "status"))));
             }
-        } else if let Some(existing) = rows.values().find(|r| {
+        } else if let Some(existing) = book.rows.values().find(|r| {
             r["land_ticket"].is_null() && r["status"] == "open"
                 && !truthy(&r["superseded_by"])
                 && truthy(&r["delivery_ref"])
@@ -1017,10 +1039,15 @@ fn standing_land_read(r: &Value, sender: &str, tip: &str, repo_id: Option<&str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::reviewrows::Rows;
     use fleetd_chat::meld::review::LandBench;
     use fleetd_infra::duty::Roster;
     use serde_json::json;
     use std::{fs, sync::Arc, time::Duration};
+
+    fn standing(rows: &Rows, row: &str, busy_s: f64, now: f64) -> Result<fleetd_chat::deafwake::ReviewStanding, String> {
+        standing_book(&Book::from_rows_for_test(rows.clone()), row, busy_s, now)
+    }
 
     struct Enrolled;
     impl Roster for Enrolled {

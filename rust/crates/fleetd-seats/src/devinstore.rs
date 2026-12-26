@@ -532,16 +532,56 @@ pub fn session_nodes(record: &Map<String, Value>, session: &str) -> Result<i64, 
     })
 }
 
-/// User-typed prompts recorded in `message_nodes` for `session`, oldest first as `(node_id, rfc3339_ts, text)`.
-/// Only nodes whose JSON explicitly carries `role == "user"`, `metadata.is_user_input == true`, and
-/// `metadata.telemetry.source == "user"` are returned; system notes, compaction summarizer prompts, and
-/// subagent tasks are excluded. Read-only through the pooled SQLite handle.
+fn has_prompt_history(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "select 1 from sqlite_master where type = 'table' and name = 'prompt_history'",
+        [],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn unix_to_rfc3339(ts: i64) -> String {
+    fleetd_infra::time::UtcTimestamp::from_unix_parts(ts, 0)
+        .map(|t| t.to_string())
+        .unwrap_or_default()
+}
+
+/// User-typed prompts recorded for `session`, oldest first as `(id, rfc3339_ts, text)`.
+/// Reads `prompt_history` (`is_shell = 0`) when present (~14 ms vs ~8 s scanning `message_nodes` on a
+/// 10 GiB `sessions.db`, holding the exact same distinct prompt set), falling back to `message_nodes`
+/// (`role == "user"`, `metadata.is_user_input == true`, `metadata.telemetry.source == "user"`) only
+/// on minimal schemas without `prompt_history`. Read-only through the pooled SQLite handle.
 pub fn session_user_messages(store: &Path, session: &str) -> Result<Vec<(i64, String, String)>, String> {
     if session.is_empty() {
         return Ok(Vec::new());
     }
     let shown = store.display().to_string();
     with_cached_db(store, |db| {
+        if has_prompt_history(&db.conn) {
+            let mut stmt = db
+                .conn
+                .prepare_cached(
+                    "select id, timestamp, content from prompt_history \
+                     where session_id = ? and is_shell = 0 \
+                     order by timestamp asc, id asc",
+                )
+                .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            let mut rows = stmt
+                .query([session])
+                .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(|_| format!("{shown} did not read (DatabaseError)"))? {
+                let id: i64 = row.get(0).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+                let ts: i64 = row.get(1).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+                let text: String = row.get(2).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+                if text.trim().is_empty() {
+                    continue;
+                }
+                out.push((id, unix_to_rfc3339(ts), text));
+            }
+            return Ok(out);
+        }
         let mut stmt = db
             .conn
             .prepare_cached(
@@ -608,6 +648,196 @@ pub fn session_user_messages(store: &Path, session: &str) -> Result<Vec<(i64, St
             out.push((node_id, ts, text));
         }
         Ok(out)
+    })
+}
+
+/// User-typed prompts recorded across all Devin sessions belonging to the same seat worktree within
+/// `[cutoff_unix_s, ..]`, oldest first as `(session_id, prompt_id, rfc3339_ts, text)`.
+/// Resolves the seat's `working_directory` from `sessions` for `session` first, falling back to
+/// `worktree`, strictly isolating seats that share one `sessions.db` store.
+pub fn seat_user_messages(
+    store: &Path,
+    session: &str,
+    worktree: Option<&str>,
+    cutoff_unix_s: i64,
+) -> Result<Vec<(String, i64, String, String)>, String> {
+    let shown = store.display().to_string();
+    with_cached_db(store, |db| {
+        if !has_prompt_history(&db.conn) {
+            return Ok(Vec::new());
+        }
+        let session_dir = if !session.is_empty() {
+            db.conn
+                .query_row(
+                    "select working_directory from sessions where id = ?",
+                    [session],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .map(|d| d.trim_end_matches('/').to_owned())
+                .filter(|d| !d.is_empty())
+        } else {
+            None
+        };
+        let target_dir = session_dir.or_else(|| {
+            worktree
+                .map(|w| w.trim().trim_end_matches('/').to_owned())
+                .filter(|w| !w.is_empty())
+        });
+        let Some(target_dir) = target_dir else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = db
+            .conn
+            .prepare_cached(
+                "select p.session_id, p.id, p.timestamp, p.content \
+                 from prompt_history p \
+                 join sessions s on s.id = p.session_id \
+                 where rtrim(s.working_directory, '/') = ?1 \
+                   and p.is_shell = 0 \
+                   and p.timestamp >= ?2 \
+                 order by p.timestamp asc, p.id asc",
+            )
+            .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+        let mut rows = stmt
+            .query(rusqlite::params![target_dir, cutoff_unix_s])
+            .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| format!("{shown} did not read (DatabaseError)"))? {
+            let sid: String = row.get(0).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            let id: i64 = row.get(1).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            let ts: i64 = row.get(2).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            let text: String = row.get(3).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            if text.trim().is_empty() {
+                continue;
+            }
+            out.push((sid, id, unix_to_rfc3339(ts), text));
+        }
+        Ok(out)
+    })
+}
+
+/// Cached head cursor from an earlier [`live_talk_since`] walk of one Devin session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveTalkKnown {
+    pub ino: (u64, u64),
+    pub head: i64,
+    pub head_at: i64,
+    pub head_hash: u64,
+}
+
+/// What [`live_talk_since`] read for a Devin session's main chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveTalkStep {
+    pub ino: (u64, u64),
+    pub head: i64,
+    pub head_at: i64,
+    pub head_hash: u64,
+    pub newest_at: i64,
+    pub nodes_walked: usize,
+    pub bytes_walked: usize,
+    pub unchanged: bool,
+    pub reached_known: bool,
+    pub cut: bool,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Show `see` each message of `session`'s live talk, the main chain from its head back to its root (or stopping before
+/// `known.head` when `known` shares `(dev, ino)`), newest first, until `see` answers false. When `known` matches the
+/// store's `(dev, ino)` and head node's `(head, created_at, content hash)`, returns `unchanged: true` after reading
+/// only the head row instead of re-walking the entire chain.
+pub fn live_talk_since(
+    record: &Map<String, Value>,
+    session: &str,
+    max_nodes: usize,
+    max_bytes: usize,
+    known: Option<LiveTalkKnown>,
+    mut see: impl FnMut(&str) -> bool,
+) -> Result<LiveTalkStep, String> {
+    let store = store_of(record).ok_or("its record names no Devin data home")?;
+    let shown = store.display().to_string();
+    let unread = || format!("{shown} did not read (DatabaseError)");
+    with_cached_db(&store, |db| {
+        let head: Option<i64> = match db.conn.query_row("select main_chain_id from sessions where id = ?", [session], |r| r.get(0)) {
+            Ok(head) => head,
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(_) => return Err(unread()),
+        };
+        let head = head.ok_or_else(|| format!("{shown} holds no talk for {session}"))?;
+        let mut row = db
+            .conn
+            .prepare_cached("select parent_node_id, created_at, chat_message from message_nodes where session_id = ? and node_id = ?")
+            .map_err(|_| unread())?;
+        let (head_parent, head_at, head_said): (Option<i64>, i64, String) = row
+            .query_row(rusqlite::params![session, head], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|_| unread())?;
+        let head_hash = fnv1a_64(head_said.as_bytes());
+        if known.is_some_and(|k| k.ino == db.ino && k.head == head && k.head_at == head_at && k.head_hash == head_hash)
+            && max_nodes > 0
+            && head_said.len() <= max_bytes
+        {
+            return Ok(LiveTalkStep {
+                ino: db.ino,
+                head,
+                head_at,
+                head_hash,
+                newest_at: head_at,
+                nodes_walked: 0,
+                bytes_walked: 0,
+                unchanged: true,
+                reached_known: true,
+                cut: false,
+            });
+        }
+        let stop_at = known.filter(|k| k.ino == db.ino && k.head != head).map(|k| k.head);
+        let mut step = LiveTalkStep {
+            ino: db.ino,
+            head,
+            head_at,
+            head_hash,
+            newest_at: 0,
+            nodes_walked: 0,
+            bytes_walked: 0,
+            unchanged: false,
+            reached_known: false,
+            cut: false,
+        };
+        let mut first = Some((head_parent, head_at, head_said));
+        let mut next = Some(head);
+        while let Some(node) = next {
+            let (parent, at, said) = if let Some(h) = first.take() {
+                h
+            } else {
+                if Some(node) == stop_at {
+                    step.reached_known = true;
+                    break;
+                }
+                row.query_row(rusqlite::params![session, node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|_| unread())?
+            };
+            let next_nodes = step.nodes_walked + 1;
+            let next_bytes = step.bytes_walked + said.len();
+            if next_nodes > max_nodes || next_bytes > max_bytes {
+                step.cut = true;
+                break;
+            }
+            step.nodes_walked = next_nodes;
+            step.bytes_walked = next_bytes;
+            step.newest_at = step.newest_at.max(at);
+            if !see(&said) {
+                break;
+            }
+            next = parent;
+        }
+        Ok(step)
     })
 }
 
@@ -1055,6 +1285,42 @@ mod tests {
         std::fs::rename(&alt, &store).unwrap();
         assert_eq!(subagent_of_call(record, "s", "fresh-main"), Ok(None));
         assert_eq!(subagent_of_call(record, "s", "sub-600"), Ok(Some(UNNAMED.to_owned())));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: lost-data: scanning message_nodes on a 10 GiB sessions.db times out Devin hooks (>8s) and misses prior-session owner words; prompt_history must isolate seats by worktree and honor cutoff/is_shell
+    #[test]
+    fn prompt_history_user_messages_and_seat_lineage_isolation() {
+        let root = std::env::temp_dir().join(format!("fleet-devinstore-ph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("sessions.db");
+        std::fs::create_dir_all(&root).unwrap();
+        let con = rusqlite::Connection::open(&store).unwrap();
+        con.execute_batch(
+            "create table sessions (id text primary key, working_directory text);
+             create table prompt_history (id integer primary key, content text, timestamp integer, session_id text, is_shell integer);",
+        )
+        .unwrap();
+        con.execute("insert into sessions values ('sess-cur', '/wt/seat-a/')", []).unwrap();
+        con.execute("insert into sessions values ('sess-old', '/wt/seat-a')", []).unwrap();
+        con.execute("insert into sessions values ('sess-other', '/wt/seat-b')", []).unwrap();
+        con.execute("insert into prompt_history values (1, 'too old', 1700000000, 'sess-old', 0)", []).unwrap();
+        con.execute("insert into prompt_history values (2, 'keep 4 lanes busy', 1798000100, 'sess-old', 0)", []).unwrap();
+        con.execute("insert into prompt_history values (3, 'ls -la', 1798000200, 'sess-old', 1)", []).unwrap();
+        con.execute("insert into prompt_history values (4, 'other seat secret', 1798000300, 'sess-other', 0)", []).unwrap();
+        con.execute("insert into prompt_history values (5, 'current prompt', 1798000400, 'sess-cur', 0)", []).unwrap();
+        drop(con);
+
+        let cur = session_user_messages(&store, "sess-cur").unwrap();
+        assert_eq!(cur.len(), 1);
+        assert_eq!(cur[0].2, "current prompt");
+
+        let seat = seat_user_messages(&store, "sess-cur", None, 1798000000).unwrap();
+        let texts: Vec<&str> = seat.iter().map(|(_, _, _, t)| t.as_str()).collect();
+        assert_eq!(texts, vec!["keep 4 lanes busy", "current prompt"]);
+        assert_eq!(seat[0].0, "sess-old");
+        assert_eq!(seat[1].0, "sess-cur");
 
         let _ = std::fs::remove_dir_all(&root);
     }

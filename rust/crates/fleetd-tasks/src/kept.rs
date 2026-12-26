@@ -830,7 +830,7 @@ impl Kept {
         // A question the repository's own files answer is read here (crate::gitfiles); git is started for the rest.
         let (ran, ran_git) = match crate::gitfiles::answer(cwd, args, how, pending.file_bytes) {
             Some(read) => (read, false),
-            None => (git.call(cwd, args, how), true),
+            None => (git.call_exec(cwd, args, how), true),
         };
         self.finish(pending, ran, ran_git)
     }

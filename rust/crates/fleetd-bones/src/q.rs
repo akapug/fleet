@@ -574,6 +574,23 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
             let named = parts.iter().map(|(n, b)| format!("{n} {}", bytes(Some(*b)))).collect::<Vec<_>>().join(", ");
             out.push(format!("reads by source, newest {}: {named}", latest.name));
         }
+        // Cheap per-part CPU/wall/read breakdown for jobs that timed sub-steps via `Ctx::time_part`.
+        let mut seen_part_jobs: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for latest in records.iter().rev().filter(|r| !r.parts.is_empty()) {
+            if !seen_part_jobs.insert(latest.name.as_str()) { continue; }
+            let mut parts = latest.parts.clone();
+            parts.sort_by(|a, b| b.cpu_ms.total_cmp(&a.cpu_ms).then_with(|| a.name.cmp(&b.name)));
+            let named = parts
+                .iter()
+                .map(|p| {
+                    let read = p.read_bytes.filter(|&b| b > 0).map_or_else(String::new, |b| format!(" {}", bytes(Some(b))));
+                    format!("{} {:.1}ms({:.1}ms wall{read})", p.name, p.cpu_ms, p.wall_ms)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(format!("parts by cpu, newest {}: {named}", latest.name));
+            if seen_part_jobs.len() >= 5 { break; }
+        }
         let mut threads: BTreeMap<String, u64> = BTreeMap::new();
         if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
             for task in tasks.flatten() {

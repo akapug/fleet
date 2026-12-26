@@ -777,6 +777,8 @@ fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
     let before = reads();
     let ends = || project.is_none() && product.lookup(key, None).is_some_and(|(_, source)| crate::pages_tail::end_of(&source).is_some());
     let ended = ends();
+    let canon = product.cat.resolve_key(key).unwrap_or(key);
+    let prior = fleetd_store::settings::swings::changes_of(&product.changes_path(), product.name, canon, project);
     let (value, unchanged) = set_setting(store, &product, key, &value, &opts)?;
     if window {
         let span = match value.as_u64() { Some(0) => crate::render::window_span(0), n => format!("for {}", crate::render::window_span(n.unwrap_or_default())) };
@@ -784,7 +786,11 @@ fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
     }
     let said = unchanged.unwrap_or_else(|| format!("Set {key}.{}", if kind == "words" { left_the_list(&before, &reads()) } else { String::new() }));
     let gone = if ended && !ends() { " Its end time is gone: it stays until somebody changes it." } else { "" };
-    Ok(json!({"ok": true, "key": key, "value": value, "said": format!("{said}{gone}")}))
+    let default = product.cat.entry(canon).and_then(|e| e.get("default")).map_or(Value::Null, val::to_serde);
+    let same = |held: &Value| match (held.as_f64(), value.as_f64()) { (Some(a), Some(b)) => a == b, _ => *held == value };
+    let stood = fleetd_store::settings::swings::stood_before(&prior, &default, canon, same)
+        .map_or_else(String::new, |line| format!(" {}.", line.trim()));
+    Ok(json!({"ok": true, "key": key, "value": value, "said": format!("{said}{gone}{stood}")}))
 }
 
 /// The words a saved list no longer holds, as his answer names them.

@@ -153,7 +153,10 @@ const SLEEP_FLOOR_S: f64 = 0.0;
 fn serve_status(duty: &crate::duty::SeatsDuty, verb: &str, json_mode: bool) -> CliAnswer {
     match fd::read_latest(duty.global()) {
         Reader::Read(mut m) => {
-            count_helpers(duty, &duty.walk_census_cached(), &mut m.members);
+            let census = duty.walk_census_cached();
+            let holders = crate::wake::relaunch::SessionHolders::walk(duty.proc_root());
+            let (records, unread) = duty.records_with_errors().unwrap_or_default();
+            count_helpers_with(duty, &census, &holders, &records, &unread, &mut m.members, false);
             if json_mode {
                 json_answer(&json!(m))
             } else {
@@ -256,7 +259,7 @@ fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[S
         Err(why) => return CliAnswer::refuse(1, format!("{label}: {why}")),
     };
     let by = call.and_then(|c| c.caller_text("name")).unwrap_or("owner").to_owned();
-    let ports = DutyDrainPorts { duty, by: by.clone(), one: OneRead::over(duty), dry };
+    let ports = DutyDrainPorts { duty, by: by.clone(), one: OneRead::over(duty, scope.as_ref()), dry };
     let req = fd::DrainRequest { by, because, until, scope, dry };
     // The soft phase is carried on by the seat waker: without it the phase would wait for ever.
     let waker_off = || crate::duty::read_settings_map(duty.global()).unwrap_or_default().get("seats.seat_wake") == Some(&Value::Bool(false));
@@ -268,7 +271,20 @@ fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[S
     match run {
         Ok(mut manifest) => {
             if dry || soft_until.is_some() {
-                count_helpers(duty, &ports.one.census, &mut manifest.members);
+                let holders = ports.one.holders(duty.proc_root());
+                let (records, unread) = match &ports.one.loaded {
+                    Ok((records, unread)) => (records, unread),
+                    Err(_) => (&ports.one.empty_records, &ports.one.empty_unread),
+                };
+                count_helpers_with(
+                    duty,
+                    &ports.one.census,
+                    holders,
+                    records,
+                    unread,
+                    &mut manifest.members,
+                    dry && soft_until.is_none(),
+                );
             }
             let rc = if manifest.held.is_empty() { 0 } else { 1 };
             if json_mode {
@@ -371,18 +387,110 @@ fn serve_wake(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[St
     }
 }
 
-/// Per member how many helpers its seat runs now: a seat with no process runs none, and one that cannot be counted
-/// (a node's, another family's, a list that does not read) is "unknown", never none.
-fn count_helpers(duty: &crate::duty::SeatsDuty, census: &crate::census::Census, members: &mut [fd::Member]) {
-    let records = duty.records().unwrap_or_default();
+/// Published helper counts from `<global>/.state/stopguard-slots-<seat>.json` (written by `fleetd-planner`
+/// `seatlive.rs`, "THE ONE COUNT"), read in ONE pass over `.state/`.
+const SLOTS_MEMO_PREFIX: &str = "stopguard-slots-";
+const SLOTS_MEMO_VERSION: i64 = 1;
+const SLOTS_MEMO_DEFAULT_S: f64 = 300.0;
+const SLOTS_MEMO_MAX_BYTES: u64 = 256 << 10;
+const SLOTS_MEMO_FUTURE_SKEW_S: f64 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoCount {
+    Count(usize),
+    Unread,
+}
+
+#[derive(Debug, Default)]
+struct PublishedHelpers {
+    by_seat: BTreeMap<String, MemoCount>,
+    has_any_memo: bool,
+}
+
+impl PublishedHelpers {
+    #[cfg(test)]
+    fn read(global: &std::path::Path, now: f64) -> Self {
+        let settings = crate::duty::read_settings_map(global).ok();
+        Self::read_with_settings(global, settings.as_ref(), now)
+    }
+
+    fn read_with_settings(global: &std::path::Path, settings: Option<&Map<String, Value>>, now: f64) -> Self {
+        let mut out = Self::default();
+        let window = settings
+            .and_then(|m| m.get("stopguard.slots_memo_s").and_then(Value::as_f64))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(SLOTS_MEMO_DEFAULT_S);
+        let dir = global.join(".state");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return out };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else { continue };
+            let Some(stem) = name.strip_prefix(SLOTS_MEMO_PREFIX).and_then(|s| s.strip_suffix(".json")) else {
+                continue;
+            };
+            if stem.is_empty() { continue; }
+            out.has_any_memo = true;
+            let parsed = fleetd_infra::fs::read_no_follow(&entry.path(), SLOTS_MEMO_MAX_BYTES, false)
+                .ok()
+                .and_then(|(bytes, _)| fleetd_infra::json::decode::<Value>(&bytes).ok());
+            let Some(doc) = parsed else {
+                out.by_seat.insert(stem.to_owned(), MemoCount::Unread);
+                continue;
+            };
+            let seat = doc.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(stem).to_owned();
+            let valid_v = fleetd_infra::json::py_eq_int(doc.get("v"), SLOTS_MEMO_VERSION);
+            let fresh_at = doc.get("at").and_then(Value::as_f64).filter(|at| at.is_finite() && (now - *at) >= -SLOTS_MEMO_FUTURE_SKEW_S && (now - *at) < window);
+            let count = doc.get("alive").or_else(|| doc.get("running")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            let state = if valid_v && fresh_at.is_some() {
+                count.map_or(MemoCount::Unread, MemoCount::Count)
+            } else {
+                MemoCount::Unread
+            };
+            out.by_seat.insert(seat, state);
+        }
+        out
+    }
+}
+
+/// Per member how many helpers its seat runs now: a seat with no process runs none, a live seat reads the
+/// published count (`stopguard-slots-<seat>.json`, read once for all seats), and one that cannot be counted
+/// (a node's, an unreadable seat record, a stale/missing/corrupt memo) is "unknown", never none.
+fn count_helpers_with(
+    duty: &crate::duty::SeatsDuty,
+    census: &crate::census::Census,
+    holders: &Option<crate::wake::relaunch::SessionHolders>,
+    records: &BTreeMap<String, Map<String, Value>>,
+    unread: &BTreeMap<String, String>,
+    members: &mut [fd::Member],
+    published_only: bool,
+) {
+    let settings = crate::duty::read_settings_map(duty.global()).ok();
+    let published = PublishedHelpers::read_with_settings(duty.global(), settings.as_ref(), crate::record::now_epoch());
+    let guest_words = settings.as_ref().and_then(|m| m.get(crate::duty::GUEST_SESSIONS_KEY));
     for m in members {
-        let count = records.get(&m.seat).filter(|r| crate::census::remote_node(&Value::Object((*r).clone())).is_none()).and_then(|record| {
-            match crate::wake::relaunch::process_gone(&m.seat, record, census, duty.proc_root()) {
-                crate::wake::relaunch::ProcessGone::Gone => Some(0),
-                crate::wake::relaunch::ProcessGone::Live => duty.helpers_running_with_census(record, census),
-                crate::wake::relaunch::ProcessGone::Unknown => None,
-            }
-        });
+        if unread.contains_key(&m.seat)
+            || m.rest.as_deref() == Some("held")
+            || m.state.as_deref() == Some(crate::state::ELSEWHERE)
+            || crate::duty::guest_of(guest_words, duty.global(), &m.seat).is_some()
+        {
+            m.helpers = Some(json!("unknown"));
+            continue;
+        }
+        let count = records
+            .get(&m.seat)
+            .filter(|r| crate::census::remote_node(&Value::Object((*r).clone())).is_none())
+            .and_then(|record| {
+                match crate::wake::relaunch::process_gone_with_holders(&m.seat, record, census, duty.proc_root(), Some(holders)) {
+                    crate::wake::relaunch::ProcessGone::Gone => Some(0),
+                    crate::wake::relaunch::ProcessGone::Unknown => None,
+                    crate::wake::relaunch::ProcessGone::Live => match published.by_seat.get(&m.seat) {
+                        Some(MemoCount::Count(n)) => Some(*n),
+                        Some(MemoCount::Unread) => None,
+                        None if published_only || published.has_any_memo => None,
+                        None => duty.helpers_running_with_census(record, census),
+                    },
+                }
+            });
         m.helpers = Some(count.map_or_else(|| json!("unknown"), |n| json!(n)));
     }
 }
@@ -392,7 +500,10 @@ fn count_helpers(duty: &crate::duty::SeatsDuty, census: &crate::census::Census, 
 pub(crate) fn soft_drain_due(duty: &crate::duty::SeatsDuty) -> Option<String> {
     fd::soft_due(duty.global(), crate::record::now_epoch(), |members| {
         let mut members = members.to_vec();
-        count_helpers(duty, &duty.walk_census_cached(), &mut members);
+        let census = duty.walk_census_cached();
+        let holders = crate::wake::relaunch::SessionHolders::walk(duty.proc_root());
+        let (records, unread) = duty.records_with_errors().unwrap_or_default();
+        count_helpers_with(duty, &census, &holders, &records, &unread, &mut members, false);
         members.iter().all(|m| m.helpers == Some(json!(0)))
     })
 }
@@ -403,7 +514,7 @@ pub fn soft_drain_look(duty: &crate::duty::SeatsDuty) -> Option<String> {
     let hs = DutyHostSettings { global: duty.global(), state_root: duty.state_root() };
     let done = fd::DrainConfig::read(&hs).and_then(|cfg| {
         let by = match fd::read_latest(duty.global()) { Reader::Read(m) => m.by, _ => "owner".to_owned() };
-        let ports = DutyDrainPorts { duty, by, one: OneRead::over(duty), dry: false };
+        let ports = DutyDrainPorts { duty, by, one: OneRead::over(duty, None), dry: false };
         fd::go_on(&ports, duty.global(), &epoch, &cfg)
     });
     duty.invalidate_census_cache();
@@ -418,56 +529,139 @@ struct DutyDrainPorts<'a> {
     dry: bool,
 }
 
-/// Every seat's state from one process walk and one pass over the shared files. A drain asked each seat alone (a walk, the
-/// beacon index and the pane list again for every one): 158 seats, most of them long gone, cost 38 CPU seconds and passed
-/// the front's 30 s handler deadline, so a drain could not even be rehearsed.
+type LoadedRecords = (BTreeMap<String, Map<String, Value>>, BTreeMap<String, String>);
+
+/// Every seat's state from one process walk, one register pass, and at most one open-fd walk for session holders.
+/// A drain previously walked `/proc/*/fd/*` once per dead seat (~280 walks on the live hub) and walked helpers per
+/// live seat, exceeding the 30 s handler deadline.
 struct OneRead {
+    loaded: Result<LoadedRecords, String>,
+    empty_records: BTreeMap<String, Map<String, Value>>,
+    empty_unread: BTreeMap<String, String>,
     census: crate::census::Census,
+    holders: std::cell::OnceCell<Option<crate::wake::relaunch::SessionHolders>>,
     states: std::cell::RefCell<BTreeMap<String, Result<String, String>>>,
 }
 
 impl OneRead {
-    fn over(duty: &crate::duty::SeatsDuty) -> Self {
-        let seats: Vec<String> = duty.records().map(|r| r.into_keys().collect()).unwrap_or_default();
+    fn over(duty: &crate::duty::SeatsDuty, scope: Option<&fd::Scope>) -> Self {
+        let loaded = duty.records_with_errors();
         let census = duty.walk_census();
-        let states = duty.verdicts_with_census(&seats, &census, duty.proc_root());
-        Self { census, states: std::cell::RefCell::new(states) }
+        let mut states = BTreeMap::new();
+        if let Ok((records, unread)) = &loaded {
+            let scope_norm = scope.and_then(|s| s.normalized().ok());
+            let seats: Vec<String> = records
+                .iter()
+                .filter(|(seat, rec)| match &scope_norm {
+                    None => true,
+                    Some((field, wants)) => {
+                        let cand = if *field == "seat" {
+                            seat.as_str()
+                        } else {
+                            rec.get("family").and_then(Value::as_str).unwrap_or("")
+                        };
+                        wants.iter().any(|w| w.eq_ignore_ascii_case(cand))
+                    }
+                })
+                .map(|(seat, _)| seat.clone())
+                .collect();
+            states = duty.verdicts_with_census(&seats, &census, duty.proc_root());
+            for (seat, why) in unread {
+                states.insert(seat.clone(), Err(format!("seat record did not read: {why}")));
+            }
+        }
+        Self {
+            loaded,
+            empty_records: BTreeMap::new(),
+            empty_unread: BTreeMap::new(),
+            census,
+            holders: std::cell::OnceCell::new(),
+            states: std::cell::RefCell::new(states),
+        }
+    }
+
+    fn holders(&self, proc_root: &std::path::Path) -> &Option<crate::wake::relaunch::SessionHolders> {
+        self.holders.get_or_init(|| crate::wake::relaunch::SessionHolders::walk(proc_root))
     }
 }
 
 fn seat_state(word: &str) -> fd::SeatState {
-    let dead = matches!(
-        word,
-        crate::state::ASLEEP | crate::state::SAVED_ONLY | crate::state::CRASHED | crate::state::GONE | crate::state::RETIRED
-    );
+    let retired = matches!(word, crate::state::RETIRED | crate::state::ARCHIVED);
+    let dead = retired
+        || matches!(
+            word,
+            crate::state::ASLEEP
+                | crate::state::SAVED_ONLY
+                | crate::state::CRASHED
+                | crate::state::GONE
+                | crate::state::PARKED
+                | crate::state::ELSEWHERE
+        );
     fd::SeatState {
         state: word.to_owned(),
         live: !dead,
         busy: matches!(word, crate::state::WORKING | crate::state::FROZEN | crate::state::STUCK),
-        retired: word == crate::state::RETIRED,
+        retired,
+    }
+}
+
+fn process_gone_opt(gone: crate::wake::relaunch::ProcessGone) -> Option<bool> {
+    match gone {
+        crate::wake::relaunch::ProcessGone::Live => Some(true),
+        crate::wake::relaunch::ProcessGone::Gone => Some(false),
+        crate::wake::relaunch::ProcessGone::Unknown => None,
     }
 }
 
 impl fd::DrainPorts for DutyDrainPorts<'_> {
     fn records(&self) -> Result<BTreeMap<String, Map<String, Value>>, String> {
-        self.duty.records()
+        if !self.dry {
+            return self.duty.records();
+        }
+        let (records, unread) = self.one.loaded.as_ref().map_err(Clone::clone)?;
+        let mut all = records.clone();
+        for seat in unread.keys() {
+            all.entry(seat.clone()).or_default();
+        }
+        Ok(all)
     }
 
     fn state(&self, seat: &str) -> Result<fd::SeatState, String> {
+        let with_unknown_gone = |mut read: fd::SeatState| -> fd::SeatState {
+            if read.state == crate::state::UNKNOWN {
+                let gone = self.one.loaded.as_ref().ok().and_then(|(records, _)| records.get(seat)).is_some_and(|rec| {
+                    crate::wake::relaunch::process_gone_with_holders(
+                        seat,
+                        rec,
+                        &self.one.census,
+                        self.duty.proc_root(),
+                        Some(self.one.holders(self.duty.proc_root())),
+                    ) == crate::wake::relaunch::ProcessGone::Gone
+                });
+                if gone {
+                    read.live = false;
+                }
+            }
+            read
+        };
         if self.dry {
             let read = self.one.states.borrow().get(seat).cloned();
-            return read.unwrap_or_else(|| Err("no seat record".to_owned())).map(|word| seat_state(&word));
+            return read.unwrap_or_else(|| Err("no seat record".to_owned())).map(|word| with_unknown_gone(seat_state(&word)));
         }
         // Live: the one read answers a seat with no process, once. A seat that runs, and every later look (the one right
         // before a stop above all), is read fresh, since a turn may have started meanwhile.
         if let Some(Ok(word)) = self.one.states.borrow_mut().remove(seat) {
-            let read = seat_state(&word);
+            let read = with_unknown_gone(seat_state(&word));
             if !read.live {
                 return Ok(read);
             }
         }
-        let (v, _) = self.duty.verdict_with_fresh_panes(seat)?;
-        Ok(seat_state(v.state))
+        let (v, facts) = self.duty.verdict_with_fresh_panes(seat)?;
+        let mut read = seat_state(v.state);
+        if v.state == crate::state::UNKNOWN && facts.program == crate::Fact::word(crate::state::NOT_RUNNING) {
+            read.live = false;
+        }
+        Ok(read)
     }
 
     fn rest(&self, seat: &str) -> Reader<RestRecord> {
@@ -484,18 +678,17 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
     }
 
     fn is_live(&self, seat: &str, record: &Map<String, Value>) -> Option<bool> {
-        let walked;
-        let census = if self.dry {
-            &self.one.census
-        } else {
-            walked = self.duty.walk_census();
-            &walked
-        };
-        match crate::wake::relaunch::process_gone(seat, record, census, self.duty.proc_root()) {
-            crate::wake::relaunch::ProcessGone::Live => Some(true),
-            crate::wake::relaunch::ProcessGone::Gone => Some(false),
-            crate::wake::relaunch::ProcessGone::Unknown => None,
+        if self.dry {
+            return process_gone_opt(crate::wake::relaunch::process_gone_with_holders(
+                seat,
+                record,
+                &self.one.census,
+                self.duty.proc_root(),
+                Some(self.one.holders(self.duty.proc_root())),
+            ));
         }
+        let walked = self.duty.walk_census();
+        process_gone_opt(crate::wake::relaunch::process_gone(seat, record, &walked, self.duty.proc_root()))
     }
 
     fn send_exit(&self, seat: &str, record: &Map<String, Value>) -> Result<(), String> {
@@ -670,4 +863,74 @@ fn reboot_plan(duty: &crate::duty::SeatsDuty) -> CliAnswer {
             drain_key
         ),
     )
+}
+
+#[cfg(test)]
+mod one_walk_tests {
+    use super::*;
+
+    /// danger: false-green: SessionHolders::walk must match per-seat session_holders bit-for-bit (skip read-only
+    /// transcript readers, keep read-write transcripts and presence locks) in a single /proc pass.
+    #[test]
+    fn session_holders_walk_matches_per_seat_scan_for_jsonl_and_presence_locks() {
+        let dir = std::env::temp_dir().join(format!("fleet-session-holders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proc_root = dir.join("proc");
+        // PID 101 holds sess-a.jsonl read-write (O_RDWR = 0o2), PID 102 holds sess-a.jsonl read-only (O_RDONLY = 0o0),
+        // PID 103 holds /presence/sess-b.lock read-only (presence locks count regardless of mode).
+        for pid in [101, 102, 103] {
+            std::fs::create_dir_all(proc_root.join(format!("{pid}/fd"))).unwrap();
+            std::fs::create_dir_all(proc_root.join(format!("{pid}/fdinfo"))).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("/tmp/sess-a.jsonl", proc_root.join("101/fd/3")).unwrap();
+            std::fs::write(proc_root.join("101/fdinfo/3"), "pos:\t0\nflags:\t0100002\n").unwrap();
+            symlink("/tmp/sess-a.jsonl", proc_root.join("102/fd/3")).unwrap();
+            std::fs::write(proc_root.join("102/fdinfo/3"), "pos:\t0\nflags:\t0100000\n").unwrap();
+            symlink("/tmp/presence/sess-b.lock", proc_root.join("103/fd/4")).unwrap();
+            std::fs::write(proc_root.join("103/fdinfo/4"), "pos:\t0\nflags:\t0100000\n").unwrap();
+        }
+        let walked = crate::wake::relaunch::SessionHolders::walk(&proc_root).expect("walked");
+        for sess in ["sess-a", "sess-b", "sess-none"] {
+            let rec = json!({"session": sess}).as_object().unwrap().clone();
+            let one = walked.holders_of(&rec);
+            let direct = crate::wake::relaunch::session_holders(&rec, &proc_root).expect("direct");
+            assert_eq!(one, direct, "mismatch for {sess}");
+        }
+        let rec_a = json!({"session": "sess-a"}).as_object().unwrap().clone();
+        assert_eq!(walked.holders_of(&rec_a).into_iter().collect::<Vec<_>>(), vec![101]);
+        let rec_b = json!({"session": "sess-b"}).as_object().unwrap().clone();
+        assert_eq!(walked.holders_of(&rec_b).into_iter().collect::<Vec<_>>(), vec![103]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: false-green: stale or corrupt stopguard-slots memos must read as unread/unknown, never 0 helpers
+    #[test]
+    fn published_helpers_reads_fresh_memos_and_marks_stale_or_corrupt_unread() {
+        let dir = std::env::temp_dir().join(format!("fleet-pub-helpers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let now = 1_750_000_000.0;
+        std::fs::write(
+            state.join("stopguard-slots-fresh.json"),
+            json!({"v": 1, "seat": "fresh", "at": now - 15.0, "running": 3, "alive": 3}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("stopguard-slots-stale.json"),
+            json!({"v": 1, "seat": "stale", "at": now - 600.0, "running": 0, "alive": 0}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(state.join("stopguard-slots-corrupt.json"), "{bad").unwrap();
+        let got = PublishedHelpers::read(&dir, now);
+        assert!(got.has_any_memo);
+        assert_eq!(got.by_seat.get("fresh"), Some(&MemoCount::Count(3)));
+        assert_eq!(got.by_seat.get("stale"), Some(&MemoCount::Unread));
+        assert_eq!(got.by_seat.get("corrupt"), Some(&MemoCount::Unread));
+        assert_eq!(got.by_seat.get("missing"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

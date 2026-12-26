@@ -369,6 +369,11 @@ fn whole_rows(store: &ChatStore, seat: &str) -> std::result::Result<WholeRows, S
     }
 }
 
+/// The ids of the rows `seat` was shown whole and no answer of its has yet settled; None when the record does not read.
+pub(crate) fn whole_ids(store: &ChatStore, seat: &str) -> Option<BTreeSet<String>> {
+    Some(whole_rows(store, seat).ok()?.into_iter().map(|r| r.0).collect())
+}
+
 fn update_whole(store: &ChatStore, seat: &str, edit: impl FnOnce(&mut WholeRows)) -> std::result::Result<(), String> {
     let _held = store.named_lock(&format!("whole-{}.lock", seat_key(seat))).map_err(|e| e.to_string())?;
     let mut rows = whole_rows(store, seat)?;
@@ -408,20 +413,52 @@ pub fn record_whole(store: &ChatStore, room: &str, seat: &str, ids: &[String]) -
     })
 }
 
-/// Snapshot before append. Readers replay these IDs rather than consulting a cursor
-/// which could have advanced *after* this post. Never echo private IDs into a public room.
-pub(crate) fn shown_answers(store: &ChatStore, row: &Map<String, Value>) -> Option<Value> {
+/// Snapshot before append.
+pub(crate) fn shown_answers(store: &ChatStore, room: &str, row: &Map<String, Value>) -> Option<Value> {
     let (explicit, names) = crate::pending::answer_of(row);
-    if names.is_empty() { return None; }
     // Mark even the empty set: legacy acks/verdicts also answered names. A new
     // explicit answer must not collect any other IDs, even ones already shown.
-    if !explicit.is_empty() { return Some(json!([])); }
+    if !explicit.is_empty() { return (!names.is_empty()).then(|| json!([])); }
+    let tasks = match row.get("text").and_then(Value::as_str) {
+        Some(text) if !room.starts_with(crate::store::DM_PREFIX) => fleetd_infra::taskid::extract_task_ids(text, false),
+        _ => Vec::new(),
+    };
+    if names.is_empty() && tasks.is_empty() { return None; }
     let seat = row.get("from")?.as_str()?;
     let dm = row.get("dm").and_then(Value::as_str).map(crate::pending::fold);
-    let rows = whole_rows(store, seat).unwrap_or_default();
-    Some(Value::Array(rows.into_iter().filter_map(|(id, from, private)| {
-        (names.contains(&from) && (!private || dm.as_ref() == Some(&from))).then_some(Value::String(id))
-    }).collect()))
+    let mut ids = Vec::new();
+    let mut rest = Vec::new();
+    for (id, from, private) in whole_rows(store, seat).unwrap_or_default() {
+        if names.contains(&from) && (!private || dm.as_ref() == Some(&from)) {
+            ids.push(id);
+        } else if !private && !tasks.is_empty() {
+            rest.push(id);
+        }
+    }
+    // Only the shown rows are read, by id, from this room: never the room. A read that fails leaves the ask owed.
+    let settings = store.settings();
+    let me = [seat.to_string()];
+    let _ = crate::span_index::visit_receipt(&store.room_path(room), &rest, |id, ask| {
+        let text = ask.get("text").and_then(Value::as_str).unwrap_or_default();
+        if crate::pending::is_ask(ask, &me) && !crate::needs_act::owner_message(ask, &settings)
+            && fleetd_infra::taskid::extract_task_ids(text, false).iter().any(|t| tasks.contains(t))
+        {
+            ids.push(id.to_owned());
+        }
+    });
+    (!names.is_empty() || !ids.is_empty()).then(|| json!(ids))
+}
+
+/// Does `row` answer an [ACT] or [ASK] that `seat` posted in `room`: one it replies to, acks or was shown?
+pub(crate) fn answers_ask_of(store: &ChatStore, room: &str, row: &Map<String, Value>, seat: &str) -> bool {
+    let ids: Vec<String> = crate::pending::answer_of(row).0.into_iter().collect();
+    let mut found = false;
+    let _ = crate::span_index::visit_receipt(&store.room_path(room), &ids, |_, ask| {
+        let text = ask.get("text").and_then(Value::as_str).unwrap_or_default();
+        found |= ask.get("from").and_then(Value::as_str).is_some_and(|from| crate::names::recipient_matches(from, seat))
+            && ["ACT", "ASK"].iter().any(|tag| crate::address::has_tag(text, tag));
+    });
+    found
 }
 
 /// Discard only after successful append. A failed cleanup can repeat an exact ID,
@@ -874,13 +911,14 @@ fn merge_tail_window(
 }
 
 /// Shared probe-verified incremental reader over `room_tails()` for a regular file slice `[off..want_end)`.
-/// Returns `Ok(Some(bytes))` when `bounds_for_size(file_size)` yields `Some((off, want_end))` and
-/// `expected_ident` (when given) matches `(dev, ino)`, `Ok(None)` when absent/empty/out-of-bounds.
-fn read_cached_slice(
+/// Returns `Ok(Some((off, want_end, bytes)))` when `bounds_for_size(file_size)` yields
+/// `Some((off, want_end))` and `expected_ident` (when given) matches `(dev, ino)`, `Ok(None)` when
+/// absent/empty/out-of-bounds; the returned offsets are the bounds the bytes were read under.
+fn read_cached_slice_spanned(
     path: &std::path::Path,
     expected_ident: Option<(u64, u64)>,
     bounds_for_size: impl Fn(u64) -> Option<(u64, u64)>,
-) -> std::io::Result<Option<Vec<u8>>> {
+) -> std::io::Result<Option<(u64, u64, Vec<u8>)>> {
     use std::os::unix::fs::MetadataExt;
     let st = match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => m,
@@ -898,7 +936,7 @@ fn read_cached_slice(
         return Ok(None);
     };
     if want_end <= off {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((off, want_end, Vec::new())));
     }
     let file_stamp = crate::statkey::stamp_of(&st);
     if crate::statkey::is_settled(file_stamp) {
@@ -907,7 +945,7 @@ fn read_cached_slice(
             .ok()
             .and_then(|mut held| held.slice_if_settled(path, file_stamp, off, want_end))
         {
-            return Ok(Some(hit));
+            return Ok(Some((off, want_end, hit)));
         }
     }
     let mut fh = match fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true) {
@@ -930,7 +968,7 @@ fn read_cached_slice(
         return Ok(None);
     };
     if want_end <= off {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((off, want_end, Vec::new())));
     }
     let open_stamp = crate::statkey::stamp_of(&meta);
     let prior = room_tails()
@@ -979,7 +1017,7 @@ fn read_cached_slice(
                             }
                         }
                     }
-                    return Ok(Some(assembled));
+                    return Ok(Some((off, want_end, assembled)));
                 }
             }
         }
@@ -1019,7 +1057,29 @@ fn read_cached_slice(
             held.remove(path);
         }
     }
-    Ok(Some(buf))
+    Ok(Some((off, want_end, buf)))
+}
+
+/// [`read_cached_slice_spanned`] keeping only the bytes.
+fn read_cached_slice(
+    path: &std::path::Path,
+    expected_ident: Option<(u64, u64)>,
+    bounds_for_size: impl Fn(u64) -> Option<(u64, u64)>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    read_cached_slice_spanned(path, expected_ident, bounds_for_size)
+        .map(|got| got.map(|(_, _, bytes)| bytes))
+}
+
+pub(crate) fn read_tail_span_cached(
+    path: &std::path::Path,
+    dev: u64,
+    ino: u64,
+    width: u64,
+) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+    read_cached_slice_spanned(path, Some((dev, ino)), |size| {
+        Some((size.saturating_sub(width), size))
+    })
+    .map(|got| got.map(|(off, _, bytes)| (off, bytes)))
 }
 
 /// Read the last `max_bytes` of a regular room log through `RoomTailCache` (used by `postop::rows_from`).
@@ -1061,6 +1121,18 @@ pub fn window(
     room: &str,
     cur: &Value,
     cap: Option<usize>,
+) -> Result<Option<Window>> {
+    window_holding(store, room, cur, cap, true)
+}
+
+/// [`window`]; `hold` false leaves the bytes it read out of the shared tails: for a reader that keeps the parsed rows itself
+/// and asks again only for what came after them.
+pub(crate) fn window_holding(
+    store: &ChatStore,
+    room: &str,
+    cur: &Value,
+    cap: Option<usize>,
+    hold: bool,
 ) -> Result<Option<Window>> {
     let cap = cap.unwrap_or_else(|| store.settings().usize("chat.scan_cap_bytes"));
     let path = store.room_path(room);
@@ -1194,7 +1266,7 @@ pub fn window(
                         assembled.extend_from_slice(&head_delta);
                         assembled.extend_from_slice(&snap.bytes[mid_start..mid_end]);
                         assembled.extend_from_slice(&tail_delta);
-                        if after_stamp == Some(open_stamp) {
+                        if hold && after_stamp == Some(open_stamp) {
                             if let Some(entry) = merge_tail_window(
                                 &snap,
                                 (off, want_end),
@@ -1222,7 +1294,7 @@ pub fn window(
             let mut buf = Vec::with_capacity(cap.min(fsize.saturating_sub(off) as usize));
             fh.by_ref().take(cap as u64).read_to_end(&mut buf)?;
             let same_stamp = fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp);
-            if !buf.is_empty() && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES && same_stamp {
+            if hold && !buf.is_empty() && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES && same_stamp {
                 let head_len = fsize.min(TAIL_PROBE_BYTES as u64) as usize;
                 // fail-open-allow: cache head probe failure only skips populating the cache; the read itself already succeeded
                 let file_head = if off == 0 && buf.len() >= head_len {
@@ -1469,6 +1541,9 @@ pub fn acked_at(
     seat: &str,
     session: &SessionKey,
 ) -> BTreeSet<u64> {
+    if !entries.iter().any(|(row, _, _)| row.as_ref().and_then(|r| r.get("id")).and_then(Value::as_str).is_some()) {
+        return BTreeSet::new();
+    }
     let mut last: HashMap<String, i64> = HashMap::new();
     for (row, start, _end) in entries {
         if let Some(row) = row {
@@ -1585,6 +1660,34 @@ impl<'a> Reaching<'a> {
     }
 
     /// Is the row at `(start, end)` still owed delivery?
+    /// True when `self.acked` could affect `reaches(row, start, end)` or `held` consumption for this entry;
+    /// callers skip reading `.ack.jsonl` when no window entry satisfies this.
+    pub(crate) fn needs_acked(&self, row: Option<&Row>, start: u64, end: u64) -> bool {
+        let Some(row) = row else { return false };
+        let token = cursor::occurrence(self.dev, self.ino, start);
+        if self.held.contains(&token) {
+            return true;
+        }
+        if self.done.contains(&token) {
+            return false;
+        }
+        end as i64 > self.woke
+            && (self.admitted
+                || deliverable::deliverable(
+                    self.settings,
+                    row,
+                    self.seat,
+                    self.room,
+                    self.scope,
+                    self.ambient,
+                    self.beacon,
+                ))
+    }
+
+    pub(crate) fn set_acked(&mut self, acked: BTreeSet<u64>) {
+        self.acked = acked;
+    }
+
     pub fn reaches(&self, row: Option<&Row>, start: u64, end: u64) -> bool {
         let Some(row) = row else { return false };
         let token = cursor::occurrence(self.dev, self.ino, start);
@@ -1632,14 +1735,7 @@ pub fn owed(
     let Some(got) = window(store, room, &delivery_cur, None)? else {
         return Ok(Vec::new());
     };
-    let acked = acked_at(
-        store,
-        room,
-        &got.entries,
-        seat,
-        &SessionKey::Of(Some(session.to_string())),
-    );
-    let reaching = Reaching::new(
+    let mut reaching = Reaching::new(
         got.dev.unwrap_or(0),
         got.ino.unwrap_or(0),
         &wake_cur,
@@ -1647,13 +1743,26 @@ pub fn owed(
         room,
         settings,
         scope,
-        acked,
+        BTreeSet::new(),
         true,
         false,
         got.replaced,
         None,
         false,
     );
+    if got
+        .entries
+        .iter()
+        .any(|(row, start, end)| reaching.needs_acked(row.as_ref(), *start, *end))
+    {
+        reaching.set_acked(acked_at(
+            store,
+            room,
+            &got.entries,
+            seat,
+            &SessionKey::Of(Some(session.to_string())),
+        ));
+    }
     let rows: Vec<(Option<Row>, u64, u64)> = got
         .entries
         .into_iter()
@@ -1663,7 +1772,8 @@ pub fn owed(
 }
 
 /// A state row whose head names what it is the state OF: only the newest under one head from one sender is owed.
-pub const STATE_HEADS: [&str; 1] = ["[capacity mode "];
+/// A cured red of main has one row a seat, from before its change is named until after (fleetd-actuators resident.rs).
+pub const STATE_HEADS: [&str; 2] = ["[capacity mode ", "[main red "];
 
 fn state_head(row: &Row) -> Option<(String, String)> {
     let text = row.get("text").and_then(|v| v.as_str())?;
@@ -1793,9 +1903,8 @@ fn cross_held(
         })
         .unwrap_or_default();
     let session_key = SessionKey::Of(session.map(str::to_string));
-    let acked = acked_at(store, room, &got.entries, seat, &session_key);
     let scope = seat_scope(store, seat);
-    let reaching = Reaching::new(
+    let mut reaching = Reaching::new(
         dev,
         ino,
         &wake_cur,
@@ -1803,13 +1912,24 @@ fn cross_held(
         room,
         &settings,
         &scope,
-        acked.clone(),
+        BTreeSet::new(),
         true,
         false,
         fresh,
         None,
         false,
     );
+    let acked = if got
+        .entries
+        .iter()
+        .any(|(row, start, end)| reaching.needs_acked(row.as_ref(), *start, *end))
+    {
+        let a = acked_at(store, room, &got.entries, seat, &session_key);
+        reaching.set_acked(a.clone());
+        a
+    } else {
+        BTreeSet::new()
+    };
     let mut crossed: Vec<(Option<Row>, u64, u64)> = Vec::new();
     let mut last_end = got.base;
     let mut last_rid = got.ground.clone();
@@ -2341,6 +2461,43 @@ mod tests {
     }
 
     #[test]
+    fn a_row_naming_the_asks_task_in_its_room_ends_the_ask() {
+        let (root, store) = scratch("same-task");
+        fs::create_dir_all(&store.global_dir).unwrap();
+        fs::write(store.global_dir.join("settings.json"), br#"{"chat.owner_names":["olive"]}"#).unwrap();
+        let ts = fleetd_infra::time::epoch_ts_f64(crate::look::epoch_now() - 7200.0);
+        let ask = |id: &str, from: &str, text: &str| json!({"id":id, "from":from, "text":format!("@bob [ACT] {text}"), "ts":ts});
+        let mut owners = ask("eeeeeeeeeeee", "olive", "answer on task/7 in full");
+        owners["origin"] = json!(crate::owneraway::OWNER_RAILS[0]);
+        let asks = [ask("aaaaaaaaaaaa", "alice", "do task/7"), ask("bbbbbbbbbbbb", "alice", "do task/8"),
+                    ask("cccccccccccc", "alice", "say when"), owners];
+        let room = "work";
+        fs::write(store.room_path(room), asks.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let ids: Vec<String> = asks.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        record_whole(&store, room, "bob", &ids).unwrap();
+        crate::testkit::write_roster(&store, json!({"alice": {}, "bob": {}, "olive": {}}));
+        let settings = store.settings();
+        let view = crate::pending::Pending { store: &store, settings: &settings };
+        let owed = |from: &str| {
+            let mut ids: Vec<String> = view.owed_asks(from, crate::look::epoch_now()).into_iter().map(|i| i.id).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(owed("alice"), ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"], "control: all three are owed");
+        assert_eq!(owed("olive"), ["eeeeeeeeeeee"], "control: the owner's ask is owed too");
+        let post = |room: &str, id: &str, text: &str| {
+            let now = fleetd_infra::time::epoch_ts_f64(crate::look::epoch_now());
+            let mut row: crate::types::ChatRow = serde_json::from_value(json!({"id":id, "from":"bob", "text":text, "ts":now})).unwrap();
+            store.append_row_locked(room, &mut row, false).unwrap();
+        };
+        post("elsewhere", "111111111111", "BEGIN task/8");
+        post(room, "222222222222", "BEGIN task/7");
+        assert_eq!(owed("alice"), ["bbbbbbbbbbbb", "cccccccccccc"], "only the ask that names task/7, answered in its room");
+        assert_eq!(owed("olive"), ["eeeeeeeeeeee"], "the owner's row stays owed until answered in full");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn inbox_only_records_listed_bodies_and_never_publishes_private_ids() {
         let (root, store) = scratch("whole-inbox");
         let room = crate::store::dm_room("bob");
@@ -2358,7 +2515,7 @@ mod tests {
         let ids: Vec<String> = serde_json::from_value(r["whole_ids"].clone()).unwrap();
         assert_eq!(ids.len(), 1, "{result:?}");
         assert_eq!(r["receipt"]["rows"].as_array().unwrap().len(), 2);
-        let shown = |row: Value| shown_answers(&store, row.as_object().unwrap()).unwrap();
+        let shown = |row: Value| shown_answers(&store, &room, row.as_object().unwrap()).unwrap();
         let dm = json!({"from":"bob", "dm":"alice", "text":"noted"});
         let receipt = r["receipt"].as_object().unwrap();
         delivered(&store, &room, "bob", None, receipt, Some("pipe"), &ids);
@@ -2395,7 +2552,7 @@ mod tests {
         let unseen: Vec<&String> = whole.iter().filter(|id| !head.contains(&id[..8])).collect();
         assert!(unseen.is_empty(), "{} of {} whole ids were listed past the harness head: {unseen:?}", unseen.len(), whole.len());
         delivered(&store, &room, "bob", None, r["receipt"].as_object().unwrap(), None, &whole);
-        let answered = shown_answers(&store, json!({"from":"bob", "dm":"alice", "text":"noted"}).as_object().unwrap()).unwrap();
+        let answered = shown_answers(&store, &room, json!({"from":"bob", "dm":"alice", "text":"noted"}).as_object().unwrap()).unwrap();
         let tail = ids.iter().find(|id| !head.contains(&id[..8])).unwrap();
         assert!(!answered.as_array().unwrap().iter().any(|v| v == tail.as_str()), "an ask past the head was settled: {answered}");
         let _ = fs::remove_dir_all(root);
@@ -2644,7 +2801,7 @@ mod tests {
         record_whole(&store, room, "bob", &["aaaaaaaaaaaa".to_string()]).unwrap();
         let reply = json!({"from":"bob","text":"@alice checked"});
         assert_eq!(
-            shown_answers(&store, reply.as_object().unwrap()).unwrap(),
+            shown_answers(&store, room, reply.as_object().unwrap()).unwrap(),
             json!(["aaaaaaaaaaaa"]),
             "mid-sentence mention of a real seat delivered whole must settle on reply"
         );

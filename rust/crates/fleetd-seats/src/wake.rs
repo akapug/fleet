@@ -791,12 +791,50 @@ pub mod rest {
         }
     }
 
+    /// The record's mark of a seat that is an expert woken for a goal: `{topic, sid, until}`.
+    pub const EXPERT_MARK: &str = "expert";
+
+    /// The end of `record`'s expert window ([`EXPERT_MARK`]) when it has passed: its words, else `None` while the
+    /// window still stands.
+    pub fn expert_ended(record: &Map<String, Value>, now: f64) -> Option<String> {
+        let until = record.get(EXPERT_MARK)?.get("until")?.as_f64()?;
+        (until <= now).then(|| crate::record::epoch_ts(until).unwrap_or_else(|| until.to_string()))
+    }
+
+    /// A SLEEPING EXPERT: its goal has ended ([`expert_ended`]) and its seat was stopped on purpose ([`stop_words`]).
+    /// Such a seat takes no wake — no beacon is owed and no reach alarm is owed for it — and the one command that opens
+    /// it again is `fleet expert ask <topic>`. `Some((topic, the end's words))`. A window still standing, a seat nobody
+    /// stopped, or no expert mark at all reads `None`, so a seat that should be awake alarms exactly as it did.
+    pub fn sleeping_expert(record: &Map<String, Value>, now: f64) -> Option<(String, String)> {
+        let ended = expert_ended(record, now)?;
+        stop_words(record)?;
+        let topic = record.get(EXPERT_MARK)?.get("topic").and_then(Value::as_str).unwrap_or("").trim();
+        Some((if topic.is_empty() { "UNKNOWN".to_owned() } else { topic.to_owned() }, ended))
+    }
+
     /// The words the owner's hold is recorded with: the console's hold switch writes them, and `fleet seat rest SEAT
     /// --because "<these words>"` writes the same record, so the console and an agent share one hold.
     pub const HOLD_BECAUSE: &str = "held by owner from the console";
     /// The field `fleet seat close` writes on the rest it marks: the pane it closed, its host, and the session
     /// `fleet seat resume` comes back on. An unknown field to every other reader, it round-trips through an end.
     pub const CLOSED: &str = "closed";
+
+    /// The field a close writes when it replaces a standing rest: that rest's whole record.
+    pub const BEFORE: &str = "rest_before";
+
+    /// The owner's name on a rest he set, or on the one a close took over from him ([`BEFORE`]); None where no rest of his is under it.
+    pub fn owner_of(record: &RestRecord, owners: &[String]) -> Option<String> {
+        let mut before = record.rest.get(BEFORE);
+        let mut by = Some(record.by.as_str());
+        while let Some(name) = by {
+            if is_owner_name(name, owners) {
+                return Some(name.to_owned());
+            }
+            by = before.and_then(|b| b.get("by")).and_then(Value::as_str);
+            before = before.and_then(|b| b.get(BEFORE));
+        }
+        None
+    }
 
     /// The reason a `fleet seat rest` records when its caller said none.
     pub const UNSAID: &str = "resting";
@@ -896,11 +934,12 @@ pub mod rest {
         mark(global_dir, seat, because, by, role, until, now).map_err(Unwritten::Failed)
     }
 
-    /// The rest `expected` given an end: its writer, its reason and every other field stay, read again just before the write
-    /// (as [`mark_over`]).
-    pub fn date_over(global_dir: &std::path::Path, seat: &str, expected: &RestRecord, until: f64) -> Result<RestRecord, Unwritten> {
+    /// The rest `expected` given an end, a date (`until`), words (`fields`) or both: its writer, its reason, its start and every
+    /// other field stay, read again just before the write (as [`mark_over`]). No `until` keeps the date it has, if any.
+    pub fn date_over(global_dir: &std::path::Path, seat: &str, expected: &RestRecord, until: Option<f64>, fields: BTreeMap<String, Value>) -> Result<RestRecord, Unwritten> {
         still(global_dir, seat, expected)?;
-        let dated = RestRecord { until: Some(until), ..expected.clone() };
+        let mut dated = RestRecord { until: until.or(expected.until), ..expected.clone() };
+        dated.rest.extend(fields);
         write(global_dir, seat, &dated).map_err(Unwritten::Failed)?;
         Ok(dated)
     }
@@ -1708,8 +1747,20 @@ pub mod rebind {
     /// THE RECORD FOLLOWS THE PROCESS, not only the start that made it.
     pub fn refresh_process(register: &Register, seat: &str, census: &Census, proc_root: &Path) -> Result<Refreshed, String> {
         let Some(record) = register.get_map(seat).map_err(|e| e.to_string())? else { return Ok(Refreshed::Unchanged) };
-        note_where_it_runs(register, seat, &record, census, proc_root)?;
-        let (fields, outcome) = match process_fields(&record, seat, census, proc_root) {
+        refresh_process_with_record(register, seat, &record, census, proc_root)
+    }
+
+    /// [`refresh_process`] over an already-read seat record (e.g. from `SeatsDuty::records_and_names_shared`),
+    /// avoiding redundant per-seat disk reads on steady-state `live_set` passes.
+    pub(crate) fn refresh_process_with_record(
+        register: &Register,
+        seat: &str,
+        record: &Map<String, Value>,
+        census: &Census,
+        proc_root: &Path,
+    ) -> Result<Refreshed, String> {
+        note_where_it_runs(register, seat, record, census, proc_root)?;
+        let (fields, outcome) = match process_fields(record, seat, census, proc_root) {
             Ok(moved) => moved,
             Err(stands) => return Ok(stands),
         };
@@ -1753,7 +1804,7 @@ pub mod rebind {
         let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
         let mains = |pick: &dyn Fn(&Row) -> bool| census.rows.iter().filter(|r| !r.child && !r.headless && pick(r)).collect::<Vec<_>>();
         let mut found = mains(&|r| r.seat.as_deref() == Some(seat));
-        if found.is_empty() {
+        if found.is_empty() && census.rows.iter().any(|r| !r.child && !r.headless && r.seat.is_none()) {
             if let (Some(home), Some(cwd)) = (text("config_home"), text("worktree").or_else(|| text("repo"))) {
                 let (home, cwd) = (real(home), real(cwd));
                 found = mains(&|r| r.seat.is_none() && r.home.as_deref().is_some_and(|h| real(h) == home) && r.cwd.as_deref().is_some_and(|c| real(c) == cwd));
@@ -1809,6 +1860,14 @@ pub mod rebind {
         let row = window(census, seat, session, |r| r.pane.as_deref() == Some(handle))?;
         let identity = proc_birth_identity(proc_root, row.pid)?;
         (identity == format!("proc:{}", row.starttime)).then(|| Proven { pid: row.pid, identity, session: row.session.clone() })
+    }
+
+    /// The window a lost relaunch had asked for ([`super::relaunch::Opening`]), once its process stands: its pane, and the process
+    /// proven as every start proves its own.
+    pub(crate) fn opened_window(census: &Census, proc_root: &Path, seat: &str, opening: &super::relaunch::Opening) -> Option<(String, Proven)> {
+        let session = opening.session.as_deref();
+        let handle = window(census, seat, session, |r| r.pane.is_some() && !opening.before.contains(&(r.pid, r.starttime)))?.pane.clone()?;
+        harness_in_pane(census, proc_root, seat, session, &handle).map(|proven| (handle, proven))
     }
 
     /// A start's process, proven ([`harness_in_pane`]).
@@ -2306,7 +2365,7 @@ pub mod relaunch {
     use std::path::{Path, PathBuf};
 
     pub const PENDING: &str = ".relaunch.pending";
-    const VALUED: [&str; 8] = ["--session", "--cwd", "--why", "--first-turn", "--expect-pid", "--node", "--node-session", "--node-cwd"];
+    const VALUED: [&str; 9] = ["--session", "--cwd", "--why", "--first-turn", "--expect-pid", "--node", "--node-session", "--node-cwd", "--small-copy-over"];
     const FLAGS: [&str; 10] = ["--now", "--no-drain", "--force", "--keep-rest", "--no-first-turn", "--dry-run", "--json", "--wait", "--node-local", "--fresh"];
 
     /// `fleet seat relaunch`'s words as (positionals, valued flags, bare flags).
@@ -2401,6 +2460,89 @@ pub mod relaunch {
         Ok(path)
     }
 
+    /// HOW FAR A RELAUNCH IS, on its intent just before the pane host is asked for the new window. It carries what the
+    /// end of the start still owes.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    pub struct Opening {
+        /// When the new window was asked for (epoch seconds).
+        pub at: f64,
+        /// The session the start names.
+        pub session: Option<String>,
+        /// The seat's processes before it, each with its birth: none of them is the new one.
+        pub before: Vec<(i32, u64)>,
+        /// The start was fed a transcript carried from the home the seat left (record `rehomed_from`).
+        pub carried: bool,
+        /// The first turn that is typed once the process stands.
+        pub typed_turn: Option<String>,
+        pub release_commit: Option<String>,
+    }
+
+    const OPENING: &str = "opening";
+    /// How long the window of a lost [`Opening`] is looked for before the seat is started again: two looks of the seat waker.
+    pub(crate) const OPENING_WAIT_S: f64 = 60.0;
+
+    impl Opening {
+        fn of(doc: &Map<String, Value>) -> Option<Self> { doc.get(OPENING).and_then(|v| serde_json::from_value(v.clone()).ok()) }
+        /// Whether its window may still come up. A time ahead of the clock is no reason to wait.
+        fn awaited(&self) -> bool { (0.0..OPENING_WAIT_S).contains(&(crate::record::now_epoch() - self.at)) }
+    }
+
+    // writes: fleet's own
+    pub(crate) fn stamp_opening(intent: &Path, opening: &Opening) -> Result<(), String> {
+        let mut doc = read_intent(intent).ok_or("the intent is gone")?;
+        doc.insert(OPENING.into(), serde_json::to_value(opening).map_err(|e| e.to_string())?);
+        super::write_atomic_json(intent, &Value::Object(doc))
+    }
+
+    /// The intents under `records_dir`, by name.
+    pub(crate) fn intents(records_dir: &Path) -> Vec<String> {
+        let Ok(it) = std::fs::read_dir(records_dir) else { return Vec::new() };
+        let mut names: Vec<String> = it.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(PENDING)).collect();
+        names.sort();
+        names
+    }
+
+    /// One intent; None when it is gone, empty when it does not read as one.
+    fn read_intent(path: &Path) -> Option<Map<String, Value>> {
+        match fleetd_infra::fs::read_regular(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(b) => Some(serde_json::from_slice::<Value>(&b).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()),
+            Err(_) => Some(Map::new()),
+        }
+    }
+
+    fn intent_writer(doc: &Map<String, Value>) -> Option<ResidentMark> {
+        let m = doc.get("resident").and_then(Value::as_object)?;
+        let pid = m.get("pid").and_then(Value::as_i64).filter(|&p| p > 0 && p <= i32::MAX as i64)? as i32;
+        let bv = m.get("born")?;
+        Some(ResidentMark { pid, born: if bv.is_null() { None } else { Some(bv.as_u64()?) } })
+    }
+
+    /// Who asked the relaunch of `seat` that ANOTHER fleetd has under way, by its intent: that fleetd still runs (it drains
+    /// beside this one), or it is gone and the window it asked for may still come up. `SeatsDuty::hold_relaunch` says it of
+    /// this fleetd's own alone, so every start asks both.
+    pub(crate) fn begun_elsewhere(records_dir: &Path, seat: &str, proc_root: &Path) -> Option<String> {
+        let (lead, me) = (format!("{seat}."), current_resident(proc_root));
+        intents(records_dir).into_iter().filter(|n| n.starts_with(&lead)).find_map(|name| {
+            let doc = read_intent(&records_dir.join(name))?;
+            let writer = intent_writer(&doc).filter(|w| *w != me && doc.get("seat").and_then(Value::as_str) == Some(seat))?;
+            let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("unknown").to_owned();
+            let by = format!("{} at {}", text("by"), text("at"));
+            if check_writer(proc_root, &writer) != WriterState::Gone { return Some(by); }
+            Opening::of(&doc).filter(Opening::awaited).map(|_| format!("{by} (fleetd was replaced while its new window opened, which is looked for up to {OPENING_WAIT_S} s)"))
+        })
+    }
+
+    /// When the relaunch of `seat` that `intents` names was asked for, and by whom: the start under way that queued no record.
+    pub(crate) fn intent_of(records_dir: &Path, intents: &[String], seat: &str) -> Option<(f64, String)> {
+        let lead = format!("{seat}.");
+        intents.iter().filter(|n| n.starts_with(&lead)).find_map(|name| {
+            let doc = read_intent(&records_dir.join(name)).filter(|d| d.get("seat").and_then(Value::as_str) == Some(seat))?;
+            let at = fleetd_infra::time::parse_ts_epoch(doc.get("at").and_then(Value::as_str)?)?;
+            Some((at, doc.get("by").and_then(Value::as_str).unwrap_or("unknown").to_owned()))
+        })
+    }
+
     // writes: fleet's own
     pub fn append_log(records_dir: &Path, seat: &str, text: &str) {
         if !super::safe_segment(seat) {
@@ -2437,9 +2579,87 @@ pub mod relaunch {
         }
     }
 
+    /// One snapshot of every open session transcript (non-read-only `.jsonl`) and vendor presence lock
+    /// (`/presence/*.lock`) across the OS process table, collected in a single walk so multi-seat callers
+    /// (such as `fleet fleet drain --dry-run`) never scan `/proc/*/fd/*` once per dead seat.
+    #[derive(Debug, Default, Clone)]
+    pub struct SessionHolders {
+        open_locks: Vec<(i32, String)>,
+        open_jsonl: Vec<(i32, String)>,
+    }
+
+    impl SessionHolders {
+        /// Walk `proc_root` once; `None` when the OS process table could not be listed.
+        pub fn walk(proc_root: &Path) -> Option<Self> {
+            let mut out = Self::default();
+            #[cfg(target_os = "macos")]
+            if proc_root == Path::new("/proc") {
+                let pids = fleetd_infra::proc::macos_list_pids_for_uid(fleetd_infra::peer::effective_uid()).ok()?;
+                for pid in pids {
+                    let Ok(pid_i32) = i32::try_from(pid) else { continue };
+                    let Ok(fds) = fleetd_infra::proc::macos_vnode_fds(pid) else { continue };
+                    for fd in fds {
+                        let Ok((path, flags)) = fleetd_infra::proc::macos_fd_vnode_path_and_flags(pid, fd) else { continue };
+                        if path.contains("/presence/") && path.ends_with(".lock") {
+                            out.open_locks.push((pid_i32, path));
+                        } else if path.ends_with(".jsonl") && (flags & 0x3) != 0 {
+                            out.open_jsonl.push((pid_i32, path));
+                        }
+                    }
+                }
+                return Some(out);
+            }
+            let entries = std::fs::read_dir(proc_root).ok()?;
+            for e in entries.flatten() {
+                let Some(pid) = e.file_name().to_str().filter(|n| n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<i32>().ok()) else { continue };
+                let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else { continue };
+                for fd in fds.flatten() {
+                    let Ok(t) = std::fs::read_link(fd.path()) else { continue };
+                    let s = t.to_string_lossy();
+                    if s.contains("/presence/") && s.ends_with(".lock") {
+                        out.open_locks.push((pid, s.into_owned()));
+                    } else if s.ends_with(".jsonl") && !opened_read_only(&e.path().join("fdinfo").join(fd.file_name())) {
+                        out.open_jsonl.push((pid, s.into_owned()));
+                    }
+                }
+            }
+            Some(out)
+        }
+
+        /// The pids holding `record`'s session open, matching [`session_holders`] bit-for-bit without re-walking `/proc`.
+        pub fn holders_of(&self, record: &Map<String, Value>) -> BTreeSet<i32> {
+            let mut held = BTreeSet::new();
+            let Some(sess) = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return held };
+            let (j, l) = (format!("{sess}.jsonl"), format!("/presence/{sess}.lock"));
+            for (pid, path) in &self.open_locks {
+                if path.ends_with(&l) { held.insert(*pid); }
+            }
+            for (pid, path) in &self.open_jsonl {
+                if path.ends_with(&j) { held.insert(*pid); }
+            }
+            held
+        }
+    }
+
     pub fn process_gone(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> ProcessGone {
+        process_gone_with_holders(seat, record, census, proc_root, None)
+    }
+
+    /// [`process_gone`], reusing a pre-walked [`SessionHolders`] snapshot when provided so a whole-fleet pass
+    /// never repeats `/proc/*/fd` scans per dead seat.
+    pub fn process_gone_with_holders(
+        seat: &str,
+        record: &Map<String, Value>,
+        census: &Census,
+        proc_root: &Path,
+        holders: Option<&Option<SessionHolders>>,
+    ) -> ProcessGone {
         if let Some(named) = process_named(seat, record, census, proc_root) { return named; }
-        match session_holders(record, proc_root) {
+        let held = match holders {
+            Some(pre) => pre.as_ref().map(|h| h.holders_of(record)),
+            None => session_holders(record, proc_root),
+        };
+        match held {
             None => ProcessGone::Unknown,
             Some(held) if held.iter().any(|&pid| current_session_holder(pid, record, census, proc_root)) => ProcessGone::Live,
             Some(_) => ProcessGone::Gone,
@@ -2523,25 +2743,17 @@ pub mod relaunch {
         flags.and_then(|v| u32::from_str_radix(v, 8).ok()).is_some_and(|f| f & 0o3 == 0)
     }
 
+    /// Finish or name each relaunch whose fleetd stopped before its end. One that had asked for the new window ([`Opening`])
+    /// is not started again while that window may still come up: `adopt` finds it and puts it on the record (its line), and
+    /// only one that did not show in time is relaunched.
     // writes: fleet's own
-    pub fn replay_lost<C, F>(records_dir: &Path, register: &Register, proc_root: &Path, mut read_census: C, mut relaunch: F) -> Vec<String>
-    where C: FnMut() -> Census, F: FnMut(&str, &[String]) -> Result<String, String> {
-        let Ok(it) = std::fs::read_dir(records_dir) else { return Vec::new(); };
-        let mut names: Vec<String> = it.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(PENDING)).collect();
-        names.sort();
+    pub fn replay_lost<C, A, F>(records_dir: &Path, register: &Register, proc_root: &Path, mut read_census: C, mut adopt: A, mut relaunch: F) -> Vec<String>
+    where C: FnMut() -> Census, A: FnMut(&str, &Map<String, Value>, &Opening, &Census) -> Option<String>, F: FnMut(&str, &[String]) -> Result<String, String> {
         let mut said = Vec::new();
-        for name in names {
+        for name in intents(records_dir) {
             let path = records_dir.join(&name);
-            let doc: Map<String, Value> = match fleetd_infra::fs::read_regular(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Ok(b) => serde_json::from_slice::<Value>(&b).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default(),
-                Err(_) => Map::new(),
-            };
-            let parsed_writer = doc.get("resident").and_then(Value::as_object).and_then(|m| {
-                let pid = m.get("pid").and_then(Value::as_i64).filter(|&p| p > 0 && p <= i32::MAX as i64)? as i32;
-                let bv = m.get("born")?;
-                Some(ResidentMark { pid, born: if bv.is_null() { None } else { Some(bv.as_u64()?) } })
-            });
+            let Some(doc) = read_intent(&path) else { continue };
+            let parsed_writer = intent_writer(&doc);
             if parsed_writer.as_ref().is_some_and(|m| check_writer(proc_root, m) != WriterState::Gone) { continue; }
             let seat = doc.get("seat").and_then(Value::as_str);
             let args: Option<Vec<String>> = doc.get("args").and_then(Value::as_array).and_then(|a| a.iter().map(|v| v.as_str().map(str::to_owned)).collect());
@@ -2549,9 +2761,23 @@ pub mod relaunch {
             // A register that will not read proves nothing about the seat: the intent stays for another pass, never
             // read as "no record" and consumed.
             let record = match seat.filter(|_| valid).map(|s| register.get_map(s)) { Some(Err(_)) => continue, Some(Ok(rec)) => rec, None => None };
+            let how = if doc.get("how").and_then(Value::as_str) == Some("now") { "--now" } else { "at its turn end" };
+            let mut lost = format!("the resident that queued this relaunch ({how}, asked by {} at {}) stopped before it finished", doc.get("by").and_then(Value::as_str).unwrap_or("unknown"), doc.get("at").and_then(Value::as_str).unwrap_or("unknown"));
             let gone = match (seat, &record) {
                 (Some(s), Some(rec)) if valid => {
-                    let g = process_gone(s, rec, &read_census(), proc_root);
+                    let census = read_census();
+                    if let Some(opening) = Opening::of(&doc) {
+                        if let Some(line) = adopt(s, rec, &opening, &census) {
+                            let _ = std::fs::remove_file(&path);
+                            let line = format!("{lost}; {line}");
+                            append_log(records_dir, s, &line);
+                            said.push(format!("{s}: {line}"));
+                            continue;
+                        }
+                        if opening.awaited() { continue; }
+                        lost = format!("{lost}, and the new window it had asked for did not show within {OPENING_WAIT_S} s");
+                    }
+                    let g = process_gone(s, rec, &census, proc_root);
                     if g == ProcessGone::Unknown { continue; }
                     Some(g)
                 }
@@ -2560,8 +2786,6 @@ pub mod relaunch {
             if matches!(std::fs::remove_file(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) { continue; }
             if !valid { said.push(format!("{name}: an unreadable relaunch intent was removed")); continue; }
             let (seat, args) = (seat.unwrap(), args.unwrap());
-            let how = if doc.get("how").and_then(Value::as_str) == Some("now") { "--now" } else { "at its turn end" };
-            let lost = format!("the resident that queued this relaunch ({how}, asked by {} at {}) stopped before it finished", doc.get("by").and_then(Value::as_str).unwrap_or("unknown"), doc.get("at").and_then(Value::as_str).unwrap_or("unknown"));
             if gone != Some(ProcessGone::Gone) {
                 let why = if record.is_none() { format!("{seat} has no record") } else { format!("{seat} still runs") };
                 let line = format!("{lost}; {why}, so nothing more was done. Ask again if it is still wanted");

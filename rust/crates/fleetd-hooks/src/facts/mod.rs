@@ -179,8 +179,8 @@ impl Default for FactCaps {
             ("path.listdir", 2 << 20), ("path.walk", 4 << 20), ("shell.parse", 4 << 20), ("shell.read", 4 << 20), ("env", 8 << 10),
             ("payload", 1 << 20), ("git.calls", 256 << 10), ("git.head", 4 << 10), ("git.push_words", 256 << 10),
             ("git.worktree", 1 << 10), ("git.stash_top", 8 << 10), ("git.common_dir", 4 << 10), ("git.remote_slugs", 16 << 10), ("git.push_to", 16 << 10),
-            ("git.checked_out_ref", 4 << 10), ("git.clean_ff", 4 << 10), ("public.known", 256 << 10), ("shared.top", 4 << 10), ("shared.opted_in", 1 << 10), ("shared.followed", 4 << 10),
-            ("git.ignored", 1 << 10), ("claims.state", 1 << 20), ("git.rev_parse", 4 << 10), ("git.published_tips", 256 << 10),
+            ("git.checked_out_ref", 4 << 10), ("git.clean_ff", 4 << 10), ("public.known", 256 << 10), ("shared.top", 4 << 10), ("shared.opted_in", 1 << 10), ("shared.followed", 4 << 10), ("shared.tracked", 4 << 10),
+            ("git.ignored", 1 << 10), ("git.tracked", 1 << 10), ("claims.state", 1 << 20), ("git.rev_parse", 4 << 10), ("git.published_tips", 256 << 10),
             ("git.other_remote_tips", 256 << 10), ("git.scan_commits", 64 << 10), ("git.path_log", 64 << 10), ("stop.context", 256 << 10), ("chat.inbox", 64 << 10),
             ("chat.beacon", 16 << 10),
             ("stop.reply_data", 256 << 10), ("seat.of", 1 << 10),
@@ -200,7 +200,7 @@ impl Default for FactCaps {
             ("angles.named", 1 << 10), ("pane.tables", 16 << 10), ("pane.target", 4 << 20), ("pane.agent", 1 << 10),
             ("pane.composer", 64 << 10), ("pane.present", 4 << 10), ("pane.custody", 64), ("caller.cwd", 4 << 10), ("caller.lineage", 1 << 10), ("disk.held", 4 << 10), ("git.lock_held", 1 << 10),
             ("skill.automatic", 64), ("beacon.stopped", 16 << 10), ("beacon.wake_state", 16 << 10),
-            ("hubcost.unit_main_pids", 16 << 10), ("hubcost.release_daemons", 4 << 10), ("hubcost.script_spawns", 4 << 20), ("hubcost.over_bar", 4 << 10),
+            ("hubcost.unit_main_pids", 16 << 10), ("hubcost.release_daemons", 4 << 10), ("hubcost.script_spawns", 4 << 20),
             ("hubcost.unit_glob", 16 << 10),
             ("shell.python", 4 << 20), ("width.room", 1 << 10),
         ];
@@ -267,6 +267,12 @@ pub struct LiveFactContext {
     pub(crate) beacon_stopped_cache: std::sync::Mutex<Option<(String, Value)>>,
     /// Per-call memo of `live_waiter` so `chat.inbox` and `chat.beacon` inside one Stop share one `/proc` walk.
     pub(crate) waiter_cache: std::sync::Mutex<HashMap<WaiterMemoKey, WaiterMemoVal>>,
+    /// Per-call stat-validated memo of parsed git configs (including unsettled configs) so multiple rungs
+    /// inside one hook call (`shared.top`, `git.remote_slugs`, `git.push_to`, `git.ignored`, `lane.lease_record`)
+    /// read `.git/config` once without caching unsettled files across calls.
+    pub(in crate::facts) git_configs: std::sync::Mutex<HashMap<PathBuf, (git::GitConfigStamp, Arc<git::CachedGitConfig>)>>,
+    /// Per-call memo of `sessionstart.answer` so `compaction.carry` reuses the answer already built by `session-start`.
+    pub(crate) sessionstart_answer: OnceLock<Value>,
     /// The credit `git.scan_commits` read in this call, which a later scan that cannot run answers with.
     pub(crate) credit_read: git_attribution::CreditRead,
     shell_cache: OnceLock<Result<ShellRead, String>>,
@@ -328,6 +334,8 @@ impl LiveFactContext {
             tasks: Arc::new(OnceLock::new()),
             beacon_stopped_cache: std::sync::Mutex::new(None),
             waiter_cache: std::sync::Mutex::new(HashMap::new()),
+            git_configs: std::sync::Mutex::new(HashMap::new()),
+            sessionstart_answer: OnceLock::new(),
             credit_read: git_attribution::CreditRead::default(),
             shell_cache: OnceLock::new(),
             handed: OnceLock::new(),
@@ -1055,22 +1063,11 @@ impl CallFactHost {
         self.read(name, args).map_err(AskError::Unresolved)
     }
 
-    /// The trees this call's `hubcost.tree` reads named; None when it asked none.
-    fn trees_asked(&self) -> Option<Vec<String>> {
-        let asked = || self.memo.iter().filter(|((name, _), _)| name == "hubcost.tree");
-        asked().next()?;
-        Some(asked().filter_map(|(_, read)| read.as_ref().ok()?.get("repo")?.as_str().map(str::to_owned)).collect())
-    }
-
     fn read_uncached(&self, name: &str, args: &Value) -> Result<Value, String> {
         if let Some(reader) = self.custom.get(name) {
             return reader(args);
         }
         if let Some(read) = live_reader(name).filter(|_| self.live) {
-            if name == "hubcost.book_entries" {
-                let trees = self.trees_asked();
-                return capacity_hubcost::book_entries_of(&self.ctx, args, trees.as_deref());
-            }
             return read(&self.ctx, args);
         }
         let ctx = &*self.ctx;
@@ -1155,7 +1152,11 @@ impl CallFactHost {
                     .get("code")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "shell.python.code must be a string".to_string())?;
-                let cwd = obj.get("cwd").and_then(Value::as_str).unwrap_or("/");
+                let cwd = match obj.get("cwd") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    _ => Some("/"),
+                };
                 let home = obj
                     .get("home")
                     .and_then(Value::as_str)
@@ -1163,7 +1164,23 @@ impl CallFactHost {
                     .unwrap_or("");
                 let cap = ctx.caps.cap_for("shell.python");
                 match shellread::py_spawns::spawned_commands(code, cwd, home, cap) {
-                    Some(commands) => Ok(Value::Array(commands.iter().map(|c| c.to_json()).collect())),
+                    Some(commands) => Ok(Value::Array(
+                        commands
+                            .iter()
+                            .map(|c| {
+                                let mut val = c.to_json();
+                                if let Some(obj) = val.as_object_mut() {
+                                    if let Some(ref cd) = c.cwd_unknown_cd {
+                                        obj.insert("cwd_unknown_cd".into(), Value::String(cd.clone()));
+                                    }
+                                    if c.cwd_unknown_may_stay {
+                                        obj.insert("cwd_unknown_may_stay".into(), Value::Bool(true));
+                                    }
+                                }
+                                val
+                            })
+                            .collect(),
+                    )),
                     None => Ok(Value::Null),
                 }
             }
@@ -1194,12 +1211,97 @@ pub struct OverCap {
 
 /// Keyed by fact name, of which the rules declare a fixed set.
 static OVER_CAP: Mutex<BTreeMap<String, OverCap>> = Mutex::new(BTreeMap::new());
+/// Daily latch for one-shot keeper DMs on guard fact cap overflows: `(global_dir, rule_id, fact, utc_day)`.
+static OVER_CAP_TOLD: Mutex<std::collections::BTreeSet<(PathBuf, String, String, i64)>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
-fn note_over_cap(fact: &str, bytes: usize, cap: usize, at: f64) {
+pub(crate) fn note_over_cap(fact: &str, bytes: usize, cap: usize, at: f64) {
     let mut held = OVER_CAP.lock().unwrap_or_else(|e| e.into_inner());
     let row = held.entry(fact.to_owned())
         .or_insert_with(|| OverCap { fact: fact.to_owned(), times: 0, last_bytes: 0, cap, last_at: at });
     (row.times, row.last_bytes, row.cap, row.last_at) = (row.times + 1, bytes, cap, at);
+}
+
+/// Extract `(fact_name, bytes, cap)` from a `CallFactHost::read` cap-exceeded error string.
+pub(crate) fn parse_exceeds_cap(why: &str) -> Option<(String, usize, usize)> {
+    let idx = why.rfind("fact ")?;
+    let tail = &why[idx + "fact ".len()..];
+    let (fact, rest) = tail.split_once(": answer (")?;
+    let (bytes_s, rest) = rest.split_once(" bytes) exceeds cap (")?;
+    let cap_s = rest.split(')').next()?;
+    let bytes = bytes_s.trim().parse::<usize>().ok()?;
+    let cap = cap_s.trim().parse::<usize>().ok()?;
+    (!fact.trim().is_empty()).then(|| (fact.trim().to_owned(), bytes, cap))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn notify_guard_over_cap(
+    global_dir: &Path,
+    front_state_root: &Path,
+    chat_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    now_epoch: f64,
+    rule_id: &str,
+    fact_name: &str,
+    bytes: usize,
+    cap: usize,
+    bounded: bool,
+) {
+    if global_dir.as_os_str().is_empty() || rule_id.is_empty() || fact_name.is_empty() {
+        return;
+    }
+    let day = (now_epoch.floor() as i64).div_euclid(86_400);
+    let latch_key = (global_dir.to_path_buf(), rule_id.to_owned(), fact_name.to_owned(), day);
+    if OVER_CAP_TOLD.lock().unwrap_or_else(|e| e.into_inner()).contains(&latch_key) {
+        return;
+    }
+    let seats_root = if front_state_root.join("seats").is_dir() {
+        front_state_root.to_path_buf()
+    } else if global_dir.join("fleetd-front/seats").is_dir() {
+        global_dir.join("fleetd-front")
+    } else {
+        front_state_root.to_path_buf()
+    };
+    let rule_file = format!("rules/{}.ts", rule_id.replace('-', "_"));
+    let asks: Vec<&str> = if rule_id == "hub-cost" {
+        vec![
+            rule_id,
+            rule_file.as_str(),
+            "rust/crates/fleetd-hooks/src/hubcost/book.rs",
+            "rust/crates/fleetd-hooks/src/facts/capacity_hubcost.rs",
+            "rust/crates/fleetd-hooks",
+        ]
+    } else {
+        vec![rule_id, rule_file.as_str(), "rust/crates/fleetd-hooks"]
+    };
+    let realms = fleetd_seats::realms::Realms {
+        global: global_dir,
+        state_root: &seats_root,
+        chat_dir: Some(chat_dir),
+        setting: &|k| settings.get(k).cloned(),
+        now: now_epoch,
+    };
+    let (Some(keeper), _) = realms.told(asks, None) else { return };
+    let store = fleetd_chat::store::resolve_chat_store(global_dir, Some((chat_dir, &seats_root)));
+    let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
+    let dm = fleetd_chat::store::dm_room(&keeper);
+    let lane = store.resolve_dm_target(&dm).unwrap_or(dm);
+    let mode = if bounded {
+        "bounded to heaviest entries so the guard stayed settled"
+    } else {
+        "guard unsettled on this call (agent note silenced)"
+    };
+    let body = format!(
+        "[guard-cap] {rule_id}: {fact_name} answer ({bytes} B) exceeded cap ({cap} B); {mode}. Check the book bound and per-shape cells."
+    );
+    let addressed = fleetd_chat::store::address_dm_text(&keeper, &body);
+    let key = format!("guard-over-cap/{rule_id}/{fact_name}/{day}");
+    match fleetd_chat::post::machine_row(&store, &lane, "incident-watch", &addressed, seed.as_ref(), Some(&key)) {
+        Ok(_) | Err(fleetd_chat::error::ChatError::KeyReused(_)) => {
+            OVER_CAP_TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(latch_key);
+        }
+        Err(_) => {}
+    }
 }
 
 /// Every fact that passed its cap since this process started: the stack look's `guard facts over their cap` item.

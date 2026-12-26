@@ -5,7 +5,7 @@ use crate::loops::{
     decode_decisions_line, decode_journal_line, decode_kernel_line, decode_ledger_line, BusEvent, ColdSeeker,
     CursorMark, DecodeAction, FileTail, LoopState, LoopsSettings, RawEvent, LOOP_LEDGER,
 };
-use crate::{heal, Bones, Mounter};
+use crate::{heal, Bones};
 use fleetd_infra::tail::seek_since;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
@@ -556,34 +556,6 @@ pub fn mount(bones: &Bones, fold: Option<&Fold>, heal: Option<&heal::Fold>, fab:
     Ok(())
 }
 
-fn land_cost(line: &str, _now: f64) -> DecodeAction {
-    let Some(o) = row(line) else { return events(Vec::new()) };
-    let (Some(sha), Some(at)) = (
-        o.get("sha").and_then(Value::as_str),
-        o.get("ts").and_then(Value::as_f64),
-    ) else {
-        return events(Vec::new());
-    };
-    let ident = o.get("id").map_or_else(|| sha.to_string(), py_str);
-    let cost = o.get("cost").filter(|c| c.is_object()).cloned().unwrap_or(Value::Null);
-    let mut data = Map::new();
-    data.insert("sha".into(), sha.into());
-    data.insert("by".into(), get(&o, "by"));
-    data.insert("cost".into(), cost);
-    for key in ["identity", "range", "tests"] {
-        data.insert(key.into(), get(&o, key));
-    }
-    events(vec![RawEvent { etype: "land.cost".into(), at, key: format!("landcost/{ident}"), data: Value::Object(data) }])
-}
-
-pub fn mount_land_cost(mounter: &Mounter, ledger: &Path, heal_fold: &heal::Fold, window_days: f64) -> Result<(), String> {
-    let reads = vec![read("land-cost", ledger.to_path_buf(), Box::new(land_cost))];
-    let inputs: Vec<Input> = reads.iter().map(|r| Input::File(r.tail.path.clone())).collect();
-    let body = Tail { reads, fold: None, heal: Some((Arc::clone(heal_fold), window_days)), donor: None };
-    let m = Mount { inputs, due_in: None, at_start: true, doc: "the land ledger's cost rows, as land.cost".into(), body: Box::new(body) };
-    mounter.mount("timer:kernel:tail:land-cost", m)
-}
-
 pub fn mount_owner(bones: &Bones, owner_pushes: &Path, owner_decisions: &Path, window_h: f64) -> Result<(), String> {
     let horizon_s = window_h * 3600.0 + 86400.0;
     let pushes = read_seeking(
@@ -627,44 +599,6 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn land_cost_decodes_rows_and_skips_bad_ones() {
-        let line = json!({"id": "l1", "sha": "abc123", "ts": 1700000000.5, "by": "seat-a",
-                          "cost": {"test_s": 3.5}, "identity": "dev", "range": "a..b", "tests": 4}).to_string();
-        match land_cost(&line, 0.0) {
-            DecodeAction::Events(evs) => {
-                assert_eq!(evs.len(), 1);
-                assert_eq!(evs[0].etype, "land.cost");
-                assert_eq!(evs[0].at, 1700000000.5);
-                assert_eq!(evs[0].key, "landcost/l1");
-                assert_eq!(evs[0].data["sha"], "abc123");
-                assert_eq!(evs[0].data["cost"]["test_s"], 3.5);
-                assert_eq!(evs[0].data["tests"], 4);
-            }
-            other => panic!("expected one land.cost: {other:?}"),
-        }
-        let no_id = json!({"sha": "def456", "ts": 1700000001}).to_string();
-        match land_cost(&no_id, 0.0) {
-            DecodeAction::Events(evs) => assert_eq!(evs[0].key, "landcost/def456"),
-            other => panic!("expected one land.cost: {other:?}"),
-        }
-        for bad in [
-            "not json".to_string(),
-            json!({"sha": "abc", "ts": "soon"}).to_string(),
-            json!({"ts": 1}).to_string(),
-            json!({"sha": "abc"}).to_string(),
-        ] {
-            assert!(matches!(land_cost(&bad, 0.0), DecodeAction::Events(ref e) if e.is_empty()), "{bad}");
-        }
-        // `cost` as a non-dict decodes to null, never the raw value.
-        let bad_cost = json!({"sha": "abc", "ts": 1, "cost": "expensive"}).to_string();
-        match land_cost(&bad_cost, 0.0) {
-            DecodeAction::Events(evs) => assert!(evs[0].data["cost"].is_null()),
-            other => panic!("expected one land.cost: {other:?}"),
-        }
-    }
-
     /// land flake job_47dd357cbd1a73d1d3c9437d: a rotation landing while a run is between `reads[0]`'s
     /// and `reads[1]`'s polls used to reset `reads[1]` to byte 0 and re-emit the whole rotated file.
     /// The donor mark must hand `reads[0]`'s pre-rotation cursor to `reads[1]` so only the unread tail emits.

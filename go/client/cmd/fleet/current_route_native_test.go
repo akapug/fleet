@@ -68,6 +68,12 @@ func TestLandFormsWithNoCurrentPathRefuseByName(t *testing.T) {
 			t.Errorf("%s %v: %+v %s", c.verb, c.args, got, errw)
 		}
 	}
+	for _, args := range [][]string{{"--tip", "abc"}, {"--ref", "HEAD"}, {"status", "op1"}, {"resume", "op1", "--key", "k1"}, {"log"}} {
+		got, _, errw := nativeRouteCapture(t, func() routeOutcome { return serveFabLand(args, routeCall{verb: "fab land"}) })
+		if !got.served || got.exit != 2 || strings.TrimSpace(errw) != "gone: use fleet land enter" {
+			t.Errorf("fab land %v: %+v %q", args, got, errw)
+		}
+	}
 }
 
 func TestTrainLandsAsFleetLandAndRefusesTheReadLedger(t *testing.T) {

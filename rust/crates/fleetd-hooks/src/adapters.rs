@@ -1530,7 +1530,9 @@ fn agy_request(spoken: &str, payload: &Object) -> Result<(Event, Object), String
         let mapped = match tool.as_str() {
             "run_command" => "Bash".to_string(),
             "read_file" | "view_file" => "Read".to_string(),
-            "invoke_subagent" | "manage_subagents" => "Agent".to_string(),
+            "invoke_subagent" => "Agent".to_string(),
+            // agy's own schema of `manage_subagents` names four actions, none a start; an action it does not name is judged as one.
+            "manage_subagents" if !matches!(args.get("Action").and_then(Value::as_str), Some("list" | "list_peers" | "kill" | "kill_all")) => "Agent".to_string(),
             "send_message" => "SendMessage".to_string(),
             _ => written.as_ref().map_or_else(|| tool.clone(), |(name, _)| (*name).to_string()),
         };

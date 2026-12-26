@@ -10,7 +10,7 @@ export const descriptor: RungDescriptor = {
   facts: [
     "seat.of", "payload:tool_input", "payload:cwd", "capacity.read", "capacity.seat_record", "registry.cwd_project",
     "setting:capacity.teammate_steer", "setting:capacity.teammate_families", "setting:capacity.qc_only_families",
-    "setting:capacity.pair_same_project", "setting:capacity.pair_read_agents", "setting:capacity.pair_read_words", "width.owing",
+    "setting:capacity.pair_same_project", "width.owing",
     "homed.waste",
   ],
 };
@@ -48,13 +48,6 @@ function numberOf(value: Json | undefined): number {
 }
 
 const SPAWN_LINE = new RegExp("(?<![^\\n])[ \\t]*(?:[-*][ \\t]+)?`?SPAWN`?[ \\t]*:[ \\t]*[^\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]", "iu");
-const MELD_ROOM = /(?<![\p{L}\p{N}_])meld-[a-z0-9][a-z0-9-]*/u;
-
-/** True when `word` stands alone (not inside a longer word) in `head`. */
-function hasWord(head: string, word: string): boolean {
-  const escaped = word.replace(/[\\^$.*+?()[\]{}|\/]/g, "\\$&");
-  return new RegExp("(?<![\\p{L}\\p{N}_])" + escaped + "(?![\\p{L}\\p{N}_])", "iu").test(head);
-}
 
 export function judge(_facts: Facts, host: Host): Verdict {
   if (setting(host, "capacity.teammate_steer", true) === false) return ABSTAIN;
@@ -105,20 +98,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
     const review = seats.filter((s) => s["live"] === true && s["name"] !== seat && numberOf(s["room"]) > 0 && inProject(s) && inFamily(s, qc));
     const qcWord = review.length > 0 ? " (" + qc.join("/") + ": QC only, " + label(review) + ")" : "";
     lines.push("[fleet steer] always-on teammates have free lanes: " + label(team) + qcWord + ". A review or fix fits them: " +
-      "`fab dispatch send <seat> <lane>` or @-name them in the brief.");
-    const first = team[0];
-    const name = text(first["name"]);
-    const kind = text(input["subagent_type"]);
-    const readKinds = setting(host, "capacity.pair_read_agents", ["Explore", "claude-code-guide", "statusline-setup"]);
-    const readWords = setting(host, "capacity.pair_read_words", ["read", "review", "audit", "explore", "research", "survey",
-      "investigate", "summarize", "summarise", "diagnose", "look up"]);
-    const head = (text(input["description"]) + " " + Array.from(text(input["prompt"])).slice(0, 160).join("")).toLowerCase();
-    const isRead = (Array.isArray(readKinds) && readKinds.some((k) => k === kind)) ||
-      (Array.isArray(readWords) && readWords.some((w) => hasWord(head, String(w)))) || MELD_ROOM.test(brief);
-    if (!isRead) {
-      lines.push("[fleet steer] a build spawn with no pair: hand the build half to " + name + " (" + label([first]) +
-        ", `fab dispatch send " + name + " <lane>`). Keep it pair-less when it is a release, land or core-process fix you must see land now.");
-    }
+      "`fab dispatch send <seat> <lane> '<message>' --ref TIP --kind review --new-work` or @-name them in the brief.");
     const lanes = dict(reading["family_lanes"] ?? null) ?? {};
     const family = text(lanes["family"]).toLowerCase();
     const running = lanes["running"];

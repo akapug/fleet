@@ -6,8 +6,6 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const RANGE_MERGES_MAX: usize = 64;
-
 /// `land.pushhook.git_timeout_s` (1..=600, default 60): seconds one ordinary git read in the push
 /// hook's checks (rev-parse, merge-base, cat-file, ls-tree, show) may run before it reads as failed.
 pub const GIT_TIMEOUT_KEY: &str = "land.pushhook.git_timeout_s";

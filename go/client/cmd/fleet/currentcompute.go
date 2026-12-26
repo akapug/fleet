@@ -17,6 +17,7 @@ var (
 	currentKillFlags            = []string{"--reason"}
 	currentAgreementFlags       = []string{"--repo-id"}
 	currentMaintRebootFlags     = []string{"--ack-drop"}
+	parityDispatchFlags      = []string{"--work-kind"}
 )
 
 // currentFabClientUsable reports whether tree carries an executable bin/fabclient.
@@ -66,8 +67,11 @@ func fabClientBinary(tree string, args []string) (string, string) {
 func currentComputeFlagsMatch(verb string, flags []string) bool {
 	switch verb {
 	case "status":
-		return carriesAny(flags, []string{"--waits", "--pass-overs"})
+		return carriesAny(flags, []string{"--waits", "--pass-overs", "--window-min", "--until"})
 	case "test", "build", "run":
+		if carriesAny(flags, parityDispatchFlags) {
+			return true
+		}
 		return carriesAny(flags, currentComputeDispatchFlags)
 	case "job":
 		if len(flags) == 0 {
@@ -75,7 +79,7 @@ func currentComputeFlagsMatch(verb string, flags []string) bool {
 		}
 		switch flags[0] {
 		case "list":
-			if slices.Contains(flags[1:], "--waiting") {
+			if slices.Contains(flags[1:], "--waiting") || slices.Contains(flags[1:], "--failed") {
 				return true
 			}
 			return carriesAny(flags[1:], currentJobListFlags)

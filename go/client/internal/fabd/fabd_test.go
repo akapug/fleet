@@ -197,6 +197,7 @@ func TestExitFor(t *testing.T) {
 		{map[string]any{"state": "FAILED", "exit_code": json.Number("3")}, 3},
 		{map[string]any{"state": "FAILED", "exit_code": nil}, 1},
 		{map[string]any{"state": "FAILED"}, 1},
+		{map[string]any{"state": "FAILED", "exit_code": nil, "failure_class": "infra"}, ExitUnknown},
 		{map[string]any{"state": "FAILED", "exit_code": json.Number("0")}, 1},
 		{map[string]any{"state": "CANCELLED"}, 130},
 		{map[string]any{"state": "RUNNING"}, ExitUnknown},

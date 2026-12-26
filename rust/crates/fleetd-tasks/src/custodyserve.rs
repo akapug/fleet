@@ -1269,12 +1269,44 @@ fn declared_width(
     )
 }
 
+fn execution_reading(root: &Path, st: &Settings, name: &str) -> (Value, String) {
+    let book = crate::custody::Book::open(root, st);
+    let grants = match book.read() {
+        Ok(grants) => grants,
+        Err(why) => return (Value::Null, format!("the lane custody ledger did not read: {why}")),
+    };
+    if !book.path().exists() {
+        return (Value::Null, "the lane custody ledger is absent".to_owned());
+    }
+    let mut rows = Vec::new();
+    for (resource, grant) in grants.all_live() {
+        if grant.get("holder").and_then(Value::as_str) != Some(name) {
+            continue;
+        }
+        let lane = crate::custody::worktree_lane(resource).unwrap_or(resource);
+        let row = grant
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| crate::custody::lane_task_ids(lane).into_iter().next());
+        rows.push(json!({
+            "agent": name,
+            "row": row,
+            "lane": lane,
+            "running": true,
+            "shells": null,
+        }));
+    }
+    (Value::Array(rows), String::new())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seat_reading(
     estate: &Estate,
     rest_dir: &Path,
     doc: &Map<String, Value>,
     register: &Register,
+    st: &Settings,
     name: &str,
     record: &Value,
     finished: &BTreeMap<String, Vec<String>>,
@@ -1306,8 +1338,7 @@ fn seat_reading(
         .as_ref()
         .and_then(|m| m["family"].as_str())
         .or_else(|| record.get("family").and_then(Value::as_str));
-    let execution_rows = Value::Null;
-    let execution_why = "no lane custody ledger is bound here";
+    let (execution_rows, execution_why) = execution_reading(root, st, name);
     let execution_fence = execution_fence(&execution_rows);
     // No lane-end reader and no process census are bound: running_rows stays empty, program_alive absent.
     let lanes_why = "no lane-end reader is bound here";
@@ -1347,7 +1378,12 @@ fn seat_reading(
     seat.insert("walled".into(), Value::Bool(door_walled));
     seat.insert("running_rows".into(), json!([]));
     seat.insert("execution_rows".into(), execution_rows);
-    seat.insert("execution_why".into(), Value::String(execution_why.into()));
+    let execution_why = if execution_why.is_empty() {
+        Value::Null
+    } else {
+        Value::String(execution_why)
+    };
+    seat.insert("execution_why".into(), execution_why.clone());
     seat.insert("lanes_why".into(), Value::String(lanes_why.into()));
     seat.insert(
         "why".into(),
@@ -1437,6 +1473,7 @@ fn reading(estate: &Estate) -> Result<Value, String> {
             &rest_dir,
             &doc,
             &register,
+            &st,
             &name,
             &record_value,
             &finished,
@@ -1539,7 +1576,7 @@ fn admit(estate: &Estate, body: &Value) -> Result<(), (String, String)> {
             return refuse("FAIL", "native width exhausted".to_owned());
         }
         if let Err((state, why)) =
-            crate::actuator::row_ready_state(&row, seat_name, body.get("source").is_some())
+            crate::actuator::row_ready_state_in(&row, seat_name, body.get("source").is_some(), Some(&estate.root))
         {
             return refuse(&state, why);
         }
@@ -2101,5 +2138,87 @@ mod hardening_w3_tests {
             hashes, 0,
             "failed seat reads hashed {hashes} task rows before aborting; seats must validate before row projection"
         );
+    }
+
+    /// The book `Settings::load` names by default (`<root>/chat/.claims.json`, claimsbook's shared place) seeded
+    /// with the grants `(resource, holder, task, exp_wall)`, each stamped like `fab work claim` writes one.
+    fn seed_claims_book(global: &Path, grants: &[(&str, &str, Option<&str>, f64)]) {
+        std::fs::create_dir_all(global.join("chat")).unwrap();
+        let mut rows = Map::new();
+        rows.insert("_fence".into(), json!(1));
+        for (resource, holder, task, exp_wall) in grants {
+            let mut grant = json!({
+                "holder": holder,
+                "session": null,
+                "lease": "0123456789abcdef",
+                "fence": 1,
+                "exp_wall": exp_wall,
+                "ts": "2026-12-25T00:00:00Z",
+            });
+            if let Some(task) = task {
+                grant["task"] = json!(task);
+            }
+            rows.insert((*resource).to_owned(), grant);
+        }
+        std::fs::write(global.join("chat/.claims.json"), Value::Object(rows).to_string()).unwrap();
+    }
+
+    /// One seat's body from a fresh reading over the fixture, through the product's own path (the outbox tick's
+    /// reading port), so the test measures what custody answers carry.
+    fn seat_body(global: &Path, state_root: PathBuf, chat_dir: PathBuf, now: f64, seat: &str) -> Value {
+        let st = Settings::load(global).expect("settings load");
+        let domain = Domain { state_root, chat_dir };
+        let custody = Custody::open(global, &domain, &st);
+        let tick = custody.outbox_tick(now);
+        assert_eq!(tick["state"].as_str(), Some("OK"), "the reading must stand: {tick}");
+        let store_doc: Value = serde_json::from_slice(&std::fs::read(global.join("custody.json")).unwrap()).unwrap();
+        store_doc["bodies"]["seat"][seat].clone()
+    }
+
+    /// danger: refusal: a seat told its execution custody is UNKNOWN while it holds live lanes is handed a stub
+    /// where the book answers, and every custody answer (run-next, queue-pull, advisor) stays UNKNOWN forever.
+    #[test]
+    fn seat_reading_populates_execution_rows_from_live_book_grants() {
+        let (dir, global, state_root, chat_dir, t) = seed_outbox_fixture("exec-rows", 1);
+        seed_claims_book(
+            &global,
+            &[
+                ("worktree:repo:helper-fleet-demohc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
+                ("worktree:other:someone-else", "bob", None, t + 600.0),
+            ],
+        );
+        let alice = seat_body(&global, state_root, chat_dir, t, "alice");
+        let rows = alice["execution_rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a live grant must populate execution_rows, not null: {alice}"));
+        assert_eq!(rows.len(), 1, "only alice's own grant is her row: {rows:#?}");
+        let row = &rows[0];
+        assert_eq!(row["agent"].as_str(), Some("alice"), "{row:#?}");
+        assert_eq!(row["row"].as_str(), Some("task/25102"), "{row:#?}");
+        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demohc-qwen-2-task-15102"), "{row:#?}");
+        assert_eq!(row["running"].as_bool(), Some(true), "{row:#?}");
+        assert!(alice["execution_why"].is_null(), "a read book leaves no why: {alice}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_or_absent_claims_book_degrades_execution_rows_to_null_and_a_why() {
+        for corrupt in [true, false] {
+            let (dir, global, state_root, chat_dir, t) =
+                seed_outbox_fixture(if corrupt { "exec-rows-corrupt" } else { "exec-rows-absent" }, 1);
+            if corrupt {
+                std::fs::create_dir_all(global.join("chat")).unwrap();
+                std::fs::write(global.join("chat/.claims.json"), b"{not json").unwrap();
+            }
+            let alice = seat_body(&global, state_root, chat_dir, t, "alice");
+            assert!(alice["execution_rows"].is_null(), "an unread book reads null, never rows: {alice}");
+            assert!(
+                alice["execution_why"]
+                    .as_str()
+                    .is_some_and(|w| !w.is_empty()),
+                "the why must name the unread book: {alice}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

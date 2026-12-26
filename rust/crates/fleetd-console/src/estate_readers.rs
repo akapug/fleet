@@ -720,7 +720,7 @@ fn read_drives(store: &BackingStore, primary: PathBuf) -> PageData {
                     named.insert(host.to_owned());
                     let mut disks: Vec<(String, Value)> = n["disks"].as_array().into_iter().flatten().filter_map(|dk| {
                         let mount = sv(dk, "mount");
-                        (!DRIVES_SKIP_PREFIXES.iter().any(|pref| mount.starts_with(pref))).then(|| (mount.to_owned(), json!({"mount": mount, "fs_type": sv2(dk, "fs_type", "fstype"), "used_pct": dk.get("used_pct").map_or(0, parse_drive_pct), "excluded": dk["excluded"].as_bool().unwrap_or(false), "note": sv(dk, "note")})))
+                        (!DRIVES_SKIP_PREFIXES.iter().any(|pref| mount.starts_with(pref))).then(|| (mount.to_owned(), json!({"mount": mount, "source": sv(dk, "source"), "fs_type": sv2(dk, "fs_type", "fstype"), "used_pct": dk.get("used_pct").map_or(0, parse_drive_pct), "excluded": dk["excluded"].as_bool().unwrap_or(false), "note": sv(dk, "note")})))
                     }).collect();
                     disks.sort_by(|a, b| (a.0 != "/", &a.0).cmp(&(b.0 != "/", &b.0)));
                     boxes.push(json!({"host": host, "drives": n["drives"], "drives_read": n["drives_read"], "drives_said": n["drives_said"], "disks": disks.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "gpu_cards": n.get("gpu_cards").cloned().unwrap_or_else(|| json!([])), "card_booking": n.get("card_booking").cloned().unwrap_or(Value::Null), "gpu": n.get("gpu").cloned().unwrap_or(Value::Null)}));
@@ -821,7 +821,7 @@ fn read_big_asks(store: &BackingStore, primary: PathBuf) -> PageData {
 /// The optional parts a person may already have elsewhere, each as the part itself decides it. A row says only "off",
 /// "Fleet's own", the other thing's plain name or "not read": never a value, which may be private. The names `name`,
 /// `state` and `label` keep the table standing for a reader who is not signed in.
-fn optional_parts(value: impl Fn(&str) -> Option<Value>, env: impl Fn(&str) -> Option<String>, on_path: impl Fn(&str) -> bool) -> Vec<Value> {
+fn optional_parts(value: impl Fn(&str) -> Option<Value>, env: impl Fn(&str) -> Option<String>, on_path: impl Fn(&str) -> bool, asked: Option<&Value>) -> Vec<Value> {
     let text = |key: &str| value(key).and_then(|v| v.as_str().map(|s| s.trim().to_owned()));
     let flag = |key: &str| value(key).and_then(|v| v.as_bool());
     // fleetd-seats/src/host.rs:813 builds the host this names; fleetd-bones/src/panehost.rs:8 reads empty as Orca.
@@ -905,7 +905,9 @@ fn optional_parts(value: impl Fn(&str) -> Option<Value>, env: impl Fn(&str) -> O
     let carry = text("carry.plugin_dir").map(|dir| match dir.as_str() { "none" => "off", "" => "Fleet's own", _ => "your plugin" });
     // fleetd-console/src/listen.rs:49: a blank address binds none.
     let tailnet = text("console.tailnet_bind").map(|bind| if bind.is_empty() { "off" } else { "Tailscale" });
-    [
+    // The regular pass asks the program (fleetd-front residentpasses.rs); this page only reads what it kept.
+    let (computer, computer_why) = fleetd_infra::computer_use::said(&text(fleetd_infra::computer_use::KEY).unwrap_or_default(), asked);
+    let mut parts: Vec<Value> = [
         ("Terminal windows", panes, "Seats run with no window to watch", "seats.pane_host"),
         ("Phone messages", phone, "Cards wait on the console", fleetd_infra::parts::PHONE),
         ("Model proxy", proxy, "Fleet starts and watches no proxy", fleetd_infra::parts::PROXY),
@@ -924,7 +926,10 @@ fn optional_parts(value: impl Fn(&str) -> Option<Value>, env: impl Fn(&str) -> O
     ]
     .into_iter()
     .map(|(name, now, means, key)| json!({"name": name, "state": now.unwrap_or("not read"), "label": means, "key": key}))
-    .collect()
+    .collect();
+    let means = computer_why.unwrap_or_else(|| "No agent works a screen or a browser through Fleet".to_owned());
+    parts.push(json!({"name": "Computer use", "state": computer.unwrap_or_else(|| "not read".to_owned()), "label": means, "key": fleetd_infra::computer_use::KEY}));
+    parts
 }
 
 /// The Switches page: each switch and the review rate as the settings hold them, an unset one at the catalog's own default.
@@ -939,7 +944,7 @@ fn read_actuators(store: &BackingStore) -> PageData {
             let shipped = || product.as_ref().and_then(|p| p.lookup(RATE, None)).map(|(v, _)| val::to_serde(&v));
             let (rate, source) = match settings.get(RATE) { Some(v) => (v.clone(), "set"), None => (shipped().unwrap_or(Value::Null), "the default") };
             let value = |key: &str| settings.get(key).cloned().or_else(|| product.as_ref().and_then(|p| p.lookup(key, None)).map(|(v, _)| val::to_serde(&v)));
-            let parts = optional_parts(value, |name| std::env::var(name).ok(), |name| fleetd_seats::recipe::which_on_path(name).is_some());
+            let parts = optional_parts(value, |name| std::env::var(name).ok(), |name| fleetd_seats::recipe::which_on_path(name).is_some(), fleetd_infra::computer_use::record(&store.global_dir()).as_ref());
             ready_doc("actuators", &path, bytes, json!({"parts": parts, "toggles": toggle_rows(&settings, product.as_ref(), &TOGGLES), "sampling": {"rate_pct": rate, "key": RATE, "source": source}}))
         }
         Err(e) => unknown_doc("actuators", &path, &e),
@@ -1093,6 +1098,19 @@ fn pulse_lands(summary: Result<LandSummary, String>) -> Value {
         Ok(s) => json!({"state": "ok", "repos": s.repos, "day": s.day, "stopped": s.stopped, "newest": s.newest.map(|(age, repo)| json!({"age_s": age, "repo": repo}))}),
         Err(why) => json!({"state": "UNKNOWN", "pending": why == crate::engine_lands::STILL_READING, "why": why}),
     }
+}
+
+pub(crate) fn recount_pulse_lands(data: &mut crate::cache::Held, store: &BackingStore) {
+    let mut now = PageData::clone(data);
+    let Some(snap) = now.facts.get_mut("rows").and_then(Value::as_array_mut).and_then(|r| r.iter_mut().find(|r| r.get("lands").is_some())) else { return };
+    let lands = pulse_lands(land_summary(store));
+    let pending = lands["pending"] == true;
+    snap["lands"] = lands;
+    now.sources.retain(|s| s.why.as_deref() != Some(crate::engine_lands::STILL_READING));
+    if pending {
+        now.sources.push(SourceReport::unknown("landing log", &store.global_path("land"), true, crate::engine_lands::STILL_READING));
+    }
+    *data = now.into();
 }
 
 pub(crate) fn read_pulse(store: &BackingStore) -> PageData {
@@ -1940,7 +1958,22 @@ fn read_sessions(store: &BackingStore, primary: PathBuf) -> PageData {
             }
         }
         if by_id.is_empty() && !nothing_yet { unknown_doc("session catalog", p, &ReadError::NotFound) }
-        else { ready_doc("session catalog", if hdir.is_dir() { &hdir } else { &sdir }, bytes, json!({"state": "ok", "sessions": by_id.into_values().collect::<Vec<_>>()})) }
+        else {
+            let mut rows: Vec<Value> = by_id.into_values().collect();
+            let row_ts = |r: &Value| match r.get("updated_at").or_else(|| r.get("updated")).or_else(|| r.get("ts")) {
+                Some(Value::Number(n)) => n.as_f64(),
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().parse::<f64>().ok()
+                    .or_else(|| fleetd_infra::time::UtcTimestamp::parse_iso_utc(s.trim()).map(fleetd_infra::time::UtcTimestamp::as_unix_f64)),
+                _ => None,
+            };
+            rows.sort_by(|a, b| match (row_ts(a), row_ts(b)) {
+                (Some(ta), Some(tb)) => tb.total_cmp(&ta),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }.then_with(|| sv(a, "id").cmp(sv(b, "id"))));
+            ready_doc("session catalog", if hdir.is_dir() { &hdir } else { &sdir }, bytes, json!({"state": "ok", "sessions": rows}))
+        }
     });
     // Classify once per catalog refresh, not per query. Keep every row for ?synthetic=1
     // and carry only the flag, never the estate's settings, into the cached document.
@@ -2019,6 +2052,22 @@ fn expert_commit_drift(v: &Value) -> Option<u64> {
     .ok()
 }
 
+/// The fields of a registry row that the Experts page uses.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ExpertRow { retired: Option<Value>, library: Option<Value>, state: Option<Value>, last_used: Option<Value>, last_refreshed: Option<Value>, topic: Option<Value>, domain: Option<Value>, seat: Option<Value>, harness: Option<Value>, family: Option<Value>, registered: Option<Value>, drift: Option<Value>, repo: Option<Value>, built_at_commit: Option<Value>, drift_repo: Option<Value>, drift_tip: Option<Value> }
+
+/// The writer (fleetd-seats experts) stamps each build's seed tasks and rows whole into its row, so the registry grows by
+/// megabytes in a day and no byte bound on the file holds. It is read as a stream that keeps [`ExpertRow`] and skips the
+/// rest: what is held grows with the number of experts only.
+fn read_expert_registry(path: &Path) -> Result<(std::collections::BTreeMap<String, Value>, u64), ReadError> {
+    let io = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { ReadError::NotFound } else { ReadError::Io(e.to_string()) };
+    let file = open_read(path).map_err(io)?;
+    let bytes = file.metadata().map_err(io)?.len();
+    let rows: std::collections::BTreeMap<String, ExpertRow> = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| ReadError::Shape(e.to_string()))?;
+    let rows = rows.into_iter().map(|(sid, row)| Ok((sid, serde_json::to_value(row).map_err(|e| ReadError::Shape(e.to_string()))?))).collect::<Result<_, ReadError>>()?;
+    Ok((rows, bytes))
+}
+
 pub(crate) fn read_experts(store: &BackingStore, dir: &Path) -> PageData {
     match read_dir_vals(store, dir) {
         Ok((rows, bytes)) => return ready_fact("experts", dir, bytes, "records", Value::Array(rows.into_iter().map(|(_, v)| v).collect())),
@@ -2026,12 +2075,10 @@ pub(crate) fn read_experts(store: &BackingStore, dir: &Path) -> PageData {
         Err(e) => return unknown_fact("experts", dir, &e, "records"),
     }
     let path = store.global_path("session-experts.json");
-    match read_json_document(&path, store.limits().max_json_document_bytes) {
-        Ok((doc, bytes)) => {
-            let mut rows: Vec<(bool, bool, String, String, Value)> = doc
-                .as_object()
-                .into_iter()
-                .flatten()
+    match read_expert_registry(&path) {
+        Ok((table, bytes)) => {
+            let mut rows: Vec<(bool, bool, String, String, Value)> = table
+                .iter()
                 .filter(|(_, v)| {
                     !matches!(v.get("retired"), Some(Value::Bool(true)))
                         && !v.get("retired").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
@@ -2294,6 +2341,36 @@ fn shipped_pieces_fact(store: &BackingStore) -> PageData {
 
 const FEATURES_FILE_KEY: &str = "bones.goal.features_file";
 
+/// The rows of FEATURES.md's `| Feature | Status | ... | Missing |` tables, under `## Features` where the file has that
+/// heading: `group` (the section), `name`, `state`, `note` (what is still missing, the one field a visitor does not read).
+fn feature_rows(text: &str) -> Vec<Value> {
+    let has_features_h2 = text.lines().any(|l| l.trim() == "## Features");
+    let (mut in_features, mut in_table, mut sec, mut rows) = (!has_features_h2, false, "Overview", Vec::new());
+    for line in text.lines().map(str::trim) {
+        if let Some(h) = line.strip_prefix("## ") {
+            if has_features_h2 { in_features = h.trim() == "Features"; } else { sec = h.trim(); }
+            in_table = false;
+            continue;
+        }
+        if let Some(h) = line.strip_prefix("#### ").or_else(|| line.strip_prefix("### ")) {
+            sec = h.trim();
+            in_table = false;
+            continue;
+        }
+        if !in_features || !line.starts_with('|') { in_table = false; continue; }
+        let c: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        if c.len() >= 2 && c[0].eq_ignore_ascii_case("feature") && c[1].eq_ignore_ascii_case("status") {
+            in_table = true;
+            continue;
+        }
+        if !in_table || c.len() < 3 || c[0].chars().all(|x| matches!(x, '-' | ':' | ' ')) { continue; }
+        let raw_miss = c.last().copied().unwrap_or("");
+        let miss = if raw_miss.chars().count() <= 280 { raw_miss.to_owned() } else { format!("{} ...", raw_miss.chars().take(280).collect::<String>().trim_end()) };
+        rows.push(json!({"group": sec, "name": c[0], "state": c[1], "note": miss}));
+    }
+    rows
+}
+
 pub(crate) fn read_features(store: &BackingStore) -> PageData {
     let mut cands: Vec<PathBuf> = Vec::new();
     let configured = opt_doc(store, &store.global_path("settings.json"))
@@ -2341,9 +2418,9 @@ pub(crate) fn read_features(store: &BackingStore) -> PageData {
     }
     for cand in &cands {
         match read_bounded_text(cand, store.limits().max_json_document_bytes) {
-            Ok((text, bytes)) => return ready_fact("release features", cand, bytes, "text", Value::String(text)),
+            Ok((text, bytes)) => return ready_fact("release features", cand, bytes, "features", Value::Array(feature_rows(&text))),
             Err(ReadError::NotFound) => continue,
-            Err(e) => return unknown_fact("release features", cand, &e, "text"),
+            Err(e) => return unknown_fact("release features", cand, &e, "features"),
         }
     }
     shipped_pieces_fact(store)
@@ -3774,6 +3851,38 @@ mod part13q_signing_lands_tests {
         assert_eq!(updated_newest.get("demo-a").copied(), Some(1_760_000_700));
         assert_eq!(updated_entries.entries.len(), 2101);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: false-green: recount_pulse_lands replaces a held Pulse's lands payload once the landing log
+    /// finishes reading, so any stale STILL_READING source report must also be cleared.
+    #[test]
+    fn recount_pulse_lands_drops_stale_still_reading_source_once_lands_read() {
+        let root = std::env::temp_dir().join(format!("fleet-recount-pulse-{}", std::process::id()));
+        let estate = root.join("estate");
+        let global = root.join("_global");
+        let trunk_dir = global.join(".state/trunk-lands");
+        fs::create_dir_all(&trunk_dir).unwrap();
+        fs::create_dir_all(&estate).unwrap();
+        let now_s = now_unix_f64() as i64 - 60;
+        let doc = json!({"v": 1, "root": "/tmp/demo", "lands": [{"sha": "0123456789abcdef0123456789abcdef01234567", "at": now_s, "subject": "land 1"}]});
+        fs::write(trunk_dir.join("demo.json"), doc.to_string()).unwrap();
+        let store = BackingStore::new(estate, ReadLimits::from_settings(&crate::settings::ConsoleSettings::default()))
+            .with_global_root(global.clone());
+        let sources = vec![
+            SourceReport::ready("nodes", &global.join("capacity.json"), true, 2),
+            SourceReport::unknown("landing log", &global.join("land"), true, crate::engine_lands::STILL_READING),
+        ];
+        let snap = json!({"lands": {"state": "UNKNOWN", "pending": true, "why": crate::engine_lands::STILL_READING}});
+        let mut held: crate::cache::Held = PageData::ready(sources, Map::from_iter([("rows".into(), Value::Array(vec![snap]))])).into();
+        recount_pulse_lands(&mut held, &store);
+        let lands = &held.facts["rows"][0]["lands"];
+        assert_eq!(lands["state"], "ok", "{lands}");
+        assert!(
+            !held.sources.iter().any(|s| s.why.as_deref() == Some(crate::engine_lands::STILL_READING)),
+            "stale STILL_READING source remained after recount: {:?}",
+            held.sources
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

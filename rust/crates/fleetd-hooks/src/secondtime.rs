@@ -16,10 +16,15 @@
 //! Rollback: `repeat.enabled` false.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use crate::powercompact::{answers, step, Step};
-use fleetd_infra::fs::read_regular;
+use crate::powercompact::{answers, Step, TurnWatch};
+use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::filecache::{hold_newest, AppendLogCache, FileStamp};
+use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::lines::Lines;
 use fleetd_infra::ownerwords::ReadState;
 use fleetd_tasks::secondtime::{How, Landed, Matter, Said};
@@ -27,6 +32,8 @@ use serde_json::{json, Value};
 
 pub const ENABLED_KEY: &str = "repeat.enabled";
 pub const ALIGNMENT_MODEL_KEY: &str = "repeat.alignment_model";
+/// Optional path to the private coded examples file or directory (`learn.json` + optional `barred.txt`) for the v2 step-in judge.
+pub const ALIGNMENT_EXAMPLES_KEY: &str = "repeat.alignment_examples";
 /// Seats or families skipped by the second-time reader (recorded by time only; never read by any model or shown as context).
 pub const SKIP_SEATS_KEY: &str = "repeat.skip_seats";
 /// Messages one pass reads, so a backlog never holds the slow lane for long; the next Stop takes the next ones.
@@ -38,6 +45,7 @@ const RETRY_S: f64 = 300.0;
 const RECENT: usize = 30;
 const ALIKE: usize = 20;
 const EARLIER_CHARS: usize = 260;
+const AGENT_TAIL_CHARS: usize = 1200;
 const NEW_CHARS: usize = 3000;
 const MATTERS_MAX: usize = 60;
 /// Open tasks and open directives the reader is shown beside the open repeats, the most alike first.
@@ -71,59 +79,60 @@ Answer with one JSON line:
 empty\", \"subject\": \"what came up before, in at most 12 plain words, or empty\", \"earlier\": \"the 8-character id of the earlier \
 message where it came up, or empty if none listed is the same matter\"}";
 
-pub const ALIGNMENT_KINDS: &[(&str, &str)] = &[
-    ("history", "Did not look up what was built or decided"),
-    ("slow_or_idle", "Too slow, or places idle beside a queue"),
-    ("too_tight", "A check, limit or permission too tight"),
-    ("one_case_or_low_aim", "Cured one case, or aimed too low"),
-    ("wrong_agent", "Wrong agent or model, or the lead did the work itself"),
-    ("unfinished_or_off", "Left unfinished or switched off"),
-    ("unchecked_claim", "Stated something unchecked"),
-    ("asked_him", "Asked him, or left him the work"),
-    ("built_unused", "Built, but agents do not use it"),
-    ("old_names_times", "Old names, times"),
-    ("overread_words", "Read more into his words than he said"),
-    ("wasteful_method", "Wasteful method"),
+pub const STEP_IN_CORRECTIONS: &[(&str, &str); 12] = &[
+    ("H", "did not look up what was built or decided before"),
+    ("P", "too slow, or machines or places stand idle"),
+    ("D", "a check, limit or permission is too tight"),
+    ("C", "cured one case instead of the class, or aimed too low"),
+    ("M", "wrong agent or model, or the lead did the work itself"),
+    ("X", "left something unfinished or switched off"),
+    ("U", "stated something without checking it"),
+    ("W", "asked him, or left him the work"),
+    ("A", "built something that nobody uses"),
+    ("T", "old names, or wrong times or time zones"),
+    ("G", "read more into his words than he said"),
+    ("E", "a wasteful method"),
 ];
 
-pub const ALIGNMENT_QUESTION: &str = "You read one new message that a person, the owner, typed to an AI agent, and some of his earlier messages.
-Answer two closed questions and pick one kind:
-1. \"does this correct what an agent said or did?\" (\"corrects_agent\"): true if he corrects, pushes back on, or points out \
-something an agent got wrong, missed, forgot to look up, left unfinished/off, claimed without checking, made too slow/idle, \
-restricted too tightly, routed to the wrong agent, left for him to do, or over-interpreted. false if it is his own new idea, \
-new task, next step, status update, factual answer, praise, plain question, or change of his mind.
-2. \"had an agent already agreed to this?\" (\"already_agreed\"): false whenever corrects_agent is false. When corrects_agent is true, \
-answer true if ANY of these holds: (a) an earlier message in EARLIER MESSAGES raised the same rule, ask, or problem; \
-(b) his new message states or implies this was already decided, agreed, built, or asked before (e.g. \"still\", \"again\", \
-\"already\", \"we decided\", \"I thought we\", \"supposed to\", \"why didn't\"); or (c) it corrects a repeat breach of an \
-established standing rule (look up prior work/decisions before acting; keep machines/seats busy beside a queue; keep checks/permissions \
-loose unless proven harm; fix the class not one case; delegate to the right expert/worker; verify live state before claiming; \
-finish and enable what was built; do not push agent work onto the owner). Answer false when he is correcting a new, one-off mistake \
-or first-time issue rather than a previously agreed rule or prior ask.
-3. \"kind\": when corrects_agent is false, answer \"none\". When corrects_agent is true, pick the single best key (follow the tie-breakers):
-- history: Did not look up what was already built, decided, discussed, or exists in code/docs/history/sessions (choose history over unchecked_claim when the gap is forgetting or failing to search prior work or decisions)
-- slow_or_idle: Too slow, stalled queue/landing, low throughput, or machines/cores/seats sitting idle beside work (choose slow_or_idle over unfinished_or_off when the complaint is speed, backlog, or idle capacity)
-- too_tight: A check, guard, limit, cap, refusal, or permission is too tight or blocking valid work (choose too_tight over slow_or_idle when a specific rule/limit/gate is what blocks or throttles)
-- one_case_or_low_aim: Cured only one case/symptom instead of the general class, aimed too low, or took a timid workaround
-- wrong_agent: Wrong agent, seat, project, or model/family took the work, or the lead did worker implementation itself instead of delegating
-- unfinished_or_off: Left a feature, fix, rollout, or service half-finished, unmerged, unwired, or switched off
-- unchecked_claim: Stated a live fact, number, status, or guess without checking the live system/logs/files (use only for unverified current-state claims, not missed history)
-- asked_him: Asked the owner a question or left manual work for him that an agent should have resolved or done itself
-- built_unused: Built a tool, feature, rule, or page, but agents or the system do not actually use it
-- old_names_times: Used outdated names/labels or wrong timestamps/time zones (e.g. UTC instead of Pacific time)
-- overread_words: Read more into the owner's words than he actually said, or invented a constraint he did not state
-- wasteful_method: Used a wasteful, noisy, or overly expensive method when a simpler one exists
-4. \"earlier_id\": when already_agreed is true, the 8-character id in brackets from EARLIER MESSAGES where the same rule, ask, or \
-problem came up earlier, or empty \"\" if none listed is the same matter.
+pub const STEP_IN_SYSTEM: &str = "You mark one message that a person, the owner, typed to an AI agent. You get the agent's last words before it, \
+the message, and up to five earlier messages of his.\n\
+step_in: true when he steps in on the agent's work: he corrects what it said or did, repeats something he had to \
+say before, or asks whether something was really done. false for a new task, his own new idea or fact, a change \
+of his mind, an answer, praise, a status or a plain question.\n\
+kind: only when step_in is true, the ONE letter that fits best:\n\
+H = did not look up what was built or decided before\n\
+P = too slow, or machines or places stand idle\n\
+D = a check, limit or permission is too tight\n\
+C = cured one case instead of the class, or aimed too low\n\
+M = wrong agent or model, or the lead did the work itself\n\
+X = left something unfinished or switched off\n\
+U = stated something without checking it\n\
+W = asked him, or left him the work\n\
+A = built something that nobody uses\n\
+T = old names, or wrong times or time zones\n\
+G = read more into his words than he said\n\
+E = a wasteful method\n\
+again: the number of the earlier message that says the same thing he says now, or 0 if none does. The same \
+subject alone is not the same thing.\n\
+Answer with one JSON line and nothing else: {\"step_in\": true or false, \"kind\": \"letter or empty\", \"again\": 0}";
 
-Answer with one JSON line only:
-{\"corrects_agent\": true or false, \"already_agreed\": true or false, \"kind\": \"<kind or none>\", \"earlier_id\": \"<8-char id or empty>\"}";
+const STEP_IN_EXAMPLES_LEAD: &str = "\nExamples marked by a person who read them all:\n";
+const STEP_IN_PER_KIND: usize = 3;
+const STEP_IN_EARLIER_MAX: usize = 5;
+const STEP_IN_TAIL_CHARS: usize = 600;
+const STEP_IN_SHOT_TAIL_CHARS: usize = 200;
+const STEP_IN_SHOT_TEXT_CHARS: usize = 300;
+const STEP_IN_MAX_TOKENS: u64 = 80;
+const STEP_IN_HTTP_TIMEOUT_S: u64 = 120;
+const TAIL_SCAN_BYTES: u64 = 256 << 10;
+
+pub const KIND_NOT_JUDGED: &str = "kind not judged";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alignment {
     pub corrects_agent: bool,
     pub already_agreed: bool,
-    pub kind: String,
+    pub kind: Option<String>,
     pub earlier_id: Option<String>,
 }
 
@@ -140,6 +149,94 @@ pub struct Message {
     pub private: bool,
     /// Where the session transcript holds this message, as (file, byte offset): what tells one ask from two ([`answered`]).
     pub place: Option<(String, u64)>,
+}
+
+/// One parsed non-tag owner row retained across incremental `secondtime::Reader::pass` scans,
+/// before `withdrawn` filtering so later withdrawals apply without re-reading `owner-words.jsonl`.
+#[derive(Clone)]
+struct ParsedOwnerRow {
+    id: String,
+    at: String,
+    words: String,
+    end: u64,
+    private: bool,
+    place: Option<(String, u64)>,
+    seat: Option<String>,
+    session: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct RecordCacheState {
+    rows: Arc<Vec<ParsedOwnerRow>>,
+    whole: u64,
+}
+
+const RECORD_CACHE_CAP: usize = 8;
+
+fn record_cache() -> &'static AppendLogCache<RecordCacheState> {
+    static CACHE: OnceLock<AppendLogCache<RecordCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| AppendLogCache::new(RECORD_CACHE_CAP))
+}
+
+fn parse_owner_rows_into(chunk: &[u8], base: u64, out: &mut Vec<ParsedOwnerRow>) -> u64 {
+    let mut at = 0usize;
+    while let Some(n) = chunk[at..].iter().position(|b| *b == b'\n') {
+        let raw = &chunk[at..at + n];
+        at += n + 1;
+        let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(raw) else { continue };
+        let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
+        if text("id").is_empty() || text("at").is_empty() || text("speaker_by") == "tag" {
+            continue;
+        }
+        let words = fleetd_infra::ownerwords::strip_pasted(text("text")).split_whitespace().collect::<Vec<_>>().join(" ");
+        if words.is_empty() { continue; }
+        let place = row.get("place").and_then(Value::as_object).and_then(|place| {
+            let (file, offset) = (place.get("file").and_then(Value::as_str)?, place.get("offset").and_then(Value::as_u64)?);
+            Some((file.to_owned(), offset))
+        });
+        let opt = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        out.push(ParsedOwnerRow {
+            id: text("id").to_owned(),
+            at: text("at").to_owned(),
+            words,
+            end: base + at as u64,
+            private: fleetd_infra::ownerwords::private(&row),
+            place,
+            seat: opt("seat"),
+            session: opt("session"),
+        });
+    }
+    base + at as u64
+}
+
+/// Incrementally read and parse `owner-words.jsonl` using [`AppendLogCache`]: cold pass reads from byte 0 once,
+/// while subsequent appends read only the newly appended bytes past `whole`.
+fn load_record_rows(record: &Path) -> Result<RecordCacheState, String> {
+    let cache = record_cache();
+    if let Some(state) = cache.settled_hit(record) {
+        return Ok(state);
+    }
+    let err = |e: std::io::Error| format!("the owner's record does not read: {e}");
+    let mut file = open_no_follow(record, std::fs::OpenOptions::new().read(true), true).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.file_type().is_file() {
+        return Err("the owner's record does not read: not a regular file".into());
+    }
+    let post_stamp = FileStamp::from_meta(&meta);
+    let (mut state, read_to) = match cache.resume_or_hit(record, &mut file, post_stamp) {
+        Ok(state) => return Ok(state),
+        Err(pair) => pair,
+    };
+    let delta_len = post_stamp.len.saturating_sub(read_to);
+    let mut buf = Vec::with_capacity(usize::try_from(delta_len).unwrap_or(0));
+    file.seek(SeekFrom::Start(read_to)).map_err(err)?;
+    (&mut file).take(delta_len).read_to_end(&mut buf).map_err(err)?;
+    let whole = parse_owner_rows_into(&buf, read_to, Arc::make_mut(&mut state.rows));
+    state.whole = whole;
+    if whole > 0 {
+        cache.store(record, &mut file, post_stamp, whole, state.clone());
+    }
+    Ok(state)
 }
 
 /// Each row of the record that is his, as (the row, his own words in it, the byte offset just past it).
@@ -187,10 +284,11 @@ fn answered(earlier: &Message, new: &Message, reply_chars: usize) -> bool {
     if lines.skip_line().is_err() { return false; }
     // How far past his message the reading goes: the pair's own span, or the bound, whichever comes first.
     let until = (*to).min(at.saturating_add(LOOK_BYTES));
+    let mut watch = TurnWatch::default();
     while lines.offset() < until {
         let Ok(Some(line)) = lines.next_line() else { return false };
         let Ok(line) = std::str::from_utf8(line.bytes()) else { return false };
-        match step(line) {
+        match watch.step(line) {
             // A new prompt: the turn the message started ended without a text that answers.
             Some(Step::Prompt) => return false,
             Some(Step::Said { chars, last, .. }) if answers(chars, last, reply_chars) => return true,
@@ -272,6 +370,14 @@ impl<'a> Shelf<'a> {
         let docs: Vec<BTreeSet<String>> = held.iter().map(|j| self.terms[*j].clone()).collect();
         alike(&self.terms[n], &docs, &self.df, self.all.len(), DIRECTIVES_ALIKE).into_iter().map(|j| &self.all[held[j]]).collect()
     }
+
+    /// Up to 5 earlier messages sharing the most rare words with `n`, best first (v2 step-in judge `candidates`).
+    pub fn step_in_earlier_for(&self, n: usize) -> Vec<&'a Message> {
+        let held: Vec<usize> = (0..n).filter(|j| self.may_show(n, *j)).collect();
+        let docs: Vec<BTreeSet<String>> = held.iter().map(|j| self.terms[*j].clone()).collect();
+        let df = frequencies(&docs);
+        alike(&self.terms[n], &docs, &df, docs.len(), STEP_IN_EARLIER_MAX).into_iter().map(|j| &self.all[held[j]]).collect()
+    }
 }
 
 fn clip(words: &str, max: usize) -> String {
@@ -279,6 +385,17 @@ fn clip(words: &str, max: usize) -> String {
     if n <= max { return words.to_owned(); }
     let head: String = words.chars().take(max * 2 / 3).collect();
     let tail: String = words.chars().skip(n - max / 3).collect();
+    format!("{head} [...] {tail}")
+}
+
+/// Exact Python `judge.py::clip(s, n)` (`s[:n*2//3] + " [...] " + s[-n//3:]`): Python floor-divides `-n // 3`,
+/// keeping `n.div_ceil(3)` trailing characters.
+fn clip_judge(words: &str, max: usize) -> String {
+    let n = words.chars().count();
+    if n <= max { return words.to_owned(); }
+    let head: String = words.chars().take(max * 2 / 3).collect();
+    let tail_len = max.div_ceil(3);
+    let tail: String = words.chars().skip(n - tail_len).collect();
     format!("{head} [...] {tail}")
 }
 
@@ -290,45 +407,451 @@ fn minute(at: &str) -> String {
     at.chars().take(16).collect()
 }
 
-/// The question about one message, whole.
+/// The question about one message, whole, without the agent's last text.
 pub fn build_prompt(new: &Message, earlier: &[&Message]) -> String {
+    build_prompt_with_tail(new, None, earlier)
+}
+
+/// The question about one message, including the agent's last text before his sentence when known.
+/// When `tail` is None or empty, the output is byte-for-byte identical to [`build_prompt`].
+pub fn build_prompt_with_tail(new: &Message, tail: Option<&str>, earlier: &[&Message]) -> String {
     let mut out = format!("{QUESTION}\n\nEARLIER MESSAGES (oldest first):\n");
     for m in earlier {
         out.push_str(&format!("[{}] {} {}\n", short(&m.id), minute(&m.at), clip(&m.words, EARLIER_CHARS)));
     }
-    out.push_str(&format!("\nTHE NEW MESSAGE ({}):\n{}\n\nAnswer with the one JSON line only.", minute(&new.at), clip(&new.words, NEW_CHARS)));
-    out
-}
-
-pub fn build_alignment_prompt(new: &Message, earlier: &[&Message]) -> String {
-    let mut out = format!("{ALIGNMENT_QUESTION}\n\nEARLIER MESSAGES (oldest first):\n");
-    for m in earlier {
-        out.push_str(&format!("[{}] {} {}\n", short(&m.id), minute(&m.at), clip(&m.words, EARLIER_CHARS)));
+    if let Some(tail) = tail.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "\nAGENT'S LAST TEXT BEFORE HIS MESSAGE (if the matter he mentions stands here and he is only answering, agreeing with, \
+            or building on what the agent just told him — without saying he had already asked for it, already decided it, or seen \
+            it go wrong before — he is answering, not repeating; answer \"before\": false):\n{}\n",
+            clip(tail, AGENT_TAIL_CHARS)
+        ));
     }
     out.push_str(&format!("\nTHE NEW MESSAGE ({}):\n{}\n\nAnswer with the one JSON line only.", minute(&new.at), clip(&new.words, NEW_CHARS)));
     out
 }
 
-/// Parse the model's alignment-number answer about a message: `None` when unusable or carrying an unknown kind.
-/// An `earlier_id` not present among `earlier` (or shorter than 8 characters) is dropped; `!corrects_agent` normalises
-/// `already_agreed` to false, `kind` to `"none"`, and `earlier_id` to `None`.
-pub fn parse_alignment(answer: &str, earlier: &[&Message]) -> Option<Alignment> {
-    let doc = answer_json(answer, "corrects_agent")?;
-    let corrects_agent = doc.get("corrects_agent")?.as_bool()?;
-    let already_agreed = doc.get("already_agreed")?.as_bool()?;
-    if !corrects_agent {
-        return Some(Alignment { corrects_agent: false, already_agreed: false, kind: "none".into(), earlier_id: None });
-    }
-    let raw_kind = doc.get("kind").and_then(Value::as_str)?.trim().to_ascii_lowercase();
-    let kind = ALIGNMENT_KINDS.iter().find(|(k, _)| *k == raw_kind).map(|(k, _)| (*k).to_owned())?;
-    let earlier_id = if already_agreed {
-        let raw_id = doc.get("earlier_id").and_then(Value::as_str).unwrap_or("").trim();
-        let id = raw_id.trim_matches(['[', ']']);
-        (id.len() >= 8).then(|| earlier.iter().find(|m| m.id.starts_with(id)).map(|m| m.id.clone())).flatten()
-    } else {
-        None
+struct ExampleRow {
+    text: String,
+    tail: Option<String>,
+    k: String,
+    hash: String,
+}
+
+fn format_shot(row: &ExampleRow) -> String {
+    let is_step = STEP_IN_CORRECTIONS.iter().any(|(k, _)| *k == row.k);
+    let kind = if is_step { row.k.as_str() } else { "" };
+    let tail = row.tail.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown");
+    let text = row.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mark = fleetd_infra::pyjson::dumps_spaced(&fleetd_infra::pyjson::PyJson::obj([
+        ("step_in", fleetd_infra::pyjson::PyJson::Bool(is_step)),
+        ("kind", fleetd_infra::pyjson::PyJson::str(kind)),
+    ]));
+    format!(
+        "AGENT: {}\nHIM: {}\nMARK: {mark}\n",
+        clip_judge(tail, STEP_IN_SHOT_TAIL_CHARS),
+        clip_judge(&text, STEP_IN_SHOT_TEXT_CHARS),
+    )
+}
+
+fn load_barred_regex(path: &Path) -> Result<Option<fleetd_infra::regex::Regex>, ()> {
+    let bytes = match read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
     };
-    Some(Alignment { corrects_agent, already_agreed, kind, earlier_id })
+    let raw = String::from_utf8(bytes).map_err(|_| ())?;
+    let pat = raw.trim();
+    let pattern = if pat.is_empty() { "." } else { pat };
+    fleetd_infra::regex::python(&format!("(?i){pattern}")).map(Some).map_err(|_| ())
+}
+
+fn row_barred(row: &serde_json::Map<String, Value>, barred: Option<&fleetd_infra::regex::Regex>, skip_seats: &[String]) -> bool {
+    let str_field = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let place_file = row.get("place").and_then(|p| p.get("file")).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let fields = [str_field("seat"), str_field("who"), place_file];
+    if let Some(rx) = barred {
+        if fields.into_iter().flatten().any(|v| rx.is_match(v)) {
+            return true;
+        }
+    }
+    !skip_seats.is_empty()
+        && [str_field("seat"), str_field("who")]
+            .into_iter()
+            .flatten()
+            .any(|v| fleetd_infra::localread::names(skip_seats, v))
+}
+
+type StepInSystemCacheEntry = (PathBuf, FileStamp, Option<FileStamp>, Vec<String>, String);
+
+const STEP_IN_SYSTEM_CACHE_CAP: usize = 8;
+
+fn step_in_system_cache() -> &'static Mutex<Vec<StepInSystemCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<StepInSystemCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn settled_optional_stamp(path: Option<&Path>) -> Option<Option<FileStamp>> {
+    let Some(p) = path else { return Some(None) };
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_file() => {
+            let s = FileStamp::from_meta(&m);
+            s.settled().then_some(Some(s))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
+}
+
+/// Build the v2 step-in judge system prompt: `STEP_IN_SYSTEM`, plus `fixed_shots` from `examples_path`
+/// (`learn.json` inside a directory, or a direct JSON file, respecting sibling `barred.txt` and `skip_seats`).
+/// Missing, empty, or unreadable examples paths degrade cleanly to bare `STEP_IN_SYSTEM`.
+pub fn build_step_in_system(examples_path: Option<&Path>, skip_seats: &[String]) -> String {
+    let Some(path) = examples_path else { return STEP_IN_SYSTEM.to_owned() };
+    let (learn_path, barred_path) = if path.is_dir() {
+        (path.join("learn.json"), Some(path.join("barred.txt")))
+    } else {
+        (path.to_path_buf(), path.parent().map(|p| p.join("barred.txt")))
+    };
+    let settled_key = FileStamp::of_file(&learn_path)
+        .filter(FileStamp::settled)
+        .and_then(|ls| settled_optional_stamp(barred_path.as_deref()).map(|bs| (ls, bs)));
+    if let Some((learn_stamp, barred_stamp)) = settled_key {
+        if let Ok(held) = step_in_system_cache().lock() {
+            if let Some((_, _, _, _, cached)) = held.iter().find(|(p, ls, bs, ss, _)| {
+                p == &learn_path && *ls == learn_stamp && *bs == barred_stamp && ss.as_slice() == skip_seats
+            }) {
+                return cached.clone();
+            }
+        }
+    }
+    let out = build_step_in_system_uncached(&learn_path, barred_path.as_deref(), skip_seats);
+    if let Some((learn_stamp, barred_stamp)) = settled_key {
+        let post_ok = FileStamp::of_file(&learn_path) == Some(learn_stamp)
+            && settled_optional_stamp(barred_path.as_deref()) == Some(barred_stamp);
+        if post_ok {
+            if let Ok(mut held) = step_in_system_cache().lock() {
+                hold_newest(
+                    &mut held,
+                    STEP_IN_SYSTEM_CACHE_CAP,
+                    (learn_path, learn_stamp, barred_stamp, skip_seats.to_vec(), out.clone()),
+                    |a, b| a.0 == b.0 && a.3 == b.3,
+                );
+            }
+        }
+    }
+    out
+}
+
+fn build_step_in_system_uncached(learn_path: &Path, barred_path: Option<&Path>, skip_seats: &[String]) -> String {
+    // Fail closed if barred.txt exists beside learn.json but cannot be read or compiled as a regex.
+    let barred = match barred_path {
+        Some(bp) => match load_barred_regex(bp) {
+            Ok(rx) => rx,
+            Err(()) => return STEP_IN_SYSTEM.to_owned(),
+        },
+        None => None,
+    };
+    let Ok(bytes) = read_regular(learn_path) else { return STEP_IN_SYSTEM.to_owned() };
+    let Ok(Value::Array(raw_rows)) = serde_json::from_slice::<Value>(&bytes) else { return STEP_IN_SYSTEM.to_owned() };
+    let mut ordered: Vec<ExampleRow> = raw_rows
+        .into_iter()
+        .filter_map(|v| {
+            let Value::Object(obj) = v else { return None };
+            if row_barred(&obj, barred.as_ref(), skip_seats) {
+                return None;
+            }
+            let id = obj.get("id").and_then(Value::as_str)?;
+            let text = obj.get("text").and_then(Value::as_str)?.to_owned();
+            let k = obj.get("k").and_then(Value::as_str)?.to_owned();
+            if id.is_empty() || text.is_empty() {
+                return None;
+            }
+            let tail = obj.get("tail").and_then(Value::as_str).map(str::to_owned);
+            let hash = sha256_hex(id.as_bytes());
+            Some(ExampleRow { text, tail, k, hash })
+        })
+        .collect();
+    if ordered.is_empty() {
+        return STEP_IN_SYSTEM.to_owned();
+    }
+    ordered.sort_by(|a, b| a.hash.cmp(&b.hash));
+    let mut picked: Vec<&ExampleRow> = Vec::new();
+    for (letter, _) in STEP_IN_CORRECTIONS {
+        picked.extend(ordered.iter().filter(|r| r.k == *letter).take(STEP_IN_PER_KIND));
+    }
+    picked.extend(
+        ordered
+            .iter()
+            .filter(|r| !STEP_IN_CORRECTIONS.iter().any(|(k, _)| *k == r.k))
+            .take(3 * STEP_IN_PER_KIND),
+    );
+    if picked.is_empty() {
+        return STEP_IN_SYSTEM.to_owned();
+    }
+    picked.sort_by(|a, b| a.hash.cmp(&b.hash));
+    let shots: String = picked.into_iter().map(format_shot).collect();
+    format!("{STEP_IN_SYSTEM}{STEP_IN_EXAMPLES_LEAD}{shots}")
+}
+
+/// The agent's last assistant text before `new` in its session transcript, if `new.place` names a readable transcript.
+pub fn agent_tail(new: &Message) -> Option<String> {
+    let (file_path, offset) = new.place.as_ref()?;
+    if *offset == 0 {
+        return None;
+    }
+    let mut file = fleetd_infra::transcript::open(file_path).ok()?;
+    let start = offset.saturating_sub(TAIL_SCAN_BYTES);
+    let len = (*offset - start) as usize;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let mut read = 0usize;
+    while read < len {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(read);
+    let slice = if start > 0 {
+        let nl = buf.iter().position(|b| *b == b'\n')?;
+        &buf[nl + 1..]
+    } else {
+        &buf[..]
+    };
+    for raw in slice.rsplit(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(raw) else { continue };
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line) else { continue };
+        if rec.get("type").and_then(Value::as_str) != Some("assistant")
+            || rec.get("isSidechain").is_some_and(crate::facts::truthy)
+        {
+            continue;
+        }
+        let content = rec.get("message").and_then(|m| m.get("content"));
+        let joined = match content {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(blocks)) => blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => continue,
+        };
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+pub fn build_step_in_user_prompt(new: &Message, tail: Option<&str>, earlier: &[&Message]) -> String {
+    let tail = tail.filter(|s| !s.is_empty()).unwrap_or("unknown");
+    let mut listed = String::new();
+    for (i, m) in earlier.iter().enumerate() {
+        listed.push_str(&format!("{}. {}\n", i + 1, clip_judge(&m.words, EARLIER_CHARS)));
+    }
+    if listed.is_empty() {
+        listed.push_str("none\n");
+    }
+    format!(
+        "AGENT'S LAST WORDS:\n{}\n\nHIS EARLIER MESSAGES:\n{}\nTHE NEW MESSAGE:\n{}",
+        clip_judge(tail, STEP_IN_TAIL_CHARS),
+        listed,
+        clip_judge(&new.words, NEW_CHARS),
+    )
+}
+
+/// Server-reported token usage and wall latency from a direct `/v1/chat/completions` or seat-proxy `/v1/messages`
+/// step-in judge call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepInUsage {
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub wall_ms: u64,
+}
+
+impl StepInUsage {
+    /// Extract token usage from either an OpenAI `/v1/chat/completions` response (`prompt_tokens`,
+    /// `prompt_tokens_details.cached_tokens`, `completion_tokens`, `completion_tokens_details.reasoning_tokens`,
+    /// `timings.cache_n`) or an Anthropic `/v1/messages` response (`input_tokens` + `cache_read_input_tokens` +
+    /// `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`).
+    pub fn from_response(doc: &Value, wall_ms: u64) -> Self {
+        let anthropic_prompt = || {
+            let input = doc.pointer("/usage/input_tokens").and_then(Value::as_u64);
+            let cache_read = doc.pointer("/usage/cache_read_input_tokens").and_then(Value::as_u64);
+            let cache_create = doc.pointer("/usage/cache_creation_input_tokens").and_then(Value::as_u64);
+            (input.is_some() || cache_read.is_some() || cache_create.is_some())
+                .then(|| input.unwrap_or(0) + cache_read.unwrap_or(0) + cache_create.unwrap_or(0))
+        };
+        let prompt_tokens = doc
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64)
+            .or_else(anthropic_prompt);
+        let cached_tokens = doc
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .or_else(|| doc.pointer("/usage/cache_read_input_tokens"))
+            .or_else(|| doc.pointer("/usage/cached_tokens"))
+            .or_else(|| doc.pointer("/usage/prompt_cache_hit_tokens"))
+            .or_else(|| doc.pointer("/timings/cache_n"))
+            .and_then(Value::as_u64);
+        let completion_tokens = doc
+            .pointer("/usage/completion_tokens")
+            .or_else(|| doc.pointer("/usage/output_tokens"))
+            .and_then(Value::as_u64);
+        let reasoning_tokens = doc
+            .pointer("/usage/completion_tokens_details/reasoning_tokens")
+            .or_else(|| doc.pointer("/usage/thinking_tokens"))
+            .and_then(Value::as_u64);
+        Self {
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            wall_ms,
+        }
+    }
+
+    fn as_json(&self) -> Value {
+        json!({
+            "prompt_tokens": self.prompt_tokens,
+            "cached_tokens": self.cached_tokens,
+            "completion_tokens": self.completion_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "wall_ms": self.wall_ms,
+        })
+    }
+}
+
+/// Optional structured step-in judge seam bound by the front's composition:
+/// `(route, system, user, max_tokens) -> Ok((text, Some(usage)))` for `seat:<seat>:<model>` / `router[:model]`
+/// routes routed through the seat's local proxy.
+pub type AlignmentJudgeFn =
+    dyn Fn(&str, &str, &str, u64) -> Result<(String, Option<StepInUsage>), String> + Send + Sync;
+pub type AlignmentJudge = std::sync::Arc<AlignmentJudgeFn>;
+
+/// The exact OpenAI chat completions payload for the measured v2 step-in judge (temperature 0, thinking off across all
+/// OpenAI-compatible/vLLM/llama.cpp/SGLang engines).
+pub fn step_in_request_body(model: &str, system: &str, user: &str) -> Value {
+    json!({
+        "model": model,
+        "temperature": 0.0,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "max_tokens": STEP_IN_MAX_TOKENS,
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "thinking_token_budget": 0,
+        "chat_template_kwargs": {"enable_thinking": false},
+    })
+}
+
+/// Parse the v2 step-in judge answer (`judge.py::parse`): takes the last `{...}` JSON object carrying a boolean
+/// `step_in`, requires a valid single-letter `kind` from `STEP_IN_CORRECTIONS` when `step_in` is true, and maps
+/// `step_in` -> `corrects_agent` and 1-based `again` -> `earlier_id` / `already_agreed`. Sets `kind` to
+/// [`KIND_NOT_JUDGED`] on step-ins (`None` on non-step-ins) so automated daily rows explicitly say that 12-way
+/// kinds stay with a stronger reader rather than silently emitting `null` or unvalidated guesses.
+pub fn parse_alignment(answer: &str, earlier: &[&Message]) -> Option<Alignment> {
+    for (pos, _) in answer.rmatch_indices('{') {
+        let mut stream = serde_json::Deserializer::from_str(&answer[pos..]).into_iter::<Value>();
+        let Some(Ok(Value::Object(doc))) = stream.next() else { continue };
+        let Some(step) = doc.get("step_in").and_then(Value::as_bool) else { continue };
+        let kind_letter: String = doc
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .take(1)
+            .collect();
+        if step && !STEP_IN_CORRECTIONS.iter().any(|(k, _)| *k == kind_letter) {
+            continue;
+        }
+        let again = match doc.get("again") {
+            None | Some(Value::Null) => 0i64,
+            Some(Value::Number(n)) => match n.as_i64() {
+                Some(v) => v,
+                None => continue,
+            },
+            Some(Value::String(s)) if s.trim().is_empty() => 0i64,
+            Some(Value::String(s)) => match s.trim().parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Some(_) => continue,
+        };
+        if !step {
+            return Some(Alignment { corrects_agent: false, already_agreed: false, kind: None, earlier_id: None });
+        }
+        let earlier_id = usize::try_from(again)
+            .ok()
+            .and_then(|idx| idx.checked_sub(1))
+            .and_then(|idx| earlier.get(idx))
+            .map(|m| m.id.clone());
+        return Some(Alignment {
+            corrects_agent: true,
+            already_agreed: earlier_id.is_some(),
+            kind: Some(KIND_NOT_JUDGED.to_owned()),
+            earlier_id,
+        });
+    }
+    None
+}
+
+fn ask_step_in_engine(model: &str, base_url: &str, system: &str, user: &str) -> Result<(String, StepInUsage), String> {
+    let url = if base_url.ends_with("/v1") {
+        format!("{base_url}/chat/completions")
+    } else {
+        format!("{base_url}/v1/chat/completions")
+    };
+    let body = step_in_request_body(model, system, user).to_string();
+    let started = Instant::now();
+    let raw = fleetd_infra::http::post(&url, &body, &[], Duration::from_secs(STEP_IN_HTTP_TIMEOUT_S))
+        .map_err(|e| format!("{base_url}: {e}"))?;
+    let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let doc: Value = serde_json::from_slice(&raw).map_err(|e| format!("{base_url} answered invalid JSON: {e}"))?;
+    if doc.pointer("/choices/0/message").is_none() {
+        return Err(format!("{base_url} answered without a chat completion choice"));
+    }
+    let usage = StepInUsage::from_response(&doc, wall_ms);
+    let content = doc
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    Ok((content, usage))
+}
+
+fn resolve_examples_path(global: &Path, settings: &BTreeMap<String, Value>) -> Option<PathBuf> {
+    let raw = settings
+        .get(ALIGNMENT_EXAMPLES_KEY)
+        .or_else(|| crate::facts::catalog_default(ALIGNMENT_EXAMPLES_KEY))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let fleet = global.parent().unwrap_or(global);
+    let expanded = raw
+        .replace("{global}", &global.to_string_lossy())
+        .replace("{fleet}", &fleet.to_string_lossy());
+    if let Some(rest) = expanded.strip_prefix("~/") {
+        if let Some(home) = std::env::var("HOME").ok().filter(|h| !h.is_empty()) {
+            return Some(PathBuf::from(format!("{}/{rest}", home.trim_end_matches('/'))));
+        }
+    }
+    Some(PathBuf::from(expanded))
 }
 
 fn answer_json(answer: &str, field: &str) -> Option<Value> {
@@ -506,7 +1029,7 @@ impl Reader<'_> {
             _ => Vec::new(),
         };
         routes.dedup();
-        if routes.is_empty() { self.routes() } else { routes }
+        routes
     }
 
     fn skip_seats(&self) -> Vec<String> {
@@ -520,20 +1043,60 @@ impl Reader<'_> {
         ask(self.routes().iter().filter(|r| !kept || self.local.shown_local(r)), self.judge, prompt)
     }
 
-    /// Ask the alignment routes in order; a `kept` message's only those shown local.
-    fn ask_alignment(&self, kept: bool, prompt: &str) -> Result<String, String> {
-        ask(self.alignment_routes().iter().filter(|r| !kept || self.local.shown_local(r)), self.judge, prompt)
+    /// Ask the alignment routes in order; a `kept` message's only those shown local. Direct engine entries
+    /// (`<model>@http://<host:port>[/v1]`) POST the exact v2 chat completions payload with thinking off and return
+    /// server-reported usage; `seat:`/`router:` routes use `alignment_judge` when bound so they send the v2
+    /// `system`/`user` payload through the seat proxy and capture server-reported usage; otherwise falls back to `self.judge`.
+    fn ask_alignment(
+        &self,
+        kept: bool,
+        routes: &[String],
+        system: &str,
+        user: &str,
+        alignment_judge: Option<&AlignmentJudgeFn>,
+    ) -> Result<(String, Option<StepInUsage>), String> {
+        let mut misses = Vec::new();
+        let mut combined: Option<String> = None;
+        for route in routes.iter().filter(|r| !kept || self.local.shown_local(r)) {
+            let reply = match fleetd_infra::scoped_words::engine(route) {
+                Some((model, url)) => ask_step_in_engine(model, url, system, user).map(|(text, usage)| (text, Some(usage))),
+                None => match alignment_judge {
+                    Some(ask_v2) => ask_v2(route, system, user, STEP_IN_MAX_TOKENS),
+                    None => {
+                        let prompt = combined.get_or_insert_with(|| format!("{system}\n\n{user}"));
+                        (self.judge)(route, prompt).map(|text| (text, None))
+                    }
+                },
+            };
+            match reply {
+                Ok(answer) => return Ok(answer),
+                Err(why) if why.contains(fleetd_infra::ownerwords::NO_TEXT) => return Ok((String::new(), None)),
+                Err(why) => misses.push(format!("{route}: {why}")),
+            }
+        }
+        Err(format!("no route answered: {}", misses.join("; ")))
     }
 
-    /// Run the alignment-number questions once on `new`. Returns `None` when no allowed route exists (e.g. a `kept` seat with
-    /// no local alignment route), when the judge errors, or when the answer cannot be parsed, so alignment never holds up the
-    /// repeat cursor.
-    fn read_alignment(&self, kept: bool, new: &Message, earlier: &[&Message]) -> Option<Alignment> {
-        if kept && self.alignment_routes().iter().all(|r| !self.local.shown_local(r)) {
-            return None;
+    /// Run the v2 step-in judge once on `new`. Returns `(None, None)` when `repeat.alignment_model` is unset, when no
+    /// allowed route exists (e.g. a `kept` seat with no local alignment route), or when the judge errors; returns any
+    /// server-reported [`StepInUsage`] even when the answer cannot be parsed so wasted tokens stay visible in the ledger.
+    fn read_alignment(
+        &self,
+        kept: bool,
+        routes: &[String],
+        (new, tail): (&Message, Option<&str>),
+        earlier: &[&Message],
+        system: &str,
+        alignment_judge: Option<&AlignmentJudgeFn>,
+    ) -> (Option<Alignment>, Option<StepInUsage>) {
+        if routes.is_empty() || (kept && routes.iter().all(|r| !self.local.shown_local(r))) {
+            return (None, None);
         }
-        let prompt = build_alignment_prompt(new, earlier);
-        self.ask_alignment(kept, &prompt).ok().and_then(|answer| parse_alignment(&answer, earlier))
+        let user = build_step_in_user_prompt(new, tail, earlier);
+        match self.ask_alignment(kept, routes, system, &user, alignment_judge) {
+            Ok((answer, usage)) => (parse_alignment(&answer, earlier), usage),
+            Err(_) => (None, None),
+        }
     }
 
     /// One question over a list, asked once more when the answer cannot be read. None: nothing on the list, or still no
@@ -546,8 +1109,8 @@ impl Reader<'_> {
 
     /// The first question, and after a yes the same question again. Each yes is put in `held`, and one held there from an
     /// earlier pass is not asked for again.
-    fn read(&self, kept: bool, new: &Message, earlier: &[&Message], held: &mut Vec<(String, String)>) -> Result<Read, String> {
-        let prompt = build_prompt(new, earlier);
+    fn read(&self, kept: bool, new: &Message, tail: Option<&str>, earlier: &[&Message], held: &mut Vec<(String, String)>) -> Result<Read, String> {
+        let prompt = build_prompt_with_tail(new, tail, earlier);
         held.retain(|(id, _)| *id == new.id);
         let mut answer = |n: usize| -> Result<Option<Option<Said>>, String> {
             if let Some((_, yes)) = held.get(n) { return Ok(parse_answer(yes, new, earlier)); }
@@ -635,24 +1198,19 @@ impl Reader<'_> {
         Ok(format!("none found ({} settings and rules searched for \"{}\")", known.len(), clip(&said.subject, 80)))
     }
 
-    /// One ledger line for one message: what was read, where it was counted, and its alignment-number classification.
-    fn write_down(&self, new: &Message, outcome: &str, said: Option<&Said>, landed: Option<&Landed>, alignment: Option<&Alignment>) {
+    /// One ledger line for one message: what was read, where it was counted, its alignment-number classification, and any
+    /// server-reported direct engine usage.
+    fn write_down(&self, new: &Message, outcome: &str, said: Option<&Said>, landed: Option<&Landed>, alignment: Option<&Alignment>, usage: Option<&StepInUsage>) {
         let line = json!({"v": 1, "ts": crate::settle::prompt::now_iso(), "id": new.id, "at": new.at, "outcome": outcome,
             "subject": said.map(|s| s.subject.as_str()), "earlier": said.and_then(|s| s.earlier.as_ref()).map(|e| e.0.as_str()),
             "row": landed.map(|l| l.row.as_str()), "times": landed.map(|l| l.times),
             "how": landed.map(|l| match l.how { How::Joined => "joined", How::Opened => "opened", How::DayRow => "day-row" }),
             "corrects_agent": alignment.map(|a| a.corrects_agent),
             "already_agreed": alignment.map(|a| a.already_agreed),
-            "kind": alignment.map(|a| a.kind.as_str()),
-            "earlier_id": alignment.and_then(|a| a.earlier_id.as_deref())});
+            "kind": alignment.and_then(|a| a.kind.as_deref()),
+            "earlier_id": alignment.and_then(|a| a.earlier_id.as_deref()),
+            "usage": usage.map(StepInUsage::as_json)});
         crate::aftlog::append_bounded(&ledger_path(self.global_dir), format!("{line}\n").as_bytes());
-    }
-
-    fn seat_rows(record: &[u8], withdrawn: &BTreeSet<String>) -> Vec<(Option<String>, Option<String>, String)> {
-        his_rows(record, withdrawn).into_iter().map(|(row, words, _)| {
-            let text = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            (text("seat"), text("session"), words)
-        }).collect()
     }
 
     /// Which of `all` he typed into a seat only a local model may read, in any copy of the message.
@@ -672,9 +1230,15 @@ impl Reader<'_> {
 
     /// One pass over the new messages, oldest first. Returns where their repeats were counted.
     pub fn pass(&self) -> Result<Vec<Landed>, String> {
+        self.pass_with_alignment(None)
+    }
+
+    /// One pass over the new messages, using `alignment_judge` for structured v2 step-in calls on `seat:`/`router:`
+    /// routes when bound by the front's composition.
+    pub fn pass_with_alignment(&self, alignment_judge: Option<&AlignmentJudgeFn>) -> Result<Vec<Landed>, String> {
         let name = self.record.to_string_lossy().into_owned();
-        let bytes = read_regular(self.record).map_err(|e| format!("the owner's record does not read: {e}"))?;
-        let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1) as u64;
+        let loaded = load_record_rows(self.record)?;
+        let whole = loaded.whole;
         let Some(mut state) = ReadState::load(self.global_dir)? else {
             ReadState { record: name, offset: whole, ..ReadState::default() }.save(self.global_dir)?;
             return Ok(Vec::new());
@@ -685,19 +1249,44 @@ impl Reader<'_> {
             return Ok(Vec::new());
         }
         let withdrawn = crate::facts::ownerwords::withdrawn_ids(self.record);
-        let mut all = messages(&bytes[..whole as usize], &withdrawn);
-        let seat_rows = Self::seat_rows(&bytes[..whole as usize], &withdrawn);
+        let mut all = Vec::with_capacity(loaded.rows.len());
+        let mut seat_rows = Vec::with_capacity(loaded.rows.len());
+        let mut seen = BTreeSet::new();
+        for r in loaded.rows.iter() {
+            if withdrawn.contains(&r.id) {
+                continue;
+            }
+            seat_rows.push((r.seat.clone(), r.session.clone(), r.words.clone()));
+            if seen.insert(r.words.as_str()) {
+                all.push(Message {
+                    id: r.id.clone(),
+                    at: r.at.clone(),
+                    words: r.words.clone(),
+                    end: r.end,
+                    private: r.private,
+                    place: r.place.clone(),
+                });
+            }
+        }
         let kept = self.kept(&seat_rows, &all);
         let skipped = self.skipped(&seat_rows, &all);
         for n in &kept { all[*n].private = true; }
-        let hosted = self.routes().iter().chain(self.alignment_routes().iter()).any(|r| !self.local.shown_local(r));
+        let alignment_routes = self.alignment_routes();
+        let hosted = self.routes().iter().chain(alignment_routes.iter()).any(|r| !self.local.shown_local(r));
         let unreadable = self.routes().iter().all(|r| !self.local.shown_local(r));
+        let step_in_system = if alignment_routes.is_empty() {
+            None
+        } else {
+            let skip_seats = self.skip_seats();
+            let examples_path = resolve_examples_path(self.global_dir, self.settings);
+            Some(build_step_in_system(examples_path.as_deref(), &skip_seats))
+        };
         let from = all.partition_point(|m| m.end <= state.offset);
         let shelf = Shelf { kept, skipped, hosted, ..Shelf::new(&all) };
         let mut counted = Vec::new();
         for (n, new) in all.iter().enumerate().skip(from).take(PER_PASS) {
             if shelf.skipped.contains(&n) {
-                self.write_down(new, "skipped", None, None, None);
+                self.write_down(new, "skipped", None, None, None, None);
                 state.why.clear();
                 state.held.clear();
                 state.tries = 0;
@@ -708,32 +1297,40 @@ impl Reader<'_> {
             // The cursor stays on a message until it is answered and, for a repeat, counted: the next pass asks again.
             let kept = shelf.kept.contains(&n);
             let earlier = shelf.earlier_for(n);
+            let tail = (!kept || !unreadable || step_in_system.is_some()).then(|| agent_tail(new)).flatten();
             // No route may read it, now or at the next pass: passed at once and counted unread, so nothing waits behind it.
             if kept && unreadable { state.tries = TRIES; }
-            let read = if kept && unreadable { Ok(Read::Unusable) } else { self.read(kept, new, &earlier, &mut state.held) };
+            let read = if kept && unreadable { Ok(Read::Unusable) } else { self.read(kept, new, tail.as_deref(), &earlier, &mut state.held) };
+            let run_alignment = || -> (Option<Alignment>, Option<StepInUsage>) {
+                let Some(system) = step_in_system.as_deref() else {
+                    return (None, None);
+                };
+                let step_in_earlier = shelf.step_in_earlier_for(n);
+                self.read_alignment(kept, &alignment_routes, (new, tail.as_deref()), &step_in_earlier, system, alignment_judge)
+            };
             let done = read.and_then(|read| Ok(match read {
                 Read::Yes(mut said) => match self.count(&mut said, &shelf, n).map_err(|why| format!("a repeat of his was read and not recorded: {why}"))? {
                     None => {
-                        let alignment = self.read_alignment(kept, new, &earlier);
-                        self.write_down(new, "one-ask", Some(&said), None, alignment.as_ref());
+                        let (alignment, usage) = run_alignment();
+                        self.write_down(new, "one-ask", Some(&said), None, alignment.as_ref(), usage.as_ref());
                         true
                     }
                     Some(landed) => {
-                        let alignment = self.read_alignment(kept, new, &earlier);
-                        self.write_down(new, "yes", Some(&said), Some(&landed), alignment.as_ref());
+                        let (alignment, usage) = run_alignment();
+                        self.write_down(new, "yes", Some(&said), Some(&landed), alignment.as_ref(), usage.as_ref());
                         counted.push(landed);
                         true
                     }
                 },
                 Read::Unsure(mut said) => {
                     redact_private(&mut said, &shelf, n);
-                    let alignment = self.read_alignment(kept, new, &earlier);
-                    self.write_down(new, "unsure", Some(&said), None, alignment.as_ref());
+                    let (alignment, usage) = run_alignment();
+                    self.write_down(new, "unsure", Some(&said), None, alignment.as_ref(), usage.as_ref());
                     true
                 }
                 Read::No => {
-                    let alignment = self.read_alignment(kept, new, &earlier);
-                    self.write_down(new, "no", None, None, alignment.as_ref());
+                    let (alignment, usage) = run_alignment();
+                    self.write_down(new, "no", None, None, alignment.as_ref(), usage.as_ref());
                     true
                 }
                 Read::Unusable => false,
@@ -752,7 +1349,7 @@ impl Reader<'_> {
                     return Ok(counted);
                 }
                 Ok(false) => {
-                    self.write_down(new, "unread", None, None, None);
+                    self.write_down(new, "unread", None, None, None, None);
                     *state.unread_days.entry(new.at.chars().take(10).collect()).or_insert(0) += 1;
                 }
                 Ok(true) => {}
@@ -786,4 +1383,105 @@ fn mechanisms(rules: &[String]) -> Vec<(String, String)> {
     }).collect::<Vec<_>>()).collect();
     out.extend(rules.iter().map(|r| (format!("rule:{r}"), r.replace('_', " "))));
     out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod rchar_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    struct NoopRows;
+    impl Rows for NoopRows {
+        fn matters(&self) -> Result<Vec<Matter>, String> { Ok(Vec::new()) }
+        fn tasks(&self) -> Result<Vec<(String, String)>, String> { Ok(Vec::new()) }
+        fn say(&self, _: &Said, _: usize) -> Result<Landed, String> { Err("unused".into()) }
+    }
+
+    /// danger: stuck: secondtime::Reader::pass re-reads the entire multi-megabyte owner-words.jsonl from byte 0 on every due Stop instead of only newly appended bytes
+    #[test]
+    fn pass_reads_only_appended_record_delta() {
+        let dir = std::env::temp_dir().join(format!("secondtime-rchar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let record = dir.join(".state/owner-words.jsonl");
+        let pad = "word ".repeat(80);
+        let mut body = String::with_capacity(1_600_000);
+        for i in 0..3200usize {
+            let line = json!({
+                "id": format!("msg-{i:05}"),
+                "at": "2026-12-25T10:00:00Z",
+                "seat": "fleet-demodc",
+                "session": "sess-1",
+                "text": format!("message number {i} {pad}")
+            });
+            body.push_str(&line.to_string());
+            body.push('\n');
+        }
+        std::fs::write(&record, &body).unwrap();
+        let offset_before_tail = body.len() as u64;
+        let first_new = json!({
+            "id": "msg-new-1",
+            "at": "2026-12-25T10:01:00Z",
+            "seat": "fleet-demodc",
+            "session": "sess-1",
+            "text": "check cache warm"
+        })
+        .to_string();
+        std::fs::OpenOptions::new().append(true).open(&record).unwrap()
+            .write_all(format!("{first_new}\n").as_bytes()).unwrap();
+
+        ReadState { record: record.to_string_lossy().into_owned(), offset: offset_before_tail, ..ReadState::default() }
+            .save(&dir).unwrap();
+        let mut settings = BTreeMap::new();
+        settings.insert(ENABLED_KEY.into(), json!(true));
+        settings.insert("inject.aftlog_model".into(), json!(["fake-route"]));
+        let local = crate::localread::LocalRead::read(&settings, &dir);
+        let judge = |_route: &str, prompt: &str| -> Result<String, String> {
+            if prompt.contains("step_in") {
+                Ok(json!({"step_in": false, "kind": "", "again": 0}).to_string())
+            } else {
+                Ok(json!({"before": false, "words": "", "subject": "", "earlier": ""}).to_string())
+            }
+        };
+        let reader = Reader {
+            global_dir: &dir, record: &record, now: 1_798_221_500.0, settings: &settings,
+            rules: &[], judge: &judge, local: &local, rows: &NoopRows,
+        };
+        // Cold pass warms the cache.
+        reader.pass().unwrap();
+        // Append one small new message and measure incremental pass rchar.
+        let second_new = json!({
+            "id": "msg-new-2",
+            "at": "2026-12-25T10:02:00Z",
+            "seat": "fleet-demodc",
+            "session": "sess-1",
+            "text": "second incremental message"
+        })
+        .to_string();
+        std::fs::OpenOptions::new().append(true).open(&record).unwrap()
+            .write_all(format!("{second_new}\n").as_bytes()).unwrap();
+        let mark = fleetd_infra::proc::thread_read_mark();
+        reader.pass().unwrap();
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("thread_read_delta");
+        let after_state = ReadState::load(&dir).unwrap().unwrap();
+        let expected_len = std::fs::metadata(&record).unwrap().len();
+        assert_eq!(after_state.offset, expected_len, "incremental pass must advance offset to EOF");
+        // Verify a withdrawal sidecar added after warming the cache still filters the withdrawn id.
+        let wpath = dir.join(".state/owner-words.withdrawn.jsonl");
+        std::fs::write(&wpath, format!("{}\n", json!({"id": "msg-00001", "act": "withdraw"}))).unwrap();
+        let withdrawn = crate::facts::ownerwords::withdrawn_ids(&record);
+        let loaded = load_record_rows(&record).unwrap();
+        assert!(loaded.rows.iter().any(|r| r.id == "msg-00001") && withdrawn.contains("msg-00001"));
+        // Verify truncation/rewrite invalidates the cache cleanly.
+        let short_line = json!({"id": "msg-short", "at": "2026-12-25T10:03:00Z", "text": "fresh short"}).to_string();
+        std::fs::write(&record, format!("{short_line}\n")).unwrap();
+        let reloaded = load_record_rows(&record).unwrap();
+        assert_eq!(reloaded.rows.len(), 1);
+        assert_eq!(reloaded.rows[0].id, "msg-short");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            delta < 64 * 1024,
+            "incremental secondtime::Reader::pass must read only appended bytes (< 64 KiB), read {delta} B"
+        );
+    }
 }

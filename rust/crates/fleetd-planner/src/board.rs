@@ -30,6 +30,9 @@ pub type OwedReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Option<i64>> + S
 /// beacon did not read; the front binds it from `fleetd-chat`'s beacon registry reader.
 pub type BeaconReader = Arc<dyn Fn(&[String], f64) -> BTreeMap<String, Option<(String, String)>> + Send + Sync>;
 
+pub type MakerReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, String> + Send + Sync>;
+pub type LandsReader = Arc<dyn Fn() -> Result<Vec<fleetd_tasks::brief::LandOutcome>, String> + Send + Sync>;
+
 pub type DispatchReader = Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>;
 
 /// The other duties' readers the board reads; None is not bound (UNKNOWN on the board, said).
@@ -68,6 +71,13 @@ pub struct Sources {
     /// helper could start on, so `fleet plan` names what lane-fill starts. None means not bound on this front (the picks say
     /// UNKNOWN).
     pub fill: Option<fleetd_tasks::resident::lanefill::Read>,
+    /// The hub's process starts and the longest wait of a landing job, as the stack looks last read them ([`crate::hubroof`]).
+    /// None means not bound on this front (the board then prints no roof line).
+    pub hub_roof: Option<crate::hubroof::Reader>,
+    pub makers: Option<MakerReader>,
+    pub lands: Option<LandsReader>,
+    pub lead_of: Option<crate::planlead::LeadOf>,
+    pub carried: Option<crate::planlead::Carried>,
 }
 
 const HEAD: &str = "fleet capacity board (basic) — per project, per seat: family, role, live subagents of authorized cap, held rows, \
@@ -154,19 +164,46 @@ pub(crate) fn board_budget_s(s: &Settings) -> f64 {
     }
 }
 
+pub(crate) fn board_fresh_s(s: &Settings) -> f64 {
+    const BOARD_FRESH_MAX_S: f64 = 900.0;
+    const BOARD_FRESH_DEFAULT_S: f64 = 30.0;
+    match s.number("capacity.board_fresh_s") {
+        Some(f) if f.is_finite() && f >= 0.0 => f.min(BOARD_FRESH_MAX_S),
+        _ => BOARD_FRESH_DEFAULT_S,
+    }
+}
+
 fn budget_text(budget_s: f64) -> String {
     if budget_s.fract() == 0.0 { format!("{}", budget_s as i64) } else { format!("{budget_s}") }
 }
 
 impl Budget {
-    /// Run (or join) the shape's one worker and wait at most `budget_s` seconds for it.
+    /// Run (or join) the shape's one worker and wait at most `budget_s` seconds for it. A board this shape
+    /// completed within `fresh_s` seconds answers the call as it stands, worker running or none: the held doc
+    /// carries its own `at`, so its age is never hidden, and its inputs were already held to their own bounds
+    /// (`seats.census_ttl_s` and the rest) when it was computed.
     pub(crate) fn run(
         &self,
         shape: Shape,
         budget_s: f64,
+        fresh_s: f64,
         now: f64,
         compute: impl FnOnce(Stage<'_>) -> Result<Value, String> + Send + 'static,
     ) -> Bounded {
+        if fresh_s > 0.0 {
+            let held = self
+                .inner
+                .last
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&shape)
+                .map(|l| (l.completed_at, l.got.clone()));
+            if let Some((at, got)) = held {
+                if now - at <= fresh_s {
+                    return Bounded::Done(Ok(got));
+                }
+            }
+        }
         let flight = {
             let mut flights = self.inner.flights.lock().unwrap_or_else(|e| e.into_inner());
             match flights.get(&shape) {
@@ -378,11 +415,11 @@ pub(crate) fn serve_in(
     serve_held(call, rest, usage_slot, pace, None, None)
 }
 
-fn emit_board(got: &Value, stale: Option<&Value>, s: &Settings, json_out: bool) -> CliAnswer {
+fn emit_board(got: &Value, stale: Option<&Value>, s: &Settings, json_out: bool, viewer: Option<&str>) -> CliAnswer {
     if json_out {
         return CliAnswer::out(0, vec![String::from_utf8_lossy(&fleetd_infra::json::encode(got).unwrap_or_default()).into()]);
     }
-    let mut said = lines(got, s);
+    let mut said = lines(got, s, viewer);
     if let Some(st) = stale {
         let note = format!(
             "  UNKNOWN NOW: this is the board completed {}s ago; {}",
@@ -420,6 +457,7 @@ pub(crate) fn serve_held(
         }
     };
     let budget_s = board_budget_s(&s_caller);
+    let fresh_s = board_fresh_s(&s_caller);
     let want_owned = want.map(str::to_owned);
     let shape = Shape { verb: "board", project: want_owned.clone(), all };
     let (root, caller, now, deadline) = (call.state_root.to_path_buf(), call.caller.clone(), call.now, call.deadline);
@@ -435,9 +473,10 @@ pub(crate) fn serve_held(
         stage("the board (the task fold and the seat reads)");
         board(&verb, &inputs, shared, s, (want_owned.as_deref(), all), usage_slot.as_deref(), pace.as_ref(), go_slot.as_deref(), Some(stage))
     };
+    let viewer = call.caller.seat.as_deref();
     let Some(budget) = budget else {
         return match compute(&|_| {}) {
-            Ok(got) => emit_board(&got, None, &s_caller, json_out),
+            Ok(got) => emit_board(&got, None, &s_caller, json_out, viewer),
             Err(why) => {
                 if want.is_none() && !all {
                     crate::usagefold::publish_seat_facts_error(call.state_root, &why, call.now);
@@ -446,8 +485,8 @@ pub(crate) fn serve_held(
             }
         };
     };
-    match budget.run(shape, budget_s, now, compute) {
-        Bounded::Done(Ok(got)) => emit_board(&got, None, &s_caller, json_out),
+    match budget.run(shape, budget_s, fresh_s, now, compute) {
+        Bounded::Done(Ok(got)) => emit_board(&got, None, &s_caller, json_out, viewer),
         Bounded::Done(Err(why)) => {
             if want.is_none() && !all {
                 crate::usagefold::publish_seat_facts_error(call.state_root, &why, call.now);
@@ -456,7 +495,7 @@ pub(crate) fn serve_held(
         }
         Bounded::Stale { mut got, stale } => {
             got["stale"] = stale.clone();
-            emit_board(&got, Some(&stale), &s_caller, json_out)
+            emit_board(&got, Some(&stale), &s_caller, json_out, viewer)
         }
         Bounded::Warming { cause, .. } => crate::capverbs::refuse(
             1,
@@ -494,9 +533,13 @@ fn board(
         }
     }
     if let Some(program) = call.sources.program.as_ref() {
-        let asks: Vec<String> = reading::roster_asks(inputs, &room, s).into_iter().collect();
+        let mut asks = reading::roster_asks(inputs, &room, s);
+        if crate::doorb::Mode::from_settings(s) != crate::doorb::Mode::Off {
+            asks.extend(chat_roster.keys().cloned());
+        }
         if !asks.is_empty() {
-            room.gone = reading::proven_gone(program(&asks));
+            let ask_vec: Vec<String> = asks.into_iter().collect();
+            room.gone = reading::proven_gone(program(&ask_vec));
         }
     }
     let mut unread: Vec<String> = [inputs.register.as_ref().err(), inputs.catalog.as_ref().err()].into_iter().flatten().cloned().collect();
@@ -523,8 +566,19 @@ fn board(
     let roster = fresh.is_ok().then(|| reading::spend_roster(inputs, &room, s)).flatten();
     let modes = modes::modes_with_lanes(call.state_root, pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, Some(room.lane_samples.as_ref()), s, now);
     let mut resolver = ProjectResolver::new(call.state_root);
+    let finished = fleetd_tasks::finished::Finished::of(call.state_root,
+        open.as_ref().ok().into_iter().flatten().filter_map(Value::as_object), now,
+        std::time::Duration::from_secs(30), None);
     let want_key = want.map(|p| resolver.canonical(p));
     let register = inputs.register.as_ref().ok();
+    if let Some(reg) = register {
+        resolver.brief_cache.seed_families(
+            reg.iter().filter_map(|(name, s)| s.family.as_deref().ok().map(|f| (name.as_str(), f))),
+        );
+    }
+    resolver.brief_cache.seed_families(
+        memos.iter().filter_map(|m| m.family.as_deref().map(|f| (m.name.as_str(), f))),
+    );
     let unrecorded: Vec<crate::capacity::Seat> = chat_roster.keys().filter(|n| register.is_none_or(|r| !r.contains_key(*n)))
         .map(|n| crate::capacity::Seat::unrecorded(n)).collect();
     let seats: Vec<&crate::capacity::Seat> = chat_roster.keys()
@@ -563,6 +617,7 @@ fn board(
         Err(_) => Vec::new(),
     };
     let (th, burst_th) = (thresholds(s), burst_thresholds(s));
+    let trait_rows = fleetd_seats::duty::role_trait_rows(call.state_root);
     // Each seat's tool mix and mood clause (fleetd_seats::toolmix, mood::ask_reads): over the seat-tools window, read
     // once per board, the mood history in one read for every seat.
     let tool_knobs = fleetd_seats::toolmix::Knobs::new(Some(&s.text(fleetd_seats::toolmix::DIR_KEY)),
@@ -648,7 +703,7 @@ fn board(
         let ready = open.as_ref().ok().filter(|_| asks).map(|rows| {
             let project = resolver.place(x, &memos);
             let fam = memo.and_then(|m| m.family.as_deref()).or_else(|| x.family.as_deref().ok());
-            startable_rows_for(rows, &x.name, &project, fam, x.record.as_ref(), &mut resolver, &ready_words, s)
+            startable_rows_for(rows, &x.name, &project, fam, x.record.as_ref(), &mut resolver, &ready_words, s, now, &finished)
         });
         let need = ran.zip(ready).map(|(ran, rows)| ran + rows);
         let word = inputs.own_word(&x.name).is_some();
@@ -684,12 +739,19 @@ fn board(
         .then(|| s.number("seats.transcript_tail_bytes").filter(|n| *n > 0.0).map(|n| n as usize))
         .flatten();
     let mut seat_models: BTreeMap<String, String> = BTreeMap::new();
+    let mut seat_taken: BTreeMap<String, i64> = BTreeMap::new();
+    let mut living_seats: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut startable_rows: Vec<Value> = Vec::new();
     let hookless = std::cell::OnceCell::new();
     let front_seats = s.path(call.state_root, "planner.front_seats_dir");
     let drain_h = s.number(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_H)
         .unwrap_or(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H);
     for (seat, word, live_why) in visible {
         let name = seat.name.as_str();
+        let is_hidden = word.as_deref().is_some_and(|w| HIDDEN.contains(&w.trim().to_lowercase().as_str()));
+        if seat.gone.is_none() && !is_hidden && !room.gone.contains(name) {
+            living_seats.insert(name.to_owned());
+        }
         let memo = memos.iter().find(|m| m.name.eq_ignore_ascii_case(name));
         if let Some(model) = model_tail.and_then(|tail| fleetd_seats::facts::seat_model(seat.record.as_ref(), tail)) {
             seat_models.insert(name.to_owned(), model);
@@ -728,11 +790,18 @@ fn board(
             }
             _ => (running, None, None),
         };
-        let mine: Option<Vec<String>> = open.as_ref().ok().map(|open| {
-            let mut ids: Vec<String> = open.iter().filter(|r| r["owner"].as_str() == Some(name)).map(|r| py(&r["id"])).collect();
-            ids.sort();
-            ids
-        });
+        let (mine, finished_mine): (Option<Vec<String>>, Option<Vec<String>>) = match open.as_ref() {
+            Ok(open) => {
+                let (mut ids, mut fin): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+                for r in open.iter().filter(|r| r["owner"].as_str() == Some(name)) {
+                    let id = py(&r["id"]);
+                    if r.as_object().is_some_and(|m| finished.row(m)) { fin.push(id); } else { ids.push(id); }
+                }
+                ids.sort(); fin.sort();
+                (Some(ids), Some(fin))
+            }
+            Err(_) => (None, None),
+        };
         let held = mine.as_ref().map(|m| m.len() as i64);
         let rested = match fleetd_seats::wake::read::rest_record(call.state_root, name) {
             fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => Some(rec),
@@ -742,6 +811,9 @@ fn board(
             .unwrap_or_else(|| crate::ceilings::Ceiling { why: Some(no_ceiling(word.as_deref())), ..Default::default() });
         let parked = memo.and_then(|m| m.waiting);
         let parked_x = crate::ceilings::parked_x(s, Some(name), family.as_deref());
+        if let Some(taken) = memo.and_then(|m| m.taken(s)).or(running) {
+            seat_taken.insert(name.to_owned(), taken);
+        }
         let available = crate::ceilings::free_of(ceiling.cap, running, parked, parked_x);
         let uncapped = ceiling.fallback && lanes.is_none() && cap_why.is_none();
         let stalled: Option<String> = match &rested {
@@ -752,8 +824,17 @@ fn board(
             },
         };
         let seat_project = resolver.place(seat, &memos);
-        let ready: ReadyRows = open.as_ref().ok()
-            .map(|rows| startable_rows_for(rows, name, &seat_project, family.as_deref(), seat.record.as_ref(), &mut resolver, &s.words("capacity.width_ready_statuses"), s));
+        let ready: ReadyRows = open.as_ref().ok().map(|rows| {
+            let mask = startable_mask(rows, name, &seat_project, family.as_deref(), seat.record.as_ref(), &mut resolver, &s.words("capacity.width_ready_statuses"), s, now, &finished);
+            let mut count = 0i64;
+            for (row, ok) in rows.iter().zip(mask) {
+                if ok {
+                    count += 1;
+                    startable_rows.push(row.clone());
+                }
+            }
+            count
+        });
         let fresh_drain = fleetd_seats::relaunchqueue::fresh_start_drain(&front_seats, name, now, drain_h);
         // Why every place it has free is held, whatever its pool gives: a rest, no way to wake it, a fresh start, its waits.
         let mut hold = match (&rested, &stalled, &fresh_drain) {
@@ -777,7 +858,8 @@ fn board(
                         None => {
                             let role = seat.record.as_ref().and_then(|r| r["role"].as_str());
                             let th = if bursts(family.as_deref(), role, s) { &burst_th } else { &th };
-                            load_verdict_ready(running, available, held, th, uncapped, ceiling.cap, ready)
+                            load_verdict_ready(running, available, held, th, uncapped, ceiling.cap, ready,
+                                               load_posture(&trait_rows, name, role))
                         }
                     };
                     if let Some(fleetd_seats::relaunchqueue::FreshStartDrain::Expired { why: expired, .. }) = other {
@@ -802,7 +884,9 @@ fn board(
             "authorized_uncapped": lanes.is_none() && cap_why.is_none(), "effective_cap": ceiling.cap, "effective_why": ceiling.why,
             "effective_cap_evidence": ceiling.to_json(running), "available": available,
             "overcommitted": crate::ceilings::over_of(ceiling.cap, running, parked, parked_x), "reached_429": reached_429,
-            "held_rows": held, "held_ids": mine, "memo_age_s": memo.map(|m| ((now - m.at) * 10.0).round() / 10.0),
+            "held_rows": held, "held_ids": mine,
+            "finished_rows": finished_mine.as_ref().map(|m| m.len() as i64), "finished_ids": finished_mine,
+            "memo_age_s": memo.map(|m| ((now - m.at) * 10.0).round() / 10.0),
             "load": load, "load_why": load_why, "load_more": load_more,
         });
         row["cap_provenance"] = json!(cap_provenance(&row));
@@ -839,7 +923,8 @@ fn board(
         match running_why {
             Some(why) => row["running_why"] = json!(why),
             None if running.is_none() => {
-                row["running_why"] = json!("no fresh free-slots memo (the hook host writes one at the seat's next event)");
+                let last = room.memos.as_ref().ok().and_then(|all| all.iter().find(|m| m.name.eq_ignore_ascii_case(name))?.last_said(now));
+                row["running_why"] = json!(format!("no fresh free-slots memo (the hook host writes one at the seat's next event{})", last.map_or_else(String::new, |last| format!("; {last}"))));
             }
             None => {}
         }
@@ -903,6 +988,41 @@ fn board(
             .map_or_else(|| UNPLACED.to_owned(), |p| resolver.canonical(p));
         by_project.entry(key).or_default().push(r);
     }
+    let tier_words = s.words(fleetd_tasks::brief::TIER_BRIEFS_KEY);
+    let grace_h = s.number(fleetd_tasks::brief::GRACE_H_KEY).unwrap_or(fleetd_tasks::brief::DEFAULT_GRACE_H);
+    let mut seat_families: BTreeMap<String, String> = BTreeMap::new();
+    for group_rows in projects.values() {
+        for r in group_rows {
+            if let (Some(seat), Some(fam)) = (r["seat"].as_str(), r["family"].as_str()) {
+                seat_families.insert(seat.to_ascii_lowercase(), fam.to_owned());
+            }
+        }
+    }
+    if let Some(reg) = register {
+        for (name, seat) in reg {
+            if let Ok(fam) = seat.family.as_deref() {
+                seat_families.entry(name.to_ascii_lowercase()).or_insert_with(|| fam.to_owned());
+            }
+        }
+    }
+    let brief_candidate_ids: Vec<String> = open
+        .as_ref()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|r| !r.as_object().is_some_and(|m| finished.row(m)) && r["kind"].as_str().is_none_or(|k| k.is_empty() || k == "task"))
+        .filter(|r| {
+            r["owner"]
+                .as_str()
+                .and_then(|o| seat_families.get(&o.to_ascii_lowercase()))
+                .is_some_and(|fam| fleetd_tasks::brief::policy_for_family(Some(fam), &tier_words) == fleetd_tasks::brief::Policy::Brief)
+        })
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+    let makers_map: BTreeMap<String, String> = if brief_candidate_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        call.sources.makers.as_ref().map(|f| f(&brief_candidate_ids)).unwrap_or_default()
+    };
     let mut groups = Map::new();
     for (key, mut rows) in projects {
         rows.sort_by(|a, b| a["seat"].as_str().cmp(&b["seat"].as_str()));
@@ -918,8 +1038,66 @@ fn board(
             Ok(_) => (json!(mine.len()), priorities(mine, &totals, s)),
             Err(_) => (Value::Null, Value::Null),
         };
+        let proj_lead = call.sources.lead_of.as_ref().and_then(|f| f(&key).ok());
+        let mut needs_brief: Vec<Value> = Vec::new();
+        if open.is_ok() && !tier_words.is_empty() {
+            for r in mine {
+                let Some(map) = r.as_object() else { continue };
+                if map.get("kind").and_then(Value::as_str).is_some_and(|k| !k.is_empty() && k != "task") {
+                    continue;
+                }
+                let Some(owner) = map.get("owner").and_then(Value::as_str).map(str::trim).filter(|o| !o.is_empty()) else {
+                    continue;
+                };
+                let Some(fam) = seat_families.get(&owner.to_ascii_lowercase()) else { continue };
+                if fleetd_tasks::brief::policy_for_family(Some(fam), &tier_words) != fleetd_tasks::brief::Policy::Brief {
+                    continue;
+                }
+                let (check, verdict) = fleetd_tasks::brief::gate_row_cached(
+                    call.state_root,
+                    map,
+                    Some(fam),
+                    &tier_words,
+                    grace_h,
+                    now,
+                    &finished,
+                    &mut resolver.brief_cache,
+                );
+                let (missing, age_s, enforced, grace_rem) = match verdict {
+                    fleetd_tasks::brief::GateVerdict::Allow => continue,
+                    fleetd_tasks::brief::GateVerdict::Stop { missing, age_s } => (missing, age_s, true, None),
+                    fleetd_tasks::brief::GateVerdict::Grace { missing, remaining_s, age_s } => (missing, age_s, false, Some(remaining_s)),
+                };
+                let id = map.get("id").and_then(Value::as_str).unwrap_or("");
+                let maker = makers_map.get(id).map(String::as_str).or_else(|| {
+                    (map.get("ev").and_then(Value::as_str) == Some("add"))
+                        .then(|| map.get("by").and_then(Value::as_str))
+                        .flatten()
+                });
+                let maker_fam = maker.and_then(|m| seat_families.get(&m.to_ascii_lowercase())).map(String::as_str);
+                let owed = fleetd_tasks::brief::owed_by(maker, proj_lead.as_deref(), maker_fam, &tier_words, owner);
+                needs_brief.push(json!({
+                    "id": id,
+                    "seat": owner,
+                    "family": fam,
+                    "owed_by": owed,
+                    "age_s": age_s.round() as i64,
+                    "missing": missing,
+                    "self_brief_ignored": check.self_brief_ignored,
+                    "enforced": enforced,
+                    "grace_remaining_s": grace_rem.map(|r| r.round() as i64),
+                }));
+            }
+            needs_brief.sort_by(|a, b| {
+                b["age_s"].as_i64().unwrap_or(0).cmp(&a["age_s"].as_i64().unwrap_or(0))
+                    .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+            });
+        }
         let mut group_doc = json!({"seats": rows, "totals": totals, "counts": counts, "needs_work": needs, "ledger": ledger,
                                    "priorities": priorities});
+        if !needs_brief.is_empty() {
+            group_doc["needs_brief"] = Value::Array(needs_brief);
+        }
         if let Some(pb) = borrowing.get(&key) {
             group_doc["borrowing"] = pb.to_json();
         }
@@ -964,7 +1142,7 @@ fn board(
                 // Keep account-local events, but use the mode's judgement exactly once for the
                 // joint week. Neither the pane's 24h burn nor the burst view gets another vote.
                 let week = modes.get("antigravity").filter(|m| m.weekly_group.is_some());
-                let mut lines = rooms::pool_lines(&lined, pools.len() - shown.len(), |p| {
+                let mut lines = rooms::pool_lines(&lined, pools.len() - shown.len(), s, now, |p| {
                     let mut events = modes::sense(p, s, now);
                     // A family whose mode counts promised room also says this pool's overspend on that room: the break-even the mode
                     // reads and the mode's own verdict, BESIDE the raw forecast's. The raw verdict stays: the promised room counts
@@ -1020,6 +1198,9 @@ break-even is {even} (the raw reading's verdict stays beside it)", m.family, cra
     if !room.unused_accounts.is_empty() {
         doc["accounts_seen"] = json!(room.unused_accounts);
     }
+    if let Some(read) = &call.sources.hub_roof {
+        doc["hub_roof"] = crate::hubroof::judge(read(), &modes.values().collect::<Vec<_>>(), s, now);
+    }
     if let Some(uf) = usage_fold { doc["usage_fold"] = uf; }
     let fold = fleetd_seats::toolmix::fold(call.state_root, &tool_knobs, &names, &assistant, now);
     let fold_lines: Vec<Value> = fold["off_board"].as_array().map_or_else(Vec::new, |rows| rows.iter()
@@ -1037,6 +1218,41 @@ break-even is {even} (the raw reading's verdict stays beside it)", m.family, cra
     // Present only when a dated word naming no seat ends soon or lapsed lately: a board with none answers as before.
     if !dated_words.is_empty() {
         doc["dated_words"] = json!(dated_words);
+    }
+    // Item (5): surface any malformed standing Door B words on the board even when capacity.door_b.mode is "off".
+    let bad_door_b = crate::doorb::bad_setting_words(s);
+    if !bad_door_b.is_empty() {
+        doc["door_b_unread_words"] = json!(bad_door_b);
+    }
+    if !tier_words.is_empty() {
+        let min_pct = s.number(fleetd_tasks::brief::MIN_PCT_KEY)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| (n as u64).min(100))
+            .unwrap_or(fleetd_tasks::brief::DEFAULT_MIN_PCT);
+        let lands_res = call.sources.lands.as_ref().map(|f| f());
+        let mut summary = match &lands_res {
+            Some(Ok(outcomes)) => fleetd_tasks::brief::daily_summary(call.state_root, now, min_pct, Some(outcomes)),
+            Some(Err(why)) => {
+                let mut sum = fleetd_tasks::brief::daily_summary(call.state_root, now, min_pct, None);
+                sum.unread = Some(why.clone());
+                sum
+            }
+            None => fleetd_tasks::brief::daily_summary(call.state_root, now, min_pct, None),
+        };
+        if summary.begun > 0 || summary.unread.is_some() {
+            if let Ok(v) = serde_json::to_value(&summary) {
+                doc["tier_briefs"] = v;
+            }
+        } else {
+            summary.unread = None;
+            if let Ok(v) = serde_json::to_value(&summary) {
+                doc["tier_briefs"] = v;
+            }
+        }
+    }
+    let startable_slice = open.is_ok().then_some(startable_rows.as_slice());
+    if let Some(door_b) = crate::doorb::board_shadow_summary(call.state_root, inputs, Some(&room), Some(&ceilings), &seat_taken, Some(&living_seats), startable_slice, now, s) {
+        doc["door_b"] = door_b;
     }
     if want.is_none() && !all {
         crate::usagefold::publish_seat_facts(call.state_root, &doc, now, s, &|name| seat_models.get(name).cloned(), call.sources.accounts.as_ref());
@@ -1242,11 +1458,12 @@ struct ProjectResolver<'a> {
     root: &'a std::path::Path,
     cache: BTreeMap<String, Option<String>>,
     seat_aliases: Option<Arc<BTreeMap<String, String>>>,
+    brief_cache: fleetd_tasks::brief::PassCache,
 }
 
 impl<'a> ProjectResolver<'a> {
     fn new(root: &'a std::path::Path) -> Self {
-        Self { root, cache: BTreeMap::new(), seat_aliases: None }
+        Self { root, cache: BTreeMap::new(), seat_aliases: None, brief_cache: fleetd_tasks::brief::PassCache::default() }
     }
 
     fn seat_aliases(&mut self) -> Arc<BTreeMap<String, String>> {
@@ -1331,15 +1548,45 @@ pub fn burst_thresholds(s: &Settings) -> Thresholds {
     Thresholds { idle: Some(i64::MAX), ..thresholds(s) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadPosture {
+    pub offers: bool,
+    pub hand_off: bool,
+}
+
+impl LoadPosture {
+    /// The posture of a seat whose traits did not resolve: what every seat read before `hand_off` existed.
+    pub fn open() -> LoadPosture {
+        LoadPosture { offers: true, hand_off: true }
+    }
+}
+
+impl Default for LoadPosture {
+    fn default() -> LoadPosture { LoadPosture::open() }
+}
+
+/// The posture one resolved [`fleetd_infra::role_traits::Traits`] gives the board's load words.
+pub fn posture_of(t: &fleetd_infra::role_traits::Traits) -> LoadPosture {
+    LoadPosture {
+        offers: t.on(fleetd_infra::role_traits::OFFERS),
+        hand_off: t.on(fleetd_infra::role_traits::HAND_OFF),
+    }
+}
+
+/// [`posture_of`] over the `seats.role_traits` `rows` for `seat` of recorded `role`.
+pub fn load_posture(rows: &[String], seat: &str, role: Option<&str>) -> LoadPosture {
+    posture_of(&fleetd_infra::role_traits::Traits::new(rows, seat, role))
+}
+
 pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
-                    effective: Option<i64>) -> (String, String, Option<i64>) {
-    load_verdict_ready(running, available, held, th, uncapped, effective, None)
+                    effective: Option<i64>, posture: LoadPosture) -> (String, String, Option<i64>) {
+    load_verdict_ready(running, available, held, th, uncapped, effective, None, posture)
 }
 
 /// The held rows `seat` could start now, over the open rows the board already read: owned, in the seat's project, in a ready status (`capacity.width_ready_statuses`), with no open close proposal waiting on the lead and nothing `row_reason` names (another's claim, a dispatch, a lane, a blocker).
 #[cfg(test)]
-fn startable_rows(rows: &[Value], seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String]) -> i64 {
-    startable_rows_for(rows, seat, seat_project, None, None, resolver, ready_statuses, &Settings::empty())
+fn startable_rows(rows: &[Value], seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String], finished: &fleetd_tasks::finished::Finished) -> i64 {
+    startable_rows_for(rows, seat, seat_project, None, None, resolver, ready_statuses, &Settings::empty(), 0.0, finished)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1352,17 +1599,20 @@ fn startable_rows_for(
     resolver: &mut ProjectResolver<'_>,
     ready_statuses: &[String],
     s: &Settings,
+    now: f64,
+    finished: &fleetd_tasks::finished::Finished,
 ) -> i64 {
-    startable_mask(rows, seat, seat_project, seat_family, seat_record, resolver, ready_statuses, s).into_iter().filter(|ok| *ok).count() as i64
+    startable_mask(rows, seat, seat_project, seat_family, seat_record, resolver, ready_statuses, s, now, finished).into_iter().filter(|ok| *ok).count() as i64
 }
 
 pub(crate) struct StartablePass<'a> {
     resolver: ProjectResolver<'a>,
+    finished: fleetd_tasks::finished::Finished,
 }
 
 impl<'a> StartablePass<'a> {
-    pub(crate) fn new(root: &'a std::path::Path) -> Self {
-        Self { resolver: ProjectResolver::new(root) }
+    pub(crate) fn new(root: &'a std::path::Path, finished: fleetd_tasks::finished::Finished) -> Self {
+        Self { resolver: ProjectResolver::new(root), finished }
     }
 
     pub(crate) fn resolve(&mut self, label: &str) -> Option<String> {
@@ -1377,41 +1627,68 @@ impl<'a> StartablePass<'a> {
         self.resolver.seat_aliases()
     }
 
-    /// THE board's own readiness test over one row map in place (no row clone).
-    pub(crate) fn is_startable_map(&mut self, row: &Map<String, Value>, seat: &str, seat_project: &str, ready_statuses: &[String]) -> bool {
-        is_startable_map(row, seat, seat_project, &mut self.resolver, ready_statuses)
+    /// Whether `seat` of `seat_family` may begin `row` now, in its own project: the one answer the board's count, lane-fill and
+    /// the hand line read (no row clone).
+    pub(crate) fn may_begin(&mut self, row: &Map<String, Value>, seat: &str, seat_project: &str, seat_family: Option<&str>,
+                            s: &Settings, now: f64) -> bool {
+        owns_ready(row, seat, &s.words("capacity.width_ready_statuses"))
+            && self.resolver.canonical(project_label(row)) == seat_project
+            && clear_to_begin(row, seat, seat_project, seat_family, &mut self.resolver, &self.finished, s, now)
+    }
+
+    pub(crate) fn is_finished_map(&self, row: &Map<String, Value>) -> bool {
+        self.finished.row(row)
     }
 }
 
 /// Which of `rows` `seat` could start now, in their order, for a caller that hands them out (lane-fill): the board's own
 /// count, over the held reading's project, memos and settings. Err names what did not read.
-pub fn startable(held: &crate::resident::Held, root: &std::path::Path, seat: &str, rows: &[Value]) -> Result<Vec<bool>, String> {
+pub fn startable(held: &crate::resident::Held, root: &std::path::Path, seat: &str, rows: &[Value], finished: &fleetd_tasks::finished::Finished) -> Result<Vec<bool>, String> {
     let settings = held.inputs.settings.as_ref().map_err(|why| format!("settings unread: {why}"))?;
     let register = held.inputs.register.as_ref().map_err(|why| format!("the register did not read: {why}"))?;
     let own = register.get(seat).ok_or_else(|| format!("the register names no {seat}"))?;
     let memos: Vec<&reading::Memo> = held.room.memos.as_ref().map_or_else(|_| Vec::new(), |m| m.iter().collect());
     let mut resolver = ProjectResolver::new(root);
+    resolver.brief_cache.seed_families(
+        register.iter().filter_map(|(name, s)| s.family.as_deref().ok().map(|f| (name.as_str(), f))),
+    );
+    resolver.brief_cache.seed_families(
+        memos.iter().filter_map(|m| m.family.as_deref().map(|f| (m.name.as_str(), f))),
+    );
     let project = resolver.place(own, &memos);
     let memo_fam = memos.iter().find(|m| m.name.eq_ignore_ascii_case(seat)).and_then(|m| m.family.as_deref());
     let family = memo_fam.or_else(|| own.family.as_deref().ok());
-    Ok(startable_mask(rows, seat, &project, family, own.record.as_ref(), &mut resolver, &settings.words("capacity.width_ready_statuses"), settings))
+    Ok(startable_mask(rows, seat, &project, family, own.record.as_ref(), &mut resolver, &settings.words("capacity.width_ready_statuses"), settings, unix_now(), finished))
 }
 
-fn is_startable_map(row: &Map<String, Value>, seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String]) -> bool {
-    let owned = row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(seat));
-    if !owned || !fleetd_tasks::record::work_status(row).is_some_and(|st| ready_statuses.iter().any(|w| w == st)) {
-        return false;
-    }
-    if resolver.canonical(project_label(row)) != seat_project {
-        return false;
-    }
+fn owns_ready(row: &Map<String, Value>, seat: &str, ready_statuses: &[String]) -> bool {
+    row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(seat))
+        && fleetd_tasks::record::work_status(row).is_some_and(|st| ready_statuses.iter().any(|w| w == st))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clear_to_begin(row: &Map<String, Value>, seat: &str, seat_project: &str, seat_family: Option<&str>,
+                  resolver: &mut ProjectResolver<'_>, finished: &fleetd_tasks::finished::Finished, s: &Settings, now: f64) -> bool {
     let seat_aliases = resolver.seat_aliases();
-    !fleetd_bones::seat_passes::awaiting_close_confirmation(
-        row,
-        seat,
-        &seat_aliases,
-        |p| p == seat_project || resolver.canonical(p) == seat_project,
-    ) && fleetd_tasks::actuator::row_reason_map(row, seat).is_ok_and(|why| why.is_none())
+    !finished.row(row)
+        && !finished.held(row)
+        && crate::width::Holds::new(resolver.root, seat_project, seat_aliases, s, now).reason("", row, seat).is_none()
+        && !brief_blocks(row, seat_family, s, now, resolver, finished)
+}
+
+fn brief_blocks(row: &Map<String, Value>, seat_family: Option<&str>, s: &Settings, now: f64, resolver: &mut ProjectResolver<'_>,
+                finished: &fleetd_tasks::finished::Finished) -> bool {
+    if row.get("kind").and_then(Value::as_str).is_some_and(|k| !k.is_empty() && k != "task") {
+        return false;
+    }
+    let tier_words = s.words(fleetd_tasks::brief::TIER_BRIEFS_KEY);
+    if fleetd_tasks::brief::policy_for_family(seat_family, &tier_words) != fleetd_tasks::brief::Policy::Brief {
+        return false;
+    }
+    let grace_h = s.number(fleetd_tasks::brief::GRACE_H_KEY).unwrap_or(fleetd_tasks::brief::DEFAULT_GRACE_H);
+    fleetd_tasks::brief::gate_row_cached(resolver.root, row, seat_family, &tier_words, grace_h, now, finished, &mut resolver.brief_cache)
+        .1
+        .blocks_start()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1424,37 +1701,25 @@ fn startable_mask(
     resolver: &mut ProjectResolver<'_>,
     ready_statuses: &[String],
     s: &Settings,
+    now: f64,
+    finished: &fleetd_tasks::finished::Finished,
 ) -> Vec<bool> {
     let lend_rules = crate::lend::parse_rules(resolver.root, s);
     let can_lend = !lend_rules.is_empty()
         && crate::lend::is_lender_seat(seat, s)
         && seat_record.and_then(fleetd_seats::record::chats_to_training_why).is_none();
-    if !can_lend {
-        return rows
-            .iter()
-            .map(|r| r.as_object().is_some_and(|row| is_startable_map(row, seat, seat_project, resolver, ready_statuses)))
-            .collect();
-    }
-    let seat_aliases = resolver.seat_aliases();
     rows.iter()
         .map(|r| {
             let Some(row) = r.as_object() else { return false };
-            let owned = row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(seat));
-            if !owned || !fleetd_tasks::record::work_status(row).is_some_and(|st| ready_statuses.iter().any(|w| w == st)) {
+            if !owns_ready(row, seat, ready_statuses) {
                 return false;
             }
             let row_project = resolver.canonical(project_label(row));
             let project_ok = row_project == seat_project
-                || (!row_project.is_empty()
+                || (can_lend
+                    && !row_project.is_empty()
                     && seat_family.is_some_and(|fam| crate::lend::limit_for(&lend_rules, &row_project, fam, s).is_some()));
-            project_ok
-                && !fleetd_bones::seat_passes::awaiting_close_confirmation(
-                    row,
-                    seat,
-                    &seat_aliases,
-                    |p| p == row_project || resolver.canonical(p) == row_project,
-                )
-                && fleetd_tasks::actuator::row_reason_map(row, seat).is_ok_and(|why| why.is_none())
+            project_ok && clear_to_begin(row, seat, seat_project, seat_family, resolver, finished, s, now)
         })
         .collect()
 }
@@ -1528,7 +1793,11 @@ fn row_load(running: Option<i64>, available: Option<i64>, held: Option<i64>, th:
 }
 
 /// Raw custody to hand off, even when a start recommendation takes the headline.
-pub(crate) fn handoff_rows(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool) -> i64 {
+pub(crate) fn handoff_rows(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
+                           posture: LoadPosture) -> i64 {
+    if !posture.hand_off {
+        return 0;
+    }
     row_load(running, available, held, th, uncapped).map_or(0, |load| load.handoff)
 }
 
@@ -1536,8 +1805,9 @@ pub(crate) fn handoff_rows(running: Option<i64>, available: Option<i64>, held: O
 /// on a close is no reason to start a helper. The start count and IDLE LANES are capped by `ready`, while
 /// `waiting`, `room`, overload and the returned `more` keep the raw custody counts. An unread count is never zero:
 /// `None` changes nothing.
+#[allow(clippy::too_many_arguments)] // the raw counts, the caps and the seat's load posture
 pub fn load_verdict_ready(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
-                          effective: Option<i64>, ready: ReadyRows) -> (String, String, Option<i64>) {
+                          effective: Option<i64>, ready: ReadyRows, posture: LoadPosture) -> (String, String, Option<i64>) {
     let RowLoad { running, available, held, own, idle, need, can_run, handoff, inferred_width } =
         match row_load(running, available, held, th, uncapped) {
             Ok(load) => load,
@@ -1545,13 +1815,14 @@ pub fn load_verdict_ready(running: Option<i64>, available: Option<i64>, held: Op
         };
     let basis = inferred_width.map(|w| format!(" (uncapped, judged at subagent_cap.declared_uncapped_width {w})")).unwrap_or_default();
     let (room, waiting) = (can_run - held, held - own - running);
-    let more = (room >= need).then_some(room);
+    let more = (posture.offers && room >= need).then_some(room);
     let s = |n: i64| if n == 1 { "" } else { "s" };
     // What may be started: never more than the free lanes, the waiting rows, or the ready rows (when counted). The
     // waiting count stays raw in its words; only the start offer is capped, and the cap says why.
     let startable = ready.map(|r| r.max(0).min(available).min(waiting.max(0)));
     if available > 0 && waiting >= idle {
-        let tail = if handoff > 0 { format!("; hand off {handoff}") } else if more.is_some() { format!("; room for {room} more rows") } else { String::new() };
+        let tail = if handoff > 0 && posture.hand_off { format!("; hand off {handoff}") }
+            else if more.is_some() { format!("; room for {room} more rows") } else { String::new() };
         let rows = if waiting != 1 { "rows wait" } else { "row waits" };
         match startable {
             Some(0) => return ("OK".into(), format!("{waiting} held {rows} with {available} subagent{} free, but none of them is startable ({}{basis}); start nothing{tail}",
@@ -1563,7 +1834,12 @@ pub fn load_verdict_ready(running: Option<i64>, available: Option<i64>, held: Op
         }
     }
     if handoff > 0 {
-        return ("OVERLOADED".into(), format!("holds {held} rows, runs at most {can_run}; hand off {handoff}{basis}"), None);
+        let said = if posture.hand_off {
+            format!("holds {held} rows, runs at most {can_run}; hand off {handoff}{basis}")
+        } else {
+            format!("holds {held} rows, runs at most {can_run}; its rows wait, or its own helpers take them{basis}")
+        };
+        return ("OVERLOADED".into(), said, None);
     }
     // Own rows cover work already held, not fresh demand at a zero ceiling. AVAILABLE
     // alone cannot distinguish a full seat from one still draining a now-zero allocation.
@@ -1572,6 +1848,9 @@ pub fn load_verdict_ready(running: Option<i64>, available: Option<i64>, held: Op
     }
     if (available > 0 || held < own) && more.is_some() {
         return ("NEEDS WORK".into(), format!("holds {held} of {} it could run; give it {room} more{basis}", held + room), Some(room));
+    }
+    if !posture.offers && (available > 0 || held < own) {
+        return ("OK".into(), format!("holds {held} of {} it could run; it takes no offers — fleet asks it for nothing{basis}", held + room), None);
     }
     ("OK".into(), format!("holds {held}, runs at most {can_run}{basis}"), None)
 }
@@ -1713,13 +1992,14 @@ fn key429_memo(read: &Value) -> Result<&Map<String, Value>, &str> {
     }
 }
 
-fn lines(got: &Value, s: &Settings) -> Vec<String> {
+fn lines(got: &Value, s: &Settings, viewer: Option<&str>) -> Vec<String> {
     let strs = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let mut out = vec![HEAD.to_owned()];
     match got["mode_lines"].as_array() {
         Some(_) => out.extend(strs(&got["mode_lines"])),
         None => out.push("  modes UNKNOWN: the pool publication did not read".into()),
     }
+    out.extend(got["hub_roof"]["line"].as_str().map(str::to_owned));
     out.extend(strs(&got["pool_lines"]));
     out.extend(strs(&got["spend_notes"]).into_iter().map(|n| format!("  key spend {n}")));
     if !got["go_usage"].is_null() {
@@ -1742,6 +2022,9 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
         }
     }
     out.extend(strs(&got["api_credit"]["lines"]));
+    if let Ok(sum) = serde_json::from_value::<fleetd_tasks::brief::DailySummary>(got["tier_briefs"].clone()) {
+        out.push(fleetd_tasks::brief::daily_line(&sum));
+    }
     out.extend(crate::familyboard::lines(got["family_lanes"].as_array().map(Vec::as_slice).unwrap_or_default()));
     let go_limits = &got["go_limits"];
     if !go_limits.is_null() {
@@ -1782,6 +2065,50 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
         out.push(format!("  NEEDS WORK: {}", if needs.is_empty() { "no seat".into() } else { needs.join(", ") }));
         if let Some(l) = group["ledger"].as_i64() {
             out.push(format!("  ledger: {l} open"));
+        }
+        if let Some(briefs) = group["needs_brief"].as_array().filter(|a| !a.is_empty()) {
+            const BRIEF_CAP: usize = 12;
+            let me = viewer.map(str::trim).filter(|v| !v.is_empty());
+            let (mine, others): (Vec<&Value>, Vec<&Value>) = briefs.iter().partition(|b| {
+                me.is_some_and(|m| b["owed_by"].as_str().is_some_and(|o| o.eq_ignore_ascii_case(m)))
+            });
+            let fmt_brief = |b: &Value| {
+                let age = fleetd_tasks::brief::format_age(b["age_s"].as_f64().unwrap_or(0.0));
+                let missing: Vec<&str> = b["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let state = match b["grace_remaining_s"].as_f64() {
+                    Some(rem) => format!(" [grace {} left]", fleetd_tasks::brief::format_age(rem)),
+                    None => " [stopped]".to_owned(),
+                };
+                let self_note = if b["self_brief_ignored"] == true {
+                    " (self-written brief lines ignored until a stronger seat answers)"
+                } else {
+                    ""
+                };
+                format!(
+                    "    {} -> {} (owed by {}, {}; missing: {}){self_note}{state}",
+                    py(&b["id"]), py(&b["seat"]), py(&b["owed_by"]), age, missing.join(", ")
+                )
+            };
+            if mine.is_empty() {
+                out.push(format!("  needs a brief ({} row{}):", briefs.len(), if briefs.len() == 1 { "" } else { "s" }));
+                out.extend(others.iter().take(BRIEF_CAP).map(|b| fmt_brief(b)));
+                if others.len() > BRIEF_CAP {
+                    out.push(format!("    +{} more needing a brief", others.len() - BRIEF_CAP));
+                }
+            } else {
+                out.push(format!(
+                    "  needs a brief ({} row{}; {} owed by {}, shown whole):",
+                    briefs.len(),
+                    if briefs.len() == 1 { "" } else { "s" },
+                    mine.len(),
+                    me.unwrap_or("you"),
+                ));
+                out.extend(mine.iter().map(|b| fmt_brief(b)));
+                out.extend(others.iter().take(BRIEF_CAP).map(|b| fmt_brief(b)));
+                if others.len() > BRIEF_CAP {
+                    out.push(format!("    +{} more needing a brief (owed by others)", others.len() - BRIEF_CAP));
+                }
+            }
         }
         let pri = &group["priorities"];
         if pri.is_null() {
@@ -1897,17 +2224,17 @@ mod wave3_hardening_tests {
     #[test]
     fn handoff_rows_counts_the_idle_lanes_tail_only_beyond_margin() {
         let th = Thresholds { own: Some(1), margin: Some(2), idle: Some(1), need: Some(1), uncapped_width: Some(3) };
-        let count = |held| handoff_rows(Some(1), Some(2), held, &th, false);
+        let count = |held| handoff_rows(Some(1), Some(2), held, &th, false, LoadPosture::open());
         assert_eq!(count(None), 0);
         assert_eq!(count(Some(6)), 0); // four runnable plus the margin
         assert_eq!(count(Some(7)), 3); // hand off the full excess, not just the row beyond the margin
-        let (word, why, _) = load_verdict(Some(1), Some(2), Some(7), &th, false, None);
+        let (word, why, _) = load_verdict(Some(1), Some(2), Some(7), &th, false, None, LoadPosture::open());
         assert_eq!(word, "IDLE LANES");
         assert!(why.ends_with("; hand off 3"), "{why}");
-        assert_eq!(handoff_rows(Some(1), None, Some(7), &th, false), 0);
-        assert_eq!(handoff_rows(Some(1), None, Some(7), &th, true), 3);
+        assert_eq!(handoff_rows(Some(1), None, Some(7), &th, false, LoadPosture::open()), 0);
+        assert_eq!(handoff_rows(Some(1), None, Some(7), &th, true, LoadPosture::open()), 3);
         let unread = Thresholds { idle: None, ..th };
-        assert_eq!(handoff_rows(Some(1), Some(2), Some(7), &unread, false), 0);
+        assert_eq!(handoff_rows(Some(1), Some(2), Some(7), &unread, false, LoadPosture::open()), 0);
     }
 
     #[test]
@@ -1915,22 +2242,22 @@ mod wave3_hardening_tests {
         let th = Thresholds { own: Some(0), margin: Some(2), idle: Some(1), need: Some(1), uncapped_width: None };
         // 0 running, 1 free lane, 4 held (2 waiting once the seat's own 2 are counted), none of them startable.
         let held_th = Thresholds { own: Some(2), ..th };
-        let (word, why, more) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(0));
+        let (word, why, more) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(0), LoadPosture::open());
         assert_eq!(word, "OK", "no startable row is no idle lane: {why}");
         assert!(!why.contains("start 1"), "{why}");
         assert!(why.contains("2 held") && why.contains("0 of the 4 held rows"), "the raw count stays said: {why}");
         assert_eq!(more, None);
         // One free lane, two startable rows: start exactly one, and say the cap.
-        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(2));
+        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(2), LoadPosture::open());
         assert_eq!(word, "IDLE LANES");
         // One free lane is the binding limit here, not the ready rows: start one, no ready cap said.
         assert!(why.contains("start 1") && !why.contains("start 2"), "{why}");
         assert!(!why.contains("capped by"), "the lanes, not the rows, cap it: {why}");
         // Two free lanes, two startable rows: no cap is said (the tail after the count may be empty).
-        let (_, why, _) = load_verdict_ready(Some(0), Some(2), Some(4), &held_th, false, None, Some(2));
+        let (_, why, _) = load_verdict_ready(Some(0), Some(2), Some(4), &held_th, false, None, Some(2), LoadPosture::open());
         assert!(why.contains("start 2") && !why.contains("capped by"), "{why}");
         // An uncounted reading (None) is not zero: the words are as before.
-        let (word, why, _) = load_verdict(Some(0), Some(1), Some(4), &th, false, None);
+        let (word, why, _) = load_verdict(Some(0), Some(1), Some(4), &th, false, None, LoadPosture::open());
         assert_eq!(word, "IDLE LANES");
         assert!(why.contains("start 1"), "{why}");
     }
@@ -1963,12 +2290,13 @@ mod wave3_hardening_tests {
         let root = std::env::temp_dir().join(format!("g5-board-startable-{}", std::process::id()));
         let mut resolver = ProjectResolver::new(&root);
         let ready = vec!["open".to_owned()];
-        let got = startable_rows(&rows, seat, proj, &mut resolver, &ready);
+        let finished = fleetd_tasks::finished::Finished::empty(&root, 0.0);
+        let got = startable_rows(&rows, seat, proj, &mut resolver, &ready, &finished);
         assert_eq!(got, 4, "open, active and late native records plus the ledger open row are startable");
-        assert_eq!(fleetd_tasks::actuator::row_reason(&rows[1], seat), Ok(None), "an active clock is no hold");
-        assert_eq!(fleetd_tasks::actuator::row_reason(&rows[6], seat), Ok(Some(("in progress".to_owned(), false))),
+        assert_eq!(fleetd_tasks::actuator::row_reason_in(&rows[1], seat, None), Ok(None), "an active clock is no hold");
+        assert_eq!(fleetd_tasks::actuator::row_reason_in(&rows[6], seat, None), Ok(Some(("in progress".to_owned(), false))),
                    "a ledger row's in_progress is a seat's own word that it started");
-        assert_eq!(startable_rows(&rows, "seat-other", proj, &mut resolver, &ready), 0, "another seat's rows are not its");
+        assert_eq!(startable_rows(&rows, "seat-other", proj, &mut resolver, &ready, &finished), 0, "another seat's rows are not its");
     }
 
     #[test]
@@ -2041,9 +2369,43 @@ mod wave3_hardening_tests {
         ];
         let mut resolver = ProjectResolver::new(&root);
         let ready = vec!["open".to_owned()];
-        let got = startable_rows(&rows, seat, proj, &mut resolver, &ready);
+        let finished = fleetd_tasks::finished::Finished::empty(&root, 0.0);
+        let got = startable_rows(&rows, seat, proj, &mut resolver, &ready, &finished);
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(got, 3, "only task/4, task/5, task/6 should be startable; task/1..3 wait on close confirmation");
+        assert_eq!(got, 2, "task/4 and task/6 have their answer; task/1..3 wait on close confirmation, and task/5's proposal still waits for the lead");
+    }
+
+    // danger: stuck: a finished row counted startable has a seat start work that only waits for the lead.
+    #[test]
+    fn a_cure_awaiting_the_version_is_no_row_to_start() {
+        let root = std::env::temp_dir().join(format!("g5-board-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (seat, proj) = ("seat-q", "proj-r");
+        let sha = "c".repeat(40);
+        let other = "d".repeat(40);
+        let cured = |id: &str, commit: &str| {
+            json!({"id": id, "status": "open", "owner": seat, "project": proj, "refs": [], "comments": [],
+                   "observed": {"by": "trunk-meter", "rank": "measured", "ts": 1797000000.0,
+                                "commit": {"repo": "/repo", "sha": commit, "trunk": "origin/main"}}})
+        };
+        let rows = vec![
+            cured("task/7", &sha),
+            cured("task/8", &other),
+            json!({"id": "task/9", "status": "open", "owner": seat, "project": proj, "refs": [], "comments": []}),
+        ];
+        let mut waits = fleetd_tasks::finished::VersionWaits::new();
+        waits.insert("/repo".to_owned(), [sha.clone()].into_iter().collect());
+        let finished = fleetd_tasks::finished::Finished::of(&root,
+            rows.iter().filter_map(Value::as_object), 200.0, std::time::Duration::from_secs(1), Some(waits));
+        let mut resolver = ProjectResolver::new(&root);
+        let ready = vec!["open".to_owned()];
+        let got = startable_rows(&rows, seat, proj, &mut resolver, &ready, &finished);
+        // The control: with no version waits resolved every row is startable, so the count above is the filter's.
+        let mut resolver = ProjectResolver::new(&root);
+        let all = startable_rows(&rows, seat, proj, &mut resolver, &ready, &fleetd_tasks::finished::Finished::empty(&root, 200.0));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(all, 3, "control: every row startable when no version wait is known: {all}");
+        assert_eq!(got, 2, "task/7's cure waits for the version; task/8's is not waiting and task/9 is plain: {got}");
     }
 
     #[test]
@@ -2072,7 +2434,7 @@ mod wave3_hardening_tests {
         let doc = json!({
             "hidden": {"retired": i64::MAX, "archived": 5},
         });
-        let rendered = lines(&doc, &Settings::empty());
+        let rendered = lines(&doc, &Settings::empty(), None);
         assert!(
             rendered.iter().any(|l| l.contains("hidden:")),
             "hidden summary must saturate without i64 overflow: {rendered:?}"
@@ -2249,6 +2611,201 @@ mod no_ceiling_tests {
         }
         let dr = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
         assert!(dr < 4096, "20 warm hookless_claims calls on settled claims book must hit filecache (< 4 KiB), read {dr} B");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod budget_fresh_tests {
+    use super::*;
+
+    /// danger: stuck: every `fleet capacity board` call paid a fresh whole-estate read (~8 GB/hr duty_io)
+    #[test]
+    fn board_fresh_window_serves_the_held_board_without_a_worker() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let budget = Budget::default();
+        let shape = || Shape { verb: "board", project: None, all: true };
+        let calls = Arc::new(AtomicU64::new(0));
+        let compute = |calls: &Arc<AtomicU64>| {
+            let calls = Arc::clone(calls);
+            move |_: &dyn Fn(&str)| {
+                let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(json!({"n": n}))
+            }
+        };
+        let t0 = unix_now();
+        // The first call of a shape computes.
+        let first = budget.run(shape(), 8.0, 30.0, t0, compute(&calls));
+        assert!(matches!(first, Bounded::Done(Ok(_))), "the first board computes");
+        // Inside the window the held board answers and no second compute runs.
+        let second = budget.run(shape(), 8.0, 30.0, t0 + 10.0, compute(&calls));
+        match second {
+            Bounded::Done(Ok(got)) => assert_eq!(got["n"], json!(1), "the held board answers inside the window"),
+            _ => panic!("inside capacity.board_fresh_s the held board must answer"),
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "a call inside the fresh window must not start a worker");
+        // Past the window the shape computes again.
+        let third = budget.run(shape(), 8.0, 30.0, t0 + 45.0, compute(&calls));
+        assert!(matches!(third, Bounded::Done(Ok(_))), "past the window the shape computes");
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "past the window a new read runs");
+        // 0 disables the window: every call computes.
+        let fourth = budget.run(shape(), 8.0, 0.0, t0 + 46.0, compute(&calls));
+        assert!(matches!(fourth, Bounded::Done(Ok(_))), "fresh_s 0 computes");
+        assert_eq!(calls.load(Ordering::Relaxed), 3, "fresh_s 0 reads every call");
+        // Another shape is never served this shape's board.
+        let other = budget.run(
+            Shape { verb: "board", project: Some("proj".to_owned()), all: false },
+            8.0,
+            30.0,
+            t0 + 47.0,
+            compute(&calls),
+        );
+        assert!(matches!(other, Bounded::Done(Ok(_))), "another shape computes its own board");
+        assert_eq!(calls.load(Ordering::Relaxed), 4, "a different shape is not served the held board");
+    }
+
+    #[test]
+    fn startable_mask_refuses_unbriefed_tier2_row_and_allows_briefed_readonly_or_tier1() {
+        let dir = std::env::temp_dir().join(format!("g5-15046-board-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Settings::load(&dir).unwrap();
+        let now = 1_800_000_000.0;
+        let _ = fleetd_tasks::brief::live_since(&dir, now - 10.0);
+        let unbriefed = json!({
+            "id": "task/9101", "kind": "task", "state": "open", "owner": "worker-q",
+            "project": "project-a", "title": "Fix thing", "next": "fix it", "created": now
+        });
+        let briefed = json!({
+            "id": "task/9102", "kind": "task", "state": "open", "owner": "worker-q",
+            "project": "project-a", "title": "Fix parser crash on empty input", "next": "patch parser",
+            "created": now,
+            "comments": [{"by": "lead-a", "text": "wrong: crashes\ncause: rust/crates/foo/src/a.rs:12\nkeep: keep public API\ntest: fab test --crate foo\nask: if schema differs"}]
+        });
+        let readonly = json!({
+            "id": "task/9103", "kind": "task", "state": "open", "owner": "worker-q",
+            "project": "project-a", "title": "Count open rows", "next": "count rows",
+            "created": now, "labels": ["read-only"],
+            "comments": [{"by": "lead-a", "text": "wrong: uncounted\ncause: rust/crates/foo/src/a.rs:12\nkeep: no edits\ndone when: prints open row count\nask: if unread"}]
+        });
+        let rows = vec![unbriefed.clone(), briefed, readonly];
+        let mut resolver = ProjectResolver::new(&dir);
+        let ready = vec!["open".to_owned()];
+        let finished = fleetd_tasks::finished::Finished::empty(&dir, now + 5.0);
+        let qwen_mask = startable_mask(&rows, "worker-q", "project-a", Some("qwen4"), None, &mut resolver, &ready, &s, now + 5.0, &finished);
+        assert_eq!(qwen_mask, vec![false, true, true], "unbriefed row stopped on qwen4; briefed and read-only allowed");
+
+        let mut claude_row = unbriefed;
+        claude_row["owner"] = json!("lead-c");
+        let claude_mask = startable_mask(&[claude_row.clone()], "lead-c", "project-a", Some("claude"), None, &mut resolver, &ready, &s, now + 5.0, &finished);
+        assert_eq!(claude_mask, vec![true], "tier 1 claude row is not stopped");
+
+        // What the offer judge holds, or dates ahead, is no row to begin on the board, in lane-fill or in the hand line.
+        let row = |more: Value| {
+            let mut row = claude_row.clone();
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            row
+        };
+        let held = [
+            row(json!({"standdown": {"reason": "paused", "by": "lead-a", "ts": now}})),
+            row(json!({"comments": [{"by": "lead-a", "text": "HOLD: not yet"}]})),
+            row(json!({"close_proposal": {"by": "other", "project": "project-a", "at": now, "reason": "met", "hold_until": 1e15}})),
+            row(json!({"next": "not before 2027-03-01: merge"})),
+        ];
+        let mask = startable_mask(&held, "lead-c", "project-a", Some("claude"), None, &mut resolver, &ready, &s, now + 5.0, &finished);
+        assert_eq!(mask, vec![false; 4], "stood down, held, proposed for close and dated rows are not begun");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn board_needs_brief_skips_finished_rows_and_shows_owed_by_me_whole() {
+        let root = std::env::temp_dir().join(format!("board-brief-me-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat_dir = root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "live"]);
+        let live_sha = run_git(&["rev-parse", "HEAD"]);
+        let estate = root.join("estate");
+        let rel_live = estate.join("releases").join(&live_sha);
+        std::fs::create_dir_all(&rel_live).unwrap();
+        std::os::unix::fs::symlink(&rel_live, estate.join("live")).unwrap();
+
+        let now = 1_800_000_000.0;
+        let _ = fleetd_tasks::brief::live_since(&root, now - 60.0);
+        std::fs::write(
+            root.join("settings.json"),
+            json!({
+                "proxy429.journal": false,
+                fleetd_seats::seathooks::ESTATE_ROOT_KEY: estate.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for (seat, fam) in [("worker-q", "qwen4"), ("debtor-a", "claude"), ("other-lead", "claude")] {
+            std::fs::write(root.join(format!("seats/{seat}.json")),
+                json!({"seat": seat, "harness": "claude-native", "family": fam, "project": "fleet"}).to_string()).unwrap();
+        }
+        std::fs::write(chat_dir.join(".roster.json"), json!({"worker-q": {"seat": "worker-q", "project": "fleet"}}).to_string()).unwrap();
+
+        let mut rows = Vec::new();
+        let mut makers = BTreeMap::new();
+        for i in 0..14 {
+            let id = format!("task/200{i:02}");
+            makers.insert(id.clone(), "debtor-a".to_owned());
+            rows.push(json!({"id": id, "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Fix", "next": "fix", "created": now - (i as f64) * 10.0}));
+        }
+        for i in 0..15 {
+            let id = format!("task/100{i:02}");
+            makers.insert(id.clone(), "other-lead".to_owned());
+            rows.push(json!({"id": id, "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Fix", "next": "fix", "created": now - 5000.0 - (i as f64) * 10.0}));
+        }
+        makers.insert("task/30001".to_owned(), "debtor-a".to_owned());
+        rows.push(json!({"id": "task/30001", "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Done", "next": "fix", "created": now - 9000.0,
+            "ev": "close_proposal", "by": "worker-q", "at": now - 10.0,
+            "close_proposal": {"by": "worker-q", "project": "fleet", "at": now - 10.0, "reason": "met", "hold_until": 1e15}}));
+        makers.insert("task/30002".to_owned(), "debtor-a".to_owned());
+        rows.push(json!({"id": "task/30002", "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Live cure", "next": "fix", "created": now - 9000.0,
+            "observed": {"by": "trunk-meter", "rank": "measured", "ts": now - 20.0,
+                         "commit": {"repo": repo.to_string_lossy(), "sha": live_sha, "trunk": "origin/main"}}}));
+        makers.insert("task/30003".to_owned(), "other-lead".to_owned());
+        rows.push(json!({"id": "task/30003", "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Reopen", "next": "fix", "created": now - 9000.0,
+            "ev": "comment", "by": "other-lead", "at": now - 5.0, "comments": [{"by": "other-lead", "at": now - 5.0, "text": "needs fix"}],
+            "close_proposal": {"by": "worker-q", "project": "fleet", "at": now - 10.0, "reason": "met", "hold_until": 1e15}}));
+
+        let (rows_arc, makers_arc) = (Arc::new(rows), Arc::new(makers));
+        let sources = Sources {
+            chat_dir: Some(chat_dir),
+            live: Some(Arc::new(|ns: &[String]| ns.iter().map(|n| (n.clone(), Ok("Working".to_owned()))).collect())),
+            tasks: Some(Arc::new(move |_| Ok((*rows_arc).clone()))),
+            makers: Some(Arc::new(move |ids: &[String]| ids.iter().filter_map(|id| makers_arc.get(id).map(|m| (id.clone(), m.clone()))).collect())),
+            ..Sources::default()
+        };
+        let budget = Budget::default();
+        let anon = serve_held(&crate::Verb { state_root: &root, caller: Default::default(), stdin: None, now: now + 5.0, sources: &sources, deadline: None },
+            &["--all".into()], None, None, None, Some(&budget));
+        let anon_text = anon.lines.join("\n");
+        assert!(
+            !anon_text.contains("task/30001")
+                && !anon_text.contains("task/30002")
+                && anon_text.contains("task/30003")
+                && anon_text.contains("+18 more needing a brief")
+        );
+        let me = serve_held(&crate::Verb { state_root: &root, caller: crate::Caller { seat: Some("debtor-a".into()), ..Default::default() }, stdin: None, now: now + 6.0, sources: &sources, deadline: None },
+            &["--all".into()], None, None, None, Some(&budget));
+        let mine_text = me.lines.join("\n");
+        assert!((0..14).all(|i| mine_text.contains(&format!("task/200{i:02} -> worker-q"))));
+        assert!(!mine_text.contains("task/30002"));
+        assert!(mine_text.contains("+4 more needing a brief (owed by others)"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

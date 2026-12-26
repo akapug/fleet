@@ -31,7 +31,7 @@ func TestFabJobListSaysItIsCut(t *testing.T) {
 		{"a page short of the limit", map[string]any{"next_before": 41}, []string{"--limit", "2500"}, "cut at 2 jobs, the most one answer holds (read.page_rows); older ones: --before 41"},
 		{"a page with no limit asked", map[string]any{"next_before": 41}, nil, "--before 41"},
 		{"the end of fabd's record", map[string]any{"next_before": nil, "held_since": 1797882980.5}, []string{"--limit", "2500"}, "submitted since 2026-12-21T19:56:21Z"},
-		{"all that was asked", map[string]any{"next_before": 41}, []string{"--limit", "2"}, ""},
+		{"all that was asked, and more exist", map[string]any{"next_before": 41}, []string{"--limit", "2"}, "cut at 2 jobs, the --limit asked; older ones: --before 41"},
 		{"every job there is", map[string]any{"next_before": nil}, []string{"--limit", "2500"}, ""},
 	} {
 		code, out, errout, _ := list(c.reply, c.argv...)

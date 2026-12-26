@@ -166,7 +166,7 @@ fn hit_rows<'a>(rows: impl Iterator<Item = &'a Value>) -> String {
         let shown = if s(r, "address").is_empty() { s(r, "name") } else { s(r, "address") };
         let drill = if s(r, "drill").is_empty() { String::new() } else { format!("<code>{}</code>", esc(s(r, "drill"))) };
         format!(r#"<tr><td><a href="{}"><code>{}</code></a></td><td>{}</td><td>{}</td><td>{drill}</td></tr>"#,
-            esc(&home_href(r)), esc(shown), esc(s(r, "kind")), esc(s(r, "gist")))
+            esc(&home_href(r)), esc(shown), esc(if s(r, "kind") == "verb" { "command" } else { s(r, "kind") }), esc(s(r, "gist")))
     }).collect();
     format!(r#"<div class="scroll"><table class="cols"><thead><tr><th>Address</th><th>Kind</th><th>Gist</th><th>Drill</th></tr></thead><tbody>{body}</tbody></table></div>"#)
 }
@@ -232,7 +232,7 @@ fn row_line(name: &str, r: &Value) -> String {
     if !s(r, "use").is_empty() {
         what.push_str(&format!(" ({})", s(r, "use")));
     }
-    let mut out = format!("<li><b>{}</b> booked{}", esc(name), if what.is_empty() { String::new() } else { format!(": {}", esc(&what)) });
+    let mut out = format!("<li><b>{}</b> reserved{}", esc(name), if what.is_empty() { String::new() } else { format!(": {}", esc(&what)) });
     if !s(r, "holder").is_empty() {
         out.push_str(&format!(", holder {}", esc(s(r, "holder"))));
     }
@@ -257,7 +257,7 @@ fn booking_html(b: &Value, unknown: &[&str]) -> String {
         let rows = rows.as_array().map_or(&[][..], Vec::as_slice);
         if rows.is_empty() {
             let unread = !stale.is_empty() || unknown.iter().any(|u| *u == "booking" || *u == format!("booking.{name}") || u.starts_with(&format!("booking.{name}.")));
-            items.push_str(&format!("<li><b>{}</b> {}</li>", esc(name), if unread { "booking UNKNOWN: not read" } else { "no booking" }));
+            items.push_str(&format!("<li><b>{}</b> {}</li>", esc(name), if unread { "reservation not read" } else { "nothing reserved" }));
         }
         for r in rows {
             items.push_str(&row_line(name, r));
@@ -265,7 +265,7 @@ fn booking_html(b: &Value, unknown: &[&str]) -> String {
     }
     let mut out = if items.is_empty() { String::new() } else { format!(r#"<ul class="booking">{items}</ul>"#) };
     if !stale.is_empty() {
-        out.push_str(&format!(r#"<p class="sub">booking from the last good read: {}</p>"#, esc(stale)));
+        out.push_str(&format!(r#"<p class="sub">reservations from the last good read: {}</p>"#, esc(stale)));
     }
     let notes: Vec<&str> = bk["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !notes.is_empty() {
@@ -281,11 +281,11 @@ fn serving_html(b: &Value) -> String {
     }
     let items: String = rows.iter().map(|r| {
         let port = num(&r["port"]).map_or_else(String::new, |p| format!(" :{p}"));
-        let health = match s(r, "health") { "ok" => pill("ok", "ok"), "down" => pill("bad", "down"), _ => pill("warn", "UNKNOWN") };
+        let health = match s(r, "health") { "ok" => pill("ok", "ok"), "down" => pill("bad", "not answering"), _ => pill("warn", "UNKNOWN") };
         let extra: Vec<String> = ["purpose", "gpu", "model"].iter().filter(|k| !s(r, k).is_empty()).map(|k| format!("{k} {}", s(r, k))).collect();
         format!(r#"<li>{health} <b>{}</b>{port} <span class="sub">{}</span></li>"#, esc(s(r, "name")), esc(&extra.join(", ")))
     }).collect();
-    format!(r#"<p class="sub">Serving</p><ul class="serving">{items}</ul>"#)
+    format!(r#"<p class="sub">Running</p><ul class="serving">{items}</ul>"#)
 }
 
 fn measured(p: &Value, rate: &str) -> Vec<String> {
@@ -365,7 +365,7 @@ fn box_card(row: &Value, map_age: Option<f64>) -> String {
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
     let down = b["serving"].as_array().into_iter().flatten().filter(|r| s(r, "health") == "down").count();
     let booked: usize = b["booking"]["resources"].as_object().into_iter().flatten().map(|(_, rows)| count(rows)).sum();
-    let says = format!("{booked} booked, {} serving{}", count(&b["serving"]), if down > 0 { format!(", {down} down") } else { String::new() });
+    let says = format!("{booked} reserved, {} running{}", count(&b["serving"]), if down > 0 { format!(", {down} not answering") } else { String::new() });
     let holds = format!("{}{}{}{unread}", booking_html(b, &unknown), serving_html(b), purposes_html(b));
     let holds = if holds.is_empty() { holds } else { format!("<details><summary>{says}</summary>{holds}</details>") };
     // The dashed edge is this card's own style: the shell's stylesheet is every page's weight (the chat page's bar).
@@ -406,37 +406,57 @@ fn boxes_html(doc: &Value) -> String {
     out
 }
 
+/// What a source's rows are called on the page: its tile's name and the noun under its count, in plain words.
+fn source_words(name: &str) -> (&str, &str) {
+    match name {
+        "projects" => ("projects", "active projects"),
+        "lanes" => ("projects with lanes", "active projects with lanes"),
+        "rooms" => ("rooms", "rooms and meetings"),
+        "store" => ("store", "stored facts"),
+        "tasks" => ("tasks", "tasks"),
+        "journals" => ("journals", "journal entries"),
+        "docs" => ("docs", "docs"),
+        "commits" => ("commits", "commits"),
+        "chat" => ("chat", "chat messages"),
+        "cv" => ("cv", "transcripts"),
+        "verbs" => ("commands", "commands"),
+        "boxes" => ("boxes", "boxes"),
+        _ => (name, "entries"),
+    }
+}
+
 fn regions_html(doc: &Value, picked: &str) -> String {
     let sources = doc["sources"].as_array().map_or(&[][..], Vec::as_slice);
     let tiles: String = sources.iter().map(|src| {
         let name = s(src, "source");
         let unset = src["state"] == fleetd_store::map_index::STATE_NOT_SET_UP;
+        let (label, noun) = source_words(name);
         let (big, sub) = if src["readable"] == true {
-            (num(&src["count"]).unwrap_or_else(|| "0".into()), "regions".to_owned())
+            (num(&src["count"]).unwrap_or_else(|| "0".into()), noun.to_owned())
         } else if unset {
             ("not set up".to_owned(), s(src, "reason").to_owned())
         } else {
             ("not read".to_owned(), if s(src, "reason").is_empty() { "not read".to_owned() } else { s(src, "reason").to_owned() })
         };
-        crate::pages_b1::tile(&format!("/map?source={}", qenc(name)), name, &big, &sub, src["readable"] != true && !unset)
+        crate::pages_b1::tile(&format!("/map?source={}", qenc(name)), label, &big, &sub, src["readable"] != true && !unset)
     }).collect();
-    let mut out = format!(r#"<h2>Regions</h2><div class="tiles">{tiles}</div>"#);
+    let mut out = format!(r#"<h2>Sources</h2><div class="tiles">{tiles}</div>"#);
     if !picked.is_empty() {
         let rows: Vec<&Value> = doc["regions"].as_array().into_iter().flatten().filter(|r| s(r, "source") == picked).collect();
         let more = if rows.len() > ROWS_SHOWN { format!(" (the first {ROWS_SHOWN})") } else { String::new() };
-        out.push_str(&format!("<h3>{} <small>{}{more}</small></h3>{}", esc(picked), rows.len(), hit_rows(rows.into_iter().take(ROWS_SHOWN))));
+        out.push_str(&format!("<h3>{} <small>{}{more}</small></h3>{}", esc(source_words(picked).0), rows.len(), hit_rows(rows.into_iter().take(ROWS_SHOWN))));
     }
     out
 }
 
 pub(crate) fn draw(data: &PageData, query: &Map<String, Value>) -> String {
-    let head = "<h1>Map <small>width before depth: find what exists, then follow its address</small></h1>";
+    let head = "<h1>Map</h1>";
     if data.state != "ok" {
         let why = data.sources.first().and_then(|r| r.why.as_deref()).unwrap_or("source unreadable");
         return format!(r#"{head}<p class="notice warn">UNKNOWN: {}</p>"#, esc(why));
     }
     let doc = data.facts.get("document").unwrap_or(&Value::Null);
-    let form = format!(r#"<form class="find" method="get" action="/map"><input name="q" value="{}" aria-label="Search the map" placeholder="Search the store, tasks, journals, docs, chat, cv and verbs"><button type="submit" class="pill">Search</button></form>"#, esc(s(doc, "q")));
+    let form = format!(r#"<form class="find" method="get" action="/map"><input name="q" value="{}" aria-label="Search the map" placeholder="Search tasks, docs and chat"><button type="submit" class="pill">Search</button></form>"#, esc(s(doc, "q")));
     let picked = query.get("source").and_then(Value::as_str).unwrap_or("").trim();
     format!("{head}{form}{}{}{}", search_html(&doc["search"]), boxes_html(doc), regions_html(doc, picked))
 }

@@ -15,6 +15,8 @@ export const descriptor: RungDescriptor = {
     "width.owing",
     "seat.fresh_start_drain",
     "state.session",
+    "subagents.live",
+    "subagent_cap.limit",
   ],
   effects: ["set_state"],
 };
@@ -93,13 +95,14 @@ function stateAgent(host: Host): string | null {
   return trimmed === "" ? null : trimmed;
 }
 
-function reasonText(seat: string, owes: number, fresh: readonly string[]): string {
+function reasonText(seat: string, owes: number, fresh: readonly string[], block: boolean): string {
   const lanes = Math.trunc(owes);
   return TAG + seat + " owes " + String(lanes) + " idle lane" + (lanes === 1 ? "" : "s") +
     " beside held row" + (fresh.length === 1 ? "" : "s") + " " + fresh.join(", ") +
     " that nothing is running. Before this Stop ends, spawn helpers on them — one Agent per row " +
-    "(or `fab dispatch send <seat> <lane>`), or record a proven block on each " +
-    "(`fab task comment <row> \"BLOCKED: <why>\"`). This hold is once per held row; a re-stop passes.";
+    "(or `fab dispatch send <seat> <lane> '<message>' --ref TIP --kind build --new-work`)" +
+    (block ? ", or record a proven block on each (`fab task comment <row> \"BLOCKED: <why>\"`)" : "") +
+    ". This hold is once per held row; a re-stop passes.";
 }
 
 export function judge(_facts: Facts, host: Host): Verdict {
@@ -131,6 +134,19 @@ export function judge(_facts: Facts, host: Host): Verdict {
   const familyOf = (s: Map): string => (text(s["family"]) || text(s["name"])).toLowerCase();
   if (!mates.some((f) => familyOf(ownRow).includes(f))) return ABSTAIN;
   if (!(numberOf(ownRow["room"]) > 0)) return ABSTAIN;
+  const lim = host.fact("subagent_cap.limit", seat);
+  const cap = "raised" in lim ? null : lim.limit;
+  let told = numberOf(deficit.owes);
+  let block = true;
+  if (typeof cap === "number") {
+    const census = host.fact("subagents.live", { enough: cap });
+    if (census.live !== null) {
+      const free = cap - census.live;
+      told = Math.min(told, free);
+      if (told <= 0) return ABSTAIN;
+      block = free >= fresh.length;
+    }
+  }
   const next = said.slice();
   for (const id of fresh) {
     if (!next.includes(id)) next.push(id);
@@ -140,5 +156,5 @@ export function judge(_facts: Facts, host: Host): Verdict {
     op: "set_state",
     args: { rule: RULE, session: stateSession(host), agent: stateAgent(host), expect: snap.version, value: { said: next } },
   }];
-  return { kind: "refuse", reason: reasonText(seat, numberOf(deficit.owes), fresh), name: "owing-stop", effects };
+  return { kind: "refuse", reason: reasonText(seat, told, fresh, block), name: "owing-stop", effects };
 }

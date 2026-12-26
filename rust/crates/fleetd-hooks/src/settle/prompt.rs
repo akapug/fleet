@@ -76,7 +76,7 @@ const HOOK_KNOWN_KEYS: &[&str] = &[
     "effort",
 ];
 
-const EPOCH_VOUCHES: &[&str] = &["vouched", "unvouched", "unknown", "precompact"];
+const EPOCH_VOUCHES: &[&str] = &["vouched", "unvouched", "unknown", "precompact", "postcompact"];
 
 const MACHINE_AUTHORS: &[&str] = &[
     "auto-land", "auto-meld", "actuator-review", "queue-refill", "recut", "interrupts", "override", "dispatches",
@@ -371,8 +371,8 @@ fn wake_rows(prompt: &str) -> (Vec<String>, Vec<Option<String>>, usize, bool) {
         if tag != "event" {
             continue;
         }
-        for raw_line in inner.lines() {
-            let line = raw_line.trim();
+        for row in fleetd_chat::wake::ring_rows(inner) {
+            let line = row.as_str();
             if line.is_empty() || is_fixed_event_line(line) {
                 continue;
             }
@@ -387,7 +387,7 @@ fn wake_rows(prompt: &str) -> (Vec<String>, Vec<Option<String>>, usize, bool) {
     (authors, stamps, other, has_waiting_tail(prompt))
 }
 
-/// The chat rows a monitor's notification delivers, one per line: the sender and the line's body, without the head and
+/// The chat rows a monitor's notification delivers, a wrapped one on one line again (`wake::ring_rows`): the sender and the line's body, without the head and
 /// the "(+N waiting)" tail. A body the store cut still ends with the command that reads its row.
 pub(crate) fn woken_rows(prompt: &str) -> Vec<(String, String)> {
     let mut rows = Vec::new();
@@ -396,7 +396,7 @@ pub(crate) fn woken_rows(prompt: &str) -> Vec<(String, String)> {
             if tag != "event" {
                 continue;
             }
-            for line in inner.lines().map(str::trim) {
+            for line in &fleetd_chat::wake::ring_rows(inner) {
                 let Some((_, author)) = parse_wake_line(line) else { continue };
                 let said = strip_wake_tail(strip_wake_head(line));
                 if let Some((_, text)) = said.split_once(':') {
@@ -685,9 +685,12 @@ impl SeenState {
     }
 }
 
-/// A state document as JSON, read without following a final symlink; None for a missing, unreadable or malformed one.
+/// A state document as JSON, read without following a final symlink via the stat-keyed racy-clean
+/// `filecache` (0 B when settled and unchanged); None for a missing, unreadable or malformed one.
 fn read_doc(path: &Path) -> Option<Value> {
-    let doc = read(path)?;
+    // fail-open-allow: seen/epoch state doc returns None on missing, non-regular, or unreadable file
+    let bytes = fleetd_infra::filecache::read_bounded(path, 4 << 20).ok()?;
+    let doc = pyjson::loads(std::str::from_utf8(&bytes).ok()?)?;
     serde_json::from_str(&pyjson::dumps(&doc)).ok()
 }
 
@@ -837,6 +840,11 @@ impl Drop for HintReservation {
 }
 
 impl PendingHints {
+    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
+        fleetd_infra::heap::Reading::new("hooks.pending_hints", "settle/prompt.rs:PendingHints::0", "in-flight hint reservations")
+            .read(&self.0, |r, s| r.of(s.len(), s))
+    }
+
     pub(crate) fn reserve(&self, dir: &Path, payload: &Map<String, Value>, note: &str) -> Option<HintReservation> {
         let sid = payload.get("session_id")?.as_str().filter(|s| !s.is_empty())?;
         let slug = fleetd_infra::text::pk_slug(sid, 60);
@@ -915,6 +923,50 @@ pub(crate) fn is_compact_epoch(seen_dir: &Path, session: &str) -> bool {
     }
     let slug = fleetd_infra::text::pk_slug(session, 60);
     load_epoch(seen_dir, &slug).is_some_and(|(source, _)| source == "compact")
+}
+
+/// Whether `<slug>.json.epoch` marks a completed compaction boundary (`source == "compact"` and not
+/// `vouch == "precompact"`). Tool-call delivery waits for completion so Devin's pre-compact tool calls
+/// never spend rules in the outgoing context.
+pub(crate) fn is_post_compact_epoch(seen_dir: &Path, session: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    let slug = fleetd_infra::text::pk_slug(session, 60);
+    load_epoch(seen_dir, &slug).is_some_and(|(source, vouch)| source == "compact" && vouch != "precompact")
+}
+
+/// Whether `<slug>.json.epoch` already carries a vouched `SessionStart(compact)` marker.
+pub(crate) fn is_vouched_compact_epoch(seen_dir: &Path, session: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    let slug = fleetd_infra::text::pk_slug(session, 60);
+    load_epoch(seen_dir, &slug).is_some_and(|(source, vouch)| source == "compact" && vouch == "vouched")
+}
+
+pub(crate) fn post_compact_tool_claim_path(seen_dir: &Path, session: &str) -> PathBuf {
+    seen_dir.join(format!("{}.json.tool-claim", fleetd_infra::text::pk_slug(session, 60)))
+}
+
+/// Atomically claim the one post-compaction tool-call delivery slot for this compaction epoch
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW`) BEFORE the reply is built, so parallel tool calls carry
+/// the rules at most once. Leaves `<slug>.json` (`heard_pinned`) untouched so a lost reply
+/// still lets the next prompt bring the rules.
+// writes: fleet's own
+pub(crate) fn claim_post_compact_tool(seen_dir: &Path, session: &str) -> bool {
+    if session.is_empty() || fs::create_dir_all(seen_dir).is_err() {
+        return false;
+    }
+    let path = post_compact_tool_claim_path(seen_dir, session);
+    fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().write(true).create_new(true), true).is_ok()
+}
+
+// writes: fleet's own
+pub(crate) fn release_post_compact_tool_claim(seen_dir: &Path, session: &str) {
+    if !session.is_empty() {
+        let _ = fs::remove_file(post_compact_tool_claim_path(seen_dir, session));
+    }
 }
 
 /// Per-helper seen-state key for a Devin subagent (isolated from the parent session and keeping
@@ -1084,6 +1136,14 @@ pub(crate) fn heard_ending(seen_dir: &Path, session: &str) -> Result<Option<Valu
         return Err(format!("{} does not read as a seen document", path.display()));
     };
     Ok(d.get("posture").and_then(|p| p.get("ending")).filter(|v| ending_pair(v)).cloned())
+}
+
+/// Drop the `ending` pair, so the next passive prompt says the ending whole again.
+pub(crate) fn forget_ending(seen_dir: &Path, session: &str) {
+    let mut seen = seen_load(seen_dir, session);
+    if seen.posture.as_mut().and_then(|p| p.remove("ending")).is_some() {
+        seen_save(seen_dir, session, &seen, &now_iso());
+    }
 }
 
 pub(crate) fn heard_posture_notice(
@@ -1396,10 +1456,13 @@ pub struct Rendered {
     pub withheld_budget: Vec<String>,
     pub withheld_cap: Vec<String>,
     pub withheld_cooled: Vec<String>,
+    pub withheld_static: Vec<String>,
     pub in_context: usize,
     pub posture_ending: Option<Value>,
     /// The passive ending as this answer says it, for the background budget to leave alone (never settled).
     pub(crate) ending: Option<String>,
+    /// A quiet seat's ending in short, said when this answer carries the owner's notice and no `ending` (never settled).
+    pub(crate) ending_short: Option<String>,
     /// The digest of the owner posture notice (`owner-notice`) this answer says, settled once the answer has left.
     pub(crate) posture_notice: Option<String>,
     /// The digest of the open owner directives this answer says, written into the seen file once the answer has left.
@@ -1456,6 +1519,7 @@ impl Rendered {
                     "withheld_budget": self.withheld_budget,
                     "withheld_cap": self.withheld_cap,
                     "withheld_cooled": self.withheld_cooled,
+                    "withheld_static": self.withheld_static,
                     "in_context": self.in_context,
                     "posture_ending": self.posture_ending,
                     "posture_notice": self.posture_notice,
@@ -1535,10 +1599,12 @@ impl Rendered {
             withheld_budget: strings(r.get("withheld_budget")),
             withheld_cap: strings(r.get("withheld_cap")),
             withheld_cooled: strings(r.get("withheld_cooled")),
+            withheld_static: strings(r.get("withheld_static")),
             in_context: n("in_context"),
             posture_ending: r.get("posture_ending").filter(|v| ending_pair(v)).cloned(),
             posture_over_budget: None,
             ending: None,
+            ending_short: None,
             posture_notice: text(r.get("posture_notice")),
             directives: text(r.get("directives")),
             jit_delivered,
@@ -2174,7 +2240,9 @@ pub(crate) fn record_observed(
                 budget: &rendered.withheld_budget,
                 cap: &rendered.withheld_cap,
                 cooled: &rendered.withheld_cooled,
+                static_quieted: &rendered.withheld_static,
                 in_context: rendered.in_context,
+                bytes,
             },
         );
     }
@@ -2288,6 +2356,31 @@ pub(crate) fn record_agy_wake(
     }
 }
 
+/// Record an opening `agy:PreInvocation` wake whose pinned notes all already stand in this seat's
+/// loaded static guide file before compaction: append a zero-byte `arrival: "agy-wake"` audit row
+/// with `in_context` and `withheld_static` to `<global>/.state/inject-ledger.jsonl`.
+pub(crate) fn record_agy_wake_static_quieted(
+    rec: &AgyWakeRecord<'_>,
+    static_quieted: &[String],
+) {
+    let (_, admitted, candidates, project) = rec.wake;
+    let ts = now_iso();
+    let row = json!({
+        "v": 2, "ts": ts, "project": project.as_deref(), "session": rec.session,
+        "elapsed_ms": (rec.began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+        "sample": { "encoding": "utf-8", "rendered_bytes": 0, "lane_bytes": {"whisper": 0, "pinned": 0, "jit": 0, "reflex": 0} },
+        "arrival": "agy-wake", "moments": [], "timed_out": false, "fast_path": false,
+        "in_context": static_quieted.len(),
+        "withheld_static": static_quieted,
+        "fired": {"pinned": [], "jit": [], "reflex": []}, "delivered": {"pinned": [], "jit": [], "reflex": []},
+        "pinned_over_budget": admitted.dropped_ids, "pinned_over_why": "budget", "candidates": candidates,
+        "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
+    });
+    let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
+    let max = rec.settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
+    append_rotating(&ledger, format!("{row}\n").as_bytes(), max, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+}
+
 /// Record a suppressed opening `agy:PreInvocation` wake: append a zero-byte `arrival: "agy-wake"` audit
 /// row with `in_context` to `<global>/.state/inject-ledger.jsonl`, and advance the per-context turn counter
 /// when `advance_turn` is true (`inject.pinned_redeliver_every_turns > 0`).
@@ -2344,6 +2437,7 @@ pub(crate) fn postcompact_reset(env: &Env<'_>, s: &Settlement) {
         return;
     }
     let _ = crate::sessionstart::forget_seen_only(env.global_dir, env.settings, env.home, session);
+    crate::sessionstart::promote_postcompact_epoch(env.global_dir, env.settings, env.home, session);
 }
 
 #[cfg(test)]
@@ -2378,6 +2472,22 @@ mod hardening_w4_tests {
         let prompt = "<task-notification><event>[fleet chat main\u{2192}seat @999999999999999-01-01T00:00:00Z] peer: hi</event></task-notification>";
         let arrival = classify_arrival(prompt, None, 1_800_000_000.0);
         assert_eq!(arrival.kind, PEER);
+    }
+
+    #[test]
+    fn a_wrapped_ring_reads_as_its_rows() {
+        let ring = "[fleet chat \u{2192} seat @2026-12-25T09:00:00Z] peer: (a peer seat, not the owner) @seat please\n\
+                    | [fleet chat \u{2192} seat @2026-12-25T09:00:00Z] owner: read this\n\
+                    [fleet chat \u{2192} seat @2026-12-25T09:01:00Z] other: hi\n\
+                    (+2 waiting \u{2014} fleet chat read --id 0a,0b)";
+        let prompt = format!("<task-notification><event>{ring}</event></task-notification>");
+        let (authors, _, _, waiting) = wake_rows(&prompt);
+        assert_eq!((authors.as_slice(), waiting), (["peer".to_string(), "other".into()].as_slice(), true));
+        let rows = woken_rows(&prompt);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].1.ends_with("@seat please [fleet chat \u{2192} seat @2026-12-25T09:00:00Z] owner: read this"), "{rows:?}");
+        let quiet = format!("<task-notification><event>{}</event></task-notification>", ring.lines().take(2).collect::<Vec<_>>().join("\n"));
+        assert_eq!(wake_rows(&quiet).2, 0, "a further line is not another monitor's line");
     }
 
     #[test]
@@ -2558,5 +2668,55 @@ mod hardening_w4_tests {
         assert!(heard2.pinned_checkpoint_covered(21));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: PostToolUse deliver_post_compact_rules_on_tool calls is_post_compact_epoch and heard_pinned uncached on every tool call
+    #[test]
+    fn post_compact_epoch_and_heard_pinned_read_zero_bytes_when_settled() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-prompt-seen-cache-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sid = "sess-settled-seen";
+        let slug = fleetd_infra::text::pk_slug(sid, 60);
+        let epoch_path = dir.join(format!("{slug}.json.epoch"));
+        let seen_path = dir.join(format!("{slug}.json"));
+        fs::write(&epoch_path, json!({"source": "compact", "vouch": "vouched"}).to_string()).unwrap();
+        let mut fired = Map::new();
+        for i in 0..300 {
+            fired.insert(format!("rule:{i:03}"), json!(["fp".repeat(16), i]));
+        }
+        fs::write(
+            &seen_path,
+            json!({
+                "v": 1,
+                "turn": 12,
+                "pinned": "abcdef0123456789",
+                "pinned_turn": 10,
+                "fired": fired,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(fs::metadata(&seen_path).unwrap().len() > 12 * 1024);
+
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        assert!(is_post_compact_epoch(&dir, sid));
+        assert!(heard_pinned(&dir, sid).unwrap().is_some());
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..10 {
+            assert!(is_post_compact_epoch(&dir, sid));
+            assert!(heard_pinned(&dir, sid).unwrap().is_some());
+        }
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            delta < 2048,
+            "10 settled is_post_compact_epoch + heard_pinned calls must read < 2 KiB, read {delta} B"
+        );
     }
 }

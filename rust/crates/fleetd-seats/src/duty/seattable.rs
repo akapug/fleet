@@ -9,10 +9,12 @@ pub(super) enum Run {
     Answer(fn(&SeatsDuty, &Call<'_>, &[String]) -> Result<CliAnswer, Refusal>),
     /// One of the start verbs: they read the whole line, for what follows its `--`.
     Start(StartMode),
+    /// `fleet seat guest`: this release's own `fleetd guest`, in the caller's terminal.
+    Guest,
     /// Another duty claims `seat <word>`; the words router hands it there before this table is read.
     Elsewhere,
 }
-use Run::{Answer, Elsewhere, Start};
+use Run::{Answer, Elsewhere, Guest, Start};
 
 pub(super) struct SeatVerb {
     pub word: &'static str,
@@ -52,6 +54,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("boot-brief", "[--rearm]", Answer(|d, c, r| Ok(d.boot_brief(c, r)))),
         verb("face", "<glyph>", Answer(|d, c, r| Ok(face(d, c, r)))),
         verb("best", "[<seat>]|add VALUE --date D --source ID --reached TEXT --killed TEXT|drop N", Answer(|d, c, r| Ok(best::seat_best(d, c, r)))),
+        verb("settled", "[<seat>]|add TEXT [--date D]|set N TEXT [--date D]|drop N", Answer(|d, c, r| Ok(settled::seat_settled(d, c, r)))),
         verb("mood", "[<seat>]|set <word> [--rating 1-5]|rank|kudos <seat> <sticker>", Answer(|d, c, r| Ok(seat_mood(d, c, r)))),
         verb("refresh", "[--dry-run]", Answer(|d, c, r| Ok(desk::seat_refresh(d, c, r)))),
         verb("rest", "<seat> --because TEXT [--until T] [--end]", Answer(|d, c, r| Ok(seat_rest(d, c, r)))),
@@ -84,6 +87,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("grant", "<seat> <capability>[,...] [--dry-run] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "grant")))),
         verb("lead-handoff", "(<seat> --until WHEN|--end) [--dry-run]", Answer(|d, c, r| Ok(identity_admin::seat_lead_handoff(d, c, r)))),
         verb("agent-mint", "[--faces] <seat>... [--dry-run]", Answer(|d, c, r| Ok(seat_agent_mint(d, c, r)))),
+        verb("guest", "join <seat> --project P --room R --key PUBKEYFILE|leave <seat>|list", Guest),
         verb("account-select", "<account-id>", Answer(|d, c, r| Ok(seat_account_select(d, c, r)))),
     ]),
     ("lifecycle", &[
@@ -107,7 +111,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         }))),
         verb("autocompact", "--dry-run [--seat S] [--json]", Answer(|d, _, r| Ok(seat_autocompact(d, r)))),
         verb("supervise", "[FLAGS] [seats...]", Answer(|d, c, r| Ok(seat_supervise(d, c, r)))),
-        verb("restore-launch", "[--nul] -- <argv>", Answer(|d, c, r| Ok(restorelaunch::serve_words(d, c.request, r)))),
+        verb("restore-launch", "[--nul] -- <argv>", Answer(|d, c, r| Ok(restorelaunch::serve_words(d, c, r)))),
         verb("scrub-env", "", Answer(|_, c, r| Ok(crate::seatwords::seat_scrub_env(c, r)))),
     ]),
     ("a node", &[

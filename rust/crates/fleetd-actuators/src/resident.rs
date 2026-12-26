@@ -6,7 +6,7 @@ use fleetd_bones::tails::py_str;
 use fleetd_infra::install_kind::InstallKind;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ use fleetd_infra::json::truthy as py_truthy;
 use crate::fire::{FireHome, ScopePolicy};
 use crate::fire_cure::Fab;
 use fleetd_land::kinds::{Answer, Because, Change, ChangeId, Check, Landed, Oid, Proof, Refusal, TestId};
+use fleetd_land::desk::branch_of;
 use fleetd_land::heads::{told, OpenRed};
 use fleetd_land::log::{Ending, Entry, Event};
 
@@ -22,6 +23,9 @@ use fleetd_land::log::{Ending, Entry, Event};
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 /// One keyed machine DM: (seat, text, key).
 pub type Tell = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+
+/// The seat that keeps main, where one does.
+pub type Keeper = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub type Rooms = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 /// A room name to its file (`path_of`).
 pub type PathOf = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
@@ -884,8 +888,39 @@ impl FireInboxRowSub {
 
 /// The lane of a red of main itself begins with this, and its test follows; no branch can have such a name.
 pub(crate) const MAIN: &str = "main: ";
-/// And of a change the engine took out for a test: its author cures it on its own commits.
+/// And of a change that was taken out for its reds, by the engine or by a person: its author cures it on its own commits.
 pub(crate) const OUT: &str = "main: went out: ";
+
+/// And of a test that was red twice while the engine still looks for the change behind it; the commit its reds began on follows.
+const HUNTED: &str = "main: still hunted since ";
+
+/// Whether this cure begins before a change is named. Naming one took 212 to 2,078 s from the second red run on,
+/// 799 at the middle, and all four authors with a proven patch that day had begun their own cure by then.
+pub(crate) fn early(red: &LandRed) -> bool {
+    red.lane.starts_with(HUNTED)
+}
+
+/// The lane of the cure for what is red since this commit, before a change is named.
+fn hunted_since(commit: &str) -> String {
+    format!("{HUNTED}{}", commit.get(..12).unwrap_or(commit))
+}
+
+/// More tests than this red on one commit are a box or a load: of 22 such cures 2 would have been of a red that got
+/// a name.
+const HEAP: usize = 20;
+
+/// Every run a test was red in: the job, the commit and when.
+type Runs<'a> = HashMap<&'a TestId, Vec<(&'a str, &'a Oid, u64)>>;
+
+/// The commit on which the reds of a test that last until `until_ms` began, and when it was red the second time.
+fn began<'a>(runs: &[(&str, &'a Oid, u64)], until_ms: u64) -> Option<(&'a Oid, u64)> {
+    let runs = &runs[..runs.partition_point(|r| r.2 <= until_ms)];
+    let from = (1..runs.len()).rev().find(|&k| runs[k].2.saturating_sub(runs[k - 1].2) >= RED_BEFORE_MS).unwrap_or(0);
+    Some((runs.get(from)?.1, runs.get(from + 1).or(runs.get(from))?.2))
+}
+
+/// A test that was red so shortly before a change came in is not taken for that change's own red.
+const RED_BEFORE_MS: u64 = 2 * 3_600_000;
 
 /// How often the landing engine's log is looked at while it grows: a red's helper is due in minutes.
 const LOG_EVERY: Duration = Duration::from_secs(60);
@@ -893,70 +928,170 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The reds in the engine's log that owe a cure. Main's open true reds, one a test, or one for all tests a known change
 /// broke: red on main when asked again alone, and nothing went out for it. The engine's own reader judges that; what is shaky, cured or without an answer is not in its list.
 /// The tip is the first red head, the base the last green one, the seat the author of the change behind it, or of the first red
-/// where none was found. And each change that did not compile on its way in, or went out for a test and is not in again. A secret is its author's alone to take out.
+/// where none was found. And each change that did not compile on its way in, or went out for its reds, by the engine's hand or a person's, and is not in again. A secret is its author's alone to take out.
 fn reds_in(open: Vec<OpenRed>, log: &[Entry], seat_of: &mut dyn FnMut(&str, &str) -> String) -> Vec<LandRed> {
+    reds_in_since(open, log, None, seat_of)
+}
+
+fn reds_in_since(
+    open: Vec<OpenRed>,
+    log: &[Entry],
+    since: Option<i64>,
+    seat_of: &mut dyn FnMut(&str, &str) -> String,
+) -> Vec<LandRed> {
     let entered = |is: &dyn Fn(&Landed) -> bool| log.iter().rev().find_map(|e| if let Event::Landed(l) = &e.event { is(l).then_some(l) } else { None });
     // The engine says behind a name how sure it is of it.
     let name = |author: &str| author.split(" (").next().unwrap_or_default().to_owned();
-    let mut reds: Vec<LandRed> = Vec::new();
+    // Defer `seat_of` (which spawns `git log -1`) until after relanded rows are removed and `since` filtering runs.
+    let mut reds: Vec<(LandRed, Option<(String, String)>)> = Vec::new();
+    // Which landing brought each commit of main, and each test's reds there.
+    let line: HashMap<&Oid, usize> = log.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(&l.place.commit) } else { None }).enumerate().map(|(k, c)| (c, k)).collect();
+    let mut on_main: Runs<'_> = HashMap::new();
+    let mut heap: HashMap<&Oid, HashSet<&TestId>> = HashMap::new();
+    for e in log {
+        if let Event::Answered(Proof { check: Check::Test(t), answer: Answer::Failed, place, job, .. }) = &e.event {
+            if line.contains_key(&place.commit) {
+                on_main.entry(t).or_default().push((job, &place.commit, e.at_ms));
+                heap.entry(&place.commit).or_default().insert(t);
+            }
+        }
+    }
+    let since_of = |test: &TestId, until_ms: u64| on_main.get(test).and_then(|runs| began(runs, until_ms));
     for red in open {
+        // Red twice and still hunted: it does not wait for a name.
+        if red.ended.is_none() && red.fails >= 2 {
+            let Some((from, twice_ms)) = since_of(&red.test, u64::MAX).filter(|(from, _)| heap.get(from).is_none_or(|tests| tests.len() <= HEAP)) else { continue };
+            let (id, lane, at) = (id_of(&red.test), hunted_since(from.as_str()), (twice_ms / 1000) as i64);
+            let one = (id.clone(), red.job.clone(), at);
+            if let Some((same, _)) = reds.iter_mut().find(|(r, _)| r.lane == lane) {
+                same.each.push(one);
+                same.ids.push(id);
+                // Where all of them are red: the newest of the commits they were first red on.
+                if line.get(&red.first_red) > line.iter().find(|(c, _)| c.as_str() == same.tip).map(|(_, k)| k) {
+                    same.tip = red.first_red.as_str().to_owned();
+                }
+                continue;
+            }
+            reds.push((
+                LandRed {
+                    lane, tip: red.first_red.as_str().to_owned(), job: red.job, base: red.last_green.map(|g| g.as_str().to_owned()).unwrap_or_default(),
+                    ids: vec![id], at, there: true, each: vec![one], since: from.as_str().to_owned(), ..Default::default()
+                },
+                None,
+            ));
+            continue;
+        }
         let Some((Ending::NoChange | Ending::Held, ended_ms)) = red.ended else { continue };
+        let since = since_of(&red.test, ended_ms).map_or_else(String::new, |(from, _)| from.as_str().to_owned());
         let guilty = red.guilty.as_ref().and_then(|g| entered(&|l| l.change == *g));
         let behind = guilty.map_or(&red.first_red, |l| &l.place.commit);
         let author = entered(&|l| l.place.commit == *behind).map_or_else(String::new, |l| name(&l.author));
         let id = id_of(&red.test);
         // One change breaks many tests at once: one patch, one proof and one message for them all.
         let lane = guilty.map_or_else(|| format!("{MAIN}{}", <[String; 3]>::from(red.test).join(" ")), |l| format!("{MAIN}broken by {}", l.change.0));
-        if let Some(same) = reds.iter_mut().find(|r| r.lane == lane && r.tip == red.first_red.as_str()) {
+        if let Some((same, _)) = reds.iter_mut().find(|(r, _)| r.lane == lane && r.tip == red.first_red.as_str()) {
+            same.each.push((id.clone(), red.job, (ended_ms / 1000) as i64));
             same.ids.push(id);
             continue;
         }
-        reds.push(LandRed {
-            lane, tip: red.first_red.as_str().to_owned(), job: red.job,
-            seat: seat_of(behind.as_str(), &author),
-            guilty: guilty.map_or_else(String::new, |l| l.place.commit.as_str().to_owned()),
-            base: red.last_green.map(|g| g.as_str().to_owned()).unwrap_or_default(), ids: vec![id], at: (ended_ms / 1000) as i64, there: true, judged: String::new(),
-        });
+        let at = (ended_ms / 1000) as i64;
+        let each = vec![(id.clone(), red.job.clone(), at)];
+        reds.push((
+            LandRed {
+                lane, tip: red.first_red.as_str().to_owned(), job: red.job,
+                seat: String::new(),
+                guilty: guilty.map_or_else(String::new, |l| l.place.commit.as_str().to_owned()),
+                base: red.last_green.map(|g| g.as_str().to_owned()).unwrap_or_default(), ids: vec![id], at, there: true, each, since, ..Default::default()
+            },
+            Some((behind.as_str().to_owned(), author)),
+        ));
     }
     let mut asked: HashMap<&ChangeId, &Change> = HashMap::new();
-    let mut landed: HashMap<&ChangeId, &Landed> = HashMap::new();
-    let mut failed: HashMap<(&TestId, &Oid), &str> = HashMap::new();
-    // A change can go out for a red seen on a later head alone.
-    let mut seen_last: HashMap<&TestId, &str> = HashMap::new();
+    let mut landed: HashMap<&ChangeId, (&Landed, u64)> = HashMap::new();
+    // Every run each test was red in, where and when, in the log's order.
+    let mut failed: Runs<'_> = HashMap::new();
     for e in log {
         let at = (e.at_ms / 1000) as i64;
         match &e.event {
             Event::Asked(c) => drop(asked.insert(&c.id, c)),
             Event::Landed(l) => {
-                landed.insert(&l.change, l);
-                // It is in, or in again: its author waits for no cure any more.
-                reds.retain(|r| r.lane.strip_prefix(OUT).unwrap_or(&r.lane) != l.change.0);
+                landed.insert(&l.change, (l, e.at_ms));
+                // It is in, or in again: its author waits for no cure any more. What went out comes back whole with the next
+                // landing of its branch, whatever number that one has.
+                let in_again = |change: &str| branch_of(&ChangeId(change.to_owned())) == branch_of(&l.change);
+                reds.retain(|(r, _)| r.lane.strip_prefix(OUT).map_or(r.lane != l.change.0, |change| !in_again(change)));
             }
             Event::Answered(Proof { check: Check::Test(t), answer: Answer::Failed, place, job, .. }) => {
-                failed.insert((t, &place.commit), job);
-                seen_last.insert(t, job);
+                failed.entry(t).or_default().push((job, &place.commit, e.at_ms));
             }
             Event::Refused { change, author, why: Refusal::Red(proof) } => {
                 let (Check::Types(parts), Some(c)) = (&proof.check, asked.get(change)) else { continue };
-                reds.push(LandRed {
-                    lane: change.0.clone(), tip: c.tip.as_str().to_owned(), job: proof.job.clone(), seat: name(author), guilty: String::new(), base: proof.place.parent.as_str().to_owned(),
-                    ids: parts.iter().map(|p| format!("types:{p}")).collect(), at, there: false, judged: proof.place.commit.as_str().to_owned(),
-                });
+                reds.push((
+                    LandRed {
+                        lane: change.0.clone(), tip: c.tip.as_str().to_owned(), job: proof.job.clone(), seat: name(author), guilty: String::new(), base: proof.place.parent.as_str().to_owned(),
+                        ids: parts.iter().map(|p| format!("types:{p}")).collect(), at, judged: proof.place.commit.as_str().to_owned(), ..Default::default()
+                    },
+                    None,
+                ));
             }
-            Event::TakenOut { change, because: Because::Test(test), .. } => {
-                let Some(l) = landed.get(change) else { continue };
-                let own = failed.get(&(test, &l.place.commit));
-                let job = own.or_else(|| seen_last.get(test)).map_or_else(String::new, |j| (*j).to_owned());
-                reds.push(LandRed {
-                    lane: format!("{OUT}{}", change.0), tip: l.place.commit.as_str().to_owned(), there: own.is_some(), job,
-                    seat: seat_of(l.place.commit.as_str(), &name(&l.author)), guilty: l.place.commit.as_str().to_owned(),
-                    base: l.place.parent.as_str().to_owned(), ids: vec![id_of(test)], at, judged: String::new(),
+            Event::TakenOut { change, because, reds: beside, .. } => {
+                let Some((l, in_at)) = landed.get(change) else { continue };
+                // The engine takes a change out for one test. A person says why in words, and the engine writes beside them the
+                // tests that were red then and may be of this change; with none there, the reason was another one.
+                let mut tests: Vec<&TestId> = match because {
+                    Because::Test(test) => vec![test],
+                    Because::Word { .. } => beside.iter().collect(),
+                };
+                // Of several, one that was red shortly before this change came may be another's, and no patch here would turn it.
+                // A red of hours ago says nothing: 644 tests were red together that morning.
+                let runs = |t: &TestId| failed.get(t).map_or(&[][..], Vec::as_slice);
+                let new: Vec<&TestId> = tests.iter().copied().filter(|t| !runs(t).iter().any(|(_, _, at_ms)| (in_at.saturating_sub(RED_BEFORE_MS)..*in_at).contains(at_ms))).collect();
+                if !new.is_empty() {
+                    tests = new;
+                }
+                // A cure reads the words of one run: the one that shows most of these reds, the landing's own before a later
+                // head's, then the newest. The reds that run does not show are asked when the change comes back.
+                let mut shown: HashMap<&str, (BTreeSet<&TestId>, bool, u64)> = HashMap::new();
+                for test in &tests {
+                    for (job, commit, at_ms) in runs(test).iter().filter(|(_, _, at_ms)| at_ms >= in_at) {
+                        let run = shown.entry(job).or_default();
+                        run.0.insert(test);
+                        run.1 |= **commit == l.place.commit;
+                        run.2 = run.2.max(*at_ms);
+                    }
+                }
+                let best = shown.into_iter().max_by_key(|(job, (reds, own, at_ms))| (reds.len(), *own, *at_ms, *job));
+                let (job, own) = best.map_or_else(Default::default, |(job, (reds, own, _))| {
+                    tests.retain(|t| reds.contains(t));
+                    (job.to_owned(), own)
                 });
+                if tests.is_empty() {
+                    continue;
+                }
+                reds.push((
+                    LandRed {
+                        lane: format!("{OUT}{}", change.0), tip: l.place.commit.as_str().to_owned(), there: own, job,
+                        seat: String::new(), guilty: l.place.commit.as_str().to_owned(),
+                        base: l.place.parent.as_str().to_owned(), ids: tests.iter().map(|t| id_of(t)).collect(), at,
+                        since: tests.first().and_then(|t| since_of(t, e.at_ms)).map_or_else(String::new, |(from, _)| from.as_str().to_owned()), ..Default::default()
+                    },
+                    Some((l.place.commit.as_str().to_owned(), name(&l.author))),
+                ));
             }
             _ => {}
         }
     }
-    reds
+    // What has a name, or stands at the door, goes first.
+    reds.sort_by_key(|(r, _)| early(r));
+    reds.into_iter()
+        .filter(|(r, _)| since.is_none_or(|cutoff| r.at >= cutoff))
+        .map(|(mut r, lookup)| {
+            if let Some((sha, author)) = lookup {
+                r.seat = seat_of(&sha, &author);
+            }
+            r
+        })
+        .collect()
 }
 
 /// Who is behind a commit, by the commit and the name it entered under: each is asked of git once.
@@ -1026,6 +1161,118 @@ pub fn land_red_trajectory_id(lane: &str, tip: &str) -> String {
     )
 }
 
+/// The id of this very cure of its red: the red's own for the first, one more for each after it.
+fn cure_id(red: &LandRed) -> String {
+    let tip = if early(red) { &red.since } else { &red.tip };
+    match red.nth {
+        0 => land_red_trajectory_id(&red.lane, tip),
+        n => land_red_trajectory_id(&format!("{}\n{n}", red.lane), tip),
+    }
+}
+
+/// Whether a cure's goal names this test.
+fn goal_names(goal: &str, test: &str) -> bool {
+    [", ", "; run "].iter().any(|end| goal.contains(&format!("{test}{end}")))
+}
+
+/// The cure of these very tests that began before their change was named.
+fn before_the_name(red: &LandRed, home: &FireHome) -> Option<String> {
+    if red.since.is_empty() || early(red) {
+        return None;
+    }
+    let of = |nth| cure_id(&LandRed { lane: hunted_since(&red.since), nth, since: red.since.clone(), ..Default::default() });
+    (0..CURES_A_CHANGE).map(of).find(|id| home.read_record(id).ok().flatten().is_some_and(|r| red.ids.iter().all(|test| goal_names(&r.goal, test))))
+}
+
+/// Whether that cure is on its way still. One that a restart cut is not begun again, for its red has another name now.
+fn still_runs(home: &FireHome, id: &str) -> bool {
+    let young = |r: crate::fire::TrajectoryRecord| r.created_ts + crate::fire_cure::ANSWER_S + 60 > crate::now_secs();
+    cure_due(home, id) && home.read_record(id).ok().flatten().is_some_and(young)
+}
+
+/// Its patch, for the author of the change that is named now: written where this red's own would be, with the main it was proven
+/// on. None where it had none, or main no longer takes it: this red has its own cure then.
+// writes: fleet's own
+fn handed_on(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, main: Option<(PathBuf, String)>) -> Option<crate::fire_cure::Verdict> {
+    let from = before_the_name(red, home)?;
+    let events = home.log_ledger(&from).verify_and_read().ok()?;
+    let had = &events.iter().rev().find(|e| e.kind == "cure_red")?.payload;
+    let word = |key: &str| had[key].as_str().unwrap_or_default().to_owned();
+    let (patch, dir) = (word("patch"), home.traj_dir(id).join("files"));
+    std::fs::create_dir_all(&dir).ok()?;
+    crate::atomic_write(&dir.join("patch.diff"), patch.as_bytes(), true).ok()?;
+    if !crate::fire_cure::still_fits(red, &PathBuf::from(text_setting(setting, "fire.repo")), &dir.join("patch.diff"), &dir, main) {
+        return None;
+    }
+    let (job, red_job, on) = (word("job"), word("red_job"), word("on"));
+    home.record_event(id, "cure_red", json!({"note": "proven before its change was named", "of": from, "patch": patch, "job": job, "red_job": red_job, "on": on}), crate::now_secs()).ok()?;
+    Some(crate::fire_cure::Verdict::Patch { patch, job, red_job, on })
+}
+
+/// Who hears of a proven patch before a change is named.
+enum Hears {
+    /// A change is named by now: its author, from the cure under that name.
+    TheNamed,
+    /// The author of this one, the newest on main since the last green that touched a file of the patch.
+    Likely { seat: String, change: String },
+    TheKeeper,
+}
+
+/// Of 16 patches this loop proved before their change was named the newest that shares a file was the named one 12
+/// times, another once, and none 3 times. The newest that touched the test's crate, or one it builds against, was
+/// right on none of those, and wrong 11 times of 13 over all reds without one that shares a file: it is not asked.
+fn hears(red: &LandRed, patch: &str, home: &FireHome, setting: &Setting) -> Hears {
+    let Some(fleet_home) = home.root().parent().and_then(Path::parent) else { return Hears::TheKeeper };
+    let repo = PathBuf::from(text_setting(setting, "fire.repo"));
+    let files: HashSet<&str> = patch.lines().filter_map(|l| l.strip_prefix("--- a/").or_else(|| l.strip_prefix("+++ b/"))).collect();
+    let mut likely = Hears::TheKeeper;
+    for path in engine_logs(fleet_home, setting, &repo) {
+        // fail-open-allow: a log that does not read names nobody, and the keeper hears.
+        let Some(log) = told(&path, None).ok().flatten() else { continue };
+        let open: Vec<&OpenRed> = log.open.iter().filter(|r| red.ids.contains(&id_of(&r.test))).collect();
+        if open.iter().any(|r| r.guilty.is_some()) {
+            return Hears::TheNamed;
+        }
+        let shares = |l: &&Landed| l.undoes.is_none() && open.iter().any(|r| r.suspects.contains(&l.change)) && l.touched.paths.iter().any(|p| files.contains(p.as_str()));
+        if let Some(l) = log.rows.iter().rev().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None }).find(shares) {
+            let seat = asked_once(&repo)(l.place.commit.as_str(), &l.author);
+            if !seat.is_empty() {
+                likely = Hears::Likely { seat, change: l.change.0.clone() };
+            }
+        }
+    }
+    likely
+}
+
+/// How many cures one change on main gets.
+const CURES_A_CHANGE: usize = 3;
+
+fn owing(reds: &[LandRed], home: &FireHome) -> Vec<LandRed> {
+    let next = |red: &LandRed| -> Option<LandRed> {
+        let mut left = red.each.clone();
+        for nth in 0..CURES_A_CHANGE {
+            let ids: Vec<String> = left.iter().map(|(id, ..)| id.clone()).collect();
+            let this = match left.iter().max_by_key(|(_, _, at)| at) {
+                Some((_, job, at)) if nth > 0 => LandRed { nth, ids, job: job.clone(), at: *at, ..red.clone() },
+                Some(_) => red.clone(),
+                None => return None,
+            };
+            let id = cure_id(&this);
+            let Ok(Some(record)) = home.read_record(&id) else { return Some(this) };
+            let had: Vec<(String, String, i64)>;
+            (had, left) = left.into_iter().partition(|(id, ..)| goal_names(&record.goal, id));
+            if cure_due(home, &id) {
+                // Begun and not at its end: it goes on with the tests it began with.
+                let (_, job, at) = had.iter().max_by_key(|(_, _, at)| at)?.clone();
+                let ids = had.into_iter().map(|(id, ..)| id).collect();
+                return Some(if nth > 0 { LandRed { ids, job, at, ..this } } else { LandRed { ids, ..this } });
+            }
+        }
+        None
+    };
+    reds.iter().filter_map(|red| if red.each.is_empty() { Some(red.clone()) } else { next(red) }).collect()
+}
+
 /// The cure's goal, as its record carries it: the red, its gate job, the arm it asks and what makes a patch an offer.
 /// The context the model reads is built when the step runs (fire_cure.rs `build_context`) and kept beside the record
 /// as `files/context.txt`.
@@ -1041,12 +1288,11 @@ pub fn land_red_goal(red: &LandRed, model: &str) -> String {
     )
 }
 
-/// The model a cure's request names: the one `console.voice_front_model` gives for the endpoint the cure asks
-/// (`console.voice_front_url`), else the local Qwen4. Never `fire.default_model`: that is a trajectory's paid arm, and
-/// an endpoint that honours names would bill it.
+/// The model a cure's request names: the one `fire.cure_model` gives, else the local Qwen4. Never `fire.default_model`: that
+/// is a trajectory's paid arm, and an endpoint that honours names would bill it.
 pub fn cure_arm(setting: &Setting) -> String {
-    let named = text_setting(setting, "console.voice_front_model");
-    if named.is_empty() { crate::fire::LOCAL_MODEL_ARM.to_owned() } else { named }
+    let route = text_setting(setting, "fire.cure_model");
+    route.splitn(3, ':').nth(2).map(str::trim).filter(|model| !model.is_empty()).unwrap_or(crate::fire::LOCAL_MODEL_ARM).to_owned()
 }
 
 pub fn cure_bridge(setting: &Setting, fire_root: &Path) -> Result<PathBuf, String> {
@@ -1113,12 +1359,17 @@ impl LandRedSub {
         if !self.on(setting) {
             return None;
         }
+        let owed = owing(reds, home);
         let mut newest: HashSet<&str> = HashSet::new();
-        let mut reds: Vec<&LandRed> = reds.iter().rev().filter(|r| since.is_none_or(|since| r.at >= since && newest.insert(&r.lane))).collect();
+        let mut reds: Vec<&LandRed> = owed.iter().rev().filter(|r| since.is_none_or(|since| r.at >= since && newest.insert(&r.lane))).collect();
         reds.reverse();
         let mut ids: Vec<String> = Vec::new();
         for red in reds {
-            let id = land_red_trajectory_id(&red.lane, &red.tip);
+            let id = cure_id(red);
+            // Begun before the name and not at its end: what comes of that is this one's answer, sooner than a second cure's.
+            if before_the_name(red, home).is_some_and(|before| still_runs(home, &before)) {
+                continue;
+            }
             if !ids.contains(&id) && cure_due(home, &id) {
                 ids.push(id);
             }
@@ -1136,8 +1387,8 @@ impl LandRedSub {
         let wanted: HashSet<&str> = key.split_whitespace().collect();
         let mut seen: HashSet<String> = HashSet::new();
         let mut answers = Vec::new();
-        for red in reds {
-            let id = land_red_trajectory_id(&red.lane, &red.tip);
+        for red in &owing(reds, home) {
+            let id = cure_id(red);
             if !wanted.contains(id.as_str()) || !seen.insert(id.clone()) {
                 continue;
             }
@@ -1200,7 +1451,18 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
     if let Err(e) = start_cure_record(red, id, home, setting) {
         return Some(Err(e));
     }
-    let arm = cure_arm(setting);
+    // Before a name nothing is said but the one row of a patch.
+    let (aloud, silent): (&Tell, Tell) = (tell, Arc::new(|_, _, _| Ok(())));
+    let tell = if early(red) { &silent } else { aloud };
+    let logs = home.root().parent().and_then(Path::parent).map_or_else(Vec::new, |fleet_home| engine_logs(fleet_home, setting, &PathBuf::from(text_setting(setting, "fire.repo"))));
+    // What lands last is main: a take-out lands too.
+    let main = || {
+        logs.iter().find_map(|path| {
+            let log = told(path, None).ok()??;
+            let head = log.rows.iter().rev().find_map(|e| if let Event::Landed(l) = &e.event { Some(l.place.commit.as_str().to_owned()) } else { None })?;
+            Some((path.with_extension(""), head))
+        })
+    };
     let events = home.log_ledger(id).verify_and_read().unwrap_or_default();
     // A verdict a restart cut before its tell is told, not cured again.
     let kept = events.iter().rev().find_map(|e| match e.kind.as_str() {
@@ -1208,6 +1470,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
             patch: e.payload["patch"].as_str().unwrap_or_default().to_owned(),
             job: e.payload["job"].as_str().unwrap_or_default().to_owned(),
             red_job: e.payload["red_job"].as_str().unwrap_or_default().to_owned(),
+            on: e.payload["on"].as_str().unwrap_or_default().to_owned(),
         }),
         "cure_no" => Some(crate::fire_cure::Verdict::No(e.payload["why"].as_str().unwrap_or_default().to_owned())),
         _ => None,
@@ -1228,27 +1491,38 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         let _ = home.record_event(id, BEGUN, json!({"by": by, "seat": red.seat, "ok": told.is_ok(), "error": told.err()}), now);
         by
     });
-    let verdict = match kept {
+    let verdict = match kept.or_else(|| if over() { None } else { handed_on(red, id, home, setting, main()) }) {
         Some(v) => v,
         None => {
             let env = crate::fire_cure::CureEnv {
                 repo: text_setting(setting, "fire.repo"),
-                url: text_setting(setting, "console.voice_front_url"),
-                arm,
-                bridge: cure_bridge(setting, home.root()),
-                cfg: crate::fire::FireConfig::read(|key| setting(key)),
-                fab,
-                home,
-                stores: match home.root().parent().and_then(Path::parent) {
-                    Some(fleet_home) if !red.judged.is_empty() => engine_logs(fleet_home, setting, &PathBuf::from(text_setting(setting, "fire.repo"))).iter().map(|log| log.with_extension("")).collect(),
-                    _ => Vec::new(),
+                // The fire home sits under fleet's own folder, and the seats' records beside it.
+                door: match (text_setting(setting, "fire.cure_model"), home.root().parent()) {
+                    (route, Some(global)) if !route.is_empty() => crate::superfan::seat_door(global, &global.join("fleetd-front"), &route),
+                    _ => Err("it is empty".into()),
                 },
+                bridge: cure_bridge(setting, home.root()),
+                cfg: {
+                    let mut cfg = crate::fire::FireConfig::read(|key| setting(key));
+                    if early(red) {
+                        // Some 95 a day begin so: a quarter of the day's cures stays for what is named or stands at the door.
+                        cfg.cures_per_day = cfg.cures_per_day / 4 * 3;
+                    }
+                    cfg
+                },
+                fab,
+                // On unless it says off.
+                rooms: setting("fire.prove_in_rooms") != json!(false),
+                home,
+                stores: logs.iter().map(|log| log.with_extension("")).collect(),
+                main: &main,
                 begin: &begin,
                 over: &over,
             };
-            let mut verdict = crate::fire_cure::cure(red, id, &env);            if let crate::fire_cure::Verdict::Patch { job, .. } = &verdict {
+            let mut verdict = crate::fire_cure::cure(red, id, &env);
+            if let crate::fire_cure::Verdict::Patch { job, .. } = &verdict {
                 if over() {
-                    verdict = crate::fire_cure::Verdict::No(format!("{} (its patch was proven by Fab job {job})", crate::fire_cure::TOO_LATE));
+                    verdict = crate::fire_cure::Verdict::No(format!("{} (its patch was proven by {})", crate::fire_cure::TOO_LATE, crate::fire_cure::run_name(job)));
                 }
             }
             // Held is no end: the red is due again once the stop is lifted. An author who was promised an answer is told of it.
@@ -1263,8 +1537,8 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
             }
             let ts = crate::now_secs();
             let recorded = match &verdict {
-                crate::fire_cure::Verdict::Patch { patch, job, red_job } => {
-                    home.record_event(id, "cure_red", json!({"note": "a patch the Fab job proved", "patch": patch, "job": job, "red_job": red_job}), ts)
+                crate::fire_cure::Verdict::Patch { patch, job, red_job, on } => {
+                    home.record_event(id, "cure_red", json!({"note": "a proven patch", "patch": patch, "job": job, "red_job": red_job, "on": on}), ts)
                 }
                 crate::fire_cure::Verdict::No(why) => home.record_event(id, "cure_no", json!({"why": why}), ts),
                 crate::fire_cure::Verdict::Unready(why) | crate::fire_cure::Verdict::Held(why) => {
@@ -1293,12 +1567,29 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         crate::fire_cure::Verdict::No(why) => leave_word(red, id, home, setting, &format!("no patch for this red: {why}")),
         _ => {}
     }
+    // Before a name there is one row at most, of a patch: to the author of the likely change, else to the seat that keeps main.
+    let (mut red, mut kept_quiet, mut likely) = (red.clone(), None, String::new());
+    if early(&red) {
+        match &verdict {
+            crate::fire_cure::Verdict::Patch { patch, .. } => match hears(&red, patch, home, setting) {
+                Hears::TheNamed => kept_quiet = Some("a change is named by now"),
+                Hears::Likely { seat, change } => {
+                    likely = format!("\nTo you because {change} is the newest on main since the last green that touched a file of this patch; no change is named yet. If another is, you hear it.");
+                    red.seat = seat;
+                }
+                Hears::TheKeeper => {}
+            },
+            _ => kept_quiet = Some("no patch, and no change is named"),
+        }
+    }
+    let red = &red;
     let mut text = crate::fire_cure::verdict_text(red, &verdict, &patch_path).unwrap_or_default();
     let mut read_first = None;
     if let crate::fire_cure::Verdict::Patch { patch, .. } = &verdict {
         let repo = PathBuf::from(text_setting(setting, "fire.repo"));
         let at = crate::fire_cure::cured_at(&repo, red);
         read_first = crate::fire_cure::read_first(patch, &|path| crate::fire_cure::text_at(&repo, at, path));
+        text.push_str(&likely);
         text.push_str(&crate::fire_cure::reading(read_first.as_deref()));
     }
     let said = match &verdict {
@@ -1306,9 +1597,42 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         crate::fire_cure::Verdict::No(why) => format!("no: {why}"),
         crate::fire_cure::Verdict::Unready(why) | crate::fire_cure::Verdict::Held(why) => why.clone(),
     };
-    let told = if red.seat.is_empty() { Err("the red's row names no seat to tell".to_owned()) } else { tell(&red.seat, &text, id) };
-    let _ = home.record_event(id, "told", json!({"seat": red.seat, "ok": told.is_ok(), "error": told.as_ref().err(), "verdict": said, "read_first": read_first}), crate::now_secs());
+    // Chat keeps the newest row under one head (fleetd-chat delivery.rs STATE_HEADS): the one sent before the name is brought up to date.
+    let head = format!("[main red {}]", red.since.get(..12).unwrap_or(&red.since));
+    let first = before_the_name(red, home).and_then(|before| {
+        // fail-open-allow: a record that does not read has told nobody.
+        let rows = home.log_ledger(&before).verify_and_read().unwrap_or_default();
+        let to = rows.iter().find(|e| e.kind == "told" && e.payload["ok"] == true && e.payload["quiet"].is_null())?.payload["seat"].as_str()?.to_owned();
+        Some((before, to))
+    });
+    let told = if kept_quiet.is_some() {
+        Ok(())
+    } else if red.seat.is_empty() {
+        Err("the red's row names no seat to tell".to_owned())
+    } else if early(red) {
+        aloud(&red.seat, &format!("{head} {text}"), id)
+    } else if first.as_ref().is_some_and(|(_, to)| *to == red.seat) {
+        tell(&red.seat, &format!("{head} {text}"), id)
+    } else {
+        tell(&red.seat, &text, id)
+    };
+    if let Some((before, to)) = first.filter(|(_, to)| told.is_ok() && *to != red.seat) {
+        let _ = tell(&to, &format!("{head} [FYI] cure-a-red: the change is named now, {}, and @{} has the word. Nothing to do here.", red.lane, red.seat), &format!("{before}-named"));
+    }
+    let _ = home.record_event(id, "told", json!({"seat": red.seat, "ok": told.is_ok(), "error": told.as_ref().err(), "verdict": said, "read_first": read_first, "quiet": kept_quiet}), crate::now_secs());
     Some(told.map(|_| format!("{id}: {said}")).map_err(|e| format!("{id}: {said}; the tell failed: {e}")))
+}
+
+/// Shared state between the bones clock tick and the background land-log scanner (`fire-cure-red-scan`),
+/// so cold or delta scans of multi-hundred-MB landing logs never block the single-threaded bones clock.
+#[derive(Default)]
+struct LandRedScan {
+    reds: Vec<LandRed>,
+    read: BTreeMap<PathBuf, (u64, Vec<LandRed>)>,
+    looked: Option<std::time::Instant>,
+    strange: bool,
+    scanning: bool,
+    last_err: Option<String>,
 }
 
 /// `timer:kernel:sub:fire-cure-red-land`'s body: the landing engine's reds in, each owed cure run beside the
@@ -1321,44 +1645,85 @@ struct LandRedSubBody {
     poll: Duration,
     fab: Arc<dyn Fab>,
     tell: Tell,
+    keeper: Keeper,
     /// The reds whose cure runs now: a pass starts none of these again.
     inflight: Arc<Mutex<HashSet<String>>>,
-    /// The engine's reds as last read, by log with the entry that comes next there, and when those were looked at.
-    reds: Vec<LandRed>,
-    read: BTreeMap<PathBuf, (u64, Vec<LandRed>)>,
-    looked: Option<std::time::Instant>,
-    /// The logs held rows of a newer engine then.
-    strange: bool,
+    /// The engine's reds as last read off the clock thread, by log with the entry that comes next there.
+    scan: Arc<(Mutex<LandRedScan>, std::sync::Condvar)>,
 }
 
 impl LandRedSubBody {
-    fn read_reds(&mut self) -> Result<(), String> {
+    /// Schedules an off-thread refresh of the landing engine's reds when due and returns immediately on the clock
+    /// thread. Returns `Ok(true)` while a background scan is in flight so the caller can re-wake promptly once done.
+    fn read_reds(&mut self) -> Result<bool, String> {
         let repo = PathBuf::from(text_setting(&self.setting, "fire.repo"));
-        if repo.as_os_str().is_empty() || self.looked.is_some_and(|at| at.elapsed() < LOG_EVERY) {
-            return Ok(());
+        if repo.as_os_str().is_empty() {
+            return Ok(false);
         }
-        self.looked = Some(std::time::Instant::now());
-        let paths = engine_logs(&self.fleet_home, &self.setting, &repo);
-        self.read.retain(|path, _| paths.contains(path));
-        let (mut strange, mut unread) = (self.strange, None);
-        for path in &paths {
-            let log = match told(path, self.read.get(path).map(|r| r.0)) {
-                Ok(Some(log)) => log,
-                Ok(None) => continue,
-                Err(why) => {
-                    unread = Some(why.0);
-                    continue;
+        let mut scan = hold(&self.scan.0);
+        if let Some(why) = scan.last_err.take() {
+            return Err(why);
+        }
+        if scan.scanning {
+            return Ok(true);
+        }
+        if scan.looked.is_some_and(|at| at.elapsed() < LOG_EVERY) {
+            return Ok(false);
+        }
+        scan.scanning = true;
+        let prev_read: BTreeMap<PathBuf, u64> = scan.read.iter().map(|(p, (seq, _))| (p.clone(), *seq)).collect();
+        let prev_strange = scan.strange;
+        drop(scan);
+
+        let fleet_home = self.fleet_home.clone();
+        let setting = Arc::clone(&self.setting);
+        let shared = Arc::clone(&self.scan);
+        let spawned = std::thread::Builder::new().name("fire-cure-red-scan".into()).spawn(move || {
+            fleetd_infra::dutyio::fold("fire-cure-red-scan", || {
+                let paths = engine_logs(&fleet_home, &setting, &repo);
+                let since = crate::now_secs() as i64 - CURE_FRESH_S;
+                let (mut strange, mut unread) = (prev_strange, None);
+                let mut updated: Vec<(PathBuf, u64, Vec<LandRed>)> = Vec::new();
+                for path in &paths {
+                    let log = match told(path, prev_read.get(path).copied()) {
+                        Ok(Some(log)) => log,
+                        Ok(None) => continue,
+                        Err(why) => {
+                            unread = Some(why.0);
+                            continue;
+                        }
+                    };
+                    // Said when the first one comes, not again with every row after it.
+                    if let Some(passed) = log.strange.filter(|_| !std::mem::replace(&mut strange, true)) {
+                        eprintln!("{}: {passed}", path.display());
+                    }
+                    updated.push((
+                        path.clone(),
+                        log.next_seq,
+                        reds_in_since(log.open, &log.rows, Some(since), &mut asked_once(&repo)),
+                    ));
                 }
-            };
-            // Said when the first one comes, not again with every row after it.
-            if let Some(passed) = log.strange.filter(|_| !std::mem::replace(&mut strange, true)) {
-                eprintln!("{}: {passed}", path.display());
+                let mut scan = hold(&shared.0);
+                scan.read.retain(|path, _| paths.contains(path));
+                for (path, next_seq, reds) in updated {
+                    scan.read.insert(path, (next_seq, reds));
+                }
+                scan.strange = strange;
+                scan.reds = paths.iter().filter_map(|p| scan.read.get(p)).flat_map(|r| r.1.iter().cloned()).collect();
+                scan.looked = Some(std::time::Instant::now());
+                scan.last_err = unread;
+                scan.scanning = false;
+                shared.1.notify_all();
+            });
+        });
+        match spawned {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                hold(&self.scan.0).scanning = false;
+                self.scan.1.notify_all();
+                Err(format!("a land-red scan thread did not start: {e}"))
             }
-            self.read.insert(path.clone(), (log.next_seq, reds_in(log.open, &log.rows, &mut asked_once(&repo))));
         }
-        self.strange = strange;
-        self.reds = paths.iter().filter_map(|p| self.read.get(p)).flat_map(|r| r.1.iter().cloned()).collect();
-        unread.map_or(Ok(()), Err)
     }
 }
 
@@ -1381,11 +1746,17 @@ impl LandRedSubBody {
         if !py_truthy(&(self.setting)("fire.cure_red")) {
             return Outcome::Unchanged;
         }
-        if let Err(why) = self.read_reds() {
-            return Outcome::Failed(format!("main's reds did not read: {why}"));
+        let scanning = match self.read_reds() {
+            Ok(scanning) => scanning,
+            Err(why) => return Outcome::Failed(format!("main's reds did not read: {why}")),
+        };
+        if scanning {
+            ctx.wake_in(self.poll.min(Duration::from_millis(50)));
         }
+        let reds = hold(&self.scan.0).reds.clone();
         let since = secs(ctx.now) as i64 - CURE_FRESH_S;
-        let Some(key) = LandRedSub::new().predicate(&self.reds, &self.home, &self.setting, Some(since)) else { return Outcome::Unchanged };
+        let Some(key) = LandRedSub::new().predicate(&reds, &self.home, &self.setting, Some(since)) else { return Outcome::Unchanged };
+        let reds = owing(&reds, &self.home);
         let mut started = 0;
         for id in key.split_whitespace() {
             let mut inflight = hold(&self.inflight);
@@ -1395,7 +1766,11 @@ impl LandRedSubBody {
             if inflight.contains(id) {
                 continue;
             }
-            let Some(red) = self.reds.iter().rev().find(|r| land_red_trajectory_id(&r.lane, &r.tip) == id).cloned() else { continue };
+            let Some(mut red) = reds.iter().rev().find(|r| cure_id(r) == id).cloned() else { continue };
+            // One place stays free for what has a name or stands at the door.
+            if early(&red) && inflight.len() + 1 >= CURES_IN_FLIGHT {
+                continue;
+            }
             if let Err(e) = start_cure_record(&red, id, &self.home, &self.setting) {
                 return Outcome::Failed(e);
             }
@@ -1403,9 +1778,12 @@ impl LandRedSubBody {
             drop(inflight);
             let (home, setting, fab, tell, inflight) =
                 (Arc::clone(&self.home), Arc::clone(&self.setting), Arc::clone(&self.fab), Arc::clone(&self.tell), Arc::clone(&self.inflight));
-            let id_owned = id.to_owned();
+            let (id_owned, keeper) = (id.to_owned(), Arc::clone(&self.keeper));
             let spawned = std::thread::Builder::new().name("fire-cure-red".into()).spawn(move || {
                 fleetd_infra::dutyio::fold("fire-cure-red", || {
+                    if early(&red) {
+                        red.seat = keeper().unwrap_or_default();
+                    }
                     let _ = cure_and_tell(&red, &id_owned, &home, &setting, fab.as_ref(), &tell);
                 });
                 hold(&inflight).remove(&id_owned);
@@ -1695,11 +2073,13 @@ pub const EXPERT_EXPIRE_JOB: &str = "timer:pass:expert-expire";
 pub struct ExpertExpire {
     setting: Setting,
     dir: PathBuf,
+    /// Where the seat records lie, for the awake experts the pass stops.
+    state_root: PathBuf,
 }
 
 impl ExpertExpire {
-    pub fn new(setting: Setting, dir: PathBuf, _now: f64) -> Self {
-        Self { setting, dir }
+    pub fn new(setting: Setting, dir: PathBuf, state_root: PathBuf) -> Self {
+        Self { setting, dir, state_root }
     }
 
     fn expire_idle(&self, now: f64) -> Result<(Vec<Value>, bool), String> {
@@ -1720,6 +2100,10 @@ impl Body for ExpertExpire {
         let every = num(&self.setting, "experts.expire_every_s", 300.0).max(1.0);
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
         let now = secs(ctx.now);
+        // Awake experts past their window first: a stop that fails is the pass's failure, said, and tried next time.
+        if let Err(e) = fleetd_seats::duty::sleep_ended_experts(&self.dir, &self.state_root, now) {
+            return Outcome::Failed(e);
+        }
         match self.expire_idle(now) {
             Ok((expired, _)) => {
                 let archived = expired.iter().filter(|e| e["archived"] == json!(true)).count() as u64;
@@ -1748,7 +2132,14 @@ pub struct Resident {
     pub path_of: PathOf,
     /// A served seat's inbox state dir.
     pub inbox_state: InboxState,
+    /// Asks the landing engine whether a patched commit builds. None: this front signs no such order.
+    pub try_out: Option<crate::fire_cure::TryOut>,
+    /// The seat that hears of a cured red of main where no change is named and no landing shares a file with the patch.
+    pub keeper: Keeper,
     pub experts_dir: PathBuf,
+    /// The front's seat-register state root (`<global>/fleetd-front`), where live seat records lie for `ExpertExpire`
+    /// to stop awake experts past their window (distinct from `bones.state_root()`, which is `<global>`).
+    pub seats_state_root: PathBuf,
 }
 
 /// Every ledger job whose setting says it should run but whose body is not mounted, one line each:
@@ -1960,19 +2351,17 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
         "fire-cure-red-land",
         Vec::new(),
         Some(poll),
-        "one cure-a-red trajectory per open true red of main the landing engine found no guilty change for, while fire.cure_red is on",
+        "one cure-a-red trajectory per red of main at its second red run, and per red whose change is named, while fire.cure_red is on",
         Box::new(LandRedSubBody {
             fleet_home: r.experts_dir.parent().unwrap_or(&r.experts_dir).to_path_buf(),
             home: Arc::clone(&fire_home),
             setting: Arc::clone(&r.setting),
             poll,
-            fab: Arc::new(crate::fire_cure::FabCli),
+            fab: r.try_out.clone().map_or_else(|| Arc::new(crate::fire_cure::FabCli) as Arc<dyn Fab>, |ask| Arc::new(crate::fire_cure::WithEngine(ask))),
             tell: Arc::clone(&r.tell),
+            keeper: Arc::clone(&r.keeper),
             inflight: Arc::new(Mutex::new(HashSet::new())),
-            reds: Vec::new(),
-            read: BTreeMap::new(),
-            looked: None,
-            strange: false,
+            scan: Arc::new((Mutex::new(LandRedScan::default()), std::sync::Condvar::new())),
         }),
     )?;
 
@@ -1982,11 +2371,11 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
         "expert-expire",
         vec![Input::File(r.experts_dir.join("session-experts.json"))],
         Some(fleetd_infra::time::safe_duration_secs(num(&r.setting, "experts.expire_every_s", 300.0).max(1.0))),
-        "warm experts idle past experts.idle_expire_s archived, every experts.expire_every_s",
+        "awake experts past their window stopped, warm ones idle past experts.idle_expire_s archived, every experts.expire_every_s",
         Box::new(ExpertExpire::new(
             Arc::clone(&r.setting),
             r.experts_dir.clone(),
-            secs(now_system_time()),
+            r.seats_state_root.clone(),
         )),
     )?;
 
@@ -1997,20 +2386,8 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
 mod red_over_cache_tests {
     use super::*;
 
-    /// danger: stuck: red_over re-reading the entire 218 MB landing log on every cure check burns >450 MB per red cure; shared incremental RedLog must read only appended deltas and still surface new rows immediately.
-    #[test]
-    fn red_over_reuses_incremental_red_log_and_sees_appended_land() {
-        let root = std::env::temp_dir().join(format!("fleet-red-over-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let fleet_home = root.join("fleet");
-        let repo = root.join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = https://example.com/org/proj.git\n").unwrap();
-        let home = FireHome::open(fleet_home.join("experts/fire")).unwrap();
-        let log_path = fleetd_land::desk::log_of(&fleet_home, "proj");
+    fn seed_4mb_beat_log(log_path: &Path) {
         std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
-
         let mut buf = String::with_capacity(4_500_000);
         let pad_msg = "x".repeat(80);
         for seq in 1..=30_000u64 {
@@ -2023,7 +2400,22 @@ mod red_over_cache_tests {
             buf.push('\n');
         }
         assert!(buf.len() > 4 * 1024 * 1024, "seeded land log must exceed 4 MiB, got {}", buf.len());
-        std::fs::write(&log_path, &buf).unwrap();
+        std::fs::write(log_path, &buf).unwrap();
+    }
+
+    /// danger: stuck: red_over re-reading the entire 218 MB landing log on every cure check burns >450 MB per red cure; shared incremental RedLog must read only appended deltas and still surface new rows immediately.
+    #[test]
+    fn red_over_reuses_incremental_red_log_and_sees_appended_land() {
+        let root = std::env::temp_dir().join(format!("red-over-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fleet_home = root.join("fleet");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = https://example.com/org/proj.git\n").unwrap();
+        let home = FireHome::open(fleet_home.join("experts/fire")).unwrap();
+        let log_path = fleetd_land::desk::log_of(&fleet_home, "proj");
+        seed_4mb_beat_log(&log_path);
 
         let repo_str = repo.to_string_lossy().into_owned();
         let proj_row = r#"proj={"url":"https://example.com/org/proj.git","trunk":"main","secrets":[],"types":[],"test":[],"parts":[],"door_core_ms":1,"chosen_core_ms":1}"#;
@@ -2037,8 +2429,11 @@ mod red_over_cache_tests {
         let red = LandRed {
             lane: "lane/example-fix".into(),
             tip: "a".repeat(40),
+            each: vec![],
+            nth: 0,
+            since: String::new(),
             job: "job_1".into(),
-            seat: "fleet-demobc".into(),
+            seat: "fleet-demodc".into(),
             guilty: String::new(),
             base: "b".repeat(40),
             ids: vec!["lib:src/lib.rs::t".into()],
@@ -2074,7 +2469,7 @@ mod red_over_cache_tests {
                 1_700_000_060_000,
                 Event::Landed(Landed {
                     change: ChangeId("lane/example-fix".into()),
-                    author: "fleet-demobc".into(),
+                    author: "fleet-demodc".into(),
                     place: fleetd_land::kinds::Place {
                         commit: Oid::try_from("a".repeat(40)).unwrap(),
                         tree: Oid::try_from("b".repeat(40)).unwrap(),
@@ -2091,6 +2486,7 @@ mod red_over_cache_tests {
                     waited: Vec::new(),
                     undoes: None,
                     unread: false,
+                    none_owed: None,
                 }),
             );
             let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
@@ -2104,6 +2500,238 @@ mod red_over_cache_tests {
                 append_delta < 32_768,
                 "incremental red_over after append must read only delta; read {append_delta} B"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_test_that_shows_after_its_changes_cure_has_one_of_its_own() {
+        let root = std::env::temp_dir().join(format!("actuators-owing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = FireHome::open(root.join("fire")).unwrap();
+        let setting: Setting = Arc::new(|key: &str| if key == "fire.cure_red" { json!(true) } else { Value::Null });
+        let broke = |tests: &[&str]| {
+            let each: Vec<_> = tests.iter().enumerate().map(|(k, t)| (format!("suite:t.rs::{t}"), format!("job_{t}"), k as i64 + 1)).collect();
+            LandRed { lane: "main: broken by lane/x".into(), tip: "t".into(), job: each[0].1.clone(), ids: each.iter().map(|e| e.0.clone()).collect(), at: 1, each, ..Default::default() }
+        };
+        let told = |red: &LandRed| home.record_event(&cure_id(red), "told", json!({}), 1).unwrap();
+        let names = |red: &LandRed| (red.nth, red.job.clone(), red.ids.iter().map(|i| i.rsplit(':').next().unwrap().to_owned()).collect::<Vec<_>>().join(" "));
+        let mut seen = vec!["a", "b"];
+        for (nth, later) in ["c", "d", "e"].into_iter().enumerate() {
+            let owed = owing(&[broke(&seen)], &home);
+            let [red] = owed.as_slice() else { panic!("{owed:?}") };
+            start_cure_record(red, &cure_id(red), &home, &setting).unwrap();
+            // What shows while it runs waits for its end, and it goes on with its own.
+            let new = if nth == 0 { "a b".to_owned() } else { (*seen.last().unwrap()).to_owned() };
+            seen.push(later);
+            let job = format!("job_{}", &new[..1]);
+            assert_eq!(names(&owing(&[broke(&seen)], &home)[0]), (nth, job, new));
+            assert_eq!(LandRedSub::new().predicate(&[broke(&seen)], &home, &setting, None), Some(cure_id(red)));
+            told(red);
+        }
+        assert_eq!(owing(&[broke(&seen)], &home), [], "a fourth cure of one change");
+        assert_eq!(owing(&[broke(&["a", "b", "c", "d"])], &home), []);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The cure of a red of main begins at its second red run and keeps one name while the first red commit moves; what
+    /// the hunt ends in later says that it is the same red. danger: stuck: a red of main that waits for a name
+    #[test]
+    fn a_red_of_main_has_its_cure_at_the_second_red_run_and_is_the_same_red_when_its_change_is_named() {
+        use fleetd_land::log::{Log, Rows};
+        let root = std::env::temp_dir().join(format!("actuators-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("toy.jsonl");
+        let log = Rows::open(&path).unwrap();
+        let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
+        let place = |c: char, p: char| fleetd_land::kinds::Place { commit: oid(c), tree: oid(c), parent: oid(p) };
+        let test = |name: &str| TestId::try_from(["fleetd-toy", "suite", name].map(String::from)).unwrap();
+        let mut at = 1_000_000;
+        let mut add = |event: Event| { at += 1000; log.append(at, event).unwrap(); };
+        let landed = |c, p| Event::Landed(Landed { change: ChangeId(format!("lane/{c}")), author: "seat-a".into(), place: place(c, p), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false, none_owed: None });
+        let ran = |name: &str, c, p, answer| Event::Answered(Proof { check: Check::Test(test(name)), place: place(c, p), answer, inputs: None, runner: "box".into(), job: format!("job_{c}"), started_ms: 1, ended_ms: 1, core_ms: 1 });
+        let reds = || { let t = told(&path, None).unwrap().unwrap(); reds_in(t.open, &t.rows, &mut |_, a| a.to_owned()) };
+        let said = |r: &LandRed| (r.lane.clone(), r.tip.chars().next().unwrap(), r.ids.len(), early(r));
+        for (c, p) in [('a', 'f'), ('b', 'a'), ('c', 'b'), ('d', 'c')] { add(landed(c, p)); }
+        add(ran("one", 'a', 'f', Answer::Passed));
+        add(ran("one", 'd', 'c', Answer::Failed));
+        assert_eq!(reds(), [], "one red run may be chance");
+        add(ran("one", 'd', 'c', Answer::Failed));
+        let lane = format!("main: still hunted since {}", "d".repeat(12));
+        let first = reds();
+        assert_eq!(first.iter().map(said).collect::<Vec<_>>(), [(lane.clone(), 'd', 1, true)]);
+        assert_eq!((first[0].base.as_str(), first[0].seat.as_str()), ("a".repeat(40).as_str(), ""), "the changes since its last green are the candidates");
+        // The hunt asks an older one, and a second test shows.
+        add(ran("one", 'c', 'b', Answer::Failed));
+        for _ in 0..2 { add(ran("two", 'd', 'c', Answer::Failed)); }
+        let now = reds();
+        assert_eq!(now.iter().map(said).collect::<Vec<_>>(), [(lane, 'd', 2, true)], "on the commit where both are red");
+        assert_eq!(cure_id(&now[0]), cure_id(&first[0]), "one red, one cure");
+        add(Event::Hunted { test: test("one"), first_red: oid('c'), end: Ending::Held, guilty: Some(ChangeId("lane/c".into())), why: None });
+        let named = reds();
+        assert_eq!(named.iter().map(|r| r.lane.as_str()).collect::<Vec<_>>(), ["main: broken by lane/c", &format!("main: still hunted since {}", "d".repeat(12))], "what has a name goes first");
+        assert_eq!(named[0].since, "d".repeat(40));
+        add(Event::TakenOut { change: ChangeId("lane/d".into()), commit: oid('e'), because: Because::Test(test("two")), reds: vec![] });
+        let out = reds().into_iter().find(|r| r.lane.starts_with(OUT)).unwrap();
+        assert_eq!(out.since, "d".repeat(40));
+        // A box that fails has a heap of tests red at once.
+        for n in 0..=HEAP { for _ in 0..2 { add(ran(&format!("heap{n}"), 'b', 'a', Answer::Failed)); } }
+        assert_eq!(reds().iter().filter(|r| early(r)).flat_map(|r| &r.ids).count(), 1, "a heap has no cure");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: fire-cure-red-land cold-scanning a multi-MB landing log on the bones clock thread stalls every clock job and blows bones clock job/cpu bars; relanded TakenOut rows must not spawn git seat_of subprocesses.
+    #[test]
+    fn land_red_sub_cold_scan_runs_off_clock_thread_and_skips_relanded_seat_lookups() {
+        let root = std::env::temp_dir().join(format!("land-red-speed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fleet_home = root.join("fleet");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = https://example.com/org/proj.git\n").unwrap();
+        let home = Arc::new(FireHome::open(fleet_home.join("experts/fire")).unwrap());
+        let log_path = fleetd_land::desk::log_of(&fleet_home, "proj");
+
+        // 1) Relanded TakenOut row must NOT call seat_of (avoids spawning git log -1 for historical rows).
+        let place = fleetd_land::kinds::Place {
+            commit: Oid::try_from("a".repeat(40)).unwrap(),
+            tree: Oid::try_from("b".repeat(40)).unwrap(),
+            parent: Oid::try_from("c".repeat(40)).unwrap(),
+        };
+        let landed_ev = |seq: u64, at_ms: u64| {
+            Entry::new(
+                seq,
+                at_ms,
+                Event::Landed(Landed {
+                    change: ChangeId("lane/relanded-fix".into()),
+                    author: "author-a".into(),
+                    place: place.clone(),
+                    touched: fleetd_land::kinds::Touched {
+                        paths: Default::default(),
+                        parts: Default::default(),
+                        dangers: Default::default(),
+                        unnamed: 0,
+                    },
+                    chosen: Vec::new(),
+                    asked_at_ms: at_ms.saturating_sub(1000),
+                    waited: Vec::new(),
+                    undoes: None,
+                    unread: false,
+                    none_owed: None,
+                }),
+            )
+        };
+        let test_id = TestId::try_from(["toy-crate", "suite", "calc::t"].map(String::from)).unwrap();
+        let relanded_entries = vec![
+            landed_ev(1, 1_700_000_000_000),
+            Entry::new(
+                2,
+                1_700_000_010_000,
+                Event::TakenOut {
+                    change: ChangeId("lane/relanded-fix".into()),
+                    commit: Oid::try_from("d".repeat(40)).unwrap(),
+                    because: Because::Test(test_id),
+                    reds: Vec::new(),
+                },
+            ),
+            landed_ev(3, 1_700_000_020_000),
+        ];
+        let mut seat_calls = 0usize;
+        let out = reds_in(Vec::new(), &relanded_entries, &mut |_, _| {
+            seat_calls += 1;
+            "author-a".into()
+        });
+        assert!(out.is_empty(), "relanded change must not appear in reds_in: {out:?}");
+        assert_eq!(seat_calls, 0, "relanded TakenOut must not invoke seat_of / git log");
+
+        let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
+        let toy = |name: &str| TestId::try_from(["toy-crate", "suite", name].map(String::from)).unwrap();
+        let named = |entry: Entry, change: &str, commit: char| match entry.event.clone() {
+            Event::Landed(l) => Entry::new(entry.seq, entry.at_ms, Event::Landed(Landed { change: ChangeId(change.into()), place: fleetd_land::kinds::Place { commit: oid(commit), ..l.place }, ..l })),
+            _ => unreachable!(),
+        };
+        let failed = |seq: u64, name: &str, commit: char, job: &str| Entry::new(seq, 1_700_000_000_000 + seq * 1000, Event::Answered(Proof {
+            check: Check::Test(toy(name)), place: fleetd_land::kinds::Place { commit: oid(commit), ..place.clone() }, answer: Answer::Failed,
+            inputs: None, runner: "box".into(), job: job.into(), started_ms: 0, ended_ms: 0, core_ms: 1,
+        }));
+        let by_hand = |seq: u64, change: &str, reds: &[&str]| Entry::new(seq, 1_700_000_000_000 + seq * 1000, Event::TakenOut {
+            change: ChangeId(change.into()), commit: oid('d'), because: Because::Word { by: "seat-x".into(), why: "w".into() }, reds: reds.iter().map(|r| toy(r)).collect(),
+        });
+        let mut log = vec![
+            Entry::new(0, 1_700_000_000_000 - RED_BEFORE_MS, failed(0, "calc::one", '9', "job_that_morning").event.clone()),
+            failed(1, "calc::old", '9', "job_before"),
+            named(landed_ev(2, 1_700_000_002_000), "lane/by-hand~2", 'a'),
+            failed(3, "calc::one", 'e', "job_all"), failed(4, "calc::two", 'e', "job_all"), failed(5, "calc::old", 'e', "job_all"),
+            failed(6, "calc::one", 'e', "job_one"), failed(7, "calc::late", 'e', "job_late"),
+            by_hand(8, "lane/by-hand~2", &["calc::one", "calc::two", "calc::old", "calc::late"]),
+        ];
+        let read = |log: &[Entry]| reds_in(Vec::new(), log, &mut |_, author| author.into());
+        let got = read(&log);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].lane.as_str(), got[0].job.as_str(), got[0].seat.as_str(), got[0].tip.as_str()), ("main: went out: lane/by-hand~2", "job_all", "author-a", oid('a').as_str()));
+        // A cure reads one run's words, so it is asked for that run's tests; one that was red before the change came may be another's.
+        assert_eq!(got[0].ids, [id_of(&toy("calc::one")), id_of(&toy("calc::two"))]);
+        // In again, under the next name of its branch: no late patch. Another branch coming in ends nothing.
+        log.push(named(landed_ev(9, 1_700_000_009_000), "lane/by-hand-too", 'b'));
+        assert_eq!(read(&log).len(), 1);
+        log.push(named(landed_ev(10, 1_700_000_010_000), "lane/by-hand~3", 'c'));
+        assert_eq!(read(&log), [], "a change that is in again gets no late patch");
+        // Taken back for another reason, with no test beside it: nothing to cure.
+        log.truncate(8);
+        log.push(by_hand(8, "lane/by-hand~2", &[]));
+        assert_eq!(read(&log), [], "a removal that names no red starts nothing");
+
+        // 2) Cold LandRedSubBody::read_reds on a 4+ MiB land log must NOT read the log synchronously on the clock thread.
+        seed_4mb_beat_log(&log_path);
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let proj_row = r#"proj={"url":"https://example.com/org/proj.git","trunk":"main","secrets":[],"types":[],"test":[],"parts":[],"door_core_ms":1,"chosen_core_ms":1}"#;
+        let setting: Setting = Arc::new(move |key: &str| match key {
+            "fire.cure_red" => json!(true),
+            "fire.repo" => json!(repo_str),
+            k if k == fleetd_land::project::PROJECTS => json!([proj_row]),
+            _ => Value::Null,
+        });
+        let mut body = LandRedSubBody {
+            fleet_home: fleet_home.clone(),
+            home,
+            setting,
+            poll: Duration::from_secs(60),
+            fab: Arc::new(crate::fire_cure::FabCli),
+            tell: Arc::new(|_, _, _| Ok(())),
+            keeper: Arc::new(|| None),
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            scan: Arc::new((Mutex::new(LandRedScan::default()), std::sync::Condvar::new())),
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            let rchar = || {
+                std::fs::read_to_string("/proc/thread-self/io")
+                    .unwrap()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("rchar: ")?.parse::<u64>().ok())
+                    .unwrap()
+            };
+            let before = rchar();
+            let scanning = body.read_reds().unwrap();
+            let clock_thread_delta = rchar().saturating_sub(before);
+            assert!(scanning, "cold read_reds should hand off scanning to background thread");
+            assert!(
+                clock_thread_delta < 65_536,
+                "cold LandRedSubBody::read_reds must run off the bones clock thread; clock thread read {clock_thread_delta} B"
+            );
+            let (guard, timed_out) = body
+                .scan
+                .1
+                .wait_timeout_while(hold(&body.scan.0), Duration::from_secs(15), |s| s.scanning)
+                .unwrap();
+            assert!(!timed_out.timed_out() && guard.looked.is_some(), "background scan must finish and stamp looked");
+            drop(guard);
+            assert!(!body.read_reds().unwrap(), "warm tick inside LOG_EVERY must not start a second scan");
         }
 
         let _ = std::fs::remove_dir_all(&root);

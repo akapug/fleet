@@ -64,7 +64,14 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
         items.iter().filter_map(|v| v.get(k)).map(|v| super::owners::py_str(Some(v), "")).filter(|s| !s.is_empty()).collect()
     };
     let kept = |xs: &[String]| xs.iter().filter(|x| carry.contains(x.as_str())).count();
-    let words = field(&items("owner_words"), "text");
+    let words: Vec<String> = field(&items("owner_words"), "text")
+        .into_iter()
+        .filter(|w| fleetd_infra::mask::mask_prompt(w).trim() != fleetd_infra::mask::MASKED)
+        .collect();
+    let words_kept = words
+        .iter()
+        .filter(|w| carry.contains(w.as_str()) || carry.contains(&fleetd_infra::mask::mask_prompt(w)))
+        .count();
     let obligations = field(&items("open_obligations"), "id");
     let relayed = field(&items("relayed_directives"), "reminder_id");
     let tail = items("recent_tail");
@@ -89,7 +96,7 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
         "status": status,
         "reason": if reason.is_empty() && status == "ok" { "verified" } else { reason },
         "fidelity": {
-            "owner_words_kept": kept(&words), "owner_words_total": words.len(), "owner_words_machine": machine,
+            "owner_words_kept": words_kept, "owner_words_total": words.len(), "owner_words_machine": machine,
             "obligations_kept": kept(&obligations), "obligations_total": obligations.len(),
             "relayed_kept": kept(&relayed), "relayed_total": relayed.len(),
             "recent_tail_kept": kept(&tail_texts), "recent_tail_total": tail_texts.len(),

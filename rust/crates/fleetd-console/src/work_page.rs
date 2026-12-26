@@ -14,6 +14,15 @@ const FIRST_SHOWN: usize = 12;
 const PROJECTS_SHOWN: usize = 10;
 const ROWS_A_PAGE: usize = 15;
 
+/// The open tasks a Work read holds, or `None` when neither `tasks` nor `rows` is an array.
+pub(crate) fn open_rows_opt(data: &PageData) -> Option<&[Value]> {
+    let doc = data.facts.get("document").and_then(Value::as_object).unwrap_or(&data.facts);
+    ["tasks", "rows"].iter().find_map(|k| doc.get(*k).and_then(Value::as_array)).map(Vec::as_slice)
+}
+
+/// The open tasks a Work read holds: under `tasks` from the task record, under `rows` from the live task list.
+pub(crate) fn open_rows(data: &PageData) -> &[Value] { open_rows_opt(data).unwrap_or(&[]) }
+
 pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Value>, work_default: &str) -> String {
     let doc = data.facts.get("document").and_then(Value::as_object).unwrap_or(&data.facts);
     // A filter with no tab named is a question about the whole list.
@@ -24,18 +33,21 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
     if !matches!(text("state"), "" | "ok") {
         return format!(r#"<section class="panel" data-view="work">{head}<p class="notice warn">{}: {}</p>{}</section>"#, esc(text("state")), esc(text("why")), same_cli(&["fab task list --all-projects"]));
     }
-    let rows = ["tasks", "rows"].iter().find_map(|k| doc.get(*k).and_then(Value::as_array)).map_or(&[][..], Vec::as_slice);
+    let rows = open_rows(data);
     let body = match on {
         "byproject" => projects_tab(rows),
         "all" => all_tab(rows, door, query, work_default),
         "take" => take_tab(data, query),
+        // One task was asked for: his list of changes to take out stays on Work's own first tab, one press away.
+        _ if !qv(query, "task").is_empty() || !qv(query, "force").is_empty() =>
+            format!("{}{}", if crate::veto::draw_section(&data.facts, door).is_empty() { "" } else { r#"<p><a href="/work">Changes you can take out</a></p>"# }, now_tab(rows, door, work_default)),
         _ => format!("{}{}", crate::veto::draw_section(&data.facts, door), now_tab(rows, door, work_default)),
     };
     let notes: String = doc.get("notes").and_then(Value::as_array).into_iter().flatten().map(|n| {
         let said = val_str(n);
         format!(r#"<p class="{}">{}</p>"#, if said.contains("UNKNOWN") { "notice warn" } else { "notice" }, esc(&said))
     }).collect();
-    let gate = doc.get("gate").and_then(Value::as_u64).map_or_else(|| "how many are on fleet's own list did not read".to_owned(), own_list_words);
+    let gate = doc.get("gate").and_then(Value::as_u64).map_or_else(|| "how many are on the ledgers fleet counts did not read".to_owned(), |g| own_list_words(g, &gate_projects(doc)));
     let age = doc.get("read_at").and_then(Value::as_f64).map_or_else(|| "read time unknown".into(), |at| format!("read {} ago", ago_words((now_epoch() - at).max(0.0) as i64)));
     let foot = if data.state == "unknown" {
         format!(r#"<p class="notice warn">The task list did not read: {}.</p>"#, esc(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("no reason was given")))
@@ -56,7 +68,8 @@ fn dead_parts_line(facts: &Map<String, Value>) -> String {
             let count = dp.get("count").and_then(Value::as_u64).unwrap_or(0);
             let lines: u64 = dp.get("largest").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("lines").and_then(Value::as_u64)).sum();
             let size = if lines > 0 { format!(", {lines} lines in the largest of them") } else { String::new() };
-            format!(r#"<p class="sub">{count} parts of fleet's code are never run{size}.</p>"#)
+            let head = dp.get("head").and_then(Value::as_str).map(|h| format!(", judged at {}", h.chars().take(12).collect::<String>())).unwrap_or_default();
+            format!(r#"<p class="sub">{count} parts of fleet's code are never run{size}{head}.</p>"#)
         }
         Some("none") => format!(r#"<p class="sub">None yet: {}.</p>"#, esc(dp.get("why").and_then(Value::as_str).unwrap_or("no count was taken"))),
         _ => {
@@ -110,7 +123,7 @@ fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str) -> String {
     let projects = by_project(rows);
     let first = &projects[..projects.len().min(PROJECTS_SHOWN)];
     let rest = match projects.len() - first.len() { 0 => String::new(), n => format!(r#"<p class="sub"><a href="/work?tab=byproject">{n} more project{}</a></p>"#, if n == 1 { "" } else { "s" }) };
-    format!(r#"{numbers}<div class="two"><div>{urgent_html}</div><div class="aside"><h2>Projects <small>{}</small></h2>{}{rest}</div></div>"#, projects.len(), projects_table(first))
+    format!(r#"{numbers}<div class="two"><div>{urgent_html}</div><div class="aside"><h2>Projects with open tasks <small>{}</small></h2>{}{rest}</div></div>"#, projects.len(), projects_table(first))
 }
 
 fn projects_tab(rows: &[Value]) -> String {
@@ -143,21 +156,35 @@ fn named(rows: &[Value]) -> bool { rows.iter().any(|r| !sv(r, "project").is_empt
 
 fn task_table(lines: &str, by_project: bool) -> String {
     let project = if by_project { "<th>Project</th>" } else { "" };
-    format!(r#"<div class="scroll"><table class="cols labelled line"><thead><tr><th>What</th><th>Who</th>{project}<th>State</th><th>Last touched</th></tr></thead><tbody>{lines}</tbody></table></div>{}"#, if lines.contains("[probe]") || lines.contains("[scale]") { r#"<p class="sub">[probe] tries something out and never ships; [scale] is meant to ship.</p>"# } else { "" })
+    // The legend stands above the table, before the first marked row is met.
+    let legend = if lines.contains("[probe]") || lines.contains("[scale]") { r#"<p class="sub">[probe] tries something out and never ships; [scale] is meant to ship.</p>"# } else { "" };
+    format!(r#"{legend}<div class="scroll"><table class="cols labelled line"><thead><tr><th>What</th><th>Who</th>{project}<th>State</th><th>Last touched</th></tr></thead><tbody>{lines}</tbody></table></div>"#)
 }
 
-/// The owner's own forms for a task. A row that carries a verdict or a successor is an older ledger's: it is read-only.
+/// The owner's own forms for a task, pressed on the hub alone. A row that carries a verdict or a successor is an older ledger's: it is read-only.
 fn acts(r: &Value, door: Option<&str>) -> String {
     let id = sv(r, "id");
     let closed = ["verdict", "successor", "continued_as"].iter().any(|k| sopt(r, k).is_some());
-    if door.is_none() || id.is_empty() || closed { return String::new(); }
-    let mut out = format!(r#" <a href="{}">read or comment</a>"#, esc(&crate::owner_forms::href("task", id)));
-    if !owner(r).is_empty() { out.push_str(&format!(r#" <a href="{}">force move</a>"#, esc(&crate::owner_forms::href("force", id)))); }
+    if crate::pages_ops_supply::forms_door(door).is_none() || id.is_empty() || closed { return String::new(); }
+    let mut out = format!(r#" <a class="pill" href="{}">read or comment</a>"#, esc(&crate::owner_forms::href("task", id)));
+    if !owner(r).is_empty() { out.push_str(&format!(r#" <a class="pill" href="{}">force move</a>"#, esc(&crate::owner_forms::href("force", id)))); }
     out
 }
 
-/// How many of the open tasks are on fleet's own list, in the words Home and Work both say.
-pub(crate) fn own_list_words(gate: u64) -> String { format!("{gate} of them on fleet's own list") }
+/// The projects whose task lists the gate count, as the read carries them (`gate_projects`, beside `gate`).
+fn gate_projects(doc: &Map<String, Value>) -> Vec<String> {
+    doc.get("gate_projects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// How many of the open tasks are on the task lists fleet counts as its own, in the words Home and Work both say: the
+/// projects' names, so "which list" is answered, not guessed.
+pub(crate) fn own_list_words(gate: u64, projects: &[String]) -> String {
+    match projects {
+        [] => format!("{gate} of them on the ledgers fleet counts"),
+        [one] => format!("{gate} of them on the task list of {one}"),
+        many => format!("{gate} of them on the task lists of {}", many.join(", ")),
+    }
+}
 
 fn task_line(r: &Value, door: Option<&str>, now: f64, by_project: bool, work_default: &str) -> String {
     let title = format!("{}{}", fleetd_infra::intent::prefix(r, work_default), sv(r, "title"));
@@ -216,20 +243,64 @@ fn all_tab(rows: &[Value], door: Option<&str>, query: &Map<String, Value>, work_
     format!("{form}{count}{}{nav}", task_table(&lines, named(rows)))
 }
 
+pub(crate) fn reconcile_plan_items(plan: &mut Value, tasks: &[Value]) {
+    let Some(plan_obj) = plan.as_object_mut() else { return };
+    let old_items = plan_obj.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    let mut by_proj: BTreeMap<String, (Value, Value)> = BTreeMap::new();
+    for item in old_items {
+        let id = sv(&item, "id").to_owned();
+        let proj = sv(&item, "project").to_owned();
+        if let (Some(now), Some(later)) = (item.get("now"), item.get("later")) {
+            by_proj.entry(proj).or_insert_with(|| (now.clone(), later.clone()));
+        }
+        if !id.is_empty() {
+            by_id.insert(id, item);
+        }
+    }
+    let mut merged = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        let id = sv(t, "id");
+        let proj = sv(t, "project");
+        let mut row = t.clone();
+        if let Some(obj) = row.as_object_mut() {
+            if let Some(prev) = by_id.get(id) {
+                for k in ["now", "later", "why"] {
+                    if let Some(v) = prev.get(k) {
+                        obj.entry(k.to_owned()).or_insert_with(|| v.clone());
+                    }
+                }
+            } else if let Some((now, later)) = by_proj.get(proj) {
+                obj.entry("now".to_owned()).or_insert_with(|| now.clone());
+                obj.entry("later".to_owned()).or_insert_with(|| later.clone());
+            }
+        }
+        merged.push(row);
+    }
+    plan_obj.insert("items".into(), Value::Array(merged));
+}
+
 /// Which seat could start each task (the page /plan drew): the live board's free lanes in the task's project.
 fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
     let plan = data.facts.get("plan").unwrap_or(&Value::Null);
     if !plan.is_object() || sopt(plan, "state").is_some_and(|s| s != "ok") {
         return format!(r#"<p class="notice warn">Who can take a task did not read: {}.</p>"#, esc(sopt(plan, "why").unwrap_or("no reason was given")));
     }
-    // What someone already works on, or left behind, is not waiting for a seat.
-    let mut items: Vec<&Value> = arr_field(plan, "items").iter().filter(|r| !matches!(task_stage(r), "building" | "abandoned")).collect();
+    // Only tasks still waiting to start belong here: building, in review, landed, and abandoned are not waiting.
+    let mut items: Vec<&Value> = arr_field(plan, "items").iter().filter(|r| !matches!(task_stage(r), "building" | "review" | "landed" | "abandoned")).collect();
     if items.is_empty() { return r#"<p class="sub">No task is waiting to start.</p>"#.into(); }
     let ready = |r: &Value| !arr_field(r, "now").is_empty();
     items.sort_by_key(|r| !ready(r));
     let can = items.iter().filter(|r| ready(r)).count();
     let lanes_read = plan.pointer("/resources/state").and_then(Value::as_str) == Some("ok");
-    let lead = if lanes_read { format!(r#"<p class="lead"><b>{can}</b> of {} waiting tasks have a seat with a free lane in their own project now.</p>"#, items.len()) }
+    let lead = if lanes_read { format!(r#"<p class="lead"><b>{can}</b> of {} waiting tasks have a seat with a free lane in their own project now.{}</p>"#, items.len(),
+        // These are not in the All tab's "Not started", so they are named.
+        match items.iter().filter(|r| task_stage(r) == "unread").count() {
+            0 => String::new(),
+            1 if items.len() == 1 => " Its state did not read.".to_owned(),
+            n if n == items.len() => format!(" All {n} have a state that did not read."),
+            n => format!(" {n} of them have a state that did not read."),
+        }) }
         else { format!(r#"<p class="notice warn">The free lanes did not read: {}.</p>"#, esc(plan.pointer("/resources/why").and_then(Value::as_str).unwrap_or("no reason was given"))) };
     // A reason every task shares is said once, not in every row.
     let shared = items.first().and_then(|r| sopt(r, "why")).filter(|why| items.len() > 1 && items.iter().all(|r| sopt(r, "why") == Some(*why)));
@@ -281,5 +352,74 @@ mod plan_seat_tests {
         assert_eq!(html.matches("asleep (once woken)").count(), 1, "{html}");
         assert!(html.contains("a b <small>asleep (once woken)</small>"), "{html}");
         assert!(html.contains("c <small>0 free lanes now</small>"), "{html}");
+    }
+
+    /// danger: false-green: without reconciling plan items onto /work's canonical tasks, /work?tab=take
+    /// drifts from /work?tab=all ("Not started") when follow.jsonl lags live tasks.
+    #[test]
+    fn reconcile_plan_items_uses_canonical_work_tasks_and_keeps_project_lanes() {
+        let mut plan = json!({"state": "ok", "items": [
+            {"id": "task/1", "project": "proj-a", "state": "open", "now": [{"seat": "s1", "why": "1 free lane"}], "later": []}
+        ]});
+        let tasks = vec![
+            json!({"id": "task/1", "title": "One", "project": "proj-a", "stage": "todo"}),
+            json!({"id": "task/2", "title": "Two", "project": "proj-a", "stage": "todo"}),
+        ];
+        reconcile_plan_items(&mut plan, &tasks);
+        let items = plan["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1]["now"][0]["seat"], "s1");
+    }
+
+    /// danger: false-green: when every waiting task on /work?tab=take has an unread state, the lead
+    /// must still say their states did not read so /work?tab=take never silently disagrees with All's "Not started".
+    #[test]
+    fn take_tab_names_unread_states_even_when_every_waiting_task_is_unread() {
+        let mk = |items: Value| {
+            let mut facts = Map::new();
+            facts.insert("plan".into(), json!({"state": "ok", "resources": {"state": "ok"}, "items": items}));
+            PageData::ready(Vec::new(), facts)
+        };
+        let one = take_tab(&mk(json!([{"id": "task/1", "title": "One", "project": "fleet", "state": "mystery", "now": [], "later": []}])), &Map::new());
+        assert!(one.contains("state did not read"), "{one}");
+
+        let all_two = take_tab(&mk(json!([
+            {"id": "task/1", "title": "One", "project": "fleet", "state": "mystery", "now": [], "later": []},
+            {"id": "task/2", "title": "Two", "project": "fleet", "state": "mystery", "now": [], "later": []},
+        ])), &Map::new());
+        assert!(all_two.contains("All 2 have a state that did not read."), "{all_two}");
+
+        let mixed = take_tab(&mk(json!([
+            {"id": "task/1", "title": "One", "project": "fleet", "state": "todo", "now": [], "later": []},
+            {"id": "task/2", "title": "Two", "project": "fleet", "state": "mystery", "now": [], "later": []},
+        ])), &Map::new());
+        assert!(mixed.contains("1 of them have a state that did not read."), "{mixed}");
+    }
+}
+
+#[cfg(test)]
+mod dead_parts_line_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_page_names_the_tree_the_count_judged() {
+        let mut facts = Map::new();
+        facts.insert(
+            "dead_parts".to_owned(),
+            json!({"state": "ok", "count": 186, "lines": 1898, "head": "1f004207c7df6011abc6d982136102a8f2d16f99",
+                   "largest": [{"file": "scripts/voice-ten-turns", "kind": "script", "line": 1, "lines": 269, "name": "voice-ten-turns"}]}),
+        );
+        let line = dead_parts_line(&facts);
+        assert!(line.contains("186 parts"), "{line}");
+        assert!(line.contains("269 lines in the largest of them"), "{line}");
+        assert!(line.contains("judged at 1f004207c7df"), "{line}");
+        // A reading with no head still reads: the count stands, and only the head is left out.
+        facts.insert(
+            "dead_parts".to_owned(),
+            json!({"state": "ok", "count": 138, "largest": []}),
+        );
+        let bare = dead_parts_line(&facts);
+        assert!(bare.contains("138 parts") && !bare.contains("judged at"), "{bare}");
     }
 }

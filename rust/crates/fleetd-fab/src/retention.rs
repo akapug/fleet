@@ -825,8 +825,12 @@ struct Held<'a> { db: &'a Connection, by: &'a [PathBuf], own: &'a Path, read: Ha
 /// What each packed log names. One is written once and unpacks to hundreds of megabytes, so it is read once a process.
 type Packed = HashMap<PathBuf, (Stamp, HashSet<String>)>;
 
-/// A file as it was read: its stamp once it had settled, how far its whole lines went, and the last bytes before that point.
-struct Seen { stamp: Option<Stamp>, to: u64, tail: Vec<u8> }
+/// A file as it was read: which file it was ([which]), its stamp once it had settled, how far its whole lines went, and the last bytes before that point.
+struct Seen { id: Which, stamp: Option<Stamp>, to: u64, tail: Vec<u8> }
+
+/// Its device, its inode number and its birth: a number is given again once its file is gone, the three together never.
+type Which = (u64, u64, Option<std::time::SystemTime>);
+fn which(m: &std::fs::Metadata) -> Which { (m.dev(), m.ino(), m.created().ok()) } // fail-open-allow: a file system without births has the other two
 
 /// How many bytes before the point a log was read to must still be there for the read to go on from it.
 const TAIL: usize = 4096;
@@ -866,15 +870,23 @@ impl Held<'_> {
     }
 }
 
-/// Every file under the folder at path, but for the git checkouts there: the lander keeps one for each project, and its records
-/// are beside it. A folder too deep, or an entry that is neither a file nor a folder, is an error.
+/// Whether `path` is a git checkout (`.git` inside) or a bare repository, by the three things git itself asks for: the file
+/// `HEAD` and the folders `objects` and `refs`. What is one is not read, so a folder with some of them is none.
+fn is_git_repo(path: &Path) -> std::io::Result<bool> {
+    if there(&path.join(".git"))?.is_some() { return Ok(true); }
+    let folder = |name| Ok::<_, std::io::Error>(there(&path.join(name))?.is_some_and(|m| m.is_dir()));
+    Ok(there(&path.join("HEAD"))?.is_some_and(|m| m.is_file()) && folder("objects")? && folder("refs")?)
+}
+
+/// Every file under the folder at path, but for the git checkouts and bare repos there: the lander keeps them for each
+/// project, and its records are beside them. A folder too deep, or an entry that is neither a file nor a folder, is an error.
 fn files_under(path: &Path, deep: usize, into: &mut Vec<(PathBuf, std::fs::Metadata)>) -> std::io::Result<()> {
     if deep == 0 { return Err(std::io::Error::other(format!("{} is too deep, and nothing reads it", path.display()))); }
     for entry in std::fs::read_dir(path)? {
         let path = entry?.path();
         match there(&path)? {
             Some(m) if m.is_file() => into.push((path, m)),
-            Some(m) if m.is_dir() => if there(&path.join(".git"))?.is_none() { files_under(&path, deep - 1, into)?; },
+            Some(m) if m.is_dir() => if !is_git_repo(&path)? { files_under(&path, deep - 1, into)?; },
             Some(_) => return Err(std::io::Error::other(format!("{} is no file, and nothing reads it", path.display()))),
             None => {} // a ticket answered since the listing
         }
@@ -929,13 +941,21 @@ fn names_in(path: &Path, seen: &mut HashMap<PathBuf, Seen>, packed: &mut Packed,
             Err(e) if gone(&e)? => continue,
             Err(e) => return Err(e),
         };
-        // The lander's log grows all the time and is hundreds of megabytes, and this look also runs under the store's lock.
+        // The lander's log grows all the time and is hundreds of megabytes, and this look also runs under the store's lock. Only
+        // a log (.jsonl) is read on from there: any other record can be written anew in place, with a new job before an old end.
         let (mut to, mut tail) = (0, Vec::new());
-        if let Some(was) = seen.get(&file).filter(|s| !s.tail.is_empty() && s.to <= m.len()) {
+        let om = open.metadata()?;
+        let id = which(&om);
+        let grows = file.extension().is_some_and(|x| x == "jsonl");
+        if let Some(was) = seen.get(&file).filter(|s| grows && s.id == id && !s.tail.is_empty() && s.to <= om.len()) {
             let mut now = vec![0; was.tail.len()];
             open.seek(SeekFrom::Start(was.to - was.tail.len() as u64))?;
-            open.read_exact(&mut now)?;
-            if now == was.tail { (to, tail) = (was.to, now); } else { open.seek(SeekFrom::Start(0))?; }
+            match open.read_exact(&mut now) {
+                Ok(()) if now == was.tail => (to, tail) = (was.to, now),
+                Ok(()) => { open.seek(SeekFrom::Start(0))?; }
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => { open.seek(SeekFrom::Start(0))?; }
+                Err(e) => return Err(e),
+            }
         }
         let mut read = BufReader::new(open);
         loop {
@@ -949,7 +969,8 @@ fn names_in(path: &Path, seen: &mut HashMap<PathBuf, Seen>, packed: &mut Packed,
             tail.extend_from_slice(&line[n.saturating_sub(TAIL)..]);
             tail.drain(..tail.len().saturating_sub(TAIL));
         }
-        seen.insert(file, Seen { stamp: settled.then_some(stamp), to, tail });
+        let same_open = id == which(&m);
+        seen.insert(file, Seen { id, stamp: (settled && same_open).then_some(stamp), to, tail });
     }
     Ok(())
 }
@@ -969,4 +990,30 @@ fn idle_since(db: &Connection, project: &str, now: i64) -> Result<i64, String> {
         params![project], |r| r.get(0)).map_err(unread)?;
     if open { return Err("an open job, effect or land".into()); }
     Ok(since)
+}
+
+#[cfg(test)]
+mod tail_resume_tests {
+    use super::*;
+
+    /// A file truncated below its cached tail offset rewinds to byte 0 and reads its new job id instead of failing with UnexpectedEof.
+    #[test]
+    fn a_truncated_record_rewinds_to_zero_without_unexpected_eof() {
+        let dir = std::env::temp_dir().join(format!("fab-retention-trunc-{}-{}", std::process::id(), crate::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shop.jsonl");
+        std::fs::write(&file, "{\"job\":\"job_short\"}\n").unwrap();
+        let m = std::fs::metadata(&file).unwrap();
+        let mut seen = HashMap::from([(file.clone(), Seen {
+            id: which(&m),
+            stamp: None,
+            to: 8192,
+            tail: vec![b'x'; TAIL],
+        })]);
+        let mut packed = Packed::new();
+        let mut names = HashSet::new();
+        names_in(&file, &mut seen, &mut packed, &mut names).unwrap();
+        assert!(names.contains("job_short"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

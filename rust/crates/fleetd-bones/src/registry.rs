@@ -35,6 +35,8 @@ impl Registration {
     pub fn is_unit_timer(&self) -> bool { self.kind == "systemd-timer" }
     /// Whether this job runs on the look clock.
     pub fn looks(&self) -> bool { self.clock.as_deref() == Some("look") }
+    /// Whether this job runs on an off-clock worker thread (`"clock": "worker"`).
+    pub fn offloads(&self) -> bool { self.clock.as_deref() == Some("worker") }
 
     /// What a job the owner dropped answers in place of a run: its divergence and his words. None for any other row.
     pub fn dropped(&self) -> Option<String> {
@@ -192,6 +194,21 @@ mod tests {
             assert!(
                 reg.looks(),
                 "{id} runs blocking subprocess/network probes and must declare \"clock\": \"look\" so it cannot stall bones-clock"
+            );
+        }
+        for id in [
+            "timer:kernel:tick:plan-lead-tick",
+            "timer:kernel:sub:lane-fill-nudge",
+            "timer:kernel:tick:idle-seat",
+            "timer:kernel:tick:lane-fill",
+        ] {
+            let reg = regs
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("{id} must be registered in ledger/duty5.jsonl"));
+            assert!(
+                reg.offloads(),
+                "{id} must declare \"clock\": \"worker\" so it runs off bones-clock"
             );
         }
     }

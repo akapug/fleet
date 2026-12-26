@@ -170,7 +170,9 @@ fn hooktext_from_store_id(eid: &str) -> Option<String> {
             "cap). This blocks once per unchanged missing state."
         ),
         "doorbell" => concat!(
-            "A ring names the first row whole, then `+N waiting, M new` and the pull command. Pull exactly those rows with ",
+            "Under a Monitor (`--follow`) a ring brings every waiting row whole while the event has room, a long one over lines ",
+            "that open with `| `, and `(+N waiting — …)` names a read only for the rows left out: a row shown whole needs no read. ",
+            "Any other ring ends with `+N waiting, M new` and the pull command. Pull exactly those rows with ",
             "`fleet chat read --id <id> …` (the ids the ring prints), or the room command it prints for a row with no id. The ",
             "rest of what a ring counts: a per-kind breakdown (addressed, DM, @all, reactions, room rows, how many from the ",
             "owner), the places to act on them, and an orphaned count when a counted row has no live room to ring. A row the ",

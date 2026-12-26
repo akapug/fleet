@@ -93,10 +93,20 @@ pub fn recorded_role(global_dir: &Path, state_root: &Path, seat: &str) -> Result
     Ok(record.as_ref().and_then(role_word))
 }
 
-/// What a seat's record says of its lending: its project, and why its chats may go to training.
-pub type LendingFacts = (Option<String>, Option<String>);
+/// The area a seat record names (its `area` field, trimmed), None when it names none or the word is empty.
+pub fn area_word(record: &Map<String, Value>) -> Option<&str> {
+    record.get("area").and_then(Value::as_str).map(str::trim).filter(|a| !a.is_empty())
+}
 
-pub fn recorded_lending_facts(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<LendingFacts>, String> {
+/// [`area_word`] of `seat`'s record in the register under `state_root`, read without importing or writing anything. None
+/// when the record names no area or there is no record here: such a seat stands in no area, and a door names that.
+/// A record that does not read is an error, never "no area".
+pub fn recorded_area(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<String>, String> {
+    let record = crate::duty::register_at(global_dir, state_root).peek_map(seat).map_err(|e| format!("{seat}'s record does not read: {e}"))?;
+    Ok(record.as_ref().and_then(area_word).map(str::to_owned))
+}
+
+fn peek_seat_map(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<Map<String, Value>>, String> {
     let mut record = crate::duty::register_at(global_dir, state_root)
         .peek_map(seat)
         .map_err(|e| format!("{seat}'s record does not read: {e}"))?;
@@ -105,7 +115,24 @@ pub fn recorded_lending_facts(global_dir: &Path, state_root: &Path, seat: &str) 
             .peek_map(seat)
             .map_err(|e| format!("{seat}'s record does not read: {e}"))?;
     }
-    Ok(record.map(|rec| {
+    Ok(record)
+}
+
+pub fn recorded_family(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<String>, String> {
+    Ok(peek_seat_map(global_dir, state_root, seat)?.and_then(|rec| {
+        rec.get("family")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+    }))
+}
+
+/// What a seat's record says of its lending: its project, and why its chats may go to training.
+pub type LendingFacts = (Option<String>, Option<String>);
+
+pub fn recorded_lending_facts(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<LendingFacts>, String> {
+    Ok(peek_seat_map(global_dir, state_root, seat)?.map(|rec| {
         let project = rec.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned);
         let training = crate::record::chats_to_training_why_map(&rec);
         (project, training)
@@ -733,6 +760,128 @@ pub(crate) fn add_plan(global_dir: &Path, setting: &dyn Fn(&str) -> Value, proc_
         Ok((_, Custody::Unmade)) => "signing key: minted after the add (seat_keys --enrol-only)".into(),
         Err(why) => format!("signing key: not known before the add ({why}); the seat_keys pass after the add decides"),
     }
+}
+
+pub(crate) fn ensure_local_seat_key(
+    global_dir: &Path,
+    state_root: &Path,
+    settings: &Map<String, Value>,
+    default_grants: Option<&[String]>,
+    proc_root: &Path,
+    seat: &str,
+    record: &Map<String, Value>,
+) -> Result<Option<PathBuf>, String> {
+    use crate::identity::{deny_policy, flat_deny_read, identities_from_store};
+    use crate::identity::store::{add, shared, Context, StoreError};
+
+    validate_seat(seat)?;
+    if matches!(settings.get("seats.key_dir"), Some(Value::String(s)) if s.is_empty()) {
+        return Ok(None);
+    }
+    let get = |k: &str| settings.get(k).cloned().unwrap_or(Value::Null);
+    let key_dir = key_dir_at(global_dir, &get)?;
+    let key = key_dir.join(format!("{seat}.json"));
+    let minted = match custody_at(&key_dir, seat, || other_node(seat, record, &get, proc_root))
+        .map_err(|why| format!("{why}; nothing was minted"))?
+    {
+        Custody::Half => return Ok(None),
+        Custody::Node(node) => {
+            return Err(format!(
+                "{seat}'s record puts it on node {node}, so its key is made there and nothing was minted here; enrol that key's public half with {}",
+                half_command(seat)
+            ));
+        }
+        Custody::Here => false,
+        Custody::Unmade => true,
+    };
+
+    let fab_global = (global_dir.file_name().and_then(|n| n.to_str()) == Some("_global"))
+        .then(|| global_dir.parent().and_then(Path::parent).map(|p| p.join(".fab/_global")))
+        .flatten()
+        .unwrap_or_else(|| global_dir.to_path_buf());
+    let named = name_grants(&get, global_dir, &fab_global, seat)?;
+    let mut roles = vec![named.role.to_owned()];
+    if let Some(word) = role_word(record).filter(|w| !roles.contains(w)) {
+        roles.push(word);
+    }
+    let role_map = get(ROLE_GRANTS);
+    let mut caps = named.caps;
+    for word in &roles {
+        for cap in role_grants(Some(&role_map), word).map_err(|e| e.to_string())? {
+            if !caps.iter().any(|c| c == cap) {
+                caps.push(cap.to_owned());
+            }
+        }
+    }
+
+    // Verify admin key and identity store BEFORE minting a new key file on disk.
+    let admin_path = state_root.join("admin-key.json");
+    let admin_raw = fleetd_infra::fs::read_regular(&admin_path)
+        .map_err(|e| format!("front admin key {} unreadable ({e}); {seat}'s key was not enrolled", admin_path.display()))?;
+    let admin_doc: Value = fleetd_infra::json::decode(&admin_raw)
+        .map_err(|e| format!("front admin key {} did not parse ({e}); {seat}'s key was not enrolled", admin_path.display()))?;
+    let admin_public = admin_doc
+        .get("public_key_hex")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("front admin key {} names no public_key_hex; {seat}'s key was not enrolled", admin_path.display()))?
+        .to_owned();
+    let store = shared::at(state_root)
+        .map_err(|e| format!("the identity store would not open ({}); {seat}'s key was not enrolled", e.text()))?;
+    let limits = *store.limits();
+    let deny = deny_policy(flat_deny_read(global_dir));
+
+    if minted {
+        mint_own_key(&key)?;
+    }
+    let public = check_private(&key, "seat key")
+        .ok()
+        .and_then(|()| SeatKey::load(&key).ok())
+        .filter(|k| SeatKey::verify(k.public_hex(), &k.sign(b"keycheck"), b"keycheck"))
+        .map(|k| k.public_hex().to_owned())
+        .ok_or_else(|| format!("{seat}'s key file is not a private, consistent seat key; it was not replaced, and nothing was enrolled"))?;
+
+    let mut req = Map::new();
+    req.insert("kind".into(), json!("seat"));
+    req.insert("name".into(), json!(seat));
+    req.insert("public_key".into(), json!(public));
+    req.insert("role".into(), json!(named.role));
+    req.insert("capabilities".into(), json!(caps));
+
+    store
+        .write(|opened| {
+            let identities = identities_from_store(opened, &deny)
+                .map_err(|e| StoreError::new("STORAGE_IO", e.to_string()))?;
+            if identities
+                .get(&public)
+                .is_some_and(|row| row.name.as_deref() == Some(seat) && row.seat_id.is_some())
+            {
+                return Ok(());
+            }
+            let admin_row = identities.get(&admin_public).ok_or_else(|| {
+                StoreError::new(
+                    "AUTH_DENIED",
+                    format!("front admin key {} is not enrolled in the identity store", admin_path.display()),
+                )
+            })?;
+            let missing = || StoreError::new("AUTH_DENIED", "front admin identity carries no principal, project and session");
+            let admin_ctx = Context {
+                principal_id: admin_row.principal_id.clone().ok_or_else(missing)?,
+                project_id: admin_row.project_id.clone().ok_or_else(missing)?,
+                repo_id: admin_row.repo_id.clone(),
+                session_id: admin_row.session_id.clone().ok_or_else(missing)?,
+                capabilities: admin_row.capabilities.iter().cloned().collect(),
+                seat_id: admin_row.seat_id.clone(),
+                incarnation_id: admin_row.incarnation_id.clone(),
+                team_id: admin_row.team_id.clone(),
+                name: admin_row.name.clone(),
+                public_key_hex: Some(admin_public.clone()),
+            };
+            add::add(opened, &admin_ctx, &req, default_grants, &limits).map(|_| ())
+        })
+        .map_err(|e| format!("the front would not enroll {seat}'s seat key ({})", e.text()))?;
+
+    Ok(Some(key))
 }
 
 /// Whether anything stands at `path`, a dangling link included. Only a path that is not there is false: one that cannot be looked

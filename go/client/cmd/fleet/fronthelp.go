@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os/exec"
 	"os"
 	"path/filepath"
 	"slices"
@@ -169,6 +170,8 @@ func catalog(table *routeTable, release, product string) map[string]string {
 	return rows
 }
 
+var updateWordsOnPath = func(word string) bool { _, err := exec.LookPath(word); return err == nil }
+
 const helpFooter = "\nMoved means a registered native handler, not that every argument shape has moved.\nUnmoved commands are not in fleet 0.1 yet: each answers so, and `fleetc routes notyet` lists them.\nA command routed here with no handler is a table bug, not a working verb: `fleetc routes unbuilt` lists those.\nUnlisted commands may be typos or unavailable here; they are not claimed as unmoved.\nHelp is local: no daemon, credentials, or provider calls.\n"
 
 // productHelp is `PRODUCT --help`: the commands this build serves, grouped by the word after the product (what they act on), then
@@ -239,7 +242,11 @@ func productHelp(table *routeTable, release, product string) string {
 		fmt.Fprintln(&out, "\n"+labUsage)
 	}
 	if product != "lab" {
-		out.WriteString("To update Fleet and Fab: fleet-upgrade (fleet-upgrade --help)\n")
+		if updateWordsOnPath("fleet-upgrade") {
+			out.WriteString("To update Fleet and Fab: fleet-upgrade (fleet-upgrade --help)\n")
+		} else {
+			out.WriteString("To update Fleet and Fab: fleet-upgrade is not on this machine's PATH; the release follower updates this machine (docs/running.md).\n")
+		}
 	}
 	out.WriteString(howTo(table, release, product))
 	out.WriteString(strings.Replace(helpFooter, "\nMoved means a registered native handler,", "\nEach command listed has a registered native handler here,", 1))

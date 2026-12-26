@@ -602,6 +602,44 @@ fn unanswered(
     !told && !answered
 }
 
+/// Whether `row` carries a close proposal that still STANDS: its `close_proposal` field is set, its `hold_until` (when it
+/// has one) has not lapsed, and nobody has answered it since — no comment, no handoff and no observation short of a
+/// machine's after the proposal's own `at`.
+pub fn close_proposal_stands(row: &Map<String, Value>, now: f64) -> bool {
+    let Some(proposal) = row.get("close_proposal") else {
+        return false;
+    };
+    if proposal.is_null() {
+        return false;
+    }
+    let bounded = proposal.get("hold_until").and_then(Value::as_f64);
+    if bounded.is_some_and(|until| now >= until) {
+        return false;
+    }
+    let proposer = proposal.get("by").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let proposed = proposal.get("at").and_then(parse_ts_epoch);
+    let since = |at: Option<&Value>| {
+        match (proposed, at.and_then(parse_ts_epoch)) {
+            (Some(prop), Some(at)) => at > prop,
+            // No readable order of the acts proves nothing: only a dated answer answers.
+            _ => false,
+        }
+    };
+    let told = row.get("observed").and_then(Value::as_object).is_some_and(|o| {
+        o.get("rank").and_then(Value::as_str) != Some("measured") && since(o.get("ts"))
+    });
+    let answered = row.get("comments").and_then(Value::as_array).into_iter().flatten().any(|c| {
+        since(c.get("at").or_else(|| c.get("ts")))
+            && !(bounded.is_some()
+                && proposer.is_some_and(|p| {
+                    c.get("by").and_then(Value::as_str).is_some_and(|by| by.trim().eq_ignore_ascii_case(p))
+                }))
+    });
+    // A handoff after the proposal is the lead's word too: the row has a new hand on it.
+    let handed = row.get("ev").and_then(Value::as_str) == Some("handoff") && since(row.get("at"));
+    !told && !answered && !handed
+}
+
 fn filed_at_fields(row: &impl RowFields) -> f64 {
     for key in ["ts", "last_updated"] {
         if let Some(at) = row.field(key).and_then(parse_ts_epoch) {
@@ -690,50 +728,14 @@ fn has_active_blocker<R: RowFields>(row: &R) -> bool {
     }
 }
 
-fn has_blocked_marker<R: RowFields>(row: &R) -> bool {
-    if row
-        .field("next")
-        .and_then(Value::as_str)
-        .and_then(|act| act.lines().next())
-        .is_some_and(is_blocked_line)
-    {
-        return true;
+fn has_blocked_marker<R: RowFields>(row: &R, can_unblock: impl Fn(&str) -> bool) -> bool {
+    struct View<'a, R: RowFields>(&'a R);
+    impl<R: RowFields> crate::row_block::RowMapView for View<'_, R> {
+        fn field(&self, key: &str) -> Option<&Value> {
+            self.0.field(key)
+        }
     }
-    row.field("comments")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|c| {
-            c.get("text")
-                .and_then(Value::as_str)
-                .into_iter()
-                .flat_map(|t| t.lines())
-                .any(is_blocked_line)
-        })
-}
-
-fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let bytes = s.as_bytes();
-    let p = prefix.as_bytes();
-    (bytes.len() >= p.len() && bytes[..p.len()].eq_ignore_ascii_case(p)).then(|| &s[p.len()..])
-}
-
-fn is_blocked_line(line: &str) -> bool {
-    let t = line.trim_start_matches([' ', '\t']);
-    let Some(rest) = strip_ascii_prefix_ignore_case(t, "BLOCKED") else {
-        return false;
-    };
-    let rest = rest.trim_start_matches([' ', '\t']);
-    let rest = strip_ascii_prefix_ignore_case(rest, "(proven)")
-        .map_or(rest, |r| r.trim_start_matches([' ', '\t']));
-    let Some(captured) = rest.strip_prefix(':') else {
-        return false;
-    };
-    captured
-        .trim_start_matches([' ', '\t'])
-        .chars()
-        .next()
-        .is_some_and(|c| !c.is_whitespace())
+    crate::row_block::active_row_block(&View(row), &[], can_unblock).is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -767,25 +769,27 @@ pub struct IdleIndex {
 impl IdleIndex {
     pub fn build(rows: &BTreeMap<String, Value>, include_stale: bool) -> Self {
         let empty = BTreeMap::new();
-        Self::build_from_with(rows.iter(), include_stale, &empty, |a, b| a == b, |_| false)
+        Self::build_from_with(rows.iter(), include_stale, &empty, |a, b| a == b, |_| false, |_, _| false)
     }
 
     /// Build over map rows with `stood_down` naming the ids held by a live stand-down (so no caller builds an owed index
     /// without answering it; cached clock-free callers use [`Self::build_maps_resolved`] and filter at wake time).
     pub fn build_maps<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, include_stale: bool, stood_down: impl Fn(&str) -> bool) -> Self {
         let empty = BTreeMap::new();
-        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, &empty, |a, b| a == b, stood_down)
+        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, &empty, |a, b| a == b, stood_down, |_, _| false)
     }
 
-    /// [`Self::build_maps`] with rename-lineage seat aliases and project alias matching for
-    /// close-proposal confirmation checks (clock-free for cached callers that filter timed holds at wake time).
+    /// [`Self::build_maps`] with rename-lineage seat aliases, project alias matching for
+    /// close-proposal confirmation checks, and project-lead / integrator / owner authority for
+    /// `UNBLOCKED:` comments (`can_unblock(project, by)`), matching `fleetd-tasks::actuator::row_block`.
     pub fn build_maps_resolved<R: std::borrow::Borrow<Map<String, Value>>>(
         rows: &BTreeMap<String, R>,
         include_stale: bool,
         seat_aliases: &BTreeMap<String, String>,
         same_project: impl FnMut(&str, &str) -> bool,
+        can_unblock: impl Fn(Option<&str>, &str) -> bool,
     ) -> Self {
-        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, seat_aliases, same_project, |_| false)
+        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, seat_aliases, same_project, |_| false, can_unblock)
     }
 
     fn build_from_with<'a, R: RowFields + 'a>(
@@ -794,6 +798,7 @@ impl IdleIndex {
         seat_aliases: &BTreeMap<String, String>,
         mut same_project: impl FnMut(&str, &str) -> bool,
         stood_down: impl Fn(&str) -> bool,
+        can_unblock: impl Fn(Option<&str>, &str) -> bool,
     ) -> Self {
         let mut idx = Self::default();
         for (rid, row) in rows {
@@ -829,7 +834,18 @@ impl IdleIndex {
                 hold(&mine);
             }
             let needs_offer_check = (st == "open" && !carried) || owner.is_none() || include_stale;
-            let blocked = is_stood_down || (needs_offer_check && (has_active_blocker(row) || has_blocked_marker(row)));
+            let proj_for_unblock = row.field("project").or_else(|| row.field("about")).and_then(Value::as_str).filter(|p| !p.is_empty());
+            let blocked = is_stood_down
+                || (needs_offer_check
+                    && (has_active_blocker(row)
+                        || has_blocked_marker(row, |by| {
+                            owner.as_deref().is_some_and(|o| same_seat(o, by, seat_aliases))
+                                || row
+                                    .field("lead")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|l| same_seat(l, by, seat_aliases))
+                                || can_unblock(proj_for_unblock, by)
+                        })));
             if st == "open" && !carried && !blocked {
                 let project = row.field("project").and_then(Value::as_str).filter(|p| !p.is_empty());
                 let mut actionable = |seat: &str| {
@@ -1216,6 +1232,9 @@ pub fn idleseat_wake_text(
     text
 }
 
+/// Closing instruction on every under-cap wake so the seat knows how to record a block and stop repeats.
+pub const UNDERCAP_ACK_SUFFIX: &str = " If blocked, answer with `fleet chat ack ID blocked --note WHY`.";
+
 /// Wake text for a Listening seat whose running helpers are below its cap while rows wait.
 pub fn idleseat_undercap_wake_text(
     seat: &str,
@@ -1237,7 +1256,7 @@ pub fn idleseat_undercap_wake_text(
         })
         .collect();
     format!(
-        "[ACT] @{seat} {running} of {cap} lanes running, these rows wait: {}.",
+        "[ACT] @{seat} {running} of {cap} lanes running, these rows wait: {}.{UNDERCAP_ACK_SUFFIX}",
         items.join(", ")
     )
 }

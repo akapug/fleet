@@ -178,9 +178,22 @@ fn plan_policy_members(root: &Path) -> (Vec<String>, Option<String>) {
     let Ok(doc) = serde_json::from_slice::<Value>(&raw) else {
         return (Vec::new(), Some("plan inventory unreadable or malformed".into()));
     };
-    let rows = doc.get("accounts").and_then(Value::as_array).cloned().unwrap_or_default();
+    match policy_members(&doc) {
+        Some((_, members)) => (members, None),
+        None => (Vec::new(), Some("plan inventory names no accounts".into())),
+    }
+}
+
+/// `(rows read, members with an authored plan policy)` of the inventory document. The inventory is stored as a map by short
+/// name (`fleet accounts set`; 28 members live); a list of rows is the older shape and reads the same. Neither: `None`.
+fn policy_members(doc: &Value) -> Option<(usize, Vec<String>)> {
+    let rows: Vec<&Value> = match doc.get("accounts")? {
+        Value::Object(map) => map.values().collect(),
+        Value::Array(list) => list.iter().collect(),
+        _ => return None,
+    };
     let members = rows.iter().filter_map(|r| r.get("plan_policy")).map(|pp| pp.get("member").and_then(Value::as_str).unwrap_or_default().to_owned()).collect();
-    (members, None)
+    Some((rows.len(), members))
 }
 
 /// The roster's Codex seats (`codex`, `codex-*`), each name with its control characters dropped (names.py `_seat_label`).
@@ -194,4 +207,44 @@ fn live_codex_seats(call: &Verb) -> Vec<String> {
     let mut seats: Vec<String> = doc.as_object().map(|m| m.keys().filter(|s| *s == "codex" || s.starts_with("codex-")).cloned().collect()).unwrap_or_default();
     seats.sort();
     seats.iter().map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("g5-codexverbs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The inventory is stored as a MAP by short name (`fleet accounts set`), 28 members on the live file; the reader read it as a list
+    /// and so always found no plan policy.
+    #[test]
+    fn plan_policy_members_reads_the_inventory_as_the_map_it_is_stored() {
+        let dir = scratch("map");
+        let mut rows = serde_json::Map::new();
+        for n in 0..28 {
+            rows.insert(format!("acct-{n}"), json!({"vendor": "openai", "plan": "pro", "count": 1}));
+        }
+        rows.insert("acct-3".into(), json!({"vendor": "openai", "plan": "team", "plan_policy": {"member": "m3"}}));
+        rows.insert("acct-9".into(), json!({"vendor": "openai", "plan": "team", "plan_policy": {"member": "m9"}}));
+        std::fs::write(dir.join("accounts.json"), json!({"version": 1, "accounts": rows, "removed": {}}).to_string()).unwrap();
+        let (members, error) = plan_policy_members(&dir);
+        assert_eq!((error, members), (None, vec!["m3".to_owned(), "m9".to_owned()]));
+        let doc: Value = serde_json::from_slice(&std::fs::read(dir.join("accounts.json")).unwrap()).unwrap();
+        assert_eq!(policy_members(&doc).map(|(n, m)| (n, m.len())), Some((28, 2)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_policy_members_still_reads_a_list_and_refuses_no_accounts() {
+        let list = json!({"accounts": [{"id": "a", "plan_policy": {"member": "m1"}}, {"id": "b"}]});
+        assert_eq!(policy_members(&list), Some((2, vec!["m1".to_owned()])));
+        assert_eq!(policy_members(&json!({"version": 1})), None);
+        assert_eq!(policy_members(&json!({"accounts": "x"})), None);
+    }
 }

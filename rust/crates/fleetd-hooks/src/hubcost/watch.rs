@@ -164,6 +164,8 @@ pub struct WatchCache {
     pending: BoundedMap<PathBuf, (FileStamp, Option<CachedPending>)>,
     traps: BoundedMap<PathBuf, (FileStamp, Option<TrapSaid>)>,
     open: BoundedMap<String, OpenCall>,
+    /// Rows no process stands behind (the shell never started, or was killed and left its files), by when each is looked at next.
+    resting: BoundedMap<PathBuf, f64>,
 }
 
 impl WatchCache {
@@ -171,6 +173,7 @@ impl WatchCache {
         self.pending.trim(max_entries);
         self.traps.trim(max_entries);
         self.open.trim(max_entries);
+        self.resting.trim(max_entries);
     }
 
     fn read_pending(&mut self, path: &Path, max_entries: usize) -> Option<CachedPending> {
@@ -215,6 +218,7 @@ impl WatchCache {
         live_open: &HashSet<String>,
     ) {
         self.pending.retain(|p| live_pending.contains(p));
+        self.resting.retain(|p| live_pending.contains(p));
         self.traps.retain(|p| live_traps.contains(p));
         self.open.retain(|id| live_open.contains(id));
     }
@@ -751,6 +755,7 @@ pub fn pass_with_state(
     let watch_s = num(settings, "hub_cost.watch_s", 2.0).clamp(0.1, 3600.0);
     let stop_grace_s = num(settings, "hub_cost.stop_grace_s", 3.0);
     let call_file_age_s = num(settings, "hub_cost.call_file_age_s", 172800.0);
+    let sweep_s = num(settings, "hub_cost.sweep_s", 30.0).clamp(1.0, 3600.0);
     let mut seen_pending: HashSet<PathBuf> = HashSet::new();
     let mut seen_traps: HashSet<PathBuf> = HashSet::new();
     let mut seen_open: HashSet<String> = HashSet::new();
@@ -762,6 +767,11 @@ pub fn pass_with_state(
             continue;
         }
         report.examined += 1;
+        // A clock set back must not leave a row at rest past one `hub_cost.sweep_s`.
+        if cache.as_deref().and_then(|c| c.resting.get(&pend)).is_some_and(|next| (0.0..=sweep_s).contains(&(next - now))) {
+            seen_pending.insert(pend);
+            continue;
+        }
         let trap_path = traps.join(id);
         if cache.is_some() {
             seen_pending.insert(pend.clone());
@@ -810,7 +820,8 @@ pub fn pass_with_state(
             }
             continue;
         }
-        if !live && age(state_root, id, &pend, now) >= call_file_age_s {
+        let idle_s = if live { 0.0 } else { age(state_root, id, &pend, now) };
+        if !live && idle_s >= call_file_age_s {
             reclaim(state_root, id, &pend);
             if let Some(c) = cache.as_deref_mut() {
                 c.pending.remove(&pend);
@@ -818,6 +829,11 @@ pub fn pass_with_state(
                 c.open.remove(&id.to_string());
             }
             report.reclaimed += 1;
+            continue;
+        }
+        // Past the wall of a short call nothing new is about to start behind this row: it rests until the next sweep.
+        if let Some(c) = cache.as_deref_mut().filter(|_| !live && idle_s >= background_wall_s) {
+            c.resting.insert(pend, now + sweep_s, pending_max);
             continue;
         }
         let (Some(cgroup), Some(start)) = (scope, said.as_ref().and_then(|s| s.start)) else { continue };

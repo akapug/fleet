@@ -172,7 +172,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // A fixture holds what a test waits for longer than that wait (`testwait::HOLD`), never a guess at 2 s.
+            stream.set_read_timeout(Some(crate::testwait::HOLD)).unwrap();
             assert!(read_retrying(&mut stream, &mut [0; 1024]).unwrap() > 0);
             stream.write_all(reply).unwrap();
         });
@@ -208,11 +209,13 @@ mod tests {
         let (done, wait) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // A fixture holds what a test waits for longer than that wait (`testwait::HOLD`), never a guess at 2 s.
+            stream.set_read_timeout(Some(crate::testwait::HOLD)).unwrap();
             assert!(read_retrying(&mut stream, &mut [0; 1024]).unwrap() > 0);
             stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r").unwrap();
             stream.write_all(b"\n{}").unwrap();
-            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            // The event is the caller's `done`; `testwait::patience` is that one limit, never a guess at 3 s.
+            wait.recv_timeout(crate::testwait::patience()).unwrap();
         });
         let result = post(&format!("http://{addr}/"), "{}", &[], Duration::from_secs(1));
         done.send(()).unwrap();
@@ -226,7 +229,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // A fixture holds what a test waits for longer than that wait (`testwait::HOLD`), never a guess at 2 s.
+            stream.set_read_timeout(Some(crate::testwait::HOLD)).unwrap();
             let mut buf = [0; 1024];
             assert!(read_retrying(&mut stream, &mut buf).unwrap() > 0);
             stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\n").unwrap();

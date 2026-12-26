@@ -187,6 +187,16 @@ impl FabStore for FedStore {
         done
     }
     fn job_beyond_snapshot(&self, job_id: &str) -> Result<Option<StoreSnapshot>, FabError> { self.inner.job_beyond_snapshot(job_id) }
+    fn read_back_job(&self, job_id: &str) -> Result<Option<crate::store::JobRecord>, FabError> { self.inner.read_back_job(job_id) }
+    fn persist_job_extra(
+        &mut self,
+        job_id: &str,
+        update: &mut dyn FnMut(&mut crate::store::JobRecord) -> Result<(), FabError>,
+    ) -> Result<Option<crate::store::JobRecord>, FabError> {
+        let done = self.inner.persist_job_extra(job_id, update);
+        self.feed.publish(self.inner.snapshot());
+        done
+    }
     fn jobs_starting(&self, project: &str, start: &str) -> Result<Vec<String>, FabError> { self.inner.jobs_starting(project, start) }
     fn receipt_beyond_snapshot(&self, principal: &str, op: &str, key: &str) -> Result<Option<Receipt>, FabError> {
         self.inner.receipt_beyond_snapshot(principal, op, key)

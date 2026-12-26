@@ -333,6 +333,13 @@ const BG_SCAN_ENTRY_MAX_BYTES: usize = 2 * 1024 * 1024;
 const BG_SCAN_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const BG_SCAN_SAMPLE_BYTES: usize = 64;
 const BG_SCAN_RACY_SMALL_BYTES: u64 = 256 * 1024;
+const SEND_GRACE_S: f64 = 120.0;
+
+fn record_ts(rec: &Map<String, Value>) -> Option<f64> {
+    rec.get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|t| fleetd_infra::time::UtcTimestamp::parse_iso_utc(t).map(|t| t.as_unix_f64()))
+}
 
 #[derive(Clone)]
 struct CallInfo {
@@ -357,8 +364,10 @@ struct BgScanState {
     unresolved: Vec<String>,
     inherited_agents: BTreeMap<String, Option<String>>,
     waiting_hold: BTreeSet<String>,
-    // Each SendMessage to an agent whose answer is not read yet: {its own call: the agent's launch}.
-    sends: BTreeMap<String, String>,
+    // Agents revived by `SendMessage`: {launch call: message timestamp}; after SEND_GRACE_S, hold unless census proves ended.
+    send_hold: BTreeMap<String, Option<f64>>,
+    // Each SendMessage to an agent whose answer is not read yet: {its own call: (the agent's launch, ask timestamp)}.
+    sends: BTreeMap<String, (String, Option<f64>)>,
     born: BTreeMap<String, f64>,
     uncertain: bool,
     number: i64,
@@ -382,7 +391,8 @@ impl BgScanState {
             .map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + 64)
             .sum();
         let waiting_b: usize = self.waiting_hold.iter().map(|s| s.len() + 48).sum();
-        let born_b: usize = self.born.keys().map(|k| k.len() + 56).sum::<usize>() + self.sends.iter().map(|(k, v)| k.len() + v.len() + 64).sum::<usize>();
+        let send_hold_b: usize = self.send_hold.keys().map(|k| k.len() + 56).sum();
+        let born_b: usize = self.born.keys().map(|k| k.len() + 56).sum::<usize>() + self.sends.iter().map(|(k, (v, _))| k.len() + v.len() + 72).sum::<usize>();
         calls_b
             + map_str_overhead(self.launched.len())
             + map_str_overhead(self.state.len())
@@ -392,6 +402,7 @@ impl BgScanState {
             + unresolved_b
             + inherited_b
             + waiting_b
+            + send_hold_b
             + born_b
             + 256
     }
@@ -419,7 +430,8 @@ impl BgScanState {
     fn end(&mut self, call: &str) {
         self.state.insert(call.to_owned(), "ended");
         self.waiting_hold.remove(call);
-        self.sends.retain(|_, to| to != call);
+        self.send_hold.remove(call);
+        self.sends.retain(|_, (to, _)| to != call);
     }
 
     fn feed_line(&mut self, raw: &[u8], inherited: i64) {
@@ -478,7 +490,8 @@ impl BgScanState {
                     let waiting = WAITING_WORDS.iter().any(|w| get("summary").contains(w));
                     if waiting {
                         self.state.insert(call.clone(), "alive");
-                        self.waiting_hold.insert(call);
+                        self.waiting_hold.insert(call.clone());
+                        self.send_hold.remove(&call);
                     } else {
                         self.end(&call);
                     }
@@ -524,7 +537,7 @@ impl BgScanState {
                         let key = word("to").or_else(|| word("agent_id")).unwrap_or_default();
                         if let Some(call) = self.by_any(&key) {
                             if self.launched.get(&call) == Some(&"agent") {
-                                self.sends.insert(py_str(id), call);
+                                self.sends.insert(py_str(id), (call, record_ts(&rec)));
                             }
                         }
                     }
@@ -558,11 +571,18 @@ impl BgScanState {
             return;
         }
         let Some(Value::Array(blocks)) = content else { return };
+        let answer_at = record_ts(&rec);
         for block in blocks {
-            let Some(call) = block.get("tool_use_id").map(py_str).and_then(|id| self.sends.remove(&id)) else { continue };
+            let Some((call, ask_at)) = block.get("tool_use_id").map(py_str).and_then(|id| self.sends.remove(&id)) else { continue };
             if !send_refused(result, block) {
+                let was_alive = self.state.get(&call) == Some(&"alive")
+                    && !self.waiting_hold.contains(&call)
+                    && !self.send_hold.contains_key(&call);
                 self.state.insert(call.clone(), "alive");
                 self.waiting_hold.remove(&call);
+                if !was_alive {
+                    self.send_hold.insert(call, answer_at.or(ask_at));
+                }
             }
         }
         let Some(Value::Object(result)) = result else {
@@ -624,11 +644,7 @@ impl BgScanState {
             return;
         }
         self.state.entry(tool_id.clone()).or_insert("alive");
-        if let Some(at) = rec
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(|t| fleetd_infra::time::UtcTimestamp::parse_iso_utc(t).map(|t| t.as_unix_f64()))
-        {
+        if let Some(at) = record_ts(&rec) {
             self.born.insert(tool_id.clone(), at);
         }
         self.order.push(tool_id);
@@ -779,12 +795,13 @@ fn bg_scan_cache() -> &'static std::sync::Mutex<BgScanCache> {
 }
 
 fn file_meta_stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, i128, i128, bool) {
-    use std::os::unix::fs::MetadataExt as _;
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    // The stamp is fleetd_infra::filecache's; the settled flag is against this reader's own window.
+    let stamp = fleetd_infra::filecache::FileStamp::from_meta(meta);
+    let mtime_ns = stamp.mtime_ns();
+    let ctime_ns = stamp.ctime_ns();
     let settled = fleetd_infra::time::unix_now_ns()
         .is_some_and(|now| now - mtime_ns.max(ctime_ns) > i128::from(RECUT_RACY_NS));
-    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, settled)
+    (stamp.dev, stamp.ino, stamp.len, mtime_ns, ctime_ns, settled)
 }
 
 fn verify_samples(file: &mut std::fs::File, entry: &CachedBgScan) -> std::io::Result<bool> {
@@ -977,15 +994,30 @@ pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Op
         mut unresolved,
         inherited_agents,
         mut waiting_hold,
+        mut send_hold,
         sends,
         born,
         uncertain,
         ..
     } = scan_transcript_cached(path, inherited)?;
     // A message not answered yet may wake its agent.
-    for call in sends.into_values() {
+    for (call, ask_at) in sends.into_values() {
+        let was_alive = state.get(&call) == Some(&"alive")
+            && !waiting_hold.contains(&call)
+            && !send_hold.contains_key(&call);
         waiting_hold.remove(&call);
-        state.insert(call, "alive");
+        state.insert(call.clone(), "alive");
+        if !was_alive {
+            send_hold
+                .entry(call)
+                .and_modify(|cur| {
+                    *cur = match (*cur, ask_at) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (None, _) | (_, None) => None,
+                    };
+                })
+                .or_insert(ask_at);
+        }
     }
     let mut prefix_live: Vec<String> = Vec::new();
     let agent_map: BTreeMap<String, String> =
@@ -1018,11 +1050,13 @@ pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Op
             None => return Ok(None),
         }
     }
+    let now = fleetd_infra::time::UtcTimestamp::now().map(fleetd_infra::time::UtcTimestamp::as_unix_f64);
     let mut out = Vec::new();
     for tool in &order {
         let kind = launched.get(tool).copied().unwrap_or("agent");
         let mut live = state.get(tool) == Some(&"alive");
-        let older = harness_started.is_some_and(|start| born.get(tool).is_some_and(|at| *at < start));
+        let last_activity = send_hold.get(tool).copied().flatten().or_else(|| born.get(tool).copied());
+        let older = harness_started.is_some_and(|start| last_activity.is_some_and(|at| at < start));
         if live && older {
             // Its process is gone: only the census's proof that it still runs holds the relaunch.
             live = alive.is_some_and(|ask| ask(agent_of(tool).as_deref()) == Some(true));
@@ -1032,6 +1066,19 @@ pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Op
                 Some(ask) => ask(agent_of(tool).as_deref()) != Some(false),
                 None => true,
             };
+        } else if live && send_hold.contains_key(tool) {
+            let past_grace = send_hold
+                .get(tool)
+                .copied()
+                .flatten()
+                .zip(now)
+                .is_some_and(|(at, n)| n - at >= SEND_GRACE_S);
+            if past_grace {
+                live = match alive {
+                    Some(ask) => ask(agent_of(tool).as_deref()) != Some(false),
+                    None => true,
+                };
+            }
         } else if !live && kind == "agent" {
             if let Some(alive) = alive {
                 live = alive(agent_of(tool).as_deref()) == Some(true);
@@ -1590,7 +1637,7 @@ mod hardening_tests {
             }
             s.launched.insert("agent".into(), "agent");
             s.state.insert("agent".into(), "ended");
-            s.sends.insert("sent".into(), "agent".into());
+            s.sends.insert("sent".into(), ("agent".into(), None));
             s.unresolved.push("copied".into());
             s.number = 9;
             s
@@ -1604,7 +1651,7 @@ mod hardening_tests {
             whole.feed_record(raw.as_bytes(), 0);
             let calls = |s: &BgScanState| s.calls.keys().cloned().collect::<Vec<_>>();
             assert_eq!(calls(&by_ids), calls(&whole), "{raw}");
-            assert_eq!((by_ids.launched, by_ids.state, by_ids.sends, by_ids.order, by_ids.uncertain), (whole.launched, whole.state, whole.sends, whole.order, whole.uncertain), "{raw}");
+            assert_eq!((by_ids.launched, by_ids.state, by_ids.sends, by_ids.send_hold, by_ids.order, by_ids.uncertain), (whole.launched, whole.state, whole.sends, whole.send_hold, whole.order, whole.uncertain), "{raw}");
         }
     }
 
@@ -1647,6 +1694,55 @@ mod hardening_tests {
         drop(f);
         let second = running_background(&path, None, None).unwrap().unwrap();
         assert_eq!(second.iter().map(|r| r.what.as_str()).collect::<Vec<_>>(), vec!["late subagent"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn helper_messaged_at(root: &Path, name: &str, msg_at: f64) -> PathBuf {
+        let path = root.join(format!("{name}.jsonl"));
+        let ts = |at: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(at as i64, 0).unwrap().format_utc_seconds();
+        let line = |rec: Value| format!("{rec}\n");
+        let launch_ts = ts(msg_at - 300.0);
+        let msg_ts = ts(msg_at);
+        let notice = "<task-notification>\n<task-id>aca3f1dc</task-id>\n<tool-use-id>toolu_h</tool-use-id>\n<status>completed</status>\n<summary>Agent \"helper\" finished</summary>\n</task-notification>";
+        let text = line(json!({"timestamp": launch_ts, "type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_h", "name": "Agent", "input": {"description": "helper"}}]}}))
+            + &line(json!({"timestamp": launch_ts, "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_h", "content": "ok"}]}, "toolUseResult": {"isAsync": true, "status": "async_launched", "agentId": "aca3f1dc"}}))
+            + &line(json!({"timestamp": ts(msg_at - 200.0), "type": "attachment", "attachment": {"type": "queued_command", "prompt": notice, "commandMode": "task-notification"}}))
+            + &line(json!({"timestamp": msg_ts, "type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_msg", "name": "SendMessage", "input": {"to": "aca3f1dc", "message": "follow up"}}]}}))
+            + &line(json!({"timestamp": msg_ts, "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_msg", "content": "ok"}]}, "toolUseResult": {"success": true}}));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn finished_helper_sent_message_long_ago_does_not_hold_restart() {
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let root = std::env::temp_dir().join(format!("foldswitch-14947-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = helper_messaged_at(&root, "done", now - 3600.0);
+        let dead: Alive = &|a| Some(a != Some("aca3f1dc"));
+        assert_eq!(running_background_with(&path, Some(dead), None, None).unwrap(), Some(Vec::new()),
+            "helper that ended and never woke hours after SendMessage must not hold a restart");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: lost-data: a working or freshly-messaged helper is cut during a lead restart.
+    #[test]
+    fn working_or_freshly_messaged_helper_still_holds_restart() {
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let root = std::env::temp_dir().join(format!("foldswitch-14947-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let old = helper_messaged_at(&root, "old", now - 3600.0);
+        let fresh = helper_messaged_at(&root, "fresh", now - 30.0);
+        let ids = |got: Option<Vec<Running>>| got.unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let alive: Alive = &|a| Some(a == Some("aca3f1dc"));
+        let unknown: Alive = &|_| None;
+        let dead: Alive = &|_| Some(false);
+        assert_eq!(ids(running_background_with(&old, Some(alive), None, None).unwrap()), ["toolu_h"], "census-live helper holds");
+        assert_eq!(ids(running_background_with(&old, Some(unknown), None, None).unwrap()), ["toolu_h"], "unknown census fails safe and holds");
+        assert_eq!(ids(running_background_with(&old, None, None, None).unwrap()), ["toolu_h"], "unbound census fails safe and holds");
+        assert_eq!(ids(running_background_with(&fresh, Some(dead), None, None).unwrap()), ["toolu_h"], "2-minute grace after SendMessage holds even before log moves");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

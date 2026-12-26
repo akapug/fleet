@@ -4,15 +4,20 @@ use crate::clocks::{Clocks, LastRed};
 use crate::kinds::{Answer, ChangeId, Check, Fault, Landed, Oid, Proof, TestId};
 use crate::desk::branch_of;
 use crate::log::{Ending, Entry, Event, Log};
-use crate::said::{common, reasons, Reason};
+use crate::said::{common, plain, reasons, Green, Reason};
 use crate::seams::Red;
 use crate::take_out::{has_said_all, BORN_RED, GREEN_ON};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// So many causes one open red is searched anew for. More, and its words are not steady enough to tell them apart.
 const MOST_CAUSES: usize = 4;
 /// So often the words of a head are asked for before it is left as it is.
 const TRIES: u8 = 5;
+
+/// The green lines a set of test ids holds: [Reds::new_words]'s green-side reading answers this.
+type GreenLines = HashMap<TestId, Arc<Green>>;
 
 /// What one open red has said.
 #[derive(Default)]
@@ -22,6 +27,8 @@ struct Spoke {
     /// The newest head that was held against them.
     judged: u64,
     tries: u8,
+    /// What its green run printed, asked once: words held against each other are cut by the same one.
+    green: Option<Arc<Green>>,
 }
 
 /// How the last hunt of a test ended.
@@ -112,15 +119,24 @@ impl Reds {
         open
     }
 
+    /// A job that failed on the head where this red began.
+    pub fn first_proof(&self, red: &Red) -> Option<&Proof> {
+        self.failed.get(&red.test)?.get(&red.first_red.commit)?.first()
+    }
+
     /// The open reds that say something else now than they did: the test, the last commit on which it was red for the old
     /// words alone, and the line it says now. Words are those of [reasons]: numbers, times, whole paths and ids are none.
     /// Only a head on which two jobs were red counts, so one odd answer starts no search.
-    pub fn new_words(&mut self, words: &dyn Fn(&Proof) -> Option<String>) -> Vec<(TestId, Oid, String)> {
+    pub fn new_words(&mut self, words: &dyn Fn(&Proof) -> Option<String>, green: &dyn Fn(&BTreeSet<TestId>) -> GreenLines) -> Vec<(TestId, Oid, String)> {
         let open: Vec<Red> = self.open();
         let is_open: BTreeSet<&TestId> = open.iter().map(|r| &r.test).collect();
         self.failed.retain(|t, _| is_open.contains(t));
         self.spoke.retain(|t, _| is_open.contains(t));
         let mut out = Vec::new();
+        // One job may hold hundreds of these: it is read once, and so is each green run.
+        let printed: RefCell<HashMap<String, Option<Arc<str>>>> = RefCell::default();
+        let words = |p: &Proof| printed.borrow_mut().entry(p.job.clone()).or_insert_with(|| words(p).map(|w| plain(&w).as_ref().into())).clone();
+        let mut asked: Option<HashMap<TestId, Arc<Green>>> = None;
         for red in &open {
             let Some(clock) = self.clocks.of(&red.test) else { continue };
             let Some(by_commit) = self.failed.get(&red.test) else { continue };
@@ -132,9 +148,13 @@ impl Reds {
             if newest <= spoke.judged {
                 continue;
             }
+            let green = spoke.green.get_or_insert_with(|| {
+                let all = asked.get_or_insert_with(|| green(&open.iter().map(|r| r.test.clone()).collect()));
+                all.get(&red.test).cloned().unwrap_or_default()
+            });
             let said = |proofs: &[Proof]| {
                 let jobs: BTreeMap<&str, &Proof> = proofs.iter().map(|p| (p.job.as_str(), p)).collect();
-                common(jobs.into_values().take(2).filter_map(words).flat_map(|log| reasons(&log, &red.test)).collect())
+                common(jobs.into_values().take(2).filter_map(&words).flat_map(|log| reasons(&log, green, &red.test)).collect())
             };
             if spoke.seen.is_empty() {
                 let began = std::iter::once(red.first_red.head).chain(clock.cuts.iter().map(|c| c.head));
@@ -174,7 +194,7 @@ impl Reds {
     }
 
     pub fn last(&self, test: &TestId) -> Option<&LastRed> {
-        self.clocks.of(test)?.last_red.as_ref()
+        self.clocks.of(test)?.last_red.as_deref()
     }
 
     /// Whether main's newest head is asked before a hunt. Not where it was red there already, nor when it passed there and came
@@ -235,7 +255,7 @@ mod tests {
         let say = |e: Event| log.append(1, e).unwrap();
         for n in 1..=6 {
             let touched = Touched::default();
-            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false }));
+            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None }));
         }
         say(Event::Listed { place: place(6), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let words = |p: &Proof| {
@@ -249,7 +269,7 @@ mod tests {
                 say(Event::Answered(Proof { check: Check::Test(test.clone()), place: place(*n), answer: Answer::Failed, inputs: None, runner: "box".into(), job, started_ms: 1, ended_ms: *n, core_ms: 1 }));
             }
             reds.follow(&log).unwrap();
-            for (test, until, line) in reds.new_words(&words) {
+            for (test, until, line) in reds.new_words(&words, &|_| HashMap::new()) {
                 news += 1;
                 say(Event::Beat { part: "take_out".into(), round: 1, did: crate::words::say_new_words(&test, &until, &line), ended: None });
             }
@@ -291,7 +311,7 @@ mod tests {
         let say = |e: Event| log.append(1, e).unwrap();
         for n in 1..=3 {
             let touched = Touched::default();
-            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false }));
+            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None }));
         }
         say(Event::Listed { place: place(3), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let red = |n: u64| {

@@ -40,11 +40,12 @@ use fleetd_infra::heap::Reading;
 use serde_json::Value;
 
 pub use attach::{fold_carry, hook_compact, inline_carry, precompact, precompact_in, release, render_manifest, settle_consume, settle_precompact, standing_head, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
-pub(crate) use attach::{agy_checkpoint_carry, best_ever, delegated_within, devin_compact_carry, mark_devin_compact};
+pub use fallback::refresh_head_for_seat;
+pub(crate) use attach::{agy_checkpoint_carry, agy_helper_carry, delegated_within, seat_pages, devin_compact_carry, mark_devin_compact};
 pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, record_restore, record_withdrawal, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
 pub use incident::{settle_incident, INCIDENT};
 pub use owners::{capture, distinct, OwnerReader, OwnerWord};
-pub use replies::{answers, step, Reply, Step};
+pub use replies::{answers, step, Reply, Step, TurnWatch};
 pub use score::{settle_score, FOLD_WAIT, SCORE};
 pub use render::{incomplete_banner, not_inline_line, not_inline_variants, older_owner_note, stale_banner, steering_hint, Carry, InlineCarry, CARRY_TAG, KEEP_IN_REPLY};
 
@@ -164,7 +165,7 @@ impl<'a> Knobs<'a> {
         self.setting_int(replies::MARKS_SETTING)
             .filter(|v| *v >= 0)
             .or_else(|| crate::facts::catalog_default(replies::MARKS_SETTING).and_then(Value::as_i64))
-            .map_or(10, |v| v as usize)
+            .map_or(64, |v| v as usize)
     }
 
     /// The carry bound: the entry (a bare number or the object's `max_carry_bytes`), else the seat family's word in

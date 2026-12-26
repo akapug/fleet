@@ -45,7 +45,7 @@ fn join_blocks<'a>(parts: impl IntoIterator<Item = &'a str>) -> String { parts.i
 type ResumeStoreStamp = (u64, u64, u64, i64, i64, i64, i64);
 type ResumeStoreEntry = (PathBuf, ResumeStoreStamp, Arc<Value>);
 
-fn cached_resumeturn(global_dir: &Path) -> Option<Arc<Value>> {
+pub(super) fn cached_resumeturn(global_dir: &Path) -> Option<Arc<Value>> {
     static CACHE: OnceLock<Mutex<Vec<ResumeStoreEntry>>> = OnceLock::new();
     let path = global_dir.join(".state").join("resumeturn.json");
     let meta = match fs::metadata(&path) {
@@ -312,24 +312,29 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
     let reader = OwnerReader::new(global_dir);
     let family = cap.get("family").and_then(Value::as_str).unwrap_or("claude");
     if family == "devin" {
-        let store = seat
+        let rec = seat
             .filter(|s| !s.trim().is_empty())
-            .and_then(|s| fleetd_seats::carryoptin::record_of(None, global_dir, s))
-            .and_then(|rec| fleetd_seats::devinstore::store_of(&rec));
+            .and_then(|s| fleetd_seats::carryoptin::record_of(None, global_dir, s));
+        let store = rec.as_ref().and_then(fleetd_seats::devinstore::store_of);
+        let worktree = rec.as_ref().and_then(|r| r.get("worktree")).and_then(Value::as_str);
+        let carry_days = super::lineage::carry_days(settings, global_dir, seat);
+        let captured_at = now();
         let own = owners::capture_devin(
             global_dir,
             (!transcript.is_empty()).then_some(transcript),
             store.as_deref(),
+            worktree,
             session,
+            carry_days,
+            captured_at,
             &reader,
         );
         let cut = position.map_or(0, |p| p.0);
         let epoch = fleetd_infra::pyjson::float_repr(at);
         let witness = witness_sha(session, &epoch, text("attempt"), cut);
         let withdrawn = condense::active_withdrawals(global_dir, settings, session, None);
-        let heard = super::lineage::across_sessions(global_dir, settings, seat, session, own, now());
+        let heard = super::lineage::across_sessions(global_dir, settings, seat, session, own, captured_at);
         let words = condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
-        let captured_at = now();
         let relayed = collect_relayed_directives(global_dir, settings, seat, captured_at, &withdrawn);
         let manifest = json!({
             "v": 1, "family": "devin", "session_id": session, "seat": seat.unwrap_or(""), "compact_epoch": epoch,
@@ -930,21 +935,30 @@ pub fn fold_carry(
         }
         _ => practices::Practices::default(),
     };
-    // What the seat measured as its best, off its own record (fleetd_seats::best): in this answer when the owner's words leave
-    // it room, else one line there naming the command that shows it and the list whole in the first prompt's answer.
-    let best = match caller {
-        super::CallerSeat::Seat(Some(s)) => best_ever(global_dir, state_root, settings, s),
-        _ => String::new(),
-    };
-    let best_at = fleetd_seats::best::pointer(&best);
-    let skills = super::skills::carry_line(global_dir, settings, transcript);
     // His grants and standing rules (`head`, [`standing_head`]) head this answer, unless the plugin's message of this
-    // compaction holds an owner word: the carry file it typed from opens with the head and its words stand under it, so the
-    // head went in whole. A message with none of them (no file, no room, a cut before the first word) proves nothing.
-    let head = match inline_carry(global_dir, session, now()) {
-        Some(carry) if carry.inline > 0 => "",
-        _ => head,
+    // compaction holds an owner word: the carry file it typed from opens with the head and the seat's SETTLED list
+    // (`fallback::HeadTurn::head`), and its words stand under them, so both went in whole. A message with none of them
+    // (no file, no room, a cut before the first word) proves nothing.
+    let plugin_carried = inline_carry(global_dir, session, now()).is_some_and(|carry| carry.inline > 0);
+    let head = if plugin_carried { "" } else { head };
+    // What the seat settled with the owner (fleetd_seats::settled), measured as its best (fleetd_seats::best), and its
+    // keeper's REALM TURNINGS page: in this answer when the owner's words leave room, else one line per omitted part naming
+    // the command or file and the omitted parts whole in the first prompt's answer. When the carry plugin already carried
+    // the file inline (`plugin_carried`), SETTLED already rode its opening head so it is not duplicated here.
+    let (best_part, settled_part, turnings_part) = match caller {
+        super::CallerSeat::Seat(Some(s)) => (
+            best_ever(global_dir, state_root, settings, s),
+            if plugin_carried { String::new() } else { settled(global_dir, state_root, settings, s) },
+            fleetd_seats::turnings::carried(global_dir, state_root.unwrap_or(global_dir), s, settings.get(fleetd_seats::fold::JOURNAL_DIRS_SETTING)),
+        ),
+        _ => (String::new(), String::new(), String::new()),
     };
+    let best = join_blocks([settled_part.as_str(), best_part.as_str(), turnings_part.as_str()]);
+    let best_at_text = pages_pointer(&best);
+    let best_at = best_at_text.as_str();
+    let owner_named = super::skills::owner_named_skills_for_session(global_dir, settings, session);
+    let skills_scan = super::skills::scan_claude_for_carry(global_dir, settings, transcript, &[]);
+    let skills = skills_scan.format_for_owner_named(global_dir, &owner_named);
     let rules_file = |first_turn: &str| {
         state_root.and_then(|_| {
             ValidatedEffect::from_value(&json!({
@@ -1092,7 +1106,22 @@ pub fn fold_carry(
             let pointer = fit(&recovery, &mut available);
             let stub = fit(&rules_at, &mut available);
             let best_stub = fit(best_at, &mut available);
-            let skills_here = fit(&skills, &mut available);
+            // Include any lineage-merged owner-named skills carried in the manifest when room allows (falling back to
+            // the already-reserved `skills` line so tight caps never drop SKILLS).
+            let manifest_named = super::skills::extract_owner_named_from_manifest(global_dir, &manifest);
+            let skills_candidate = if manifest_named.iter().any(|s| !owner_named.contains(s)) {
+                let mut merged = owner_named.clone();
+                for s in manifest_named {
+                    if !merged.contains(&s) {
+                        merged.push(s);
+                    }
+                }
+                let richer = skills_scan.format_for_owner_named(global_dir, &merged);
+                if room == 0 || part(&richer) as i64 <= available { richer } else { skills.clone() }
+            } else {
+                skills.clone()
+            };
+            let skills_here = fit(&skills_candidate, &mut available);
             let del_reserve = if delegated.is_some() { DELEGATED_POINTER_RESERVE as i64 } else { 0 };
             let rows_block = if !has_rows {
                 String::new()
@@ -1112,10 +1141,27 @@ pub fn fold_carry(
                 }
             };
             available += part(&best_stub) as i64;
-            let best_here = match fit(&best, &mut available) {
-                b if b.is_empty() => { available -= part(&best_stub) as i64; best_stub }
-                b => b,
-            };
+            let page_parts: [&str; 3] = [settled_part.as_str(), best_part.as_str(), turnings_part.as_str()];
+            let page_ptrs: [String; 3] = page_parts.map(pages_pointer);
+            let mut pages_in = Vec::new();
+            let mut pages_out = Vec::new();
+            for i in 0..page_parts.len() {
+                if page_parts[i].is_empty() {
+                    continue;
+                }
+                let tail_ptrs: usize = page_ptrs[i + 1..].iter().map(|p| part(p)).sum();
+                if room == 0 || (part(page_parts[i]) + tail_ptrs) as i64 <= available {
+                    pages_in.push(fit(page_parts[i], &mut available));
+                } else {
+                    let p = fit(&page_ptrs[i], &mut available);
+                    if !p.is_empty() {
+                        pages_in.push(p);
+                    }
+                    pages_out.push(page_parts[i]);
+                }
+            }
+            let best_here = join_blocks(pages_in.iter().map(String::as_str));
+            let best_deferred = join_blocks(pages_out);
             available += part(&stub) as i64;
             let restored = match fit(&rules, &mut available) {
                 r if r.is_empty() => { available -= part(&stub) as i64; stub }
@@ -1123,7 +1169,7 @@ pub fn fold_carry(
             };
             let first_turn = join_blocks([
                 if restored == rules { "" } else { rules.as_str() },
-                if best_here == best { "" } else { best.as_str() },
+                best_deferred.as_str(),
                 practices.inline.as_str(),
             ]);
             let del = delegated_in(&mut delegated_proj, (room as i64 - available).max(0) as usize).unwrap_or_default();
@@ -1195,6 +1241,34 @@ fn standing_rules(global_dir: &Path, state_root: Option<&Path>, settings: &BTree
 pub(crate) fn best_ever(global_dir: &Path, state_root: Option<&Path>, settings: &BTreeMap<String, Value>, seat: &str) -> String {
     fleetd_seats::best::carried(global_dir, state_root.unwrap_or(global_dir), seat, settings.get(fleetd_seats::best::SETTING))
 }
+
+/// `seat`'s SETTLED list off its record under `compaction.settled_bytes` (fleetd_seats::settled), "" when it wrote none.
+/// Reads `compaction.settled_bytes` live from `settings.json` when present so a live budget bump takes effect immediately.
+pub(crate) fn settled(global_dir: &Path, state_root: Option<&Path>, settings: &BTreeMap<String, Value>, seat: &str) -> String {
+    let live = crate::facts::seat::live_setting_in(global_dir, settings, fleetd_seats::settled::SETTING);
+    fleetd_seats::settled::carried(global_dir, state_root.unwrap_or(global_dir), seat, live.as_ref())
+}
+
+/// What a seat's record carries beside its owner's words (SETTLED, BEST EVER, then its keeper's REALM TURNINGS page),
+/// each whole or not at all: the one block every carry arm fits, or names in [`pages_pointer`] and gives whole in the
+/// next prompt.
+pub(crate) fn seat_pages(global_dir: &Path, state_root: Option<&Path>, settings: &BTreeMap<String, Value>, seat: &str) -> String {
+    let page = fleetd_seats::turnings::carried(global_dir, state_root.unwrap_or(global_dir), seat, settings.get(fleetd_seats::fold::JOURNAL_DIRS_SETTING));
+    join_blocks([
+        settled(global_dir, state_root, settings, seat).as_str(),
+        best_ever(global_dir, state_root, settings, seat).as_str(),
+        page.as_str(),
+    ])
+}
+
+/// The lines that stand for [`seat_pages`] where the answer has no room for it: one per part it holds, none for an empty one.
+pub(crate) fn pages_pointer(block: &str) -> String {
+    let settled = fleetd_seats::settled::pointer(block);
+    let best = fleetd_seats::best::pointer(block);
+    join_lines([settled, best, fleetd_seats::turnings::pointer(block).as_str()])
+}
+
+fn join_lines<'a>(parts: impl IntoIterator<Item = &'a str>) -> String { parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n") }
 
 /// Room kept back from the owner words for the one line that names DELEGATED RESULTS when none of them fit
 /// ("DELEGATED RESULTS: <n> omitted; recheck: fleet chat pending, fab task list, fab status", its separator counted).
@@ -1598,11 +1672,22 @@ pub(crate) fn devin_compact_carry(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         });
-    let devin_db = effective_seat
-        .and_then(|s| fleetd_seats::carryoptin::record_of(state_root, global_dir, s))
-        .and_then(|rec| fleetd_seats::devinstore::store_of(&rec));
+    let seat_rec = effective_seat
+        .and_then(|s| fleetd_seats::carryoptin::record_of(state_root, global_dir, s));
+    let devin_db = seat_rec.as_ref().and_then(fleetd_seats::devinstore::store_of);
+    let worktree = seat_rec.as_ref().and_then(|r| r.get("worktree")).and_then(Value::as_str);
+    let carry_days = super::lineage::carry_days(settings, global_dir, effective_seat);
     let reader = OwnerReader::new(global_dir);
-    let mut own = owners::capture_devin(global_dir, transcript, devin_db.as_deref(), session, &reader);
+    let mut own = owners::capture_devin(
+        global_dir,
+        transcript,
+        devin_db.as_deref(),
+        worktree,
+        session,
+        carry_days,
+        now_s,
+        &reader,
+    );
     own.extend(super::lineage::session_words(global_dir, settings, session, now_s));
     let mut own = owners::distinct(own);
     own.sort_by_cached_key(|w| {
@@ -1646,8 +1731,9 @@ pub(crate) fn devin_compact_carry(
     let witness_field = format!("compact={epoch}");
     let relayed_text = format_relayed_section(&relayed);
     let what = effective_seat.and_then(|s| crate::sessionstart::orchestrator_line(global_dir, settings, s));
-    let best = effective_seat.map_or_else(String::new, |s| best_ever(global_dir, state_root, settings, s));
-    let skills = super::skills::carry_line_with_used(global_dir, settings, "", &[]);
+    let best = effective_seat.map_or_else(String::new, |s| seat_pages(global_dir, state_root, settings, s));
+    let owner_named = super::skills::extract_owner_named_skills(global_dir, &shown);
+    let skills = super::skills::carry_line_with_used(global_dir, settings, "", &[], &owner_named);
     let under = join_blocks([
         relayed_text.as_str(),
         best.as_str(),
@@ -1670,8 +1756,8 @@ pub(crate) fn devin_compact_carry(
         && !body.contains(&skills)
         && (body_cap == 0 || (skills.len() + 2).saturating_mul(4) <= body_cap);
     if need_best_at || need_skills {
-        let best_at = if need_best_at { fleetd_seats::best::pointer(&best) } else { "" };
-        let tail = join_blocks([if need_skills { skills.as_str() } else { "" }, best_at]);
+        let best_at = if need_best_at { pages_pointer(&best) } else { String::new() };
+        let tail = join_blocks([if need_skills { skills.as_str() } else { "" }, best_at.as_str()]);
         let room = if body_cap == 0 { 0 } else { body_cap.saturating_sub(tail.len() + 2).max(1) };
         let fallback_under = join_blocks([
             relayed_text.as_str(),
@@ -1873,6 +1959,34 @@ fn agy_block(session: &str, step_index: i64, witness: &str, words: &[OwnerWord],
     fit_inline_block(session, &format!("checkpoint=step-{step_index}"), witness, words, what, cap, overflow)
 }
 
+/// What an agy helper was told, once after each CHECKPOINT of its own: its lead's messages after the brief, then
+/// the brief ([`crate::history::agy_told_again`]). The parent is asked only at a checkpoint not yet answered.
+/// CHARS: a setting's number for this seat.
+pub(crate) fn agy_helper_carry(
+    global_dir: &Path,
+    payload: &Map<String, Value>,
+    checkpoint: Option<crate::adapters::AgyTranscriptCheckpoint>,
+    chars: impl Fn(&str) -> usize,
+) -> Option<String> {
+    let Some(crate::adapters::AgyTranscriptCheckpoint::Read { latest_checkpoint: Some(step), .. }) = checkpoint else { return None };
+    let word = |keys: [&str; 2]| keys.iter().find_map(|k| payload.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()));
+    let session = word(["conversationId", "session_id"])?;
+    let key = format!("agy:{step}");
+    let cpath = consumed_path(global_dir, session);
+    let seen = |doc: &mut Map<String, Value>| match doc.remove("seen") { Some(Value::Array(a)) => a, _ => Vec::new() };
+    let told = |seen: &[Value]| seen.iter().any(|k| k.as_str() == Some(key.as_str()));
+    if told(&seen(&mut read_doc(&cpath))) { return None; }
+    let transcript = fleetd_tasks::lane_census::normalize_agy_transcript_path(word(["transcriptPath", "transcript_path"])?).into_owned();
+    let (_, parent) = fleetd_seats::census::agy_parent(Path::new(&transcript))?;
+    let _lock = carry_lock(global_dir, session);
+    let mut seen = seen(&mut read_doc(&cpath));
+    if told(&seen) { return None; }
+    seen.push(json!(key));
+    write_pyjson_line(&cpath, &json!({"seen": &seen[seen.len().saturating_sub(32)..], "last_at": now()}), None);
+    let again = crate::history::agy_told_again(Path::new(&transcript), &parent, chars(crate::history::LEAD_CHARS), chars(crate::history::BRIEF_CHARS));
+    Some(join_blocks([again.lead.as_deref().unwrap_or(""), again.brief.as_deref().unwrap_or("")])).filter(|b| !b.is_empty())
+}
+
 /// Deliver an AGY post-`CHECKPOINT` power-compaction owner-words carry once per `(session, step_index)`.
 ///
 /// Triggered on AGY's first wake after a readable `CHECKPOINT` step (never before a `CHECKPOINT` exists or on
@@ -1974,8 +2088,9 @@ pub(crate) fn agy_checkpoint_carry(
     let mut shown = words;
     replies::newest_only(&mut shown, knobs.reply_marks());
     let what = seat.and_then(|s| crate::sessionstart::orchestrator_line(global_dir, settings, s));
-    let best = if seat_str.is_empty() { String::new() } else { best_ever(global_dir, state_root, settings, seat_str) };
-    let skills = super::skills::carry_line_agy(global_dir, settings, &transcript, step_index);
+    let best = if seat_str.is_empty() { String::new() } else { seat_pages(global_dir, state_root, settings, seat_str) };
+    let owner_named = super::skills::extract_owner_named_skills(global_dir, &shown);
+    let skills = super::skills::carry_line_agy(global_dir, settings, &transcript, step_index, &owner_named);
     let under = [best.as_str(), skills.as_str(), what.as_deref().unwrap_or("")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let mut block = agy_block(session, step_index, &witness, &shown, Some(under.as_str()).filter(|u| !u.is_empty()), cap, &overflow);
     let need_best_at = !best.is_empty() && !block.contains(&best);
@@ -1983,8 +2098,8 @@ pub(crate) fn agy_checkpoint_carry(
         && !block.contains(&skills)
         && (cap == 0 || (skills.len() + 2).saturating_mul(4) <= cap);
     if need_best_at || need_skills {
-        let best_at = if need_best_at { fleetd_seats::best::pointer(&best) } else { "" };
-        let tail = [if need_skills { skills.as_str() } else { "" }, best_at]
+        let best_at = if need_best_at { pages_pointer(&best) } else { String::new() };
+        let tail = [if need_skills { skills.as_str() } else { "" }, best_at.as_str()]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -2332,7 +2447,7 @@ mod hardening_w3_tests {
         let cap = 2600_usize;
         let mut settings = BTreeMap::new();
         settings.insert("powercompact.enabled".into(), json!(true));
-        settings.insert("powercompact.seats".into(), json!(["fleet-demobc"]));
+        settings.insert("powercompact.seats".into(), json!(["fleet-demodc"]));
         settings.insert("compaction.powercompact_inline_max_bytes".into(), json!(cap));
         settings.insert("skills.front".into(), json!(["learn", "meld"]));
 
@@ -2349,7 +2464,7 @@ mod hardening_w3_tests {
         });
         let mut environ = BTreeMap::new();
         environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demobc"), checkpoint, 0)
+        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demodc"), checkpoint, 0)
             .expect("agy_checkpoint_carry must return a carry block");
         assert!(block.len() <= cap, "block exceeded cap {cap}: {} bytes\n{block}", block.len());
         assert!(block.contains("WITNESS: session=e7bcf37d-cap-test checkpoint=step-15"), "missing WITNESS:\n{block}");
@@ -2364,5 +2479,108 @@ mod hardening_w3_tests {
             "overflow file must preserve every owner word verbatim"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: fold_carry re-scans up to 16 MiB of transcript a second time in skills::carry_line
+    /// whenever the manifest adds an owner-named skill beyond owners.json
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fold_carry_scans_transcript_once_when_manifest_adds_owner_named_skill() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-fold-skills-once-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for skill in ["build", "fix"] {
+            let sd = dir.join("skills-hub").join(skill);
+            fs::create_dir_all(&sd).unwrap();
+            fs::write(sd.join("SKILL.md"), format!("# {skill}\n")).unwrap();
+        }
+        fs::create_dir_all(store_dir(&dir)).unwrap();
+        fs::create_dir_all(dir.join(".state")).unwrap();
+
+        let session = "sess-skills-once";
+        let tx = dir.join(format!("{session}.jsonl"));
+        let pad = "p".repeat(4000);
+        let filler = format!("{}\n", json!({"type": "user", "message": {"content": pad}}));
+        let mut body = String::with_capacity(4_600_000);
+        // Place one skill + one boundary > 1.2 MiB before the final boundary so scan_claude_transcript expands to 4 MiB.
+        body.push_str(&format!("{}\n", json!({"type": "system", "subtype": "compact_boundary"})));
+        body.push_str(&format!(
+            "{}\n",
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "build"}}]}}),
+        ));
+        for _ in 0..700 {
+            body.push_str(&filler);
+        }
+        let pre_len = body.len() as u64;
+        body.push_str(&format!("{}\n", json!({"type": "system", "subtype": "compact_boundary"})));
+        fs::write(&tx, &body).unwrap();
+        let meta = fs::metadata(&tx).unwrap();
+        let epoch = "2026-12-25T08:00:00Z";
+        let attempt = "att-1";
+        let witness = witness_sha(session, epoch, attempt, pre_len);
+        let cut_start = fleetd_infra::transcript::manifest_cut_start(pre_len, pre_len) as usize;
+        let anchor = fleetd_infra::crypto::sha256_hex(&body.as_bytes()[cut_start..pre_len as usize]);
+        let manifest = json!({
+            "session_id": session,
+            "seat": "seat-a",
+            "compact_epoch": epoch,
+            "carry_attempt": attempt,
+            "witness_sha": witness,
+            "transcript_size": pre_len,
+            "transcript_path": tx.to_string_lossy(),
+            "transcript_cursor": {"offset": pre_len, "dev": meta.dev(), "ino": meta.ino(), "anchor": anchor},
+            "captured_at": 1_798_215_000.0,
+            "owner_words": [{"id": "w1", "ts": epoch, "text": "please run /fix on this"}],
+            "relayed_directives": [],
+            "open_obligations": [],
+            "live_workers": [],
+            "recent_tail": [],
+            "tail_window_s": 0
+        });
+        fs::write(manifest_path(&dir, session), manifest.to_string()).unwrap();
+        let resume = json!({
+            "seat-a": {
+                "precompact": {
+                    "session": session,
+                    "at": epoch,
+                    "carry_attempt": attempt,
+                    "transcript_len": pre_len,
+                    "transcript_ino": meta.ino(),
+                    "transcript_dev": meta.dev()
+                }
+            }
+        });
+        fs::write(dir.join(".state/resumeturn.json"), resume.to_string()).unwrap();
+
+        let mut settings = BTreeMap::new();
+        settings.insert("powercompact.enabled".into(), json!(true));
+        settings.insert("punt.tail_hold_bytes".into(), json!(0));
+        let mut environ = BTreeMap::new();
+        environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
+        let payload: Map<String, Value> = serde_json::from_value(json!({
+            "source": "compact",
+            "session_id": session,
+            "transcript_path": tx.to_string_lossy(),
+        }))
+        .unwrap();
+        let caller = super::CallerSeat::Seat(Some("seat-a".into()));
+
+        // Warm process-wide catalog OnceLock and the withdrawal cache before measuring fold_carry's skills scan.
+        let _ = crate::facts::catalog_default("skills.front");
+        let _ = condense::active_withdrawals(&dir, &settings, session, Some(&tx.to_string_lossy()));
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let got = fold_carry(
+            &dir, &settings, &environ, &payload, &caller, "", None, None, None, None, 0, Some(1_798_215_010.0), &[], None,
+        )
+        .unwrap()
+        .expect("fold_carry returns Carried");
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(got.text.contains("used before compaction: build") && got.text.contains("named by owner: fix"), "got: {}", got.text);
+        // Single progressive scan reads 1 MiB + ~3 MiB (~4 MiB); double scan reads ~8 MiB+.
+        assert!(delta < 5_800_000, "fold_carry scanned transcript twice in skills::carry_line: read {delta} B (expected < 5.8 MB)");
     }
 }

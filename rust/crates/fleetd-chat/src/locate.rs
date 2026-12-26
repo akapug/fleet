@@ -6,10 +6,8 @@ use crate::store::ChatStore;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The row `id` names and the key of the room that holds it, for a caller that quotes it whole. None when no one row
-/// answers to the id or its lane does not read.
-pub fn row_by_id(store: &ChatStore, id: &str) -> Option<(String, crate::render::Row)> {
-    let (id, room) = locate_rows(store, &[id.to_owned()], "read --id").pop()?.ok()?;
+pub fn row_by_id_for_seat(store: &ChatStore, id: &str, seat: &str) -> Option<(String, crate::render::Row)> {
+    let (id, room) = locate_rows_for_seat(store, &[id.to_owned()], "read --id", seat).pop()?.ok()?;
     let room = crate::store::slug(&room);
     let path = store.room_key_path(&room);
     if let Ok(Some(Some(view))) = crate::span_index::read_single_row_for_display_path(&path, &id) {
@@ -46,6 +44,63 @@ pub fn locate_rows(store: &ChatStore, ids: &[String], verb: &str) -> Vec<Result<
         .collect()
 }
 
+/// Locate every id in one scan and read each matching row via `span_index::find_first_obj_by_id_path`
+/// (with a per-room `read_checked` fallback so an unindexed room is read at most once per batch,
+/// and indexed lookups never pollute the hot `chat.rows.hold` cache).
+pub fn locate_and_read_rows(
+    store: &ChatStore,
+    ids: &[String],
+    verb: &str,
+) -> Vec<Result<(String, String, crate::render::Row), String>> {
+    let mut fallback_rooms = BTreeMap::new();
+    locate_rows(store, ids, verb)
+        .into_iter()
+        .map(|found| {
+            let (id, room) = found?;
+            let room_key = crate::store::slug(&room);
+            if let Ok(Some(row)) = crate::span_index::find_first_obj_by_id_fast(store, &room_key, &id) {
+                return Ok((id, room, row));
+            }
+            let checked = fallback_rooms
+                .entry(room.clone())
+                .or_insert_with(|| read_checked(store, &room));
+            let Some(index) = checked.matching(&id).first().copied() else {
+                return Err(format!("no message matches id {id} in room {room}"));
+            };
+            Ok((id, room, checked.rows[index].clone()))
+        })
+        .collect()
+}
+
+fn pick_room_for_seat(
+    store: &ChatStore,
+    rid: &str,
+    rooms: &[String],
+    aliases: &BTreeSet<String>,
+    my_lanes: &BTreeSet<String>,
+) -> String {
+    if let Some(own) = rooms.iter().find(|r| {
+        r.starts_with(crate::store::DM_PREFIX) && crate::readop::dm_lane_allowed_for(store, my_lanes, r)
+    }) {
+        return own.clone();
+    }
+    if let Some(public) = rooms.iter().find(|r| !r.starts_with(crate::store::DM_PREFIX)) {
+        return public.clone();
+    }
+    if let Some(party) = rooms.iter().find(|r| {
+        let room_key = crate::store::slug(r);
+        crate::span_index::find_first_obj_by_id_fast(store, &room_key, rid)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                crate::readop::is_dm_sender(aliases, &row) || crate::readop::is_dm_recipient(aliases, &row)
+            })
+    }) {
+        return party.clone();
+    }
+    rooms.first().cloned().unwrap_or_default()
+}
+
 pub(crate) fn locate_rows_for_seat(
     store: &ChatStore,
     ids: &[String],
@@ -66,26 +121,48 @@ pub(crate) fn locate_rows_for_seat(
                 let my_lanes = aliases.iter().map(|n| crate::store::dm_room(n)).collect();
                 (aliases, my_lanes)
             });
+            Ok((rid.clone(), pick_room_for_seat(store, &rid, &rooms, aliases, my_lanes)))
+        })
+        .collect()
+}
+
+/// Like [`locate_rows_for_seat`], but for `fleet chat ack`: when the same exact row id lives in more than one lane, prefer a lane whose row `gate.allows(room, &row)` accepts (own DM lane first, then public room, then party DM lane) before falling back to [`pick_room_for_seat`].
+pub(crate) fn locate_rows_for_ack(
+    store: &ChatStore,
+    ids: &[String],
+    verb: &str,
+    seat: &str,
+    gate: &crate::ackop::AckGate<'_>,
+) -> Vec<Result<(String, String), String>> {
+    let tids: Vec<String> = ids.iter().map(|t| t.trim().to_string()).collect();
+    let (hits, faults) = scan(store, &tids, false);
+    tids.iter()
+        .map(|t| {
+            let (rid, rooms) = resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb)?;
+            if rooms.len() <= 1 || seat.trim().is_empty() {
+                return Ok((rid, rooms.into_iter().next().unwrap_or_default()));
+            }
+            let allows_in = |r: &String| {
+                let room_key = crate::store::slug(r);
+                crate::span_index::find_first_obj_by_id_fast(store, &room_key, &rid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| gate.allows(r, &row))
+            };
             if let Some(own) = rooms.iter().find(|r| {
-                r.starts_with(crate::store::DM_PREFIX) && crate::readop::dm_lane_allowed_for(store, my_lanes, r)
+                r.starts_with(crate::store::DM_PREFIX)
+                    && crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, r)
+                    && allows_in(r)
             }) {
                 return Ok((rid, own.clone()));
             }
-            if let Some(public) = rooms.iter().find(|r| !r.starts_with(crate::store::DM_PREFIX)) {
+            if let Some(public) = rooms.iter().find(|r| !r.starts_with(crate::store::DM_PREFIX) && allows_in(r)) {
                 return Ok((rid, public.clone()));
             }
-            if let Some(party) = rooms.iter().find(|r| {
-                let path = store.room_key_path(&crate::store::slug(r));
-                crate::span_index::find_first_obj_by_id_path(&path, &rid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|row| {
-                        crate::readop::is_dm_sender(aliases, &row) || crate::readop::is_dm_recipient(aliases, &row)
-                    })
-            }) {
+            if let Some(party) = rooms.iter().find(|r| r.starts_with(crate::store::DM_PREFIX) && allows_in(r)) {
                 return Ok((rid, party.clone()));
             }
-            Ok((rid, rooms.into_iter().next().unwrap_or_default()))
+            Ok((rid.clone(), pick_room_for_seat(store, &rid, &rooms, &gate.aliases, &gate.my_lanes)))
         })
         .collect()
 }
@@ -179,4 +256,50 @@ fn resolve_rooms(
         }
     }
     Ok((chosen[0].0.clone(), rooms))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// danger: stuck: locate_and_read_rows scans a cold multi-MB room from byte 0 instead of using rowindex single-row pread
+    #[test]
+    fn locate_and_read_rows_uses_rowindex_pread_without_full_room_scan() {
+        let dir = std::env::temp_dir().join(format!("g5-locate-pread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chat_dir = dir.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let store = ChatStore::new(&chat_dir, &dir);
+        let room = "big-locate";
+        let path = store.room_path(room);
+        let pad = "p".repeat(1800);
+        let mut body = String::new();
+        let target_id = "beef00001234";
+        for i in 0..1000u32 {
+            let id = if i == 999 { target_id.to_owned() } else { format!("{i:012x}") };
+            body.push_str(&json!({"id": id, "ts": "2026-12-25T10:00:00Z", "from": "ann", "text": pad}).to_string());
+            body.push('\n');
+        }
+        std::fs::write(&path, &body).unwrap();
+        assert!(body.len() > 1_800_000, "fixture must exceed 1.8 MB, got {}", body.len());
+
+        // Build rowindex via read_checked + rowindex::build, then drop hot caches by locating from a fresh store path?
+        // Instead, read_checked populates rowindex; clear span_index via a second room or cold path without warming span_index!
+        let checked = crate::rows::read_checked(&store, room);
+        crate::rowindex::build(&store, room, &checked);
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let got = locate_and_read_rows(&store, &[target_id.to_owned()], "read");
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let (id, found_room, row) = got.into_iter().next().unwrap().expect("row located");
+        assert_eq!((id.as_str(), found_room.as_str()), (target_id, room));
+        assert_eq!(row.get("from").and_then(Value::as_str), Some("ann"));
+        assert!(
+            delta < 256 * 1024,
+            "locate_and_read_rows read {delta} B over {} B indexed room (expected < 256 KiB via rowindex pread)",
+            body.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

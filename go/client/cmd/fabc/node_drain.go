@@ -25,6 +25,7 @@ const nodeUsage = `usage: fab node drain NODE [--reason R] [--within S] [--no-wa
        fab node return NODE [--gen G]
        fab node status NODE
        fab node remove NODE
+       fab node list [--json]
 fab node: take a node out of fab for hardware work and put it back.
   drain     hold NODE for maintenance: no new job places or launches there (the holder's own strict pins wait too);
             running jobs finish, and this waits for them up to --within S (node.drain_wait_s), or returns at once
@@ -101,6 +102,9 @@ var (
 func cmdNode(argv []string) int {
 	if len(argv) == 0 {
 		return die(nodeUsage)
+	}
+	if argv[0] == "list" {
+		return cmdNodes(argv[1:])
 	}
 	reason, _, argv, err := take(argv, "--reason")
 	if err != nil {

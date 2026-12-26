@@ -495,6 +495,15 @@ test('no room for a replacement never restores an old standing grant', async ($:
   expect(text.includes('I authorize you')).toBe(false)
 })
 
+test('no room for a replacement never restores an old settled list', async ($: Parameters<Parameters<On>[1]>[0], on: On) => {
+  const kept = '[fleet carry, in the compaction itself] an earlier carry\n\nSETTLED WITH THE OWNER (your own list, fleet seat settled):\n- old certainty (2026-12-25)\n\nold words'
+  const { writes } = engine(on, { keptCarry: kept, carry: CARRY, coreAfter: 220_000 })
+  const text = texts((await $.session.compact(auto)).messages)
+  expect((await rowOf(writes)).skipped).toMatch(/no room/)
+  expect(text.includes('the native summary')).toBe(true)
+  expect(text.includes('old certainty')).toBe(false)
+})
+
 test('a kept carry message this one cannot fit in the place of stands, recorded with why', async ($, on) => {
   const { writes } = engine(on, { keptCarry: '[fleet carry, in the compaction itself] an earlier carry core kept' })
   const result = await $.session.compact(auto)

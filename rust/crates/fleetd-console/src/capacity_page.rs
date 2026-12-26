@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub(crate) const TABS: &[(&str, &str)] = &[("now", "Now"), ("seats", "Seats"), ("accounts", "Accounts")];
+pub(crate) const TABS: &[(&str, &str)] = &[("now", "Now"), ("seats", "Agents"), ("accounts", "Accounts")];
 const SEATS_A_PAGE: usize = 15;
 
 pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
@@ -30,7 +30,7 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
         "seats" => seats_tab(data, door, query),
         "accounts" => match data.facts.get("supply") {
             Some(s) => format!(r#"<p class="sub">Each account pool, {}.</p>{}"#, esc(&age_phrase(s, data)), accounts_tab(s, door, query, crate::signed::withheld(data))),
-            None => unread_supply(&Value::Null),
+            None => unread_supply(&serde_json::Value::Null),
         },
         _ => now_tab(data),
     };
@@ -204,6 +204,10 @@ fn lead(pools: &[(&Value, Outlook)]) -> String {
             let _ = write!(out, "At this pace <b>{}</b> runs out in about {}", name(p), hours_words(o.runs_out_h().unwrap_or(0.0)));
             match o.refill_h { Some(h) => { let _ = write!(out, "; most of its room refills in {}.", hours_words(h)); } None => out.push_str("; when it refills did not read.") }
             if planned_burn(p) { out.push_str(" That is planned."); }
+            let out_h = |o: &Outlook| o.runs_out_h().unwrap_or(f64::MAX);
+            if let Some((q, first)) = pools.iter().filter(|(_, o)| o.rank().0 == 0).min_by(|a, b| out_h(&a.1).total_cmp(&out_h(&b.1))).filter(|(_, first)| out_h(first) < out_h(o)) {
+                let _ = write!(out, " {}, which only some agents spend, runs out sooner: in about {}.", name(q), hours_words(out_h(first)));
+            }
             if count(1) > 0 { let _ = write!(out, " {} empty now.", many(count(1), "pool is", "pools are")); }
         }
         None => match pools.iter().find(|(_, o)| o.rank().0 == 1) {
@@ -222,17 +226,17 @@ fn lead(pools: &[(&Value, Outlook)]) -> String {
     out
 }
 
-/// A sum over the seats that read, and how many those were. None when no seat read: a real 0 stays 0.
+/// A sum over the agents that read, and how many those were. None when no agent read: a real 0 stays 0.
 fn seat_sum(seats: &[&Value], key: &str) -> (Option<u64>, String) {
     let read: Vec<u64> = seats.iter().filter_map(|r| r.get(key).and_then(Value::as_u64)).collect();
-    let note = format!("read on {} of {} seats", read.len(), seats.len());
+    let note = format!("read on {} of {} agents", read.len(), seats.len());
     ((!read.is_empty()).then(|| read.iter().sum()), note)
 }
 
 /// Net free lanes across living seats, never overcounting a shared pool.
 fn free_lanes_sum(data: &PageData, seats: &[&Value]) -> (Option<u64>, String) {
     let read_n = seats.iter().filter(|r| r.get("room").and_then(Value::as_u64).is_some()).count();
-    let note = format!("read on {read_n} of {} seats", seats.len());
+    let note = format!("read on {read_n} of {} agents", seats.len());
     if read_n == 0 { return (None, note); }
     if let Some(n) = data.facts.get("free_lanes").and_then(Value::as_u64) { return (Some(n), note); }
     let mut by_pool: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
@@ -253,11 +257,11 @@ fn free_lanes_sum(data: &PageData, seats: &[&Value]) -> (Option<u64>, String) {
 }
 
 fn board_note(data: &PageData) -> String {
-    data.facts.get("board_why").and_then(Value::as_str).map_or_else(String::new, |why| format!(r#"<p class="notice warn">The seats did not read: {}.</p>"#, esc(why)))
+    data.facts.get("board_why").and_then(Value::as_str).map_or_else(String::new, |why| format!(r#"<p class="notice warn">The agents did not read: {}.</p>"#, esc(why)))
 }
 
 fn now_tab(data: &PageData) -> String {
-    let supply = data.facts.get("supply").unwrap_or(&Value::Null);
+    let supply = data.facts.get("supply").unwrap_or(&serde_json::Value::Null);
     let (seats, _) = living(data);
     let (running, running_note) = seat_sum(&seats, "running");
     let (free_lanes, free_note) = free_lanes_sum(data, &seats);
@@ -266,7 +270,7 @@ fn now_tab(data: &PageData) -> String {
         Fact { label: "helpers running", value: running, note: running_note, href: "/capacity?tab=seats".into(), warn: false },
         Fact { label: "more helpers can start", value: free_lanes, note: free_note, href: "/capacity?tab=seats".into(), warn: false },
     ]) };
-    let numbers = counts + r#"<p><a href="/activity?by=lanes">Last 48 hours</a></p>"#;
+    let numbers = counts + &free_beside_note(data) + r#"<p><a href="/activity?by=lanes">History of the last 48 hours</a></p>"#;
     if sopt(supply, "state") != Some("ok") {
         return format!("{}{}{numbers}", unread_supply(supply), board_note(data));
     }
@@ -280,7 +284,7 @@ fn now_tab(data: &PageData) -> String {
         let (word, class) = verdict(p);
         let long = sopt(p, "name").unwrap_or("pool");
         let title = match sopt(p, "says").filter(|s| !s.is_empty()) { Some(says) => format!("{long}: {says}"), None => long.to_owned() };
-        let only = if sopt(p, "scope") == Some("detail") { " <small>some seats only</small>" } else { "" };
+        let only = if sopt(p, "scope") == Some("detail") { " <small>some agents only</small>" } else { "" };
         format!(
             r#"<tr><td class="prose" title="{}">{}{only}</td><td data-l="Left" class="nowrap">{}</td><td data-l="Runs out in">{}</td><td data-l="Refills in">{}</td><td data-l="Will go unused">{}</td><td data-l="Pace"><span class="pill {class}">{}</span></td></tr>"#,
             esc(&title), break_identities(&short_pool_name(long)), o.left_cell(), esc(&o.out_cell()),
@@ -296,6 +300,21 @@ fn now_tab(data: &PageData) -> String {
         r#"{}{}{numbers}<div class="scroll"><table class="cols labelled pools"><thead><tr><th>Pool</th><th>Left</th><th>Runs out in</th><th>Refills in</th><th>Will go unused</th><th>Pace</th></tr></thead><tbody>{rows}</tbody></table></div><p class="sub">Accounts {}. Refills in: when the next account of the pool refills.{why}</p>"#,
         lead(&pools), board_note(data), esc(&age_phrase(supply, data)),
     )
+}
+
+fn free_beside_note(data: &PageData) -> String {
+    let Some(doc) = data.facts.get("free_beside").filter(|v| !v.is_null()) else { return String::new() };
+    let none: Vec<Value> = Vec::new();
+    let hours = doc.get("hours").and_then(Value::as_array).unwrap_or(&none);
+    let hours = hours.iter().filter_map(|h| {
+        let (count, when) = (h.get("count").and_then(Value::as_u64)?, h.get("when").and_then(Value::as_str).unwrap_or(""));
+        Some(format!("{when} {count}"))
+    }).collect::<Vec<_>>().join(", ");
+    if hours.is_empty() {
+        return String::new();
+    }
+    let why = doc.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).map_or_else(String::new, |w| format!(" {w}"));
+    folded("free places beside waiting work, last 12 hours", &format!("<p class=\"sub\">{hours}{why}</p>"))
 }
 
 /// A number, or "not read" with its reason folded behind it.
@@ -314,7 +333,7 @@ fn seats_tab(data: &PageData, door: Option<&str>, query: &Map<String, Value>) ->
     let mut by: BTreeMap<String, usize> = BTreeMap::new();
     for r in &seats { *by.entry(project(r)).or_default() += 1; }
     let chip = |on: bool, href: &str, words: &str| format!(r#"<a class="pill{}" href="{}">{}</a>"#, if on { " ok" } else { "" }, esc(href), esc(words));
-    let mut chips = chip(wanted.is_empty(), "/capacity?tab=seats", &format!("all {}", seats.len()));
+    let mut chips = chip(wanted.is_empty(), "/capacity?tab=seats", &format!("all {} agents", seats.len()));
     for (p, n) in &by { chips.push_str(&chip(wanted == p, &format!("/capacity?tab=seats&project={}", qenc(p)), &format!("{p} {n}"))); }
 
     let asleep = |r: &&Value| sopt(r, "state").is_some_and(|w| w.eq_ignore_ascii_case("asleep") || w.eq_ignore_ascii_case("saved only"));
@@ -338,8 +357,8 @@ fn seats_tab(data: &PageData, door: Option<&str>, query: &Map<String, Value>) ->
             esc(sopt(r, "family").unwrap_or(fleetd_seats::seatwords::UNKNOWN_WORD)), if door.is_some() { format!("<td>{}</td>", change(r)) } else { String::new() },
         )
     }).collect();
-    let table = if rows.is_empty() { r#"<p class="sub">No seat is awake here.</p>"#.to_owned() } else {
-        format!(r#"<div class="scroll"><table class="cols labelled"><thead><tr><th>Seat</th><th>Free lanes</th><th>Running</th><th>Limit</th><th>State</th><th>Project</th><th>Family</th>{}</tr></thead><tbody>{rows}</tbody></table></div>{nav}"#, if door.is_some() { "<th></th>" } else { "" })
+    let table = if rows.is_empty() { r#"<p class="sub">No agent is awake here.</p>"#.to_owned() } else {
+        format!(r#"<div class="scroll"><table class="cols labelled"><thead><tr><th>Agent</th><th>Free lanes</th><th>Running</th><th>Limit</th><th>State</th><th>Project</th><th>Family</th>{}</tr></thead><tbody>{rows}</tbody></table></div>{nav}"#, if door.is_some() { "<th></th>" } else { "" })
     };
     let sleeping = if quiet.is_empty() { String::new() } else {
         let names: Vec<String> = quiet.iter().map(|r| format!("{} {}", esc(sopt(r, "seat").unwrap_or("")), change(r))).collect();
@@ -347,10 +366,49 @@ fn seats_tab(data: &PageData, door: Option<&str>, query: &Map<String, Value>) ->
     };
     let gone = if left_out == 0 { String::new() } else { format!(r#"<p class="sub">{left_out} archived or gone, not shown.</p>"#) };
     // The board leaves out an agent that has slept with no place in it; the Agents page counts that one too.
-    let of = r#"<p class="sub">The agents on the list that shares out helpers. <a href="/seats?tab=all">Agents</a> counts every agent, also those asleep and not on this list.</p>"#;
+    let of = r#"<p class="sub">The agents on the list that shares out helpers. <a href="/seats?show=all">Agents</a> counts every agent, also those asleep and not on this list. Free lanes is not always limit less running: a share of an account, its pace or a rest can hold places back, and a helper that only waits for a machine takes none.</p>"#;
     // One limit for every agent of a kind, by the same form (crate::owner_forms).
     let families: std::collections::BTreeSet<&str> = living(data).0.iter().filter_map(|r| sopt(r, "family")).filter(|f| !f.is_empty()).collect();
     let all: String = families.iter().map(|f| form_link(door, "family-cap", f, &format!("all {f} agents"))).collect();
     let kinds = if all.is_empty() { all } else { format!(r#"<p class="sub">One limit for{all}</p>"#) };
     format!(r#"{}<div class="chips">{chips}</div>{of}{kinds}{table}{sleeping}{gone}"#, board_note(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_planted_ledger_through_the_capacity_page_shows_one_and_a_row_without_waiting_reads_unknown() {
+        let dir = std::env::temp_dir().join(format!("fleet-free-beside-14843-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let now = fleetd_infra::time::now_epoch();
+        let row = |at: f64, run: i64, eff: i64, waiting: Value| {
+            serde_json::json!({"at": at, "seats": [["s1", "alpha", "claude", run, eff, "turn 1"]], "unknown": [], "waiting": waiting})
+        };
+        let ledger = dir.join(".state").join(fleetd_bones::lanecap_sample::LEDGER);
+        std::fs::write(
+            &ledger,
+            format!(
+                "{}\n{}\n{}\n",
+                row(now - 120.0, 3, 4, serde_json::json!({"alpha": 1})),
+                row(now - 60.0, 4, 4, serde_json::json!({"alpha": 1})),
+                row(now - 30.0, 3, 4, serde_json::Value::Null),
+            ),
+        )
+        .unwrap();
+
+        let facts = crate::live::free_beside_facts(&dir, &crate::settings::ConsoleSettings::default());
+        let hours = facts["hours"].as_array().unwrap();
+        let total: u64 = hours.iter().filter_map(|h| h["count"].as_u64()).sum();
+        assert_eq!(total, 1, "alpha with a free place beside one waiting row shows 1: {facts}");
+        let unknown: u64 = hours.iter().filter_map(|h| h["unknown"].as_u64()).sum();
+        assert!(unknown >= 1, "the row whose waiting did not read says unknown, never 0: {facts}");
+
+        let mut data = PageData { state: "ok".into(), sources: Vec::new(), facts: Default::default() };
+        data.facts.insert("free_beside".into(), facts);
+        let html = draw(&data, None, &Map::new());
+        assert!(html.contains("free places beside waiting work, last 12 hours"), "the page must draw the line: {html}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

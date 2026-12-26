@@ -1,3 +1,7 @@
+//! THE HANG REMEDY (`seats.hang_restart.enabled`, crate::hangrestart): a fired `hang` row is not paged. It is proved a second
+//! time, the process is ended and the seat resumed, and the keeper of agents is told in one row, or told why not. One
+//! that turns out to work is told of nobody; an end that gives up is proven again while the sensor fires.
+//!
 //! THE PAGE (`timer:kernel:sub:seat-health-page` after each pass, remedy `seat-health-page`): every fresh firing row opens
 //! ONE obligation `seat-health/<seat>/<sensor>@<since micros>`, due at its own `since`, discharged when the sensor stops
 //! firing, its episode changes or its reading goes stale. Its breach pages the eligible rescuer (`seats.rescuer` through
@@ -7,6 +11,7 @@
 use crate::health::{pane_mark, pane_reading, fold_reading, ApiSettings, LedgerInput, MainBinding, PaneSettings, PaneWatch, Reading};
 use crate::health_read::{live_fold, own_row, recorded_failure, seat_api_reading, seat_api_reading_with_aside, seat_hold, ApiFold, HangSettings, HangWatch, HealthReadCache, WriteWatch, SCREEN_CHARS};
 use crate::accountpage::{self, Pages};
+use crate::hangrestart;
 use crate::SeatsDuty;
 use fleetd_bones::bnw::Tell;
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -31,6 +36,10 @@ pub const PROJECTION: &str = "seat-health";
 pub const PREFIX: &str = "seat-health/";
 /// The duty that owns these bodies.
 const DUTY: u8 = 2;
+/// A crash so many looks before a start still belongs to it: the look that saw it can be one behind.
+const LOOKS_BEFORE_START: f64 = 2.0;
+/// And never less than this, however often it looks.
+const BEFORE_START_S: f64 = 15.0;
 const DOC: &str = "each seat's four health sensors and the instant each firing episode began";
 
 /// A seat's pane tail `(tail or None, why)`, given its register record.
@@ -60,6 +69,12 @@ pub type PhoneFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Syn
 /// reading (`fleetd_planner::proxywall::wall_clause_at`, bound by the front); `None` when disabled or no verdict holds.
 pub type ApiWallFn = Arc<dyn Fn(&crate::health::ApiState, Option<&str>, &str, f64) -> Option<String> + Send + Sync>;
 
+/// Orca's pane list, or None when it did not answer.
+pub type PanesFn = Arc<dyn Fn() -> Option<Vec<crate::host::Pane>> + Send + Sync>;
+
+/// The `folder` sensor's first sight of each misplaced pane, under the fleet global dir: kept across restarts of fleetd.
+const MISPLACED: &str = ".state/pane-folders.json";
+
 /// The wall clock seat-health reads, in epoch seconds: the Tick's and the page subscription's `now`, the projection's, the
 /// pane tail's and the continue remedy's fresh read. Unbound, each reads the time it always did (the bones clock's
 /// `ctx.now`, else the system time). A test binds one frozen clock, so a wall its fixture states (a turn that ended 1 s
@@ -70,6 +85,8 @@ pub type WallFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct Bindings {
     pub pane: Option<PaneFn>,
+    /// The `folder` sensor's pane list; unbound beside an unbound `pane`, the Orca host is asked.
+    pub panes: Option<PanesFn>,
     /// Orca's answer to who waits; unbound beside an unbound `pane`, the Orca host is asked.
     pub waiting: Option<WaitingFn>,
     pub tasks: Option<RowsFn>,
@@ -92,6 +109,47 @@ pub struct Bindings {
     pub api_wall: Option<ApiWallFn>,
     /// The wall clock every seat-health read takes its `now` from; unbound, the clock it always read ([`WallFn`]).
     pub wall: Option<WallFn>,
+    /// The ordinary resume of a seat whose hung CLI was ended; unbound, duty 2's own.
+    pub resume: Option<ResumeFn>,
+}
+
+/// `fleet seat resume <seat>` as the kernel: what it said, or why not.
+pub type ResumeFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// The hang remedy's act (`seats.hang_restart.enabled`, `seats.hang_proof_s`, `seats.hang_again_s`, `seats.hang_person_s`, `seats.hang_min_age_s`).
+#[derive(Clone)]
+struct HangRestart {
+    enabled: bool,
+    proof_s: f64,
+    again_s: f64,
+    person_s: f64,
+    min_age_s: f64,
+}
+
+/// The thread that ends and resumes a proven hung seat: whose hang it took, and what it came to.
+struct Act {
+    since: i64,
+    pid: i64,
+    born: u64,
+    left: Arc<Mutex<Left>>,
+}
+
+enum Left {
+    Running,
+    Over,
+    /// Nothing was ended; the evidence it had kept by then, which the same process's same hang is not asked for again.
+    Aborted(Option<PathBuf>),
+}
+
+/// A hung seat whose second proof runs: its episode, the last look, whether a proof held, whether it moved, and whether
+/// a row has named it as hung beside another.
+struct Proving {
+    since: i64,
+    seen: hangrestart::Still,
+    proved_at: Option<f64>,
+    first_proved_at: Option<f64>,
+    working: bool,
+    told: bool,
 }
 
 /// The settings this pass reads, as the file stands at each look and each page (`Settings::refresh`); each default is the
@@ -111,9 +169,13 @@ struct Settings {
     fold_bound_tokens: i64,
     freeze_dir: String,
     hang: HangSettings,
+    hang_restart: HangRestart,
     /// `seats.write_mbps_max`: the disk write rate (MB/s, write_bytes between two looks) at which a seat's write sensor
     /// fires; 0 turns it off.
     write_mbps_max: f64,
+    /// `seats.pane_folder_alarm_days`: how long a living seat's pane stands in another project's folder before the
+    /// folder sensor fires; 0 turns it off.
+    folder_days: f64,
     /// `seats.turn_stall_s` and `seats.working_write_s`, the turn reader's own bars ([`Tick::seat_not_stuck`]).
     turn_stall_s: f64,
     working_write_s: f64,
@@ -129,6 +191,7 @@ struct Settings {
     /// `seats.mass_crash_min` (0: no mass-crash row) and `seats.mass_crash_window_s` ([`CrashWatch`]).
     mass_crash_min: usize,
     mass_crash_window_s: f64,
+    orca_runtime_file: String,
 }
 
 /// Claude Code's account question as fleet's settings draw it: how many rows a page may end above, and its pages.
@@ -220,7 +283,15 @@ impl Settings {
                 min_sleeps_per_s: num("seats.hang_min_sleeps_per_s", 1.0),
                 confirm_s: num("seats.hang_confirm_s", 60.0),
             },
+            hang_restart: HangRestart {
+                enabled: flag("seats.hang_restart.enabled", true),
+                proof_s: num("seats.hang_proof_s", 60.0),
+                again_s: num("seats.hang_again_s", 3600.0),
+                person_s: num("seats.hang_person_s", 120.0),
+                min_age_s: num("seats.hang_min_age_s", 600.0),
+            },
             write_mbps_max: num("seats.write_mbps_max", 10.0),
+            folder_days: num("seats.pane_folder_alarm_days", 1.0),
             turn_stall_s: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::gather::keys::TURN_STALL_S).unwrap_or(0.0),
             working_write_s: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::working::WORKING_WRITE_S)
                 .unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S),
@@ -235,6 +306,7 @@ impl Settings {
             wall_door_min_s: num(crate::walldoor::MIN_KEY, 1800.0),
             mass_crash_min: num("seats.mass_crash_min", 3.0).max(0.0) as usize,
             mass_crash_window_s: num("seats.mass_crash_window_s", 300.0),
+            orca_runtime_file: text(crate::versionlag::RUNTIME_KEY, "").trim().to_owned(),
         }
     }
 
@@ -262,7 +334,7 @@ fn event(seat: &str, sensor: &str, firing: bool, reading: Option<&str>, why: Opt
 const UNKNOWN_TO_READER: &str = "Orca says its agent waits at a question, on a page fleet's screen reader does not know";
 
 /// The seat's Orca terminal handle, when its pane is in this machine's Orca.
-fn orca_handle(record: &Map<String, Value>) -> Option<&str> {
+pub(crate) fn orca_handle(record: &Map<String, Value>) -> Option<&str> {
     let orca = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca") == "orca";
     record.get("handle").and_then(Value::as_str).filter(|h| orca && !h.is_empty())
 }
@@ -281,7 +353,7 @@ fn last_lines(text: &str, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
-fn remote_node_map(record: &Map<String, Value>) -> Option<&str> {
+pub(crate) fn remote_node_map(record: &Map<String, Value>) -> Option<&str> {
     let node = record.get("node")?.as_str()?;
     if node.is_empty() || node == "hub" || node == "local" {
         None
@@ -621,6 +693,25 @@ struct Pass {
     asked: PaneQuestions,
     /// Who Orca says waits, by handle; empty when no seat is in Orca or it cannot say.
     waiting: BTreeMap<String, crate::host::Waiting>,
+    /// Orca's panes, listed once a pass when the folder sensor first asks; `Some(None)`: the list did not answer.
+    orca_panes: Option<Option<Vec<crate::host::Pane>>>,
+}
+
+#[cfg(unix)]
+type OrcaStamp = fleetd_infra::filecache::FileStamp;
+#[cfg(not(unix))]
+type OrcaStamp = (u64, Option<SystemTime>);
+
+fn orca_started(file: &str, seen: &mut Option<OrcaStamp>) -> bool {
+    if file.is_empty() { return false; }
+    let Ok(meta) = std::fs::metadata(file) else { return false };
+    #[cfg(unix)]
+    let stamp = fleetd_infra::filecache::FileStamp::from_meta(&meta);
+    #[cfg(not(unix))]
+    let stamp = (meta.len(), meta.modified().ok());
+    let Some(last) = seen.as_ref() else { *seen = Some(stamp); return false };
+    if *last != stamp { *seen = Some(stamp); return true; }
+    false
 }
 
 #[derive(Debug)]
@@ -631,6 +722,8 @@ struct CrashEpisode {
     still: usize,
 }
 
+pub const ORCA_START_EVENT: &str = "seat.orca_start";
+
 #[derive(Debug, Default)]
 pub struct CrashWatch {
     onset: BTreeMap<String, Option<f64>>,
@@ -639,11 +732,23 @@ pub struct CrashWatch {
     seeded: bool,
     /// The row up: when its first seat crashed, when the episode rose, its seats, and how many of them still read Crashed.
     episode: Option<CrashEpisode>,
+    /// Seats already start-raised for a given Orca start timestamp, so each seat raises at most once per Orca start.
+    orca_raised: Option<(u64, BTreeSet<String>)>,
 }
 
 impl CrashWatch {
     /// Fold one pass's Crashed set; -> `(since, seats)` on the pass the row rises, else None.
-    pub fn observe(&mut self, crashed: &BTreeSet<String>, unread: &BTreeSet<String>, complete: bool, now: f64, min: usize, window_s: f64) -> Option<(f64, BTreeSet<String>)> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(
+        &mut self,
+        crashed: &BTreeSet<String>,
+        unread: &BTreeSet<String>,
+        complete: bool,
+        now: f64,
+        min: usize,
+        window_s: f64,
+        orca_start: Option<(f64, f64)>,
+    ) -> Option<(f64, BTreeSet<String>)> {
         if !complete { return None; }
         let seeded = self.seeded;
         self.onset.retain(|seat, _| crashed.contains(seat) || unread.contains(seat));
@@ -651,6 +756,22 @@ impl CrashWatch {
             self.onset.entry(seat.clone()).or_insert(seeded.then_some(now));
         }
         self.seeded = true;
+        let pick_orca = |recent: &BTreeMap<String, f64>, orca_raised: &mut Option<(u64, BTreeSet<String>)>, after_end: Option<f64>| -> BTreeMap<String, f64> {
+            let Some((t, before_s)) = orca_start else { return BTreeMap::new() };
+            if after_end.is_some_and(|ep_end| t <= ep_end) {
+                return BTreeMap::new();
+            }
+            let key = t.to_bits();
+            if orca_raised.as_ref().is_some_and(|(k, _)| *k != key) {
+                *orca_raised = None;
+            }
+            let already = orca_raised.as_ref().map(|(_, s)| s);
+            recent
+                .iter()
+                .filter(|(s, a)| **a >= t - before_s && **a <= t + window_s && already.is_none_or(|seen| !seen.contains(*s)))
+                .map(|(s, a)| (s.clone(), *a))
+                .collect()
+        };
         if let Some(ep) = &mut self.episode {
             let ep_end = ep.rose_at + window_s;
             if min > 0 && now <= ep_end {
@@ -675,25 +796,49 @@ impl CrashWatch {
                     self.episode = None;
                 } else {
                     // Past the episode's window while earlier seats remain Crashed: a single new crash must not join the old
-                    // episode and bypass `seats.mass_crash_min`, while `min` fresh crashes after the window open a new episode.
+                    // episode and bypass `seats.mass_crash_min`, while `min` fresh crashes (or a fresh Orca-start crash)
+                    // after the window open a new episode without re-counting stale seats.
                     if min == 0 { return None; }
-                    let recent: BTreeMap<&String, f64> = self.onset.iter()
+                    let recent: BTreeMap<String, f64> = self.onset.iter()
                         .filter(|(s, _)| crashed.contains(*s))
-                        .filter_map(|(s, at)| at.filter(|a| *a > ep_end && now - a <= window_s).map(|a| (s, a)))
+                        .filter_map(|(s, at)| at.filter(|a| *a > ep_end && now - a <= window_s).map(|a| (s.clone(), a)))
                         .collect();
-                    if recent.len() < min { return None; }
-                    let since = recent.values().copied().fold(f64::INFINITY, f64::min);
-                    let seats: BTreeSet<String> = recent.into_keys().cloned().collect();
+                    let chosen = if recent.len() >= min {
+                        recent
+                    } else {
+                        let picked = pick_orca(&recent, &mut self.orca_raised, Some(ep_end));
+                        if !picked.is_empty() {
+                            let key = orca_start.unwrap().0.to_bits();
+                            self.orca_raised.get_or_insert_with(|| (key, BTreeSet::new())).1.extend(picked.keys().cloned());
+                        }
+                        picked
+                    };
+                    if chosen.is_empty() { return None; }
+                    let since = chosen.values().copied().fold(f64::INFINITY, f64::min);
+                    let seats: BTreeSet<String> = chosen.into_keys().collect();
                     self.episode = Some(CrashEpisode { since, rose_at: now, still: seats.len(), seats: seats.clone() });
                     return Some((since, seats));
                 }
             }
         }
         if min == 0 { return None; }
-        let recent: BTreeMap<&String, f64> = self.onset.iter().filter_map(|(s, at)| at.filter(|a| now - a <= window_s).map(|a| (s, a))).collect();
-        if recent.len() < min { return None; }
-        let since = recent.values().copied().fold(f64::INFINITY, f64::min);
-        let seats: BTreeSet<String> = recent.into_keys().cloned().collect();
+        let recent: BTreeMap<String, f64> = self.onset.iter()
+            .filter(|(s, _)| crashed.contains(*s))
+            .filter_map(|(s, at)| at.filter(|a| now - a <= window_s).map(|a| (s.clone(), a)))
+            .collect();
+        let chosen = if recent.len() >= min {
+            recent
+        } else {
+            let picked = pick_orca(&recent, &mut self.orca_raised, None);
+            if !picked.is_empty() {
+                let key = orca_start.unwrap().0.to_bits();
+                self.orca_raised.get_or_insert_with(|| (key, BTreeSet::new())).1.extend(picked.keys().cloned());
+            }
+            picked
+        };
+        if chosen.is_empty() { return None; }
+        let since = chosen.values().copied().fold(f64::INFINITY, f64::min);
+        let seats: BTreeSet<String> = chosen.into_keys().collect();
         self.episode = Some(CrashEpisode { since, rose_at: now, still: seats.len(), seats: seats.clone() });
         Some((since, seats))
     }
@@ -834,12 +979,18 @@ struct Tick {
     write: WriteWatch,
     /// {seat: the first look that read it in two windows}.
     doubled: BTreeMap<String, f64>,
+    /// {seat: the first look that read its pane in another project's folder} ([`MISPLACED`]); None until read.
+    misplaced: Option<BTreeMap<String, f64>>,
     rested_look: BTreeMap<String, (f64, Option<bool>)>,
     /// Stat-keyed bounded cache of per-seat records, rest/archive/counters/fold files.
     read_cache: HealthReadCache,
     /// Parallel pass-scoped pane cache when no custom `Bindings::pane` was injected.
     pane_cache: Option<HealthPaneCache>,
     crash: Arc<Mutex<CrashWatch>>,
+    orca_since: Option<OrcaStamp>,
+    /// Wall clock of the most recent observed Orca start, retained for `mass_crash_window_s` so a seat that exits
+    /// slightly before, during, or after `orca_runtime_file` updates is still raised.
+    orca_started_at: Option<f64>,
     /// What the last pass read for the person, whole ([`Held::pane_questions`]).
     asked: Arc<Mutex<Option<Looked>>>,
 }
@@ -1148,6 +1299,70 @@ impl Tick {
         Some(event(seat, "windows", now > since, Some(&reading), None, Some(since), fresh_s))
     }
 
+    fn folder(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+        if remote_node_map(record).is_some() { return None; }
+        let fresh_s = self.settings.fresh_s();
+        let fine = || Some(event(seat, "folder", false, None, None, None, fresh_s));
+        let days = self.settings.folder_days;
+        let Some(handle) = orca_handle(record).filter(|_| days > 0.0) else { return self.well_filed(seat).and_then(|()| fine()) };
+        let census = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        if !census.rows.iter().any(|r| r.seat.as_deref() == Some(seat) && !r.child && !r.headless && !census.stranger(r.pid)) {
+            if !census.complete() { return None; }
+            self.well_filed(seat)?;
+            return fine();
+        }
+        if pass.orca_panes.is_none() {
+            pass.orca_panes = Some(match (&self.bind.panes, self.pane_cache.as_ref()) {
+                (Some(list), _) => list(),
+                (None, Some(cache)) => crate::host::host_of(&cache.settings(), "orca").and_then(|host| host.list(None)).ok(),
+                (None, None) => None,
+            });
+        }
+        let panes = pass.orca_panes.as_ref()?.as_ref()?;
+        let stands = panes.iter().find(|p| p.handle == handle && p.alive && !p.orphaned).and_then(|p| p.cwd.clone());
+        let wrong = stands.and_then(|stands| Some((self.duty.pane_belongs_elsewhere(seat, record, &stands)?, stands)));
+        let Some((belongs, stands)) = wrong else {
+            self.well_filed(seat)?;
+            return fine();
+        };
+        let first = self.first_misplaced()?;
+        let since = match first.get(seat) {
+            Some(since) => *since,
+            None => {
+                first.insert(seat.to_owned(), now);
+                self.keep_misplaced()?;
+                now
+            }
+        };
+        let reading = format!("its pane stands in {stands} and belongs in {belongs}");
+        Some(event(seat, "folder", now - since >= days * 86_400.0, Some(&reading), None, Some(since), fresh_s))
+    }
+
+    /// The kept first sights; None when the file stands but does not read, so no day is started over.
+    fn first_misplaced(&mut self) -> Option<&mut BTreeMap<String, f64>> {
+        if self.misplaced.is_none() {
+            self.misplaced = match fleetd_infra::fs::read_regular(&self.duty.global().join(MISPLACED)) {
+                Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeMap::new()),
+                Err(_) => None,
+            };
+        }
+        self.misplaced.as_mut()
+    }
+
+    // writes: fleet's own
+    fn keep_misplaced(&self) -> Option<()> {
+        let path = self.duty.global().join(MISPLACED);
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        fleetd_infra::fs::replace_atomic(&path, json!(self.misplaced).to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).ok()
+    }
+
+    /// Forget `seat`'s first sight: its next misplacement starts its own day.
+    fn well_filed(&mut self, seat: &str) -> Option<()> {
+        if self.first_misplaced()?.remove(seat).is_some() { self.keep_misplaced()?; }
+        Some(())
+    }
+
     fn rested(&mut self, seat: &str, why: &str, record: &Map<String, Value>, now: f64, pass: &Pass) -> Vec<Map<String, Value>> {
         self.pane.stuck.remove(seat);
         self.pane.look.remove(seat);
@@ -1307,7 +1522,37 @@ impl Tick {
         let hang = self.hang(seat, record, now, pass);
         let write = self.write(seat, record, now, pass);
         let windows = self.windows(seat, record, now, pass);
-        [api, pane, fold, hang, write, windows].into_iter().flatten().collect()
+        let folder = self.folder(seat, record, now, pass);
+        [api, pane, fold, hang, write, windows, folder].into_iter().flatten().collect()
+    }
+}
+
+impl Tick {
+    /// The rows a server that stopped between a hung agent's end and its start left unsent ([`hangrestart::Owed`]).
+    fn tell_owed(&self, now: f64) {
+        let mut owed = hangrestart::owed(self.duty.state_root());
+        owed.retain(|_, row| row.server != std::process::id());
+        if owed.is_empty() {
+            return;
+        }
+        let census = self.bind.census.as_ref().map_or_else(|| self.duty.walk_census(), |read| read());
+        for (seat, row) in owed {
+            let mut runs = census.rows.iter().filter(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat.as_str())).map(|r| (r.pid, r.starttime)).peekable();
+            let back = runs.peek().is_some();
+            // Its old process still there: nothing was ended, and the sensor will see it. Nobody back: looked at again.
+            if !runs.any(|p| p == row.old) {
+                if back {
+                    let said = send(self.bind.tell.as_ref(), row.who.clone(), &row.key, &row.row(&clock_hm(now)));
+                    if !said.starts_with("paged ") {
+                        continue;
+                    }
+                    let _ = hangrestart::note_restart(self.duty.state_root(), &seat, now);
+                } else if now - row.at < self.settings.hang_restart.again_s {
+                    continue;
+                }
+            }
+            let _ = hangrestart::owe(self.duty.state_root(), &seat, None);
+        }
     }
 }
 
@@ -1336,6 +1581,7 @@ impl Body for Tick {
             return Outcome::Unchanged;
         }
         let now = wall_at(self.bind.wall.as_ref(), ctx.now);
+        self.tell_owed(now);
         let register = self.duty.register();
         let names = match register.names() {
             Ok(names) => names,
@@ -1385,6 +1631,7 @@ impl Body for Tick {
             unread: BTreeSet::new(),
             asked: PaneQuestions::default(),
             waiting: BTreeMap::new(),
+            orca_panes: None,
         };
         // Orca's own word on who waits, asked once a look and only when some seat's pane is Orca's.
         if seats_in_pass.iter().any(|(_, record, _, _)| orca_handle(record).is_some()) {
@@ -1471,7 +1718,25 @@ impl Body for Tick {
         let complete = pass.census.as_ref().is_none_or(crate::census::Census::complete);
         let rose = {
             let mut watch = hold(&self.crash);
-            let rose = watch.observe(&pass.crashed.keys().cloned().collect(), &pass.unread, complete, now, self.settings.mass_crash_min, self.settings.mass_crash_window_s);
+            let started = orca_started(&self.settings.orca_runtime_file, &mut self.orca_since);
+            if started {
+                self.orca_started_at = Some(now);
+                ctx.emit(ORCA_START_EVENT, &format!("orca-start@{}", (now * 1e6).round() as i64), json!({"started": true}));
+            }
+            let orca_at = self.orca_started_at.filter(|at| now - at <= self.settings.mass_crash_window_s);
+            if orca_at.is_none() {
+                self.orca_started_at = None;
+            }
+            let before_s = (self.settings.look_s * LOOKS_BEFORE_START).max(BEFORE_START_S).min(self.settings.mass_crash_window_s);
+            let rose = watch.observe(
+                &pass.crashed.keys().cloned().collect(),
+                &pass.unread,
+                complete,
+                now,
+                self.settings.mass_crash_min,
+                self.settings.mass_crash_window_s,
+                orca_at.map(|t| (t, before_s)),
+            );
             if complete { watch.explain(&pass.crashed); }
             rose
         };
@@ -1593,6 +1858,15 @@ impl Body for Page {
 
 const NO_UNDO: &str = "no `fleet seat fold undo` is bound in this release";
 
+/// One row to `who` through the chat door; what became of it.
+fn send(tell: Option<&Tell>, who: Option<String>, key: &str, text: &str) -> String {
+    let Some(who) = who else { return "page undelivered: no eligible recipient".to_owned() };
+    match tell.map_or(Err("no chat door is bound here".to_owned()), |t| t(&who, text, key)) {
+        Ok(()) => format!("paged @{who}"),
+        Err(err) => format!("page undelivered to @{who}: {err}"),
+    }
+}
+
 struct Pager {
     state: Arc<Mutex<SeatHealthState>>,
     fold: Arc<Mutex<ApiFold>>,
@@ -1603,6 +1877,8 @@ struct Pager {
     continued: BTreeMap<String, Vec<f64>>,
     /// Dedup keys already posted for a mid-length walled notice (`bones/seat-health-walled/<seat>/api@<since>`).
     walled_told: BTreeSet<String>,
+    proving: BTreeMap<String, Proving>,
+    acts: BTreeMap<String, Act>,
 }
 
 /// What the continue arm decided: the remedy's whole answer, a continue typed (its detail + fresh reading), or why none was (the page's tail).
@@ -1799,6 +2075,9 @@ impl Pager {
         };
         let reading = held.reading.as_deref().or_else(|| a["reading"].as_str()).unwrap_or("?").to_owned();
         let since = a["since"].as_i64().unwrap_or(0);
+        if sensor == "hang" && self.settings.hang_restart.enabled {
+            return self.hung(b, seat, since);
+        }
         let helpers = self.duty.register().get_map(seat).ok().flatten().and_then(|record| {
             match self.bind.census.as_ref() {
                 Some(f) => self.duty.helpers_running_with_census(&record, &f()),
@@ -1889,6 +2168,308 @@ impl Pager {
         Answer::Done(format!("{lead}{front}{noted}"))
     }
 
+    /// The keeper of agents (the Realms keeper of this crate) hears what became of a hung seat; with none who can answer,
+    /// whoever the seat's page reaches.
+    fn keeper(&self, seat: &str) -> Option<String> {
+        crate::realms::keeper_of(self.duty.global(), None, &["rust/crates/fleetd-seats"]).or_else(|| self.route(seat).0.first().map(|(who, _)| who.clone()))
+    }
+
+    fn tell_keeper(&self, key: &str, seat: &str, text: &str) -> String {
+        send(self.bind.tell.as_ref(), self.keeper(seat), key, text)
+    }
+
+    /// How long a held second proof counts toward "hung at the same time" (two proof windows, or confirm + proof).
+    fn hang_window_s(&self) -> f64 {
+        let proof = self.settings.hang_restart.proof_s.max(1.0);
+        (proof * 2.0).max(self.settings.hang.confirm_s + proof)
+    }
+
+    /// Other seats whose second proof held within the last hang window (a seat whose own counters moved does not count).
+    fn proven_hung_others(&self, seat: &str, now: f64) -> Vec<String> {
+        let window = self.hang_window_s();
+        self.proving
+            .iter()
+            .filter(|(other, p)| other.as_str() != seat && !p.working && p.proved_at.is_some_and(|at| now - at <= window))
+            .map(|(other, _)| other.clone())
+            .collect()
+    }
+
+    /// Why `seat`, whose sensor says hung, is told of and not restarted; None restarts it once the proof holds.
+    fn hang_refused(&self, seat: &str, record: &Map<String, Value>, proc: &Path, born: u64, transcript: &Path, now: f64) -> Option<String> {
+        match hangrestart::last_restart(self.duty.state_root(), seat) {
+            Err(why) => return Some(why),
+            Ok(Some(at)) if now - at < self.settings.hang_restart.again_s => return Some(format!("fleet restarted it as hung at {}, so a second hang is a person's to read", clock_hm(at))),
+            Ok(_) => {}
+        }
+        if self.settings.hang_restart.min_age_s > 0.0 {
+            let Some(started) = crate::census::started_at(proc, born) else {
+                return Some(format!("its start time did not read, so seats.hang_min_age_s ({:.0}s) could not be checked", self.settings.hang_restart.min_age_s));
+            };
+            if now - started < self.settings.hang_restart.min_age_s {
+                return Some(format!("it started {:.0}s ago, under seats.hang_min_age_s ({:.0}s)", (now - started).max(0.0), self.settings.hang_restart.min_age_s));
+            }
+        }
+        match seat_hold(self.duty.global(), seat, record, &self.settings.freeze_dir, now) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Some(format!("it is held: {why}")),
+            Err(why) => return Some(format!("whether it is held did not read ({why})")),
+        }
+        if let Some(why) = crate::wake::rest::stop_words(record) {
+            return Some(format!("it was stopped on purpose ({why})"));
+        }
+        if crate::relaunchqueue::read(&self.duty.state_root().join("seats"), seat).is_some() {
+            return Some("a restart of it is already queued".into());
+        }
+        if let Err(holder) = self.duty.hold_relaunch(seat, "seat-health (hung)") {
+            return Some(format!("a restart {holder} asked is under way"));
+        }
+        hangrestart::person_typed_since(transcript, now - self.settings.hang_restart.person_s)
+            .then(|| format!("a person's turn was typed in it in the last {}s, or its conversation did not read", self.settings.hang_restart.person_s))
+    }
+
+    /// The remedy of the hang sensor (crate::hangrestart): a second proof over `seats.hang_proof_s`, the guards, then the end
+    /// of exactly that process and the ordinary resume, on a thread of its own so the clock is not held.
+    // writes: fleet's own
+    fn hung(&mut self, b: &Breach, seat: &str, since: i64) -> Answer {
+        let (now, at) = (wall_at(self.bind.wall.as_ref(), SystemTime::now()), since as f64 / 1e6);
+        let window = self.hang_window_s();
+        self.proving.retain(|other, p| other == seat || now - p.proved_at.unwrap_or(p.seen.at) <= window);
+        let after = fleetd_infra::time::safe_duration_secs(self.settings.hang_restart.proof_s.max(1.0));
+        let (key, hung) = (format!("bones/{}", b.id), format!("[fleet seat-health] @{seat} hung at {}", clock_hm(at)));
+        let not = |why: &str| format!("{hung} and was NOT restarted: {why}. `fleet seat resume {seat}` takes its conversation up once its process is ended.");
+        // Its end and resume may still run, or have left it standing: an abort is proven again, never the last word.
+        let mut kept = None;
+        if let Some(act) = self.acts.get(seat) {
+            match &*hold(&act.left) {
+                Left::Running => return Answer::Retry { why: format!("{seat} is proven hung: its end and resume run"), after },
+                Left::Over if act.since == since => return Answer::Done(format!("{seat} was proven hung: its end and resume are over")),
+                Left::Aborted(path) if act.since == since => kept = path.clone().map(|path| ((act.pid, act.born), path)),
+                _ => {}
+            }
+        }
+        let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
+        let census = self.bind.census.as_ref().map_or_else(|| self.duty.walk_census(), |read| read());
+        let proc = self.bind.proc.clone().unwrap_or_else(|| self.duty.proc_root().to_path_buf());
+        let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let found = own_row(&record, &census, seat).and_then(|row| {
+            let session = row.session.as_deref().or_else(|| text("session"))?;
+            let transcript = ["config_home", "launched_home"].into_iter().filter_map(text).find_map(|home| crate::facts::newest_transcript(home, session))?;
+            Some((i64::from(row.pid), row.starttime, session.to_owned(), transcript))
+        });
+        let Some((pid, born, session, transcript)) = found else {
+            self.proving.remove(seat);
+            return Answer::Done(self.tell_keeper(&key, seat, &not("its process and conversation file did not both read")));
+        };
+        let seen = match hangrestart::look(&proc, pid, born, &transcript, now) {
+            Ok(seen) => seen,
+            Err(why) => {
+                self.proving.remove(seat);
+                return Answer::Done(self.tell_keeper(&key, seat, &not(&why)));
+            }
+        };
+        let prior = self.proving.remove(seat).filter(|p| p.since == since && (p.seen.pid, p.seen.born) == (pid, born));
+        let Some(prior) = prior else {
+            self.proving.insert(seat.to_owned(), Proving { since, seen, proved_at: None, first_proved_at: None, working: false, told: false });
+            return Answer::Retry { why: format!("{seat}'s second proof that it is hung runs"), after };
+        };
+        if now - prior.seen.at < self.settings.hang_restart.proof_s {
+            let left = fleetd_infra::time::safe_duration_secs((prior.seen.at + self.settings.hang_restart.proof_s - now).max(0.1));
+            self.proving.insert(seat.to_owned(), prior);
+            return Answer::Retry { why: format!("{seat}'s second proof that it is hung runs"), after: left };
+        }
+        if let Some(works) = hangrestart::moved(&prior.seen, &seen, self.settings.hang.cpu_share, self.settings.hang.min_sleeps_per_s) {
+            // It works, so it was never hung: no row.
+            self.proving.insert(seat.to_owned(), Proving { since, seen, proved_at: None, first_proved_at: None, working: true, told: prior.told });
+            return Answer::Retry { why: format!("{seat} is not restarted: {works}"), after };
+        }
+        // The guards speak of a proven hang only: before the proof, a program at work would be called hung in their row.
+        if let Some(why) = self.hang_refused(seat, &record, &proc, born, &transcript, now) {
+            return Answer::Done(self.tell_keeper(&key, seat, &not(&why)));
+        }
+        let first_proved = prior.first_proved_at.unwrap_or(now);
+        let others = self.proven_hung_others(seat, now);
+        if !others.is_empty() {
+            let why = format!("{} hung at the same time, so the machine is the likelier cause", others.join(", "));
+            if !prior.told {
+                // One row for all of them: each named one is told with it.
+                let mut all = others.clone();
+                all.push(seat.to_owned());
+                all.sort();
+                let names = all.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" and ");
+                self.tell_keeper(&format!("{key}/same-time"), seat, &format!("[fleet seat-health] {names} hung at {} and were NOT restarted: they hung at the same time, so the machine is the likelier cause. `fleet seat resume <seat>` takes each conversation up once its process is ended.", clock_hm(at)));
+                for other in &others {
+                    if let Some(p) = self.proving.get_mut(other) {
+                        p.told = true;
+                    }
+                }
+            }
+            self.proving.insert(seat.to_owned(), Proving {
+                since,
+                seen,
+                proved_at: Some(now),
+                first_proved_at: Some(first_proved),
+                working: false,
+                told: true,
+            });
+            return Answer::Retry { why: format!("{seat} is not restarted: {why}"), after };
+        }
+        let wait_cap = first_proved + self.settings.hang_restart.proof_s.max(1.0) + 1.0;
+        if now < wait_cap {
+            let pending_due = self.proving.iter()
+                .filter(|(other, p)| other.as_str() != seat && !p.working && p.proved_at.is_none())
+                .map(|(_, p)| p.seen.at + self.settings.hang_restart.proof_s)
+                .min_by(f64::total_cmp);
+            let wait_s = if let Some(due) = pending_due {
+                Some((due - now).clamp(0.1, (wait_cap - now).max(0.1)))
+            } else if prior.first_proved_at.is_none()
+                && hold(&self.state).seats.iter().any(|(other, held)| other != seat && held.contains_key("hang") && !self.proving.contains_key(other))
+            {
+                Some(0.2_f64.min((wait_cap - now).max(0.1)))
+            } else {
+                None
+            };
+            if let Some(wait_s) = wait_s {
+                self.proving.insert(seat.to_owned(), Proving {
+                    since,
+                    seen: prior.seen,
+                    proved_at: Some(now),
+                    first_proved_at: Some(first_proved),
+                    working: false,
+                    told: prior.told,
+                });
+                return Answer::Retry {
+                    why: format!("{seat} waits for another firing hang proof"),
+                    after: fleetd_infra::time::safe_duration_secs(wait_s),
+                };
+            }
+        }
+        // A hung process finishes no helper: listed on purpose, never waited for; its next start names them from files (duty/start.rs).
+        let cut = self.duty.helpers_running_with_census(&record, &census).map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string());
+        let mut before: Vec<(i32, u64)> = census.rows.iter()
+            .filter(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat))
+            .map(|r| (r.pid, r.starttime))
+            .collect();
+        if !before.contains(&(pid as i32, born)) {
+            before.push((pid as i32, born));
+        }
+        let intent_args = if text("session").is_some() {
+            vec![seat.to_owned()]
+        } else {
+            vec![seat.to_owned(), "--session".to_owned(), session.clone()]
+        };
+        let (duty, seat_owned, wall) = (Arc::clone(&self.duty), seat.to_owned(), self.bind.wall.clone());
+        let (tell, resume, who) = (self.bind.tell.clone(), self.bind.resume.clone(), self.keeper(seat));
+        let limits = (self.settings.hang.cpu_share, self.settings.hang.min_sleeps_per_s);
+        let left = Arc::new(Mutex::new(Left::Running));
+        let came = Arc::clone(&left);
+        let mut evidence_kept = kept.filter(|(process, _)| *process == (pid, born)).map(|(_, path)| path);
+        let (owed_key, owed_hung) = (key.clone(), hung.clone());
+        let act = move || {
+            let seat = seat_owned.as_str();
+            let records_dir = duty.state_root().join("seats");
+            // A program that turns out to work is left without a word; anything else that stops the end is told.
+            let works = std::cell::Cell::new(false);
+            let ended = duty.hold_relaunch(seat, "seat-health (hung)").map_err(|holder| format!("a restart {holder} asked is under way")).and_then(|_held| {
+                // Verify the full proof BEFORE gdb ptraces the process, so a resumed process is never frozen.
+                let before_evidence = hangrestart::look(&proc, pid, born, &transcript, wall_at(wall.as_ref(), SystemTime::now()))?;
+                if let Some(why) = hangrestart::moved(&prior.seen, &before_evidence, limits.0, limits.1) {
+                    works.set(true);
+                    return Err(why);
+                }
+                let evidence = match evidence_kept.clone() {
+                    Some(path) => path,
+                    None => hangrestart::keep_evidence(&duty.state_root().join("hang-evidence"), seat, &proc, &before_evidence, at)?,
+                };
+                evidence_kept = Some(evidence.clone());
+                let still_after_evidence = || {
+                    let last = hangrestart::look(&proc, pid, born, &transcript, wall_at(wall.as_ref(), SystemTime::now()))?;
+                    hangrestart::moved_after_evidence(&prior.seen, &before_evidence, &last, limits.1).map_or(Ok(()), |why| {
+                        works.set(true);
+                        Err(why)
+                    })
+                };
+                let commands = hangrestart::describe_below(&before_evidence.below);
+                let owed = hangrestart::Owed {
+                    at: wall_at(wall.as_ref(), SystemTime::now()),
+                    old: (pid as i32, born),
+                    server: std::process::id(),
+                    who: who.clone(),
+                    key: owed_key.clone(),
+                    hung: owed_hung.clone(),
+                    tail: format!("{cut} helpers were cut{commands}. Evidence: {}", evidence.display()),
+                };
+                if let Err(why) = hangrestart::owe(duty.state_root(), seat, Some(&owed)) {
+                    crate::wake::relaunch::append_log(&records_dir, seat, &format!("seat-health: the row about its restart is not kept ({why}); if this fleetd stops now, the keeper is not told"));
+                }
+                // Write the relaunch intent before ending the hung process so a server replacement between
+                // end_one and resume never leaves the seat down (wake::relaunch::replay_lost).
+                let intent = crate::wake::relaunch::write_intent(
+                    &records_dir,
+                    seat,
+                    &intent_args,
+                    "seat-health (hung)",
+                    true,
+                    &crate::wake::relaunch::current_resident(duty.proc_root()),
+                ).ok();
+                if let Err(why) = crate::relaunchstop::end_one(&proc, pid as i32, born, &still_after_evidence) {
+                    if let Some(p) = &intent { let _ = std::fs::remove_file(p); }
+                    let _ = hangrestart::owe(duty.state_root(), seat, None);
+                    return Err(why);
+                }
+                let ended_at = wall_at(wall.as_ref(), SystemTime::now());
+                let note_err = hangrestart::note_restart(duty.state_root(), seat, ended_at).err();
+                crate::wake::relaunch::append_log(&records_dir, seat, &format!("seat-health: ended hung pid {pid}; evidence {}", evidence.display()));
+                Ok((owed, note_err, intent))
+            });
+            let text = match ended {
+                Err(why) => {
+                    if !works.get() {
+                        send(tell.as_ref(), who, &format!("{key}/late"), &format!("{hung} and was NOT restarted yet: {why}; fleet looks again while its sensor fires."));
+                    }
+                    *hold(&came) = Left::Aborted(evidence_kept);
+                    return;
+                }
+                Ok((owed, note_err, intent)) => {
+                    let note = note_err.map_or_else(String::new, |e| format!(" (restart record not saved: {e})"));
+                    let resumed = match resume.as_ref() {
+                        None => Err("no resume is bound here".to_owned()),
+                        Some(r) => {
+                            if let Some(p) = &intent {
+                                let opening = crate::wake::relaunch::Opening {
+                                    at: crate::record::now_epoch(),
+                                    session: Some(session.clone()),
+                                    before: before.clone(),
+                                    carried: false,
+                                    typed_turn: None,
+                                    release_commit: crate::duty::settings::launch_release_commit(duty.global(), seat),
+                                };
+                                if let Err(why) = crate::wake::relaunch::stamp_opening(p, &opening) {
+                                    crate::wake::relaunch::append_log(&records_dir, seat, &format!("its intent does not say that its new window opens ({why}); if this fleetd stops now, the next one may open a second"));
+                                }
+                            }
+                            r(seat)
+                        }
+                    };
+                    if let Some(p) = &intent { let _ = std::fs::remove_file(p); }
+                    match resumed {
+                        Ok(_) => format!("{}{note}", owed.row(&clock_hm(wall_at(wall.as_ref(), SystemTime::now())))),
+                        Err(why) => format!("{hung} and its process was ended, but it did NOT start again: {why}. Run `fleet seat resume {seat}`. {}{note}", owed.tail),
+                    }
+                }
+            };
+            send(tell.as_ref(), who, &key, &text);
+            let _ = hangrestart::owe(duty.state_root(), seat, None);
+            *hold(&came) = Left::Over;
+        };
+        match std::thread::Builder::new().name("hang-restart".into()).spawn(act) {
+            Ok(_) => {
+                self.acts.insert(seat.to_owned(), Act { since, pid, born, left });
+                Answer::Retry { why: format!("{seat} is proven hung: its end and resume started"), after }
+            }
+            Err(e) => Answer::Done(format!("{seat} is proven hung and nothing was ended: no thread for it ({e})")),
+        }
+    }
+
     /// THE QUESTION IS FLEET'S TO ANSWER FIRST while `autoswitch.account_copy_auto_send` is on: how long after its
     /// first sight the page waits for the pass, two of its periods (`autoswitch.every`), so that a pass that is dead or
     /// skips never keeps it silent. None: off, no wait.
@@ -1977,6 +2558,8 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         Some(Ok(word)) if word == crate::state::NOT_RUNNING => Some("has no running process".to_owned()),
         _ => Some("has no confirmed running process".to_owned()),
     }));
+    let resumer = Arc::clone(&duty);
+    bind.resume.get_or_insert_with(|| Arc::new(move |seat: &str| resumer.boot_resume_as_kernel(seat)));
     let typer = Arc::clone(&duty);
     bind.waker.get_or_insert_with(|| Arc::new(move |seat: &str, line: &str, key: &str, now: f64| typer.resume_wall_turn(seat, line, key, now)));
     bones.project(PROJECTION, DUTY, Mount {
@@ -1996,6 +2579,8 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         bind: bind.clone(),
         continued: BTreeMap::new(),
         walled_told: BTreeSet::new(),
+        proving: BTreeMap::new(),
+        acts: BTreeMap::new(),
     });
     bones.remedy(REMEDY, true, Box::new(move |b: &Breach| hold(&pager).page(b)))?;
     bones.mount(SUB, Mount {
@@ -2020,10 +2605,13 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
             hang: HangWatch::default(),
             write: WriteWatch::default(),
             doubled: BTreeMap::new(),
+            misplaced: None,
             rested_look: BTreeMap::new(),
             read_cache: HealthReadCache::default(),
             pane_cache,
             crash,
+            orca_since: None,
+            orca_started_at: None,
             asked,
         }),
     })
@@ -2043,21 +2631,21 @@ mod crash_watch_tests {
     fn k_seats_crashing_together_raise_one_row_and_k_minus_one_raise_none() {
         let (k, window) = (3, 300.0);
         let mut quiet = CrashWatch::default();
-        assert_eq!(quiet.observe(&set(&[]), &BTreeSet::new(), true, 0.0, k, window), None);
-        assert_eq!(quiet.observe(&set(&["a", "b"]), &BTreeSet::new(), true, 60.0, k, window), None, "K-1 crashed seats raise nothing");
+        assert_eq!(quiet.observe(&set(&[]), &BTreeSet::new(), true, 0.0, k, window, None), None);
+        assert_eq!(quiet.observe(&set(&["a", "b"]), &BTreeSet::new(), true, 60.0, k, window, None), None, "K-1 crashed seats raise nothing");
         assert!(quiet.lines().is_empty());
 
         let mut watch = CrashWatch::default();
-        assert_eq!(watch.observe(&set(&[]), &BTreeSet::new(), true, 0.0, k, window), None);
-        let rose = watch.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 60.0, k, window).expect("K crashed seats raise the row");
+        assert_eq!(watch.observe(&set(&[]), &BTreeSet::new(), true, 0.0, k, window, None), None);
+        let rose = watch.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 60.0, k, window, None).expect("K crashed seats raise the row");
         assert_eq!(rose, (60.0, set(&["a", "b", "c"])));
         assert!(watch.lines()[0].contains("MASS CRASH: 3 seat(s)"), "{:?}", watch.lines());
-        assert_eq!(watch.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 120.0, k, window), None, "risen once, never again while it is up");
-        assert_eq!(watch.observe(&set(&["c"]), &BTreeSet::new(), true, 180.0, k, window), None);
+        assert_eq!(watch.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 120.0, k, window, None), None, "risen once, never again while it is up");
+        assert_eq!(watch.observe(&set(&["c"]), &BTreeSet::new(), true, 180.0, k, window, None), None);
         assert!(watch.lines()[0].contains("1 still Crashed"), "{:?}", watch.lines());
-        assert_eq!(watch.observe(&set(&[]), &BTreeSet::new(), true, 240.0, k, window), None);
+        assert_eq!(watch.observe(&set(&[]), &BTreeSet::new(), true, 240.0, k, window, None), None);
         assert!(watch.lines().is_empty(), "every seat back: the row falls");
-        assert!(watch.observe(&set(&["a", "b", "d"]), &BTreeSet::new(), true, 900.0, k, window).is_some(), "a new crash rises again");
+        assert!(watch.observe(&set(&["a", "b", "d"]), &BTreeSet::new(), true, 900.0, k, window, None).is_some(), "a new crash rises again");
     }
 
     /// NEON 87AADD43 #3: two seats dead before the watch began, a pass whose census is incomplete (the tick then observes
@@ -2066,18 +2654,18 @@ mod crash_watch_tests {
     fn an_unread_pass_between_two_reads_of_the_same_dead_seats_raises_nothing() {
         let none = BTreeSet::new();
         let mut watch = CrashWatch::default();
-        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 0.0, 2, 300.0), None, "dead before the watch: no onset");
+        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 0.0, 2, 300.0, None), None, "dead before the watch: no onset");
         // An incomplete census reads neither seat dead (its verdicts are unproved), and observes nothing.
-        assert_eq!(watch.observe(&none, &none, false, 60.0, 2, 300.0), None);
-        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 120.0, 2, 300.0), None, "complete, incomplete, complete: no rise");
+        assert_eq!(watch.observe(&none, &none, false, 60.0, 2, 300.0, None), None);
+        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 120.0, 2, 300.0, None), None, "complete, incomplete, complete: no rise");
         // A pass whose verdicts for both did not read keeps their onsets.
-        assert_eq!(watch.observe(&none, &set(&["a", "b"]), true, 180.0, 2, 300.0), None);
-        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 240.0, 2, 300.0), None, "an unread pass is no crash");
+        assert_eq!(watch.observe(&none, &set(&["a", "b"]), true, 180.0, 2, 300.0, None), None);
+        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 240.0, 2, 300.0, None), None, "an unread pass is no crash");
         // Without the unread set the same sequence was the false rise neon measured.
         let mut forgetful = CrashWatch::default();
-        assert_eq!(forgetful.observe(&set(&["a", "b"]), &none, true, 0.0, 2, 300.0), None);
-        assert_eq!(forgetful.observe(&none, &none, true, 60.0, 2, 300.0), None);
-        assert!(forgetful.observe(&set(&["a", "b"]), &none, true, 120.0, 2, 300.0).is_some(), "the shape the guard exists for");
+        assert_eq!(forgetful.observe(&set(&["a", "b"]), &none, true, 0.0, 2, 300.0, None), None);
+        assert_eq!(forgetful.observe(&none, &none, true, 60.0, 2, 300.0, None), None);
+        assert!(forgetful.observe(&set(&["a", "b"]), &none, true, 120.0, 2, 300.0, None).is_some(), "the shape the guard exists for");
     }
 
     /// NEON HOLD 13-12 #4: a second wave that crashes while the row is up (the waker's settle: the first wave still reads
@@ -2086,58 +2674,104 @@ mod crash_watch_tests {
     fn a_second_wave_while_the_row_is_up_joins_it_and_is_raised() {
         let none = BTreeSet::new();
         let mut watch = CrashWatch::default();
-        assert_eq!(watch.observe(&set(&[]), &none, true, 0.0, 3, 300.0), None);
-        assert!(watch.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0).is_some(), "the first wave rises");
-        let joined = watch.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 120.0, 3, 300.0);
+        assert_eq!(watch.observe(&set(&[]), &none, true, 0.0, 3, 300.0, None), None);
+        assert!(watch.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0, None).is_some(), "the first wave rises");
+        let joined = watch.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 120.0, 3, 300.0, None);
         assert_eq!(joined, Some((120.0, set(&["d", "e"]))), "the second wave joins the row and reaches the waker");
         assert!(watch.lines()[0].contains("MASS CRASH: 5 seat(s)"), "{:?}", watch.lines());
-        assert_eq!(watch.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 180.0, 3, 300.0), None, "each wave is raised once");
-        assert_eq!(watch.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 240.0, 3, 300.0), Some((240.0, set(&["f"]))), "one more seat joins too");
+        assert_eq!(watch.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 180.0, 3, 300.0, None), None, "each wave is raised once");
+        assert_eq!(watch.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 240.0, 3, 300.0, None), Some((240.0, set(&["f"]))), "one more seat joins too");
     }
 
     #[test]
     fn past_the_episodes_window_a_single_crash_does_not_join_and_a_new_mass_crash_opens_its_own() {
         let none = BTreeSet::new();
         let mut watch = CrashWatch::default();
-        assert_eq!(watch.observe(&set(&[]), &none, true, 0.0, 3, 300.0), None);
-        assert_eq!(watch.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0), Some((60.0, set(&["a", "b", "c"]))));
-        assert_eq!(watch.observe(&set(&["a", "b", "c", "d"]), &none, true, 120.0, 3, 300.0), Some((120.0, set(&["d"]))));
+        assert_eq!(watch.observe(&set(&[]), &none, true, 0.0, 3, 300.0, None), None);
+        assert_eq!(watch.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0, None), Some((60.0, set(&["a", "b", "c"]))));
+        assert_eq!(watch.observe(&set(&["a", "b", "c", "d"]), &none, true, 120.0, 3, 300.0, None), Some((120.0, set(&["d"]))));
         // a, b, d recover; c stays Crashed past the episode's window.
-        assert_eq!(watch.observe(&set(&["c"]), &none, true, 180.0, 3, 300.0), None);
+        assert_eq!(watch.observe(&set(&["c"]), &none, true, 180.0, 3, 300.0, None), None);
         // Past the window, one unrelated seat crashing must NOT join the stale episode or bypass mass_crash_min.
-        assert_eq!(watch.observe(&set(&["c", "x"]), &none, true, 600.0, 3, 300.0), None, "one seat crashing past the window is no mass crash");
+        assert_eq!(watch.observe(&set(&["c", "x"]), &none, true, 600.0, 3, 300.0, None), None, "one seat crashing past the window is no mass crash");
         // A genuine new mass crash (>= min) past the window opens a new episode without re-counting stale c.
-        assert_eq!(watch.observe(&set(&["c", "x", "y", "z"]), &none, true, 660.0, 3, 300.0), Some((600.0, set(&["x", "y", "z"]))), "new mass crash past the old window rises");
+        assert_eq!(watch.observe(&set(&["c", "x", "y", "z"]), &none, true, 660.0, 3, 300.0, None), Some((600.0, set(&["x", "y", "z"]))), "new mass crash past the old window rises");
         assert!(watch.lines()[0].contains("MASS CRASH: 3 seat(s)"), "{:?}", watch.lines());
 
         // Waves that joined inside the window must not double-fire once the clock steps past the episode's window end.
         let mut no_repeat = CrashWatch::default();
-        assert_eq!(no_repeat.observe(&set(&[]), &none, true, 0.0, 3, 300.0), None);
-        assert!(no_repeat.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0).is_some());
-        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 120.0, 3, 300.0), Some((120.0, set(&["d", "e"]))));
-        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 240.0, 3, 300.0), Some((240.0, set(&["f"]))));
-        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 361.0, 3, 300.0), None, "already-raised waves must not re-fire after window end");
+        assert_eq!(no_repeat.observe(&set(&[]), &none, true, 0.0, 3, 300.0, None), None);
+        assert!(no_repeat.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0, None).is_some());
+        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 120.0, 3, 300.0, None), Some((120.0, set(&["d", "e"]))));
+        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 240.0, 3, 300.0, None), Some((240.0, set(&["f"]))));
+        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 361.0, 3, 300.0, None), None, "already-raised waves must not re-fire after window end");
 
         // An early lone crash whose onset pulled `since` earlier must not truncate the join window after the episode rises.
         let mut late_rise = CrashWatch::default();
-        assert_eq!(late_rise.observe(&set(&[]), &none, true, 0.0, 3, 300.0), None);
-        assert_eq!(late_rise.observe(&set(&["a"]), &none, true, 10.0, 3, 300.0), None);
-        assert_eq!(late_rise.observe(&set(&["a", "b", "c"]), &none, true, 300.0, 3, 300.0), Some((10.0, set(&["a", "b", "c"]))));
-        assert_eq!(late_rise.observe(&set(&["a", "b", "c", "d"]), &none, true, 330.0, 3, 300.0), Some((330.0, set(&["d"]))), "second wave 30s after rise joins");
+        assert_eq!(late_rise.observe(&set(&[]), &none, true, 0.0, 3, 300.0, None), None);
+        assert_eq!(late_rise.observe(&set(&["a"]), &none, true, 10.0, 3, 300.0, None), None);
+        assert_eq!(late_rise.observe(&set(&["a", "b", "c"]), &none, true, 300.0, 3, 300.0, None), Some((10.0, set(&["a", "b", "c"]))));
+        assert_eq!(late_rise.observe(&set(&["a", "b", "c", "d"]), &none, true, 330.0, 3, 300.0, None), Some((330.0, set(&["d"]))), "second wave 30s after rise joins");
     }
 
     #[test]
     fn seats_already_crashed_at_the_first_pass_and_crashes_spread_past_the_window_count_toward_none() {
         let mut restarted = CrashWatch::default();
-        assert_eq!(restarted.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 0.0, 3, 300.0), None, "a restarted fleetd is no crash");
-        assert_eq!(restarted.observe(&set(&["a", "b", "c", "d"]), &BTreeSet::new(), true, 60.0, 3, 300.0), None, "one new crash beside old ones");
+        assert_eq!(restarted.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 0.0, 3, 300.0, None), None, "a restarted fleetd is no crash");
+        assert_eq!(restarted.observe(&set(&["a", "b", "c", "d"]), &BTreeSet::new(), true, 60.0, 3, 300.0, None), None, "one new crash beside old ones");
 
         let mut spread = CrashWatch::default();
-        assert_eq!(spread.observe(&set(&[]), &BTreeSet::new(), true, 0.0, 3, 300.0), None);
-        assert_eq!(spread.observe(&set(&["a"]), &BTreeSet::new(), true, 10.0, 3, 300.0), None);
-        assert_eq!(spread.observe(&set(&["a", "b"]), &BTreeSet::new(), true, 400.0, 3, 300.0), None);
-        assert_eq!(spread.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 800.0, 3, 300.0), None, "three crashes 400 s apart are not one crash");
-        assert_eq!(CrashWatch::default().observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 0.0, 0, 300.0), None, "0 turns the read off");
+        assert_eq!(spread.observe(&set(&[]), &BTreeSet::new(), true, 0.0, 3, 300.0, None), None);
+        assert_eq!(spread.observe(&set(&["a"]), &BTreeSet::new(), true, 10.0, 3, 300.0, None), None);
+        assert_eq!(spread.observe(&set(&["a", "b"]), &BTreeSet::new(), true, 400.0, 3, 300.0, None), None);
+        assert_eq!(spread.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 800.0, 3, 300.0, None), None, "three crashes 400 s apart are not one crash");
+        assert_eq!(CrashWatch::default().observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 0.0, 0, 300.0, None), None, "0 turns the read off");
+    }
+
+    // danger: stuck: a seat killed by an Orca restart stays dead when runtime.json rewrites in place, crashes land off-tick, or an old episode still has a stale seat.
+    #[test]
+    fn orca_start_raises_below_min_across_timing_edges_and_stale_episodes() {
+        let none = BTreeSet::new();
+        // (1) In-place File::create + set_modified keeps (dev, ino) identical while moving mtime/ctime.
+        let dir = std::env::temp_dir().join(format!("g5-orca-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = dir.join("orca-runtime.json");
+        let f = std::fs::File::create(&rt).unwrap();
+        f.set_modified(SystemTime::now() - std::time::Duration::from_secs(7200)).unwrap();
+        let rt_s = rt.to_string_lossy().into_owned();
+        let mut seen = None;
+        assert!(!orca_started(&rt_s, &mut seen), "first sight seeds stamp");
+        assert!(!orca_started(&rt_s, &mut seen), "unchanged file does not fire");
+        let f2 = std::fs::File::create(&rt).unwrap();
+        f2.set_modified(SystemTime::now()).unwrap();
+        assert!(orca_started(&rt_s, &mut seen), "in-place rewrite with new mtime must fire");
+        assert!(!orca_started(&rt_s, &mut seen), "second look at same stamp stays quiet");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (2a) Crash arrives a tick AFTER Orca wrote runtime.json (or after an incomplete census pass).
+        let mut after = CrashWatch::default();
+        assert_eq!(after.observe(&set(&[]), &none, true, 0.0, 3, 300.0, None), None);
+        assert_eq!(after.observe(&set(&[]), &none, true, 100.0, 3, 300.0, Some((100.0, 15.0))), None);
+        assert_eq!(after.observe(&set(&["a"]), &none, false, 101.0, 3, 300.0, Some((100.0, 15.0))), None);
+        assert_eq!(after.observe(&set(&["a"]), &none, true, 103.0, 3, 300.0, Some((100.0, 15.0))), Some((103.0, set(&["a"]))));
+        // Recovers and later crashes again without a new Orca start: must NOT re-raise for the same Orca start.
+        assert_eq!(after.observe(&set(&[]), &none, true, 110.0, 3, 300.0, Some((100.0, 15.0))), None);
+        assert_eq!(after.observe(&set(&["a"]), &none, true, 120.0, 3, 300.0, Some((100.0, 15.0))), None);
+
+        // (2b) Crash arrives 2s BEFORE Orca wrote runtime.json, while an unrelated crash 100s earlier stays silent.
+        let mut before = CrashWatch::default();
+        assert_eq!(before.observe(&set(&[]), &none, true, 0.0, 3, 300.0, None), None);
+        assert_eq!(before.observe(&set(&["old"]), &none, true, 50.0, 3, 300.0, None), None);
+        assert_eq!(before.observe(&set(&["old", "a"]), &none, true, 198.0, 3, 300.0, None), None);
+        assert_eq!(before.observe(&set(&["old", "a"]), &none, true, 200.0, 3, 300.0, Some((200.0, 15.0))), Some((198.0, set(&["a"]))));
+
+        // (3) Prior episode past its window with stale seat "c" still Crashed: a later Orca start raises fresh "x" alone.
+        let mut stale = CrashWatch::default();
+        assert_eq!(stale.observe(&set(&[]), &none, true, 0.0, 3, 300.0, None), None);
+        assert_eq!(stale.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0, None), Some((60.0, set(&["a", "b", "c"]))));
+        assert_eq!(stale.observe(&set(&["c"]), &none, true, 180.0, 3, 300.0, None), None);
+        assert_eq!(stale.observe(&set(&["c", "x"]), &none, true, 600.0, 3, 300.0, Some((600.0, 15.0))), Some((600.0, set(&["x"]))));
     }
 }
 
@@ -2385,7 +3019,475 @@ mod working_pane_tests {
         " ✓ bash…\n", " ✓ Hook…\n", " ✗ cd /…\n", " ✗ bash…\n", " ✓ Read…\n", " ✓ bash…\n", " ✓ Suba…\n", " ✓ Ran …\n", " ✓ Ran8…\n",
     );
 
+    #[cfg(target_os = "linux")]
+    fn hang_row(pid: i32, starttime: u64, seat: &str, sess: &str, pane: &str) -> crate::census::Row {
+        crate::census::Row {
+            pid, ppid: 1, starttime, comm: "claude".into(), kind: crate::census::Kind::Vendor, cli: "claude",
+            seat: Some(seat.into()), home: None, session: Some(sess.into()), session_via: Some("harness"), attribution: "env", family_env: None,
+            session_shared: false, harness_pid: None, cwd: None, pane: Some(pane.into()), leader: Some(pid), parent_pid: None,
+            headless: false, child: false,
+        }
+    }
+
     /// A Tick over `root` whose pane is `tail` and whose seat owes one claimed row.
+    // danger: lost-data: a program that works is ended, or a hung one stands until a person looks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_toy_agent_is_restarted_once_and_a_working_one_never() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let root = std::env::temp_dir().join(format!("g5-healthtick-hang-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::create_dir_all(root.join("home/projects/p")).unwrap();
+        std::fs::write(root.join("home/projects/p/made-up-session.jsonl"), "{}\n").unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s": 1, "seats.hang_confirm_s": 1, "seats.hang_proof_s": 2, "seats.hang_cpu_share": 0.3, "seats.hang_min_age_s": 0}"#).unwrap();
+        let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
+        let Value::Object(mut record) = json!({"seat": "toy-seat", "harness": "claude", "handle": "pane-a", "session": "made-up-session", "config_home": root.join("home")}) else { unreachable!() };
+        crate::record::put_map(&reg, "toy-seat", &mut record).unwrap();
+        let spawn = |script: &str| std::process::Command::new("/bin/sh").args(["-c", script]).stdin(std::process::Stdio::null()).process_group(0).spawn().unwrap();
+        let running: Arc<Mutex<i32>> = Arc::default();
+        let (seen, proc) = (Arc::clone(&running), crate::census::RealProc::default());
+        let census = move || {
+            use crate::census::ProcFs;
+            let pid = *hold(&seen);
+            let mut census = crate::census::Census::default();
+            if let Ok(Some(stat)) = proc.stat(pid) {
+                census.rows.push(hang_row(pid, stat.starttime, "toy-seat", "made-up-session", "pane-a"));
+                census.by_seat.insert("toy-seat".into(), vec![pid]);
+            }
+            census
+        };
+        let (tx, told) = std::sync::mpsc::channel::<String>();
+        let (rtx, resumed) = std::sync::mpsc::channel::<String>();
+        let (tx, rtx) = (Mutex::new(tx), Mutex::new(rtx));
+        let mut first = spawn("sleep 300 & while :; do :; done");
+        *hold(&running) = first.id() as i32;
+        let bones = Bones::start(&root).unwrap();
+        mount(&bones, Arc::new(SeatsDuty::new(&root, &root, None)), Bindings {
+            pane: Some(Arc::new(|_seat, _r, _fresh| (None, Some("no screen here".to_owned())))),
+            census: Some(Arc::new(census)),
+            blocked: Some(Arc::new(|_| None)),
+            leads: Some(Arc::new(|_, _| vec![("the-keeper".to_owned(), "its keeper".to_owned())])),
+            tell: Some(Arc::new(move |_to: &str, text: &str, _key: &str| { let _ = hold(&tx).send(text.to_owned()); Ok(()) })),
+            resume: Some(Arc::new(move |seat: &str| { let _ = hold(&rtx).send(seat.to_owned()); Ok(String::new()) })),
+            ..Bindings::default()
+        }).unwrap();
+        let wait = Duration::from_secs(60);
+        let restarted = told.recv_timeout(wait);
+        let ended = first.try_wait().unwrap();
+        // The resumed one hangs again, inside the hour.
+        let mut second = spawn("while :; do :; done");
+        *hold(&running) = second.id() as i32;
+        let again = told.recv_timeout(wait);
+        let second_alive = second.try_wait().unwrap().is_none();
+        // Its record of a restart gone, one that spins and writes is looked at through a whole proof and left alone.
+        std::fs::remove_file(root.join(".state/hang-restarts.json")).unwrap();
+        let mut busy = spawn("while :; do echo >/dev/null; done");
+        *hold(&running) = busy.id() as i32;
+        let _ = fleetd_infra::proc::signal_group(second.id() as i32, fleetd_infra::proc::SIGKILL);
+        crate::testwait::until("the working one is looked at through a proof", || {
+            bones.held_obligations().into_iter().any(|(id, h)| id.contains("/hang@") && h.result.as_deref().is_some_and(|r| r.contains("its own io counters moved")))
+        });
+        let works: Vec<String> = told.try_iter().collect();
+        let busy_alive = busy.try_wait().unwrap().is_none();
+        bones.stop();
+        for child in [&mut first, &mut second, &mut busy] {
+            let _ = fleetd_infra::proc::signal_group(child.id() as i32, fleetd_infra::proc::SIGKILL);
+            let _ = child.wait();
+        }
+        let evidence = std::fs::read_dir(root.join("hang-evidence")).map_or(0, |d| d.count());
+        let _ = std::fs::remove_dir_all(&root);
+        let restarted = restarted.expect("a hung toy agent was told to nobody");
+        for says in ["@toy-seat hung at ", ", restarted ", " helpers were cut", "command", "sleep"] {
+            assert!(restarted.contains(says), "{says}: {restarted}");
+        }
+        assert_eq!(ended.and_then(|s| s.signal()), Some(fleetd_infra::proc::SIGTERM), "{restarted}");
+        assert_eq!(resumed.try_iter().collect::<Vec<_>>(), ["toy-seat"]);
+        assert_eq!(evidence, 1);
+        let again = again.expect("a second hang was told to nobody");
+        assert!(again.contains("NOT restarted: fleet restarted it as hung at") && second_alive, "{again}");
+        assert!(works.is_empty() && busy_alive, "a program that works was never hung and gets no row: {works:?}");
+    }
+
+    // danger: lost-data: a young program loading a huge conversation is killed, a working wakeup still stamps the 1h lockout or runs gdb, or a retry notice drops the final restart notice via reused chat dedup key.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hang_restart_age_guard_dedup_keys_and_no_premature_note() {
+        let root = std::env::temp_dir().join(format!("g5-healthtick-hang-guards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc = root.join("proc");
+        std::fs::create_dir_all(&proc).unwrap();
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::create_dir_all(root.join("home/projects/p")).unwrap();
+        std::fs::write(root.join("home/projects/p/s-1.jsonl"), "{}\n").unwrap();
+        std::fs::write(proc.join("stat"), "cpu 0 0 0\nbtime 1000\n").unwrap();
+        let write_proc = |pid: i32, born: u64, ticks: u64, io_bytes: u64| {
+            let p = proc.join(pid.to_string());
+            std::fs::create_dir_all(p.join(format!("task/{pid}"))).unwrap();
+            let stat = format!("{pid} (claude) R 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {born} 0 0\n");
+            std::fs::write(p.join("stat"), &stat).unwrap();
+            std::fs::write(p.join(format!("task/{pid}/stat")), &stat).unwrap();
+            std::fs::write(p.join(format!("task/{pid}/status")), "voluntary_ctxt_switches:\t0\n").unwrap();
+            std::fs::write(p.join(format!("task/{pid}/children")), "").unwrap();
+            std::fs::write(p.join("io"), format!("rchar: {io_bytes}\nwchar: 0\n")).unwrap();
+        };
+        let pid = 424242;
+        let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
+        let Value::Object(mut rec) = json!({"seat": "toy-seat", "harness": "claude", "handle": "pane-a", "session": "s-1", "config_home": root.join("home")}) else { unreachable!() };
+        crate::record::put_map(&reg, "toy-seat", &mut rec).unwrap();
+        let bones = Bones::start(&root).unwrap();
+        let duty = Arc::new(SeatsDuty::new(&root, &root, None));
+        let now_cell = Arc::new(Mutex::new(2000.0_f64));
+        let born_cell = Arc::new(Mutex::new(95_000_u64));
+        let flip_io_on_call = Arc::new(Mutex::new(0usize));
+        let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+        let tx = Mutex::new(tx);
+        let proc_w = proc.clone();
+        let now_w = Arc::clone(&now_cell);
+        let flip_w = Arc::clone(&flip_io_on_call);
+        let born_c = Arc::clone(&born_cell);
+        let mut pager = Pager {
+            state: Arc::new(Mutex::new(SeatHealthState::default())),
+            fold: Arc::new(Mutex::new(ApiFold::new(duty.global(), 1800.0, 300.0))),
+            settings: Settings::read(&bones, &duty),
+            live: bones.live(),
+            duty: Arc::clone(&duty),
+            bind: Bindings {
+                proc: Some(proc.clone()),
+                wall: Some(Arc::new(move || {
+                    let mut left = hold(&flip_w);
+                    if *left == 1 {
+                        *left = 0;
+                        let _ = std::fs::write(proc_w.join(format!("{pid}/io")), "rchar: 9999\nwchar: 0\n");
+                    } else if *left > 1 {
+                        *left -= 1;
+                    }
+                    *hold(&now_w)
+                })),
+                census: Some(Arc::new(move || {
+                    let mut c = crate::census::Census::default();
+                    c.rows.push(hang_row(pid, *hold(&born_c), "toy-seat", "s-1", "pane-a"));
+                    c.by_seat.insert("toy-seat".into(), vec![pid]);
+                    c
+                })),
+                leads: Some(Arc::new(|_, _| vec![("the-keeper".to_owned(), "its keeper".to_owned())])),
+                tell: Some(Arc::new(move |_to: &str, text: &str, key: &str| {
+                    let _ = hold(&tx).send((key.to_owned(), text.to_owned()));
+                    Ok(())
+                })),
+                ..Bindings::default()
+            },
+            continued: BTreeMap::new(),
+            walled_told: BTreeSet::new(),
+            proving: BTreeMap::new(),
+            acts: BTreeMap::new(),
+        };
+        let args = json!({"seat": "toy-seat", "sensor": "hang", "since": 1_990_000_000_i64});
+        let breach = Breach { id: "br-1", owner: "toy-seat", args: &args, why: "hang" };
+
+        let wait = Duration::from_secs(60);
+        // 1) Young process (started at 1000 + 950 = 1950, age 50s < default seats.hang_min_age_s 600s), its proof held, is
+        //    refused and NOT ended.
+        write_proc(pid, 95_000, 100, 10);
+        assert!(matches!(pager.hung(&breach, "toy-seat", 1_990_000_000), Answer::Retry { .. }));
+        assert!(rx.try_recv().is_err(), "nothing is told before the proof holds");
+        *hold(&now_cell) = 2001.0 + pager.settings.hang_restart.proof_s;
+        write_proc(pid, 95_000, 100 + (100.0 * (1.0 + pager.settings.hang_restart.proof_s)) as u64, 10);
+        let _ = pager.hung(&breach, "toy-seat", 1_990_000_000);
+        let (_, young_msg) = rx.recv_timeout(wait).expect("young refusal told");
+        assert!(young_msg.contains("NOT restarted:") && young_msg.contains("seats.hang_min_age_s"), "{young_msg}");
+        assert_eq!(hangrestart::last_restart(&root, "toy-seat").unwrap(), None);
+
+        // 2) Old process (started at 1010, age 990s >= 600s): it moves once, then passes proof but wakes right before
+        //    keep_evidence/end_one: a program that works, so no row, NO note_restart, NO hang-evidence file, and no end.
+        *hold(&now_cell) = 2000.0;
+        *hold(&born_cell) = 1_000;
+        write_proc(pid, 1_000, 100, 10);
+        assert!(matches!(pager.hung(&breach, "toy-seat", 1_990_000_000), Answer::Retry { .. }));
+        *hold(&now_cell) = 2065.0;
+        write_proc(pid, 1_000, 6_600, 200);
+        assert!(matches!(pager.hung(&breach, "toy-seat", 1_990_000_000), Answer::Retry { .. }));
+
+        *hold(&now_cell) = 2130.0;
+        write_proc(pid, 1_000, 13_100, 200);
+        // Call 1 is at the top of hung(); call 2 is inside the worker thread right before pre-evidence look().
+        *hold(&flip_io_on_call) = 2;
+        assert!(matches!(pager.hung(&breach, "toy-seat", 1_990_000_000), Answer::Retry { .. }));
+        crate::testwait::until("the end gives up", || matches!(*hold(&pager.acts["toy-seat"].left), Left::Aborted(None)));
+        assert!(rx.try_recv().is_err(), "a program that works gets no row");
+        assert_eq!(hangrestart::last_restart(&root, "toy-seat").unwrap(), None, "aborted hang must never stamp .state/hang-restarts.json");
+        let evidence = std::fs::read_dir(root.join("hang-evidence")).map_or(0, |d| d.count());
+        assert_eq!(evidence, 0, "keep_evidence must not run when pre-evidence still() sees the process moved");
+
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: a hung agent beside a hard worker is never rescued if raw sensors block it, or two proven hangs stop retrying.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hung_beside_hard_worker_is_rescued_while_two_proven_hung_retry_once_told() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use crate::census::{Census, ProcFs, RealProc};
+        use fleetd_bones::kernel::State;
+        struct Env(Option<Bones>, Vec<std::process::Child>, PathBuf);
+        impl Drop for Env {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() { b.stop(); }
+                for c in &mut self.1 { let _ = fleetd_infra::proc::signal_group(c.id() as i32, fleetd_infra::proc::SIGKILL); let _ = c.wait(); }
+                let _ = std::fs::remove_dir_all(&self.2);
+            }
+        }
+        let plant = |tag: &str, specs: &[(&str, &str)]| {
+            let root = std::env::temp_dir().join(format!("g5-15180-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("seats")).unwrap();
+            std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s":1,"seats.hang_confirm_s":1,"seats.hang_proof_s":2,"seats.hang_cpu_share":0.3,"seats.hang_min_age_s":0}"#).unwrap();
+            let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
+            let (mut procs, mut pids) = (Vec::new(), Vec::new());
+            for (i, (seat, cmd)) in specs.iter().enumerate() {
+                let (sess, home) = (format!("s-{seat}"), root.join(format!("h-{seat}")));
+                std::fs::create_dir_all(home.join("projects/p")).unwrap();
+                std::fs::write(home.join(format!("projects/p/{sess}.jsonl")), "{}\n").unwrap();
+                let Value::Object(mut r) = json!({"seat":seat,"harness":"claude","handle":format!("p-{i}"),"session":sess,"config_home":home}) else { unreachable!() };
+                crate::record::put_map(&reg, seat, &mut r).unwrap();
+                let c = std::process::Command::new("/bin/sh").args(["-c", cmd]).stdin(std::process::Stdio::null()).process_group(0).spawn().unwrap();
+                pids.push(((*seat).to_owned(), sess, c.id() as i32));
+                procs.push(c);
+            }
+            let ((tx, told), (rtx, resumed), bones) = (std::sync::mpsc::channel(), std::sync::mpsc::channel(), Bones::start(&root).unwrap());
+            let (tx, rtx) = (Mutex::new(tx), Mutex::new(rtx));
+            mount(&bones, Arc::new(SeatsDuty::new(&root, &root, None)), Bindings {
+                pane: Some(Arc::new(|_, _, _| (None, Some("no screen".into())))),
+                census: Some(Arc::new(move || {
+                    let (p, mut c) = (RealProc::default(), Census::default());
+                    for (i, (s, sess, pid)) in pids.iter().enumerate() {
+                        if let Ok(Some(st)) = p.stat(*pid) { c.rows.push(hang_row(*pid, st.starttime, s, sess, &format!("p-{i}"))); c.by_seat.insert(s.clone(), vec![*pid]); }
+                    }
+                    c
+                })),
+                blocked: Some(Arc::new(|_| None)),
+                leads: Some(Arc::new(|_, _| vec![("keeper".into(), "keeper".into())])),
+                tell: Some(Arc::new(move |_, t, _| { let _ = hold(&tx).send(t.to_owned()); Ok(()) })),
+                resume: Some(Arc::new(move |s| { let _ = hold(&rtx).send(s.to_owned()); Ok(String::new()) })),
+                ..Bindings::default()
+            }).unwrap();
+            (Env(Some(bones), procs, root), told, resumed)
+        };
+        let (spin, work, wait) = ("while :; do :; done", "while :; do echo >/dev/null; done", Duration::from_secs(60));
+        // Arm 1: hung + hard worker, both sensors firing -> hung ended & resumed, worker untouched.
+        let (mut e1, told, resumed) = plant("w", &[("hung-a", spin), ("hard-b", work)]);
+        let hm = told.recv_timeout(wait).expect("the rescue is told");
+        assert!(hm.contains("@hung-a") && hm.contains(", restarted "), "{hm}");
+        crate::testwait::until("the worker is looked at", || {
+            e1.0.as_ref().unwrap().held_obligations().into_iter().any(|(_, h)| h.owner == "hard-b" && h.result.as_deref().is_some_and(|r| r.contains("its own io counters moved")))
+        });
+        assert!(told.try_iter().next().is_none(), "the worker was never hung");
+        assert_eq!(e1.1[0].try_wait().unwrap().and_then(|s| s.signal()), Some(fleetd_infra::proc::SIGTERM));
+        assert!(e1.1[1].try_wait().unwrap().is_none() && resumed.try_iter().collect::<Vec<_>>() == ["hung-a"]);
+        drop(e1);
+        // Arm 2: two proven hung at once -> none ended, one row naming both, looked at again (Retry).
+        let (mut e2, told, resumed) = plant("2", &[("hung-a", spin), ("hung-b", spin)]);
+        let both = told.recv_timeout(wait).expect("two-hung");
+        assert!(both.contains("@hung-a and @hung-b hung at") && both.contains("NOT restarted: they hung at the same time"), "{both}");
+        let obs = |b: &Bones| b.held_obligations().into_iter().filter(|(id, _)| id.contains("/hang@")).map(|(_, h)| (h.owner.clone(), h)).collect::<BTreeMap<_, _>>();
+        let (b, mut first) = (e2.0.as_ref().unwrap(), BTreeMap::new());
+        crate::testwait::until("retry open", || {
+            let m = obs(b);
+            if !["hung-a", "hung-b"].iter().all(|s| m.get(*s).is_some_and(|h| { assert_ne!(h.state, State::Breached, "{h:?}"); h.state == State::Open && h.result.as_deref().is_some_and(|r| r.contains("hung at the same time")) })) { return false; }
+            first = m.into_iter().map(|(k, h)| (k, h.deadline)).collect();
+            true
+        });
+        crate::testwait::until("looked again", || {
+            let m = obs(b);
+            ["hung-a", "hung-b"].iter().all(|s| m.get(*s).is_some_and(|h| h.state == State::Open && h.deadline > first[*s]))
+        });
+        assert!(told.try_iter().next().is_none() && resumed.try_iter().next().is_none() && e2.1.iter_mut().all(|c| c.try_wait().unwrap().is_none()));
+    }
+
+    /// danger: stuck: an end that gives up after its evidence is the last look anybody takes at a hung agent. It is
+    /// proven again and then restarted, with the evidence it had; and a row a stopped server left unsent is sent once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_abort_after_the_evidence_is_proven_again_and_restarted() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use crate::census::{Census, ProcFs, RealProc};
+        let root = std::env::temp_dir().join(format!("g5-15233-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::create_dir_all(root.join("home/projects/p")).unwrap();
+        let transcript = root.join("home/projects/p/s-1.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
+        let Value::Object(mut rec) = json!({"seat": "toy-seat", "harness": "claude", "handle": "pane-a", "session": "s-1", "config_home": root.join("home")}) else { unreachable!() };
+        crate::record::put_map(&reg, "toy-seat", &mut rec).unwrap();
+        let mut toy = std::process::Command::new("/bin/sh").args(["-c", "while :; do :; done"]).stdin(std::process::Stdio::null()).process_group(0).spawn().unwrap();
+        let pid = toy.id() as i32;
+        let born = RealProc::default().stat(pid).unwrap().unwrap().starttime;
+        let census = move || {
+            let mut c = Census::default();
+            c.rows.push(hang_row(pid, born, "toy-seat", "s-1", "pane-a"));
+            c.by_seat.insert("toy-seat".into(), vec![pid]);
+            c
+        };
+        let bones = Bones::start(&root).unwrap();
+        let duty = Arc::new(SeatsDuty::new(&root, &root, None));
+        let (tx, told) = std::sync::mpsc::channel::<String>();
+        let tx = Mutex::new(tx);
+        let tell: Tell = Arc::new(move |_: &str, text: &str, _: &str| { let _ = hold(&tx).send(text.to_owned()); Ok(()) });
+        // Once the evidence stands, the conversation is written, one time: the look after the evidence gives up.
+        let (evidence, written) = (root.join("hang-evidence"), Mutex::new(false));
+        let (evidence_w, transcript_w) = (evidence.clone(), transcript.clone());
+        let mut settings = Settings::read(&bones, &duty);
+        settings.hang_restart = HangRestart { enabled: true, proof_s: 1.0, again_s: 3600.0, person_s: 120.0, min_age_s: 0.0 };
+        settings.hang.cpu_share = 0.1;
+        let mut pager = Pager {
+            state: Arc::new(Mutex::new(SeatHealthState::default())),
+            fold: Arc::new(Mutex::new(ApiFold::new(duty.global(), 1800.0, 300.0))),
+            settings,
+            live: bones.live(),
+            duty,
+            bind: Bindings {
+                wall: Some(Arc::new(move || {
+                    let mut done = hold(&written);
+                    if !*done && std::fs::read_dir(&evidence_w).is_ok_and(|d| d.count() > 0) {
+                        *done = true;
+                        let _ = std::fs::write(&transcript_w, "{}\n{}\n");
+                    }
+                    fleetd_infra::time::now_epoch()
+                })),
+                census: Some(Arc::new(census)),
+                leads: Some(Arc::new(|_, _| vec![("the-keeper".to_owned(), "its keeper".to_owned())])),
+                tell: Some(Arc::clone(&tell)),
+                resume: Some(Arc::new(|_| Ok(String::new()))),
+                ..Bindings::default()
+            },
+            continued: BTreeMap::new(),
+            walled_told: BTreeSet::new(),
+            proving: BTreeMap::new(),
+            acts: BTreeMap::new(),
+        };
+        let args = json!({"seat": "toy-seat", "sensor": "hang", "since": 1_990_000_000_i64});
+        let breach = Breach { id: "br-1", owner: "toy-seat", args: &args, why: "hang" };
+        let mut gave_up = false;
+        crate::testwait::until("the toy is ended", || {
+            let _ = pager.hung(&breach, "toy-seat", 1_990_000_000);
+            gave_up |= pager.acts.get("toy-seat").is_some_and(|a| matches!(*hold(&a.left), Left::Aborted(Some(_))));
+            toy.try_wait().unwrap().is_some()
+        });
+        let said = told.recv_timeout(Duration::from_secs(60)).expect("the rescue is told");
+        assert!(gave_up && said.contains(", restarted ") && said.contains("helpers were cut"), "{gave_up} {said}");
+        assert_eq!(toy.try_wait().unwrap().and_then(|s| s.signal()), Some(fleetd_infra::proc::SIGTERM));
+        assert_eq!(std::fs::read_dir(&evidence).unwrap().count(), 1, "one debugger for one hang");
+        crate::testwait::until("its row is settled", || hangrestart::owed(&root).is_empty());
+
+        // A server stopped between the end and the start: the next one, the agent back, sends the row once.
+        let (bones_t, mut tick) = tick_over(&root, "");
+        let owed = hangrestart::Owed { at: fleetd_infra::time::now_epoch(), old: (1, 1), server: 0, who: Some("the-keeper".into()), key: "bones/br-1".into(), hung: "[fleet seat-health] @toy-seat hung at 1:00".into(), tail: "0 helpers were cut. Evidence: e".into() };
+        hangrestart::owe(tick.duty.state_root(), "toy-seat", Some(&owed)).unwrap();
+        tick.bind.tell = Some(tell);
+        tick.bind.census = Some(Arc::new(Census::default));
+        tick.tell_owed(fleetd_infra::time::now_epoch());
+        assert!(told.try_recv().is_err(), "nobody is back yet");
+        tick.bind.census = Some(Arc::new(census));
+        tick.tell_owed(fleetd_infra::time::now_epoch());
+        tick.tell_owed(fleetd_infra::time::now_epoch());
+        let rows: Vec<String> = told.try_iter().collect();
+        assert!(rows.len() == 1 && rows[0].starts_with("[fleet seat-health] @toy-seat hung at 1:00, restarted ") && rows[0].ends_with("0 helpers were cut. Evidence: e"), "{rows:?}");
+        bones_t.stop();
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    // danger: stuck: a hung agent whose fleetd is replaced between end_one and resume is left down, or cut mid-open starts twice.
+    #[test]
+    fn hang_restart_writes_relaunch_intent_and_stamps_opening_for_replay_lost() {
+        use std::os::unix::process::CommandExt;
+        use crate::census::{Census, ProcFs, RealProc};
+        use crate::wake::relaunch::{begun_elsewhere, replay_lost, valid_relaunch_args, PENDING};
+        struct Clean(Option<Bones>, Vec<std::process::Child>, PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() { b.stop(); }
+                for c in &mut self.1 { let _ = fleetd_infra::proc::signal_group(c.id() as i32, fleetd_infra::proc::SIGKILL); let _ = c.wait(); }
+                let _ = std::fs::remove_dir_all(&self.2);
+            }
+        }
+        struct Seen { path: PathBuf, doc: Value, blocked: Option<String> }
+        let root = std::env::temp_dir().join(format!("g5-15180-intent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (seats, home) = (root.join("seats"), root.join("h-hung"));
+        std::fs::create_dir_all(&seats).unwrap();
+        std::fs::create_dir_all(home.join("projects/p")).unwrap();
+        std::fs::write(home.join("projects/p/s-hung.jsonl"), "{}\n").unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s":1,"seats.hang_confirm_s":1,"seats.hang_proof_s":2,"seats.hang_cpu_share":0.3,"seats.hang_min_age_s":0}"#).unwrap();
+        let reg = crate::record::Register::new(seats.clone(), seats.clone()).with_global_dir(root.clone());
+        let Value::Object(mut rec) = json!({"seat":"hung-cut","harness":"claude","handle":"pane-old","session":"s-hung","config_home":home}) else { unreachable!() };
+        crate::record::put_map(&reg, "hung-cut", &mut rec).unwrap();
+        let child = std::process::Command::new("/bin/sh").args(["-c", "while :; do :; done"]).stdin(std::process::Stdio::null()).process_group(0).spawn().unwrap();
+        let (old_pid, old_born) = (child.id() as i32, RealProc::default().stat(child.id() as i32).unwrap().unwrap().starttime);
+        let ((tx, told), cap, bones) = (std::sync::mpsc::channel::<String>(), Arc::new(Mutex::new(None::<Seen>)), Bones::start(&root).unwrap());
+        let (tx, cap_w, seats_w) = (Mutex::new(tx), Arc::clone(&cap), seats.clone());
+        mount(&bones, Arc::new(SeatsDuty::new(&root, &root, None)), Bindings {
+            pane: Some(Arc::new(|_, _, _| (None, Some("no screen".into())))),
+            census: Some(Arc::new(move || {
+                let mut c = Census::default();
+                if let Ok(Some(st)) = RealProc::default().stat(old_pid) { c.rows.push(hang_row(old_pid, st.starttime, "hung-cut", "s-hung", "pane-old")); c.by_seat.insert("hung-cut".into(), vec![old_pid]); }
+                c
+            })),
+            blocked: Some(Arc::new(|_| None)),
+            leads: Some(Arc::new(|_, _| vec![("keeper".into(), "keeper".into())])),
+            tell: Some(Arc::new(move |_, t, _| { let _ = hold(&tx).send(t.to_owned()); Ok(()) })),
+            resume: Some(Arc::new(move |s| {
+                let Some(path) = std::fs::read_dir(&seats_w).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(PENDING)) else { return Err("no intent on disk".into()); };
+                let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                *hold(&cap_w) = Some(Seen { path, doc, blocked: begun_elsewhere(&seats_w, s, Path::new("/proc")) });
+                Ok(String::new())
+            })),
+            ..Bindings::default()
+        }).unwrap();
+        let _clean = Clean(Some(bones), vec![child], root.clone());
+        let notice = told.recv_timeout(Duration::from_secs(60)).expect("hang restart notice");
+        assert!(notice.contains("@hung-cut") && notice.contains(", restarted "), "{notice}");
+        let Seen { path: intent, doc, blocked } = hold(&cap).take().expect("intent captured during resume");
+        let args: Vec<String> = doc["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+        assert!(!intent.exists() && blocked.is_none() && valid_relaunch_args("hung-cut", &args), "{doc}");
+        assert_eq!((doc["seat"].as_str(), doc["by"].as_str(), doc["opening"]["session"].as_str()), (Some("hung-cut"), Some("seat-health (hung)"), Some("s-hung")));
+        assert!(doc["opening"]["before"].as_array().unwrap().contains(&json!([old_pid, old_born])), "{doc}");
+
+        let fake_proc = root.join("fake-proc");
+        std::fs::create_dir_all(&fake_proc).unwrap();
+        let dead = json!({"pid": 2_147_480_000_i64, "born": 1});
+        // 1) Replaced between end_one and stamp_opening/resume: replay_lost brings seat back immediately.
+        let mut pre = doc.clone();
+        pre.as_object_mut().unwrap().remove("opening");
+        pre["resident"] = dead.clone();
+        std::fs::write(&intent, pre.to_string()).unwrap();
+        let mut replayed = Vec::new();
+        replay_lost(&seats, &reg, &fake_proc, Census::default, |_, _, _, _| None, |s, a| { replayed.push((s.to_owned(), a.to_vec())); Ok(String::new()) });
+        assert_eq!(replayed, vec![("hung-cut".into(), args.clone())]);
+        assert!(!intent.exists());
+
+        // 2) Replaced after stamp_opening: awaited holds starts, opened window adopts, expired replays once.
+        let mut mid = doc;
+        mid["resident"] = dead;
+        std::fs::write(&intent, mid.to_string()).unwrap();
+        assert!(begun_elsewhere(&seats, "hung-cut", &fake_proc).is_some());
+        replayed.clear();
+        replay_lost(&seats, &reg, &fake_proc, Census::default, |_, _, _, _| None, |s, a| { replayed.push((s.to_owned(), a.to_vec())); Ok(String::new()) });
+        assert!(replayed.is_empty() && intent.exists());
+        std::fs::create_dir_all(fake_proc.join("2444")).unwrap();
+        std::fs::write(fake_proc.join("2444/stat"), format!("2444 (claude) S 1 {}70 0 0", "0 ".repeat(17))).unwrap();
+        let said = replay_lost(&seats, &reg, &fake_proc, || { let mut c = Census::default(); c.rows.push(hang_row(2444, 70, "hung-cut", "s-hung", "pane-new")); c.by_seat.insert("hung-cut".into(), vec![2444]); c }, |s, _, o, c| crate::wake::rebind::opened_window(c, &fake_proc, s, o).map(|(h, p)| format!("handle={h}, pid {}", p.pid)), |s, a| { replayed.push((s.to_owned(), a.to_vec())); Ok(String::new()) });
+        assert!(replayed.is_empty() && !intent.exists() && said.iter().any(|l| l.contains("handle=pane-new, pid 2444")), "{said:?}");
+        mid["opening"]["at"] = json!(mid["opening"]["at"].as_f64().unwrap() - 61.0);
+        std::fs::write(&intent, mid.to_string()).unwrap();
+        let said = replay_lost(&seats, &reg, &fake_proc, Census::default, |_, _, _, _| None, |s, a| { replayed.push((s.to_owned(), a.to_vec())); Ok(String::new()) });
+        assert_eq!(replayed, vec![("hung-cut".into(), args)]);
+        assert!(!intent.exists() && said.iter().any(|l| l.contains("did not show within 60 s")), "{said:?}");
+    }
+
     fn tick_over(root: &Path, tail: &'static str) -> (Bones, Tick) {
         let bones = Bones::start(root).unwrap();
         let duty = Arc::new(SeatsDuty::new(root, root, None));
@@ -2402,8 +3504,8 @@ mod working_pane_tests {
     });
         let tick = Tick {
             duty, fold, state: Arc::new(Mutex::new(SeatHealthState::default())), settings, bind,
-            pane: PaneWatch::default(), hang: HangWatch::default(), write: WriteWatch::default(), doubled: BTreeMap::new(), rested_look: BTreeMap::new(),
-            read_cache: HealthReadCache::default(), pane_cache: None, crash: Arc::new(Mutex::new(CrashWatch::default())),
+            pane: PaneWatch::default(), hang: HangWatch::default(), write: WriteWatch::default(), doubled: BTreeMap::new(), misplaced: None, rested_look: BTreeMap::new(),
+            read_cache: HealthReadCache::default(), pane_cache: None, crash: Arc::new(Mutex::new(CrashWatch::default())), orca_since: None, orca_started_at: None,
             asked: Arc::default(),
         };
         (bones, tick)

@@ -4,12 +4,13 @@ use fleetd_chat::names::recipient_matches;
 use fleetd_infra::json::truthy;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::ops::Bound::{Included, Unbounded};
 
 pub(crate) type Rows = BTreeMap<String, Value>;
 
 /// Resolve against all rows, including ended ones. Even an exact id may prefix a second id.
+#[cfg(test)]
 pub(crate) fn resolve<'a>(rows: &'a Rows, prefix: &str) -> Result<&'a Value, String> {
+    use std::ops::Bound::{Included, Unbounded};
     let prefix = prefix.trim();
     if prefix.is_empty() {
         return Err("a row id is required".into());

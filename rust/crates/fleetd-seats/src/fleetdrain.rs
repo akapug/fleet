@@ -131,7 +131,7 @@ impl Scope {
         }
     }
 
-    fn normalized(&self) -> Result<(&'static str, Vec<String>), String> {
+    pub(crate) fn normalized(&self) -> Result<(&'static str, Vec<String>), String> {
         let raw = match self {
             Scope::Seat(v) | Scope::Family(v) => v,
         };
@@ -270,6 +270,19 @@ impl Manifest {
     /// Whether its drain runs at `now`. One that died on the way is over after [`SOFT_LAPSE_S`], as a soft phase is.
     fn runs(&self, now: f64) -> bool {
         matches!(self.phase.as_str(), "admitted" | "rests" | "exits") && self.woken_at.is_none() && now <= self.at + SOFT_LAPSE_S
+    }
+
+    /// Whether this finished, unwoken drain left `seat` mid-turn (`held-busy`) within [`SOFT_LAPSE_S`]:
+    /// its rest stands for turn-end, so no new helper of `seat` may start while that turn finishes.
+    fn held_busy(&self, seat: &str, now: f64) -> bool {
+        self.phase == "done"
+            && self.woken_at.is_none()
+            && now <= self.at + SOFT_LAPSE_S
+            && self.members.iter().any(|x| {
+                x.seat.eq_ignore_ascii_case(seat)
+                    && x.exit.as_deref() == Some("held-busy")
+                    && x.wake.as_deref() != Some("woken")
+            })
     }
 
     /// Per seat how many helpers run, for the members a count was read for.
@@ -744,11 +757,17 @@ pub fn refusal(global: &Path, seat: &str, tool: &str, now: f64) -> Option<String
     }
     let Reader::Read(m) = read_latest(global) else { return None };
     let runs = m.runs(now);
-    if !(runs || m.soft_stands(now)) || (m.scope.is_some() && !m.members.iter().any(|x| x.seat.eq_ignore_ascii_case(seat))) {
+    let held_busy = m.held_busy(seat, now);
+    if !(runs || held_busy || m.soft_stands(now))
+        || (m.scope.is_some() && !m.members.iter().any(|x| x.seat.eq_ignore_ascii_case(seat)))
+    {
         return None;
     }
     if runs {
         return Some(format!("{}'s fleet drain ({}) is running, so no new helper of {seat} starts now: the drain would cut it. Commit what you have and end your turn; do not call the drain off.", m.by, m.because));
+    }
+    if held_busy {
+        return Some(format!("{}'s fleet drain ({}) left {seat} mid-turn with a standing rest, so no new helper of {seat} starts now. Commit what you have and end your turn; do not call the drain off.", m.by, m.because));
     }
     let at = crate::helperdoor::clock(m.soft_until?);
     Some(format!("{} asked for a fleet drain ({}), so no new helper of {seat} starts now. Helpers that already run go on, and nothing of yours is stopped before the drain, which comes as soon as none runs in the seats it drains, and by {at} at the latest. Do this work yourself and commit it before then; do not call the drain off.", m.by, m.because))

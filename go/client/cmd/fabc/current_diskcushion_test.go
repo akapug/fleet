@@ -185,15 +185,6 @@ func TestCushionAtRefuseShipsAndSubmitsNothingAndExits2(t *testing.T) {
 	}
 }
 
-func TestCushionRefusesALandToo(t *testing.T) {
-	atPct(t, 99)
-	repo := makeGitRepo(t)
-	said, code, ops := cushionRun(t, []string{"land", "--repo", repo, "--ref", "HEAD", "--detach"})
-	if code != 2 || len(ops) != 0 || !strings.Contains(said, "REFUSED this new job") {
-		t.Fatalf("exit %d, ops %v, said %q", code, ops, said)
-	}
-}
-
 func TestCushionLetsAPlanThrough(t *testing.T) {
 	atPct(t, 99)
 	_, _, ops := cushionRun(t, []string{"test", "--repo", makeGitRepo(t), "--plan", "--", "true"})

@@ -1200,6 +1200,7 @@ mod tests {
                     waited: Vec::new(),
                     undoes: None,
                     unread: false,
+                    none_owed: None,
                 }),
             );
             serde_json::to_string(&entry).unwrap()

@@ -42,7 +42,7 @@ pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> Strin
             esc(why)
         );
         // A named seat that is not in the register still gets the picker, so the way on is one click.
-        if arg_seat.or(query_seat).is_some() { out.push_str(&picker_body(&Value::Object(data.facts.clone()))); }
+        if arg_seat.or(query_seat).is_some() { out.push_str(&picker_body(&Value::Object(data.facts.clone()), query)); }
         out.push_str(&sensors_limits());
         out.push_str("</div></section>");
         return out;
@@ -74,7 +74,7 @@ pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> Strin
     let sealed = inner_state == "sealed" || bopt(doc, "sealed");
 
     if seat.is_empty() {
-        return format!(r#"<section class="panel" data-view="sensors"><h1>Seat sensors</h1>{}</section>"#, picker_body(doc));
+        return format!(r#"<section class="panel" data-view="sensors"><h1>Seat sensors</h1>{}</section>"#, picker_body(doc, query));
     }
 
     let stream = if sealed || doc.get("stream").is_some_and(Value::is_null) {
@@ -124,7 +124,10 @@ pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> Strin
 
 /// The picker `/sensors` opens on: the most recently fed seats as one-tap links, then every open seat in a select,
 /// most recently fed first. `picker` rows carry `last_fed`; a read without them lists the roster by name.
-fn picker_body(doc: &Value) -> String {
+fn picker_body(doc: &Value, query: &Map<String, Value>) -> String {
+    // A tab asked for before there is a seat is carried to the seat that is picked.
+    let asked = SENSORS_TABS.iter().skip(1).find(|(key, _)| query.get("tab").and_then(Value::as_str) == Some(*key));
+    let tab = asked.map_or_else(String::new, |(key, _)| format!("?tab={key}"));
     let now = fopt(doc, "now").unwrap_or_else(now_epoch);
     let mut rows: Vec<(String, Option<f64>, String)> = arr_field(doc, "picker").iter().filter_map(|p| {
         Some((sopt(p, "seat")?.to_owned(), p.get("last_fed").and_then(Value::as_f64), sopt(p, "project").unwrap_or("").to_owned()))
@@ -136,16 +139,17 @@ fn picker_body(doc: &Value) -> String {
     if rows.is_empty() {
         return r#"<p class="notice">No seats registered.</p>"#.to_owned();
     }
-    let mut out = String::from(r#"<p class="sub">Most recently fed:</p><div class="chips">"#);
+    let mut out = asked.map_or_else(String::new, |(_, label)| format!(r#"<p>Pick a seat to see {label}.</p>"#));
+    out.push_str(r#"<p class="sub">Most recently fed:</p><div class="chips">"#);
     for (seat, _, _) in rows.iter().take(8) {
-        let _ = write!(out, r#"<a class="pill" href="/sensors/{}">{}</a>"#, esc(&qenc(seat)), esc(seat));
+        let _ = write!(out, r#"<a class="pill" href="/sensors/{}{tab}">{}</a>"#, esc(&qenc(seat)), esc(seat));
     }
     out.push_str("</div>");
     let other = uopt(doc, "other_seats").unwrap_or(0);
     if other > 0 {
         let _ = write!(out, r#"<p class="sub">{} seats of other projects are not listed.</p>"#, other);
     }
-    let _ = write!(out, r#"<form class="find" method="get" action="/sensors"><label for="sx-seat">Seat</label> <select name="seat" id="sx-seat">"#);
+    let _ = write!(out, r#"<form class="find" method="get" action="/sensors">{}<label for="sx-seat">Seat</label> <select name="seat" id="sx-seat">"#, asked.map_or_else(String::new, |(key, _)| format!(r#"<input type="hidden" name="tab" value="{key}">"#)));
     for (seat, fed, project) in &rows {
         let when = fed.map_or_else(|| "never fed".to_owned(), |t| format!("fed {} ago", ago_words((now - t).max(0.0) as u64)));
         let proj = if project.is_empty() { String::new() } else { format!(" · {project}") };

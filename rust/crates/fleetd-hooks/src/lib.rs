@@ -20,6 +20,11 @@ extern crate self as fleetd_hooks;
 #[cfg(test)]
 #[path = "../../../testsupport/rulewall.rs"]
 mod rulewall;
+// The one wait for an event (rust/testsupport/wait.rs); `testwait` is this crate's own module for the unit tests under
+// src/, so each file reaches it as `crate::testwait` instead of loading a second copy of the file by path.
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
 pub mod adapters;
 pub mod aftlog;
 pub mod answer_limit;
@@ -74,6 +79,7 @@ mod refusaltell;
 pub mod secondtime;
 pub mod sessionstart;
 pub mod settle;
+pub(crate) mod static_notes;
 pub mod spawnreserve;
 pub mod strip;
 pub mod tailmeter;
@@ -123,8 +129,13 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(friction::census());
     out.extend(verbs::census());
     out.extend(pa_hint::census());
+    out.extend(aftlog::census());
+    out.push(watchrenew::census());
     out
 }
+
+/// The stamps that mark a call as not the seat's own: a subagent, a helper, a sidechain or a machine envelope.
+pub(crate) const MACHINE_STAMPS: [&str; 7] = ["agent_id", "agentId", "agent_type", "isSidechain", "isMeta", "isSynthetic", "isCompactSummary"];
 
 /// Canonical event roots. Vendor spellings are normalized by the adapter, not here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

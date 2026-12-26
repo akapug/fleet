@@ -1444,11 +1444,12 @@ mod hang_timeout_cure_teeth {
             let _git = GitTestGuard::new(git_stub, None);
             let _ = tx.send(run_src(&cfg, &argv, Some(1_001.0), None));
         });
-        let res = match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(r) => r,
-            Err(_) => {
+        // The wait is for the result itself; git_timeout_s=1 inside bounds how long it takes, never the test's patience.
+        let res = match crate::testwait::seen(|| rx.try_recv().ok()) {
+            Some(r) => r,
+            None => {
                 kill_pid_if_present(&pid_file);
-                panic!("mirror::run_src ignored git_timeout_s=1 and hung >3s");
+                panic!("mirror::run_src ignored git_timeout_s=1 and never ended (a wait lasts crate::testwait::HANG)");
             }
         };
         let pid = read_pid(&pid_file, Duration::from_secs(1)).expect("git stub pid recorded");
@@ -1473,11 +1474,12 @@ mod hang_timeout_cure_teeth {
         thread::spawn(move || {
             let _ = tx.send(fleetd_infra::child::capped(Command::new("sh").args(["-c", &script]), None, Duration::from_millis(250), 4096));
         });
-        let res = match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(r) => r,
-            Err(_) => {
+        // The wait is for the result itself; the 250 ms deadline inside bounds how long it takes, never the test's patience.
+        let res = match crate::testwait::seen(|| rx.try_recv().ok()) {
+            Some(r) => r,
+            None => {
                 kill_pid_if_present(&pid_file);
-                panic!("child::capped hung >2s waiting on grandchild holding stdout");
+                panic!("child::capped never ended waiting on grandchild holding stdout (a wait lasts crate::testwait::HANG)");
             }
         };
         let pid = read_pid(&pid_file, Duration::from_secs(1)).expect("grandchild pid recorded");

@@ -147,6 +147,8 @@ pub struct Row {
     pub excluded: bool,
     pub unmeasured: bool,
     pub unlive: bool,
+    /// Why this pass read it not live, when a held reading stands in for it.
+    pub unread: Option<String>,
     /// A pool profile with evidenced headroom was ruled out before selection by its login.
     pub login_blocks_room: bool,
     pub switch_until: Option<f64>,
@@ -219,7 +221,8 @@ pub fn choose(rule: &Rule, rows: &mut [Row], hard: bool, now: f64) -> Option<usi
         for &i in eligible.iter().filter(|i| !live.contains(i)) {
             let r = &mut rows[i];
             r.ok = false; r.unlive = true;
-            r.why = Some(format!("no live reading this pass (basis {}), switchrule.require_live_reading", r.basis.as_deref().unwrap_or("none")));
+            r.why = Some(format!("no live reading this pass (basis {}{}), switchrule.require_live_reading", r.basis.as_deref().unwrap_or("none"),
+                                 r.unread.as_deref().map(|w| format!(": {w}")).unwrap_or_default()));
         }
         eligible = live;
     }

@@ -58,7 +58,7 @@ fn environ(proc_root: &std::path::Path, pid: i32) -> Option<BTreeMap<String, Str
 pub(crate) fn identity(duty: &crate::duty::SeatsDuty) -> Identity {
     let (provider_families, native_family) = duty.capacity_fold();
     let native_family = native_family.or_else(|| Some("claude".to_owned()));
-    Identity { records: duty.records().unwrap_or_default(), provider_families, native_family, proc_root: Some(duty.proc_root().to_path_buf()) }
+    Identity { records: duty.records_shared().unwrap_or_default(), provider_families, native_family, proc_root: Some(duty.proc_root().to_path_buf()) }
 }
 
 pub(crate) const WHO_SEATS_SHOWN: usize = 12;
@@ -72,8 +72,8 @@ pub(crate) const ROW_FIELDS: [&str; 16] = [
 /// family to a provider (`capacity.provider_families`, `seats.native_family`).
 #[derive(Default)]
 pub(crate) struct Identity {
-    /// Every registered seat's record, by name (duty 2's `SeatsDuty::records`).
-    pub records: std::collections::BTreeMap<String, Map<String, Value>>,
+    /// Every registered seat's record, by name (duty 2's `SeatsDuty::records_shared`).
+    pub records: std::collections::BTreeMap<String, std::sync::Arc<Map<String, Value>>>,
     /// `capacity.provider_families` words (`anthropic=claude`, ...); empty reads a family as its own word.
     pub provider_families: Vec<String>,
     pub native_family: Option<String>,
@@ -92,7 +92,7 @@ pub(crate) fn provider(row: &Row, identity: &Identity) -> String {
     if row.attribution == "environ-unreadable" {
         return TOKEN_UNKNOWN.to_owned();
     }
-    let record = row.seat.as_ref().and_then(|seat| identity.records.get(seat));
+    let record = row.seat.as_ref().and_then(|seat| identity.records.get(seat).map(std::sync::Arc::as_ref));
     let native = (row.kind == Kind::Anthropic)
         .then(|| record.and_then(|r| r.get("harness").and_then(Value::as_str)).filter(|h| *h == NATIVE_HARNESS))
         .flatten()
@@ -228,6 +228,128 @@ fn account_stat(path: &std::path::Path) -> Option<(AccountStat, bool)> {
     Some((AccountStat { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ns, ctime_ns }, settled))
 }
 
+/// Streaming JSON extractor for `.claude.json`'s `oauthAccount.emailAddress` with zero DOM `Value`
+/// allocations for the remaining 99.9% of the file (~368 KiB..32 MiB), while still validating full
+/// JSON syntax so corrupt configs return `AccountRead::Corrupt` and non-object/non-string fields
+/// return `AccountRead::NoLogin` (exact parity with `serde_json::from_slice::<Value>`).
+fn parse_claude_account(bytes: &[u8]) -> AccountRead {
+    use serde::de::{Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct MaybeString(Option<String>);
+    impl<'de> Deserialize<'de> for MaybeString {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeString;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeString((!v.is_empty()).then(|| v.to_owned())))
+                }
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(MaybeString((!v.is_empty()).then_some(v)))
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+                fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(MaybeString(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(MaybeString(None))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct OauthAccount(Option<String>);
+    impl<'de> Deserialize<'de> for OauthAccount {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OauthAccount;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(OauthAccount(None)) }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(OauthAccount(None)) }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(OauthAccount(None)) }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(OauthAccount(None)) }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(OauthAccount(None)) }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(OauthAccount(None)) }
+                fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(OauthAccount(None)) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(OauthAccount(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut email = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if key == "emailAddress" {
+                            email = map.next_value::<MaybeString>()?.0;
+                        } else {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(OauthAccount(email))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct RootSeed;
+    impl<'de> DeserializeSeed<'de> for RootSeed {
+        type Value = Option<String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Option<String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut email = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if key == "oauthAccount" {
+                            email = map.next_value::<OauthAccount>()?.0;
+                        } else {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(email)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    match RootSeed.deserialize(&mut de).and_then(|email| de.end().map(|()| email)) {
+        Ok(Some(email)) => AccountRead::Email(email),
+        Ok(None) => AccountRead::NoLogin,
+        Err(_) => AccountRead::Corrupt,
+    }
+}
+
 pub fn account_of(kind: &str, home: Option<&str>) -> Option<String> {
     let home = home.filter(|h| !h.is_empty())?;
     if kind == "codex" {
@@ -257,18 +379,7 @@ pub fn account_of(kind: &str, home: Option<&str>) -> Option<String> {
             }
             let outcome = match fleetd_infra::fs::read_no_follow(&target, CLAUDE_JSON_MAX_BYTES, false) {
                 Ok((bytes, _)) => {
-                    let outcome = match serde_json::from_slice::<Value>(&bytes) {
-                        Ok(doc) => {
-                            let email = doc.get("oauthAccount").cloned()
-                                .and_then(|oa| oa.get("emailAddress").and_then(Value::as_str).map(str::to_owned))
-                                .filter(|e| !e.is_empty());
-                            match email {
-                                Some(email) => AccountRead::Email(email),
-                                None => AccountRead::NoLogin,
-                            }
-                        }
-                        Err(_) => AccountRead::Corrupt,
-                    };
+                    let outcome = parse_claude_account(&bytes);
                     if let Some((key, true)) = stat {
                         if let Ok(mut guard) = ACCOUNT_CACHE.get_or_init(Default::default).lock() {
                             if guard.len() >= ACCOUNT_CACHE_CAP && !guard.contains_key(&target) {

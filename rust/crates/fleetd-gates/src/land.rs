@@ -1,8 +1,6 @@
 //! Duty 4's land service (`LandDuty`, served to the front as verb `land`): the landing engine (`next`, `stand`, `alone`,
-//! `yes`, `boxes`, `handed_in`, `never_ship`), custody and push hooks (`custody`, `pushhook`, `pushtests`, `push_land`,
-//! `repogate`), meter (`meter`), and git helpers (`git`, `shared`, `shared_ff`).
+//! `yes`, `boxes`, `handed_in`, `never_ship`), push hooks (`pushhook`, `pushtests`, `push_land`, `repogate`), meter (`meter`), and git helpers (`git`, `shared`, `shared_ff`).
 
-mod custody;
 pub mod door;
 pub mod duty;
 pub mod git;
@@ -24,6 +22,5 @@ pub mod ports;
 pub mod pushhook;
 pub mod pushtests;
 pub mod rung;
-pub mod traintickets;
 pub mod yes;
 pub use duty::LandDuty;

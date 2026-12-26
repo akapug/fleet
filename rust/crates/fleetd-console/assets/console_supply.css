@@ -28,7 +28,7 @@ td .quiet{margin:0}
 .take td.cut{width:45%}
 @media (max-width:760px){.take td.cut{width:auto}}
 .pool{margin:0;border-bottom:1px solid var(--line);padding:6px 0}.pool summary small{margin-left:4px}.pool summary b{margin-left:6px}
-.projects td:first-child{max-width:0;width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.projects td:first-child{max-width:0;width:55%;overflow-wrap:anywhere}
 .take .seats{min-width:14rem}
 @media (min-width:761px){.take td:has(>.quiet){min-width:9rem}}
 @media (max-width:760px){.sheet .projects td:first-child{max-width:none}
@@ -40,3 +40,9 @@ td .quiet{margin:0}
 .sheet .line td[data-l]{color:var(--mut)}.sheet .line td[data-l=State]{color:var(--fg)}.sheet :is(.line td[data-l],.pools td[data-l=Pace])::before{content:none}
 .sheet .take td.seats{order:1;flex:1 1 100%}.sheet .pools td:first-child{order:-2;flex:1 1 55%}.sheet .pools td[data-l=Pace]{order:-1}
 .sheet td[data-l]>.quiet{display:inline-block;vertical-align:top}}
+/* His list of changes to take out, on Work: cards side by side where they fit, two presses in each. */
+.veto-list{margin-bottom:16px}.veto-list .cards{grid-template-columns:repeat(auto-fit,minmax(min(24rem,100%),1fr))}
+.veto-list .press button{min-height:44px;margin:0}
+section.veto-list .press{margin:0;padding:0;border:0}
+.veto-list .acts{display:flex;flex-wrap:wrap;gap:8px}
+.veto-list .card>p{margin:0 0 4px}

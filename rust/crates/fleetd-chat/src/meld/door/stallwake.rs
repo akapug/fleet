@@ -36,6 +36,22 @@ const SKIP_ROLES: &str = "meeting.stall_skip_roles";
 const FLEET_PROJECTS: &str = "follow.ledger_seat_projects";
 const FLEET_PROJECTS_DEFAULT: [&str; 3] = ["fleet", "arc", "fabric"];
 
+/// The row key a `say --until` leaves: the instants its sayer says the meeting goes on at.
+pub(super) const UNTIL: &str = "meld_until";
+/// An hour farther than this from the row that names it counts as this far, so no meeting is silenced for good.
+pub(super) const HELD_MOST_S: i64 = 24 * 3600;
+
+/// (the latest hour of this epoch's rows that has passed, the next one still to come).
+fn hours_said(room: &Room, epoch: i64, now: i64) -> (Option<i64>, Option<i64>) {
+    let hours = room.rows.iter().zip(&room.said).filter(|(_, s)| s.as_ref().is_some_and(|s| s.epoch == Some(epoch))).flat_map(|(m, _)| {
+        let at = meeting::row_time(m.get("ts").and_then(Value::as_str));
+        let named = m.get(UNTIL).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64);
+        named.filter_map(move |h| at.map(|at| h.min(at + HELD_MOST_S)))
+    });
+    let (passed, ahead): (Vec<i64>, Vec<i64>) = hours.partition(|h| *h <= now);
+    (passed.into_iter().max(), ahead.into_iter().min())
+}
+
 fn cap(settings: &Settings) -> f64 {
     let c = settings.number(LOOK_MAX);
     if c > 0.0 { c } else { 60.0 }
@@ -263,8 +279,14 @@ fn invite(
         }
         let theirs = memo
             .get("project")
-            .or_else(|| crate::roster::seat_row(&seat, &roster_rows).and_then(|r| r.get("project")))
             .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                crate::roster::seat_row(&seat, &roster_rows)
+                    .and_then(|r| r.get("project"))
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty())
+            })
             .map(|p| team_of(p, &fleet));
         if team.is_none() || theirs != team {
             continue;
@@ -274,9 +296,9 @@ fn invite(
             own_work.push(format!("{seat} is a {name}"));
             continue;
         }
-        // The never-route-work mark is a trait now (seats.role_traits offers:off, the runnext.pair_skip_seats
-        // successor): a seat it names takes no work fleet routes to it, so no stalled meeting invites it either.
-        if !fleetd_infra::role_traits::Traits::new(&traits, &seat, role.as_deref()).on(fleetd_infra::role_traits::OFFERS) {
+        if poster.is_test_seat(&seat)
+            || !fleetd_infra::role_traits::Traits::new(&traits, &seat, role.as_deref()).on(fleetd_infra::role_traits::OFFERS)
+        {
             no_offers.push(seat.clone());
             continue;
         }
@@ -346,17 +368,51 @@ fn lead_posted_outcome(
     }
 }
 
-/// Close a stalled meeting whose lead already posted an outcome and whose only remaining owed seat(s) are resting: one
-/// ambient sealed row from `meetings` saying why, inviting and waking nobody.
-fn auto_close_resting(
+fn nobody_objects(
+    store: &ChatStore,
+    room: &Room,
+    epoch: i64,
+    convener: &str,
+    n: &meeting::Norms,
+    now_i: i64,
+    seat_memo: &mut BTreeMap<String, String>,
+) -> bool {
+    let said: Vec<(String, &Said)> =
+        room.said().filter(|s| s.epoch == Some(epoch)).map(|s| (live_seat(store, &s.from, now_i, seat_memo), s)).collect();
+    let Some(close) = said.iter().rposition(|(from, s)| from == convener && s.marker == Some("DONE")) else { return false };
+    let agreed = meldblock::parse_outcome(&said[close].1.text).0.is_some_and(|b| {
+        b.get("outcome").is_some_and(|o| o == "AGREED") && meldblock::code_tip(b.get("tip").map(String::as_str)).is_none()
+    });
+    if !agreed || n.tip.is_some() {
+        return false;
+    }
+    let agrees = |text: &str| meldblock::reported_outcome(text).is_none_or(|b| b.get("outcome").is_some_and(|o| o == "AGREED"));
+    let (mut marked, mut outcome, mut last) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (i, (from, s)) in said.iter().enumerate().filter(|(_, (from, s))| from != convener && s.from != meeting::WAKE_SENDER && s.ready.is_none()) {
+        if i > close && s.marker.is_some_and(|m| m != "DONE") {
+            return false;
+        }
+        last.insert(from, s.text.as_str());
+        if let Some(mk) = s.marker {
+            marked.insert(from, mk == "HOLD" && !converge::opens_sealed(&s.text));
+        }
+        if meldblock::reported_outcome(&s.text).is_some() {
+            outcome.insert(from, agrees(&s.text));
+        }
+    }
+    !marked.values().any(|held| *held) && outcome.values().all(|ok| *ok) && !last.values().any(|text| crate::holdguard::verdict_leads(text))
+}
+
+/// Close a stalled meeting whose lead already posted an outcome: one ambient sealed row from `meetings` saying why in
+/// `words`, inviting and waking nobody. `last` keys the row, so a meeting a late turn opened again can close again.
+fn auto_close(
     store: &ChatStore,
     plane: &WakePlane,
     room_name: &str,
     epoch: i64,
-    convener: &str,
-    resting: &[String],
+    last: Option<i64>,
+    words: &str,
 ) -> Result<(Option<crate::types::ChatRow>, Option<f64>), String> {
-    let words = t("stall_closed_resting", &[kv("room", room_name), kv("lead", convener), kv("who", resting.join(", "))]);
     let fact = crate::tags::render(
         "fact",
         &[
@@ -367,9 +423,9 @@ fn auto_close_resting(
         ],
         None,
     );
-    let text = format!("[MELD e:{epoch}] {fact} {}", crate::tags::render("say", &[], Some(&words)));
+    let text = format!("[MELD e:{epoch}] {fact} {}", crate::tags::render("say", &[], Some(words)));
     let seed_key = agreement::load_machine_seed(store).ok().flatten();
-    let key = format!("meld-closed:{}:{epoch}", slug(room_name));
+    let key = format!("meld-closed:{}:{epoch}:{}", slug(room_name), last.unwrap_or(0));
     let row = crate::post::machine_row_sealed(
         store,
         room_name,
@@ -403,6 +459,12 @@ fn stall_look_room(
     let convener = live_seat(store, &convener, now_i, seat_memo);
     let invited: Vec<String> = invited(&seed).into_iter().map(|s| live_seat(store, &s, now_i, seat_memo)).collect();
     let (life, n, last, yielded) = life_of(store, room, epoch, &seed, &convener, &invited, now_i, settings, seat_memo);
+    // Before an hour a party named nobody is late; after it the quiet counts from that hour.
+    let (passed, ahead) = hours_said(room, epoch, now_i);
+    if let Some(hour) = ahead {
+        return Ok((None, Some(hour as f64)));
+    }
+    let last = last.max(passed);
     let wakes = meeting::wakes_of(&room.rows, epoch, last);
     let (stage, again) = meeting::next_wake(&life, last, &wakes, now_i, &n, settings.int(WAKES), settings.int(REWAKE));
     let Some(stage) = stage else { return Ok((None, again)) };
@@ -427,14 +489,22 @@ fn stall_look_room(
     } else {
         parties.iter().filter(|p| !closed.contains(*p) && !yielded.contains(*p)).cloned().collect()
     };
-    // A meeting whose lead posted an outcome and that waits only for resting seat(s) closes by itself and invites
-    // nobody.
-    if !life.owed.is_empty()
-        && life.owed.iter().all(|s| poster.rests_known(s, now))
-        && open_parties.iter().all(|s| poster.rests_known(s, now))
-        && lead_posted_outcome(store, room, epoch, &seed, &convener, &closed, &n, now_i, seat_memo)
-    {
-        return auto_close_resting(store, plane, room_name, epoch, &convener, &life.owed);
+    // A meeting whose lead posted an outcome closes by itself, asking and inviting nobody, when it waits only for
+    // resting seat(s) or when nobody objects and no party named an hour it goes on at.
+    if lead_posted_outcome(store, room, epoch, &seed, &convener, &closed, &n, now_i, seat_memo) {
+        let resting = !life.owed.is_empty()
+            && life.owed.iter().all(|s| poster.rests_known(s, now))
+            && open_parties.iter().all(|s| poster.rests_known(s, now));
+        let words = if resting {
+            Some(t("stall_closed_resting", &[kv("room", room_name), kv("lead", &convener), kv("who", life.owed.join(", "))]))
+        } else if passed.is_none() && nobody_objects(store, room, epoch, &convener, &n, now_i, seat_memo) {
+            Some(t("stall_closed_silent", &[kv("room", room_name), kv("lead", &convener)]))
+        } else {
+            None
+        };
+        if let Some(words) = words {
+            return auto_close(store, plane, room_name, epoch, last, &words);
+        }
     }
     // A coordinate room closes on its parties' own DONES, so every stall wake — not only the first — asks the seats
     // still owing one; the outsider invite is the rescue for meetings, never for this kind.
@@ -443,6 +513,7 @@ fn stall_look_room(
     } else {
         invite(&c, &parties, &convener, &room.rows, epoch, poster, now, &n, store, settings)
     };
+    let words = format!("{words} {}", t("stall_until", &c));
     let fact = crate::tags::render(
         "fact",
         &[
@@ -489,10 +560,11 @@ fn converge_look_room(
     let (epoch, convener, seed) = room.seed(None, false);
     let Some(w) = seed.as_deref().and_then(converge::blind_window) else { return Ok((None, false)) };
     let (Some(epoch), Some(convener)) = (epoch, convener) else { return Ok((None, false)) };
+    if ended(store, room, epoch) {
+        return Ok((None, false));
+    }
     let invited = invited(seed.as_deref().unwrap_or(""));
-    let mut parties: Vec<String> = vec![convener.clone()];
-    parties.extend(invited.iter().filter(|p| **p != convener).cloned());
-    let req = converge::required_parties(Some(convener.as_str()), &invited);
+    let (parties, req) = blind_parties_of(room, epoch, Some(convener.as_str()), &invited);
     let review_fn = |_: &str, _: &[String]| BTreeMap::<String, Value>::new();
     let door = Door {
         store,
@@ -809,6 +881,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What `alice` posts through the door: the row the client would commit appended to the room, or the refusal.
+    fn alice_says(store: &ChatStore, settings: &Settings, plane: &WakePlane, args: &[&str]) -> String {
+        let poster = Poster::new(store, settings, plane, Caller { name: "alice".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
+        let request = crate::meld::door::Request { via: "meld", args: args.iter().map(|a| a.to_string()).collect(), body: None, client: serde_json::json!({}), session: None };
+        let out = crate::meld::door::answer(store, &poster, request, &|_: &str, _: &[String]| BTreeMap::new());
+        let out: Value = serde_json::from_str(&fleetd_infra::pyjson::dumps(&out)).unwrap();
+        for post in out["posts"].as_array().into_iter().flatten() {
+            let path = store.room_path(post["room"].as_str().unwrap());
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str(&format!("{}\n", post["row"]));
+            std::fs::write(path, text).unwrap();
+        }
+        out.to_string()
+    }
+
+    // danger: reached-people: without it a meeting whose lead said its hours wakes members and pulls in an outsider early.
+    #[test]
+    fn nobody_is_woken_or_asked_before_the_hour_the_lead_said_it_goes_on_at() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-6-hours";
+        write_rows(&store, room, n, &[(3600, "alice", seed_text(e, "bob")), (3590, "bob", ready_text("bob", e)), (1800, "bob", chunk(e, "my leg is clear", "YIELD"))]);
+        roster(&store, &[("alice", "fleet"), ("bob", "fleet"), ("dave", "fleet")]);
+        for s in ["alice", "bob", "dave"] {
+            beacon(&store, s);
+        }
+        let said = alice_says(&store, &settings, &plane, &["say", room, "--marker", "YIELD", "--until", "3h", "--until", "2h", "the hunt goes on at its hours"]);
+        assert!(said.contains("wakes and asks nobody before"), "{said}");
+        let free = [("dave", "fleet", 3)];
+        for at in [now + 60.0, now + 5400.0, now + 8700.0 - 1900.0] { // two_stalls looks again 1900 s later: past the 2h hour, short of the 3h one
+            let wakes = two_stalls(&store, &settings, &plane, room, &free, at);
+            assert!(wakes.is_empty(), "nobody is late before the hour: {wakes:?}");
+        }
+        let wakes = two_stalls(&store, &settings, &plane, room, &free, now + 3.0 * 3600.0 + 120.0);
+        assert!(wakes.first().is_some_and(|w| w.contains("--until")), "quiet past its last hour is a stall again, and the row names the form: {wakes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_stall_wakes_nobody_when_every_joiner_yielded_and_the_convener_cannot_be_woken() {
         let (dir, store, settings, plane) = scratch();
@@ -1105,9 +1216,8 @@ mod tests {
             watch.pass_once(&store, &settings, &plane, Some(&side), now);
             watch.pass_once(&store, &settings, &plane, Some(&side), later);
             let wakes: Vec<String> = room_rows(&store, room)
-                .iter()
-                .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
-                .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
+                .into_iter()
+                .filter_map(|r| (r.get("from").and_then(Value::as_str) == Some("meetings")).then(|| r.get("text").and_then(Value::as_str).unwrap_or("").to_owned()))
                 .collect();
             assert_eq!(wakes.len(), 2, "{role}: the first stall and its rewake each post one row: {wakes:?}");
             assert_eq!(wakes[1].contains("of=\"dave\""), asked, "{role}: {}", wakes[1]);
@@ -1151,9 +1261,8 @@ mod tests {
             watch.pass_once(&store, &settings, &plane, Some(&side), now);
             watch.pass_once(&store, &settings, &plane, Some(&side), later);
             let wakes: Vec<String> = room_rows(&store, room)
-                .iter()
-                .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
-                .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
+                .into_iter()
+                .filter_map(|r| (r.get("from").and_then(Value::as_str) == Some("meetings")).then(|| r.get("text").and_then(Value::as_str).unwrap_or("").to_owned()))
                 .collect();
             assert_eq!(wakes.len(), 2, "{rows:?}: the first stall and its rewake each post one row: {wakes:?}");
             assert_eq!(wakes[1].contains("of=\"dave\""), asked, "{rows:?}: {}", wakes[1]);
@@ -1188,6 +1297,20 @@ mod tests {
             .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
             .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
             .collect()
+    }
+
+    // danger: stuck: a misread or unbounded hour would silence a stalled meeting for good.
+    /// `--until` reads one hour or instant ahead, and no hour holds a meeting past a day from the row naming it.
+    #[test]
+    fn an_until_hour_reads_on_the_owners_clock_and_holds_at_most_a_day() {
+        let zone = crate::askdue::zone(&scratch().2);
+        let at = |w: &str| crate::askdue::hour_at(w, 1_798_202_520, &zone);
+        assert_eq!((at("7:00 AM PT"), at("7:00"), at("15:00 UTC")), (Some(1_798_210_800), Some(1_798_210_800), Some(1_798_210_800)));
+        assert_eq!(at("2 PM"), Some(1_798_236_000));
+        assert_eq!((at("7"), at("at its hours"), at("7:00 then 9:00"), at("2026-12-25T01:00:00Z")), (None, None, None, None));
+        let row = serde_json::json!({"ts": "2026-12-25T12:00:00Z", "from": "alice", "text": "[MELD e:5] later [YIELD]", "meld_until": [1_798_200_000_i64 + 30 * 86_400]});
+        let room = Room::of(vec![row.as_object().unwrap().clone()]);
+        assert_eq!(hours_said(&room, 5, 1_798_200_000), (None, Some(1_798_200_000 + HELD_MOST_S)));
     }
 
     #[test]
@@ -1232,6 +1355,35 @@ mod tests {
                 Some(seat) => assert!(wakes[1].contains(&format!("of=\"{seat}\"")), "{convener}: {}", wakes[1]),
                 None => assert!(!wakes[1].contains('@') && wakes[1].contains("project cannot be read"), "{}", wakes[1]),
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // danger: stuck: live slots memos carry `"project": null`, which short-circuited the roster fallback and skipped valid seats.
+    #[test]
+    fn a_later_stall_falls_back_to_roster_when_slots_memo_project_is_null_or_empty() {
+        for raw_proj in [Value::Null, Value::String(String::new())] {
+            let (dir, store, settings, plane) = scratch();
+            let now = real_now();
+            let (n, e) = (now as i64, now as i64 - 3600);
+            let room = "meld-12-null-project";
+            write_rows(&store, room, n, &[(3600, "alice", seed_text(e, "bob")), (3590, "bob", ready_text("bob", e))]);
+            roster(&store, &[("alice", "fleet"), ("bob", "fleet"), ("dave", "fleet")]);
+            for s in ["alice", "bob", "dave"] {
+                beacon(&store, s);
+            }
+            let mut watch = Watch::new();
+            for at in [now, now + 1900.0] {
+                let memo = serde_json::json!({"v": 1, "seat": "dave", "project": raw_proj, "at": at, "free": 3});
+                std::fs::write(store.fleet_global().join(".state/stopguard-slots-dave.json"), memo.to_string()).unwrap();
+                watch.pass_once(&store, &settings, &plane, None, at);
+            }
+            let wakes: Vec<String> = room_rows(&store, room)
+                .into_iter()
+                .filter_map(|r| (r.get("from").and_then(Value::as_str) == Some("meetings")).then(|| r.get("text").and_then(Value::as_str).unwrap_or("").to_owned()))
+                .collect();
+            assert_eq!(wakes.len(), 2, "{raw_proj:?}: {wakes:?}");
+            assert!(wakes[1].contains("of=\"dave\""), "memo project={raw_proj:?} must fall back to roster: {}", wakes[1]);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -1365,5 +1517,78 @@ mod tests {
         assert_eq!(wakes.len(), 2, "{wakes:?}");
         assert!(wakes[1].contains("of=\"orca\"") && wakes.iter().all(|w| !w.contains("is=\"closed\"")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: stuck: a silence read as consent over an open objection, a missing review countersign or a said hour
+    // would end a meeting that still waits for its answer.
+    #[test]
+    fn a_meeting_its_convener_closed_ends_at_the_stall_when_nobody_objects() {
+        let outcome = |e: i64, word: &str, tip: &str| {
+            chunk(e, &format!("MELD OUTCOME: {word} | BAR: main green | FALSIFIERS: unit tests | FINDINGS: none | TIP: {tip} | NEXT: go on"), "DONE")
+        };
+        let tip = "0123456789abcdef0123456789abcdef01234567";
+        // (case, the convener's words, bob's row after them or before them, NORMS extra, an hour said, closes)
+        for (case, word, code, before, after, norms_tip, hour, closes) in [
+            ("silent", "AGREED", "design", None, None, false, false, true),
+            ("a late DONE", "AGREED", "design", None, Some(("fine", "DONE")), false, false, true),
+            ("open hold", "AGREED", "design", Some(("not yet", "HOLD")), None, false, false, false),
+            ("a later take", "AGREED", "design", None, Some(("another thing", "YIELD")), false, false, false),
+            ("a party's split", "AGREED", "design", None, Some(("MELD OUTCOME: SPLIT | BAR: main green | FINDINGS: none | TIP: design | NEXT: talk", "DONE")), false, false, false),
+            ("a refute", "AGREED", "design", None, Some(("REFUTE: the count is wrong", "DONE")), false, false, false),
+            ("convener split", "SPLIT", "design", None, None, false, false, false),
+            ("outcome on a commit", "AGREED", tip, None, None, false, false, false),
+            ("review room", "AGREED", "design", None, None, true, false, false),
+            ("said hour", "AGREED", "design", None, None, false, true, false),
+        ] {
+            let (dir, store, settings, plane) = scratch();
+            let now = real_now();
+            let (n, e) = (now as i64, now as i64 - 3600);
+            let room = "meld-17-closed-talk";
+            let mut seed = seed_text(e, "bob,carol");
+            if norms_tip {
+                seed = format!("{seed} tip={tip}");
+            }
+            let mut rows = vec![(3600, "alice", seed), (3590, "bob", ready_text("bob", e)), (3580, "carol", ready_text("carol", e))];
+            rows.extend(before.map(|(w, m)| (2400, "bob", chunk(e, w, m))));
+            rows.push((1800, "alice", outcome(e, word, code)));
+            rows.extend(after.map(|(w, m)| (1200, "bob", chunk(e, w, m))));
+            write_rows(&store, room, n, &rows);
+            if hour {
+                let text = std::fs::read_to_string(store.room_path(room)).unwrap();
+                let mut lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+                lines.last_mut().unwrap()[UNTIL] = serde_json::json!([n - 600]);
+                std::fs::write(store.room_path(room), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+            }
+            for s in ["alice", "bob", "carol"] {
+                beacon(&store, s);
+            }
+            std::fs::write(store.chat_dir.join(format!("{room}.meldread.{}.json", crate::store::seat_key("carol"))), serde_json::json!({"room": room}).to_string()).unwrap();
+            Watch::new().pass_once(&store, &settings, &plane, None, now);
+            let mine = |store: &ChatStore| -> Vec<String> {
+                room_rows(store, room)
+                    .iter()
+                    .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
+                    .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
+                    .collect()
+            };
+            let said = mine(&store);
+            assert_eq!(said.len(), 1, "{case}: {said:?}");
+            assert_eq!(said[0].contains("is=\"closed\""), closes, "{case}: {}", said[0]);
+            assert_eq!(said[0].contains("<ask"), !closes, "{case}: {}", said[0]);
+            assert_eq!(finished(room_rows(&store, room)), closes, "{case}");
+            if closes {
+                assert!(!said[0].contains('@') && said[0].contains("closed by its convener alice, nobody objected"), "{}", said[0]);
+                assert!(owed_melds(&store, &settings, "carol", 600, n).is_empty(), "{case}: carol still owes");
+                // A late objection opens it again, and the next stall calls for it.
+                let row = serde_json::json!({"ts": fleetd_infra::time::epoch_ts(n + 1), "from": "bob", "text": chunk(e, "one thing is wrong", "HOLD"), "meld_marker": "HOLD", "id": "late"});
+                let mut log = std::fs::OpenOptions::new().append(true).open(store.room_path(room)).unwrap();
+                std::io::Write::write_all(&mut log, format!("{row}\n").as_bytes()).unwrap();
+                assert!(!finished(room_rows(&store, room)), "{case}: a HOLD opens the meeting again");
+                Watch::new().pass_once(&store, &settings, &plane, None, now + 600.0);
+                let said = mine(&store);
+                assert!(said.len() == 2 && said[1].contains("<ask") && !said[1].contains("is=\"closed\""), "{case}: {said:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

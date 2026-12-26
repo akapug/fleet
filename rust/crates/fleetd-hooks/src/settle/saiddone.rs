@@ -70,7 +70,14 @@ fn write_record(global_dir: &Path, args: &Map<String, Value>, max_bytes: u64) ->
     let path = seat_path(global_dir, seat);
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(os_err)?; }
     let text = pyjson::dumps_indented(&PyJson::from(state), 1);
-    replace_atomic(&path, text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| ("OSError", e.to_string()))
+    replace_atomic(&path, text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| ("OSError", e.to_string()))?;
+    // Note the doc just written in the seat-record cache (gate-2 read rate): the next `read_state_doc` — this
+    // Stop's own or a later one's — hits inside the racy window instead of re-reading the file. The cached value
+    // decodes the bytes actually on disk, so a hit answers exactly what a fresh read would.
+    if let Ok(doc) = fleetd_infra::json::decode::<Value>(text.as_bytes()) {
+        crate::facts::seat::cache_json_written(&path, doc);
+    }
+    Ok(())
 }
 
 fn append_locked(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

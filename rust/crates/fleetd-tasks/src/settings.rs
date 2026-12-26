@@ -239,6 +239,10 @@ pub struct Settings {
     pub strict_close: bool,
     pub stale_days: f64,
     pub due_move_max_h: f64,
+    /// `tasks.due_max_h`: the furthest a `--due` may reach from now on a row of each priority (`P<n>=<hours>` words,
+    /// read through `resident::rowclock::parse_hours`), and what bounds `verbs::due_far` in `fab task add` and
+    /// `fab task update`. A priority left out has no furthest date; empty names none at all (the rollback).
+    pub due_max_h: std::collections::BTreeMap<String, f64>,
     pub integrator_seat: String,
     /// `seats.rest_rows_to` (fleetd-seats ROWS_TO_KEY): `lead` hands a seat's open rows to its project lead while a rest a
     /// person ordered stands (`handoff::dead_seat_sweep`), as its addressed chat rows are routed; `hold` leaves them. When the
@@ -250,6 +254,7 @@ pub struct Settings {
     /// `tasks.close_hold_h`: hours a proposed close keeps its row off the proposing seat's lists while nobody answers it.
     /// 0: the seat's own next comment puts the row back, as before.
     pub close_hold_h: f64,
+    pub seat_closes_own: bool,
     pub exception_priorities: Vec<String>,
     pub gc_trash_dir: String,
     /// `work.trash_release_retry_h`: hours a trashed room the release pass refused stands back before it is tried again
@@ -276,6 +281,8 @@ pub struct Settings {
     pub gc_names_remotes: Vec<String>,
     pub gc_landed_idle_s: i64,
     pub gc_idle_s: i64,
+    /// `work.reap.touch_idle_s`: for a claim-less detached room, the newest mtime among the room's own top directory, the files beneath it, and the `index` beside its registry record counts as a touch (default 86_400; 0 turns the clock off).
+    pub gc_touch_idle_s: i64,
     /// `work.reap.abandon_days`: days an unpushed branch-held room or gone record waits before abandonment (0 off).
     pub reap_abandon_days: u64,
     pub reap_enabled: String,
@@ -321,6 +328,12 @@ pub struct Settings {
     pub override_force_by: Vec<String>,
     pub lease_ttl_s: u64,
     pub git_timeout: Duration,
+    /// `work.config_lock_wait_s`: how long `fab work claim` waits for another git's hold on the checkout's
+    /// `.git/config.lock` to lift before its config write refuses, naming the lock and its age.
+    pub config_lock_wait: Duration,
+    /// `work.index_read_wait_s`: how long `fab work claim` reads a room whose index did not read again, before it
+    /// refuses it.
+    pub index_read_wait: Duration,
     pub board: Board,
     /// Room retirement and peek.
     pub retire: Retire,
@@ -347,6 +360,7 @@ pub struct Settings {
     pub places_ledger_file: String,
     /// `places.book_refusals`: how many of the door's latest refusals `fleet q places` keeps.
     pub places_book_refusals: usize,
+    pub task_refusal_ledger_file: String,
     pub lanecap_claim_tip_after_s: u64,
     pub lanecap_alert_repeat_s: u64,
     pub note_file: String,
@@ -399,12 +413,13 @@ const HOOK_HOMES: [&str; 4] = [
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
 
-pub const WORK_GC_FAB_KEYS: [&str; 17] = [
+pub const WORK_GC_FAB_KEYS: [&str; 18] = [
     "work.gc_names_remotes",
     "work.gc_names_since",
     "work.gc_pins_since",
     "work.gc_idle_s",
     "work.gc_landed_idle_s",
+    "work.reap.touch_idle_s",
     "work.gc_trash_dir",
     "work.gc_per_pass",
     "work.lease_git_timeout_s",
@@ -559,6 +574,8 @@ impl Settings {
             },
             lease_ttl_s: count(v, "work.lease_ttl_s", 14_400, 60, 604_800)?,
             git_timeout: Duration::from_secs(count(v, "work.lease_git_timeout_s", 60, 1, 600)?),
+            config_lock_wait: Duration::from_secs(count(v, "work.config_lock_wait_s", 30, 0, 600)?),
+            index_read_wait: Duration::from_secs(count(v, "work.index_read_wait_s", 5, 0, 600)?),
             retire: Retire {
                 git_timeout: Duration::from_secs(count(v, "work.proposal_git_timeout_s", 5, 1, 60)?),
                 record_cap: count(v, "work.proposal_record_cap", 4096, 1, 65_536)?,
@@ -633,9 +650,11 @@ impl Settings {
             strict_close: switch(v, "tasks.strict_close", true)?,
             stale_days: number(v, "tasks.stale_days", 14.0, 0.0, 365.0)?,
             due_move_max_h: number(v, "task.due_move_max_h", 24.0, 0.0, 8760.0)?,
+            due_max_h: crate::resident::rowclock::parse_hours(&words(v, "tasks.due_max_h", &["P0=2", "P1=6", "P2=16"])?),
             integrator_seat: text(v, "seats.integrator_seat", "")?,
             rest_rows_to: text(v, fleetd_seats::duty::ROWS_TO_KEY, fleetd_seats::duty::ROWS_TO_DEFAULT)?,
             stopped_seat_rows_h: number(v, STOPPED_SEAT_ROWS_H, STOPPED_SEAT_ROWS_H_DEFAULT, 0.0, 8760.0)?,
+            seat_closes_own: switch(v, "tasks.seat_closes_own", true)?,
             close_hold_h: number(v, CLOSE_HOLD_H, CLOSE_HOLD_H_DEFAULT, 0.0, 720.0)?,
             exception_priorities: list(v, "bones.goal.ledger_exception_priorities", &["P3"])?,
             gc_trash_dir: text(v, "work.gc_trash_dir", "~/.fleet/_global/.state/work-trash")?,
@@ -650,6 +669,7 @@ impl Settings {
             gc_names_remotes: list(v, "work.gc_names_remotes", &[])?,
             gc_landed_idle_s: count(v, "work.gc_landed_idle_s", 3_600, 0, 30 * 86_400)? as i64,
             gc_idle_s: count(v, "work.gc_idle_s", 259_200, 0, 365 * 86_400)? as i64,
+            gc_touch_idle_s: count(v, "work.reap.touch_idle_s", 86_400, 0, 30 * 86_400)? as i64,
             reap_abandon_days: count(v, "work.reap.abandon_days", 14, 0, 365)?,
             reap_enabled: choice(v, "work.reap.enabled", "on", &["off", "report", "on"])?,
             reap_alarm_rooms: count(v, "work.reap.alarm_rooms", 900, 0, 1_000_000)? as usize,
@@ -668,6 +688,7 @@ impl Settings {
                 lock_poll: Duration::from_millis(count(v, "ledger.lock_poll_ms", 5, 1, 1000)?),
                 max_row_bytes: count(v, "ledger.max_row_bytes", 64 << 10, 4 << 10, 16 << 20)?
                     as usize,
+                stand_for: Duration::from_secs(count(v, "gcloop.ledger_full_verify_s", 86_400, 0, 604_800)?),
             },
             asks_file: file_name(v, "owner.asks_file", "owner-asks.jsonl")?,
             decisions_file: file_name(v, "owner.decisions_file", "owner-decisions.jsonl")?,
@@ -715,6 +736,7 @@ impl Settings {
             strong_families: list(v, "places.strong_families", &["claude", "codex"])?,
             places_ledger_file: file_name(v, "places.ledger_file", "places.jsonl")?,
             places_book_refusals: count(v, "places.book_refusals", 40, 1, 1000)? as usize,
+            task_refusal_ledger_file: file_name(v, "tasks.refusal_ledger_file", "task-refusals.jsonl")?,
             lanecap_claim_tip_after_s: count(
                 v,
                 "bones.lanecap.claim_tip_after_s",

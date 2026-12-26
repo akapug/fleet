@@ -29,6 +29,8 @@ pub const IDLE_WARNED_KEY: &str = "idle_warned";
 /// A yielded booking's record (`extra`): what it gave back, when, by whom and why; when the sweep yielded it, whom it told
 /// and the notice's delivery state, as `IDLE_WARNED_KEY`'s.
 pub const YIELDED_KEY: &str = "yielded";
+/// The seat and session whose client made a booking (`extra`), as it says of itself (NodeBooking::made_from).
+pub const BOOKED_FROM_KEY: &str = "booked_from";
 /// Who made a booking (`extra`): the caller of `fab book ... set`, which differs from the holder under `--holder`.
 pub const BOOKED_BY_KEY: &str = "booked_by";
 /// `placement_health.runaway_min_s`'s shipped default: ten minutes, under which a submitter still watches the job itself.
@@ -51,7 +53,13 @@ pub const CI_BACKLOG_ASK_KEY: &str = "ci_backlog_ask";
 const P90_QUANTILE: f64 = 0.9;
 
 /// A running job to its programs, the wall nine of ten of their finished runs kept within (ms), and how many those are.
-type UsualWalls = BTreeMap<String, Option<(String, u64, usize)>>;
+type UsualWalls = BTreeMap<String, Option<Usual>>;
+
+/// What nine of ten finished runs on a job's own node took: of its very command (`own`), else of its programs (`family`).
+#[derive(Debug, Clone)]
+struct Usual { own: bool, family: String, p90_ms: u64, runs: usize }
+/// The cores a running job uses less than when it does next to nothing.
+const QUIET_CORES: f64 = 0.1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,7 +196,8 @@ enum CureAction {
     None, ReleaseGameHold(String),
     ReleaseBooking { host: String, book_id: String },
     WarnBooking { host: String, book_id: String, warning: Value },
-    YieldBooking { host: String, book_id: String, why: String, to: Vec<String> },
+    /// `used`: its holder had work on what it gives, and hears that it went.
+    YieldBooking { host: String, book_id: String, why: String, to: Vec<String>, used: bool },
     TellSubmitter { job_id: String, told: Value },
     MarkStuckUnknown { job_id: String, attempt_id: Option<String> },
 }
@@ -228,10 +237,17 @@ fn node_load_pct(node: &NodeRecord) -> Option<f64> {
         .or_else(|| node.measured_idle_pct.filter(|i| i.is_finite()).map(|i| (100.0 - i).clamp(0.0, 100.0)))
 }
 
-/// What a job is judged beside: its project and repo, and every program its line runs (crate::programs), not its shell.
-fn work_of(job: &JobRecord) -> Option<(&str, &str, String)> {
-    let line = Programs::of(&job.command).whole().or_else(|| crate::programs::family(&job.command))?;
-    Some((job.project.as_str(), job.repo.as_str(), line))
+/// Runs a job is judged beside, in its project and repo and on its node: those of its own command (true), or those of
+/// every program its line runs (false).
+type Work<'a> = (&'a str, &'a str, &'a str, bool, String);
+
+/// Every program a job's line runs (crate::programs), not its shell.
+fn programs_of(job: &JobRecord) -> Option<String> { Programs::of(&job.command).whole().or_else(|| crate::programs::family(&job.command)) }
+
+fn works_of(job: &JobRecord) -> Vec<Work<'_>> {
+    let Some(host) = job.assigned_host.as_deref() else { return Vec::new() };
+    let work = |own, name| (job.project.as_str(), job.repo.as_str(), host, own, name);
+    std::iter::once(work(true, JobEngine::kind_key(job).kind)).chain(programs_of(job).map(|p| work(false, p))).collect()
 }
 
 fn job_tree_key(job: &JobRecord) -> String {
@@ -318,46 +334,54 @@ fn elapsed_ms(snap: &StoreSnapshot, job: &JobRecord, now_ms: u64) -> u64 {
     now_ms.saturating_sub(current_attempt(snap, job).map_or(job.created_ms, |a| a.started_ms))
 }
 
-/// What nine of ten finished runs of each long-running job's own work took, and of how many runs; None with fewer than
-/// `runaway_min_samples`. Read once a job, when it first passes `runaway_min_s`: `known` has those read. `live` is the
-/// sweep's copy, which holds no finished job; `all` is the store itself.
+/// What nine of ten finished runs of each long-running job's own command took on its node, or of its programs there
+/// when the command has fewer than `runaway_min_samples`; None when both have. Read once a job, when it first
+/// passes `runaway_min_s`: `known` has those read. `live` is the sweep's copy, which holds no finished job; `all`
+/// is the store itself.
 fn usual_walls(live: &StoreSnapshot, all: &StoreSnapshot, cfg: &PlacementHealthConfig, known: &UsualWalls, now_ms: u64) -> UsualWalls {
     if cfg.runaway_p90_mult <= 0.0 { return BTreeMap::new(); }
     let long: Vec<&JobRecord> = live.jobs.values()
         .filter(|j| j.state == JobState::Running && !j.extra.contains_key(SLOW_TOLD_KEY) && elapsed_ms(live, j, now_ms) >= cfg.runaway_min_s.saturating_mul(1000)).collect();
-    let unread: Vec<_> = long.iter().filter(|j| !known.contains_key(&j.job_id)).filter_map(|j| Some((j.job_id.clone(), work_of(j)?))).collect();
+    let unread: Vec<_> = long.iter().filter(|j| !known.contains_key(&j.job_id)).map(|j| (j.job_id.clone(), programs_of(j).unwrap_or_default(), works_of(j))).collect();
     let mut out: UsualWalls = long.iter().filter_map(|j| Some((j.job_id.clone(), known.get(&j.job_id)?.clone()))).collect();
     if unread.is_empty() { return out; }
-    let mut walls: BTreeMap<_, Vec<u64>> = unread.iter().map(|(_, work)| (work.clone(), Vec::new())).collect();
-    let repos: BTreeSet<(&str, &str)> = unread.iter().map(|(_, (project, repo, _))| (*project, *repo)).collect();
-    for job in all.jobs.values().filter(|j| j.state == JobState::Succeeded && repos.contains(&(j.project.as_str(), j.repo.as_str()))) {
+    let mut walls: BTreeMap<_, Vec<u64>> = unread.iter().flat_map(|(_, _, works)| works).map(|work| (work.clone(), Vec::new())).collect();
+    let places: BTreeSet<(&str, &str, &str)> = walls.keys().map(|(project, repo, host, ..)| (*project, *repo, *host)).collect();
+    for job in all.jobs.values().filter(|j| j.state == JobState::Succeeded
+        && j.assigned_host.as_deref().is_some_and(|h| places.contains(&(j.project.as_str(), j.repo.as_str(), h)))) {
         let wall_ms = current_attempt(all, job).and_then(|a| a.finished_ms.map(|f| f.saturating_sub(a.started_ms)))
             .or_else(|| job.finished_ms.map(|f| f.saturating_sub(job.created_ms))).filter(|&w| w > 0);
-        if let Some((runs, w)) = work_of(job).and_then(|work| walls.get_mut(&work)).zip(wall_ms) { runs.push(w); }
+        let Some(w) = wall_ms else { continue };
+        for work in works_of(job) { if let Some(runs) = walls.get_mut(&work) { runs.push(w); } }
     }
     walls.values_mut().for_each(|runs| runs.sort_unstable());
-    out.extend(unread.into_iter().map(|(id, work)| {
-        let runs = &walls[&work];
-        let idx = ((runs.len() as f64 * P90_QUANTILE).ceil() as usize).saturating_sub(1);
-        let usual = runs.get(idx).filter(|_| runs.len() >= cfg.runaway_min_samples).map(|p90| (work.2.clone(), (*p90).max(1), runs.len()));
+    out.extend(unread.into_iter().map(|(id, family, works)| {
+        let usual = works.iter().find_map(|work| {
+            let runs = walls.get(work).filter(|runs| runs.len() >= cfg.runaway_min_samples)?;
+            let p90 = runs.get(((runs.len() as f64 * P90_QUANTILE).ceil() as usize).saturating_sub(1))?;
+            Some(Usual { own: work.3, family: family.clone(), p90_ms: (*p90).max(1), runs: runs.len() })
+        });
         (id, usual)
     }));
     out
 }
 
-/// A running job past `runaway_p90_mult` times what nine of ten finished runs of its own work took. Judged by that alone:
-/// work that waits by nature (on another machine, a card, a clock) took as long before. Told to its submitter once, with
+/// A running job past `runaway_p90_mult` times what nine of ten finished runs of its own command took on its node. Judged
+/// by that alone: work that waits by nature (on another machine, a card, a clock) took as long before. A command with too
+/// few runs is judged by its programs' runs there, and only while it uses next to nothing: how long those took says little of it. Told to its submitter once, with
 /// what fab knows of it, and never stopped.
 fn check_runaway(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &JobEngine, usual: &UsualWalls, now_ms: u64, out: &mut Vec<Candidate>) {
-    for (job, (family, p90_ms, runs)) in usual.iter().filter_map(|(id, usual)| Some((snap.jobs.get(id)?, usual.as_ref()?))) {
+    for (job, usual) in usual.iter().filter_map(|(id, usual)| Some((snap.jobs.get(id)?, usual.as_ref()?))) {
+        let Usual { own, family, p90_ms, runs } = usual;
         let elapsed_ms = elapsed_ms(snap, job, now_ms);
         if elapsed_ms as f64 <= *p90_ms as f64 * cfg.runaway_p90_mult { continue; }
+        if !own && engine.busy_of(&job.job_id).is_none_or(|cores| cores >= QUIET_CORES) { continue; }
         let to: Vec<&str> = job.extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str).filter(|s| crate::route_read::is_fabd_atom(s)).into_iter().collect();
-        let told = json!({ "at": now_ms / 1000, "to": to, "text": slow_words(engine, job, family, (elapsed_ms, *p90_ms, *runs)),
+        let told = json!({ "at": now_ms / 1000, "to": to, "text": slow_words(engine, job, usual, elapsed_ms),
             "notice": if to.is_empty() { "no seat named" } else { "pending" } });
         out.push(Candidate::new(
             RUNAWAY_SENSOR, job.job_id.clone(),
-            format!("job {} ({family}) elapsed {elapsed_ms}ms exceeds {:.1}x its family's p90 ({p90_ms}ms over {runs} runs)", job.job_id, cfg.runaway_p90_mult),
+            format!("job {} ({family}) elapsed {elapsed_ms}ms exceeds {:.1}x the p90 of its {} on its node ({p90_ms}ms over {runs} runs)", job.job_id, cfg.runaway_p90_mult, if *own { "command" } else { "programs" }),
             json!({ "job_id": job.job_id, "host": job.assigned_host, "family": family, "elapsed_ms": elapsed_ms, "p90_ms": p90_ms, "samples": runs, "multiplier": cfg.runaway_p90_mult }),
             CureAction::TellSubmitter { job_id: job.job_id.clone(), told },
         ));
@@ -365,7 +389,7 @@ fn check_runaway(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &Job
 }
 
 /// What a submitter is told of a job past its time: facts fab read, and no cause it did not.
-fn slow_words(engine: &JobEngine, job: &JobRecord, family: &str, (elapsed_ms, p90_ms, runs): (u64, u64, usize)) -> String {
+fn slow_words(engine: &JobEngine, job: &JobRecord, Usual { own, family, p90_ms, runs }: &Usual, elapsed_ms: u64) -> String {
     let span = |ms: u64| if ms < 600_000 { format!("{} s", ms.div_ceil(1000)) } else { format!("{} min", ms / 60_000) };
     let used = match engine.busy_of(&job.job_id) {
         Some(cores) if cores >= 0.9 * f64::from(job.allocated_cores) => format!("uses {cores:.2} of its {} cores, all it holds", job.allocated_cores),
@@ -381,8 +405,8 @@ fn slow_words(engine: &JobEngine, job: &JobRecord, family: &str, (elapsed_ms, p9
         (true, None, None) => "Its log is empty".to_owned(),
         (false, _, _) => "Its log is not read here".to_owned(),
     };
-    format!("fab job {} ({family}) has run {} on {}, where 9 of 10 of its {runs} finished runs took at most {}. It {used} (asked {} to {}). {log}. fab does not stop it: `fab job top {}` shows what its processes do now.",
-        job.job_id, span(elapsed_ms), job.assigned_host.as_deref().unwrap_or("its node"), span(p90_ms), job.min_cores, job.max_cores, job.job_id)
+    format!("fab job {} ({family}) has run {} on {}, where 9 of 10 of the {runs} finished runs of {} took at most {}. It {used} (asked {} to {}). {log}. fab does not stop it: `fab job top {}` shows what its processes do now.",
+        job.job_id, span(elapsed_ms), job.assigned_host.as_deref().unwrap_or("its node"), if *own { "this command" } else { "the same programs" }, span(*p90_ms), job.min_cores, job.max_cores, job.job_id)
 }
 
 type DupGroupKey = (String, String, String, Vec<String>);
@@ -439,7 +463,7 @@ fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, no
     let warn_ms = cfg.hold_without_work_warn_s.saturating_mul(1000);
     for b in snap.bookings.values() {
         let host = &b.host;
-        if b.state != BookingState::Active || !b.is_live_at(now_ms) || b.is_yielded() { continue; }
+        if b.state != BookingState::Active || !b.is_live_at(now_ms) || b.is_yielded() || b.asked_whole() { continue; }
         let age_ms = now_ms.saturating_sub(b.active_since_ms.unwrap_or(b.created_ms));
         let warned_s = b.extra.get(IDLE_WARNED_KEY).and_then(|w| w.get("at")).and_then(Value::as_u64);
         if age_ms < grace_ms { continue; }
@@ -515,11 +539,11 @@ fn check_ci_backlog(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &
     for b in in_front {
         let host = &b.host;
         if host == yields_on { continue; }
-        // A cards-only booking holds no cores or memory: nothing to yield. One still draining refuses fab work as an active
-        // one does and uses nothing yet, for up to node.book_drain_max_hours, so it yields alike.
-        if !b.is_live_at(now_ms) || b.is_yielded() || b.holds_cards_only() { continue; }
+        // A cards-only booking holds no cores or memory: nothing to yield. One asked whole wants the node empty.
+        if !b.is_live_at(now_ms) || b.is_yielded() || b.holds_cards_only() || b.is_fixed() || b.asked_whole() { continue; }
         let book_id = b.key();
-        if cfg.ci_backlog_keep.contains(&book_id) { continue; }
+        // A holder's job that waits for its cores comes before the queue behind them (engine::booking_loan).
+        if cfg.ci_backlog_keep.contains(&book_id) || engine.booking_waits(snap, b) > 0 { continue; }
         // From its making, not its drain's end: work that waited behind the drain has waited behind the booking.
         let since_ms = b.created_ms;
         // Refused while this booking stood, so the booking is in front of it.
@@ -536,13 +560,15 @@ fn check_ci_backlog(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &
             (c, m) => [c.map(|c| format!("{c} cores")), m.map(|m| format!("{m} GB of memory"))].into_iter().flatten().collect::<Vec<_>>().join(" and "),
         };
         let why = ci_backlog_why(cfg, host, &queued);
+        // Idle cores given away are the booking doing its work: its own record says when.
+        let used = extra_backing_alive(&b.extra) || snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= cfg.idle_fast_max_load_pct);
         out.push(Candidate::with_cause(
             CI_BACKLOG_SENSOR, format!("placement_health:{CI_BACKLOG_SENSOR}:{host}:{book_id}"), host.clone(),
             format!("booking {book_id} on {host} held by {} yields {held} to {} fab jobs queued past {}s (oldest {oldest_s}s): {}; told {}",
-                b.owner, ids.len(), cfg.ci_backlog_yield_s, ids.join(", "), to.join(", ")),
+                b.owner, ids.len(), cfg.ci_backlog_yield_s, ids.join(", "), if used { to.join(", ") } else { "nobody, it was idle".to_owned() }),
             json!({ "host": host, "book_id": book_id, "holder": b.owner, "to": to, "held": held,
                     "queue": { "jobs": ids.len(), "oldest_s": oldest_s, "window_s": cfg.ci_backlog_yield_s, "job_ids": ids } }),
-            CureAction::YieldBooking { host: host.clone(), book_id, why, to },
+            CureAction::YieldBooking { host: host.clone(), book_id, why, to, used },
         ));
     }
 }
@@ -571,15 +597,15 @@ fn execute_cure(engine: &JobEngine, action: &CureAction, now_ms: u64, details: &
             });
             if warned { engine.ring_dispatch(); (false, Some("warned_booking".to_owned())) } else { (false, None) }
         }
-        CureAction::YieldBooking { host, book_id, why, to } => {
+        CureAction::YieldBooking { host, book_id, why, to, used } => {
             let args = json!({ "action": "yield", "id": book_id, "why": why, "by": "fabd/placement_health" });
             if engine.book_node_action(host, "fabd/placement_health", &args).is_err() { return (false, None); }
-            // The notice rides the yield record: engine::booking_notice delivers it to the holder, never under this lock.
+            // A notice rides the yield record: engine::booking_notice delivers it to the holder, never under this lock.
             commit_store_cure(engine, |s| {
                 let Some(y) = s.bookings.find_mut(host, book_id)
                     .and_then(|b| b.extra.get_mut(YIELDED_KEY)).and_then(Value::as_object_mut) else { return false; };
                 y.insert("to".to_owned(), json!(to));
-                y.insert("notice".to_owned(), json!("pending"));
+                y.insert("notice".to_owned(), json!(if *used { "pending" } else { "none" }));
                 true
             });
             engine.ring_dispatch();

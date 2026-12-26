@@ -2,8 +2,8 @@
 //! autofold + can-work + last-turn + code-mode + live children) enrichment over the single `SeatWalk` pass.
 
 use crate::backing::{
-    open_read, read_cached_append_tail_bytes, read_cached_bounded_bytes, settled_dir_stamp, settled_file_stamp,
-    FileStamp, PageData, ReadError,
+    open_read, read_cached_append_tail_bytes, read_cached_bounded_bytes, read_tail_unheld, settled_dir_stamp,
+    settled_file_stamp, FileStamp, PageData, ReadError,
 };
 use crate::seat_walk::{ChildCensus, RosterSources};
 use fleetd_chat::store::{seat_key, ChatStore};
@@ -13,7 +13,7 @@ use fleetd_seats::census::{Census, Row as ProcRow};
 use fleetd_seats::host::Settings as SeatSettings;
 use fleetd_seats::recipe::{Lookup, Settings as RecipeSettings};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -25,7 +25,6 @@ const STALE_TURN_S: f64 = 3600.0;
 const RECENT_UNANSWERED_S: u64 = 3600;
 const RULES_WINDOW_S: f64 = 86_400.0;
 const MEMO_FRESH_S: f64 = 1800.0;
-const DEFAULT_MOOD_FRESH_S: f64 = 21_600.0;
 const DEFAULT_MCP_LIMIT: u64 = 1 << 20;
 const MAX_TAIL_BYTES: u64 = 512 << 10;
 const MAX_SETTINGS_BYTES: u64 = 256 << 10;
@@ -36,10 +35,19 @@ const RULES_CACHE_MAX_BYTES: usize = 16 << 20;
 const MEMO_SEATS_CACHE_MAX: usize = 32;
 const MEMO_SLOTS_DIR_CACHE_MAX: usize = 32;
 const MEMO_SLOT_FILE_CACHE_MAX: usize = 512;
+const MEMO_UNANSWERED_CACHE_MAX: usize = 16;
+const MEMO_MOODS_CACHE_MAX: usize = 16;
 const STOP_SLOTS_MAX_FILES: usize = 512;
 const TRANSCRIPT_RULES_CACHE_MAX: usize = 256;
+const PACKED_RULES_CACHE_MAX: usize = 256;
+const PACKED_STREAM_LINE_CAP: usize = 256 << 10;
+const PACKED_STREAM_OVERLAP: usize = 192;
+const PACKED_STREAM_MAX_IDS: usize = 2048;
 const TRANSCRIPT_RULES_STEPS: [u64; 3] = [1 << 20, 4 << 20, 16 << 20];
 const TRANSCRIPT_RULES_MAX_BYTES: u64 = 16 << 20;
+const TRANSCRIPT_RULES_MARK_BYTES: usize = 256;
+const DEVIN_TALK_MAX_NODES: usize = 4096;
+const DEVIN_RULES_CACHE_MAX: usize = 64;
 
 use fleetd_infra::time::now_epoch as now_s;
 fn age_since(now: f64, at: f64) -> u64 { if now.is_finite() && at.is_finite() { (now - at).max(0.0) as u64 } else { 0 } }
@@ -115,6 +123,10 @@ fn read_json_obj(path: &Path, max_bytes: u64) -> Result<Option<Map<String, Value
         Err(ReadError::TooLarge) => return Err("exceeds byte bound".into()),
         Err(e) => return Err(e.to_string()),
     };
+    #[cfg(test)]
+    if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "settings.json" || n == "settings.local.json") {
+        TEST_SETTINGS_JSON_PARSES.with(|c| c.set(c.get() + 1));
+    }
     match serde_json::from_slice::<Value>(&bytes) { Ok(Value::Object(map)) => Ok(Some(map)), Ok(_) => Err("expected JSON object".into()), Err(e) => Err(e.to_string()) }
 }
 
@@ -124,12 +136,17 @@ type ParsedSlotRow = (f64, String, SeatMemo);
 type SlotFileEntry = (String, PathBuf);
 type CachedSlotDir = (u64, FileStamp, Vec<SlotFileEntry>);
 
+type ParsedUnansweredRow = (Option<f64>, String);
+type ParsedMoodsMap = HashMap<String, (String, f64, bool)>;
+
 #[derive(Default)]
 struct MemoCache {
     tick: u64,
     seats_jsonl: HashMap<PathBuf, (u64, FileStamp, Vec<ParsedSeatsRow>)>,
     slots_dirs: HashMap<PathBuf, CachedSlotDir>,
     slot_files: HashMap<PathBuf, (u64, FileStamp, Option<ParsedSlotRow>)>,
+    unanswered: HashMap<PathBuf, (u64, FileStamp, Vec<ParsedUnansweredRow>)>,
+    moods: HashMap<PathBuf, (u64, FileStamp, ParsedMoodsMap)>,
 }
 
 impl MemoCache {
@@ -154,13 +171,19 @@ fn memo_cache() -> &'static Mutex<MemoCache> {
     MEMO_CACHE.get_or_init(|| {
         fleetd_infra::heap::register(|| {
             use fleetd_infra::heap::Reading;
-            let bound = MEMO_SEATS_CACHE_MAX + MEMO_SLOTS_DIR_CACHE_MAX + MEMO_SLOT_FILE_CACHE_MAX;
-            let r = Reading::new("console.roster.memo_cache", "roster.rs:MEMO_CACHE", "stat-keyed seats.jsonl and stopguard-slots cache")
+            let bound = MEMO_SEATS_CACHE_MAX
+                + MEMO_SLOTS_DIR_CACHE_MAX
+                + MEMO_SLOT_FILE_CACHE_MAX
+                + MEMO_UNANSWERED_CACHE_MAX
+                + MEMO_MOODS_CACHE_MAX;
+            let r = Reading::new("console.roster.memo_cache", "roster.rs:MEMO_CACHE", "stat-keyed seats.jsonl, stopguard-slots, unanswered, and moods cache")
                 .bound(bound);
             let Some(held) = MEMO_CACHE.get() else {
                 return Some(vec![r.entries(0)]);
             };
-            Some(vec![r.read(held, |r, c| r.entries(c.seats_jsonl.len() + c.slots_dirs.len() + c.slot_files.len()))])
+            Some(vec![r.read(held, |r, c| {
+                r.entries(c.seats_jsonl.len() + c.slots_dirs.len() + c.slot_files.len() + c.unanswered.len() + c.moods.len())
+            })])
         });
         Mutex::new(MemoCache::default())
     })
@@ -292,6 +315,8 @@ fn parsed_slot_file(path: &Path, stem: &str) -> Option<ParsedSlotRow> {
 
 /// Free-slots memos from legacy `<chat_dir>/seats.jsonl` and live `<global>/.state/stopguard-slots-<seat>.json`.
 fn read_seats_memos(global_dir: Option<&Path>, chat_dir: &Path, now: f64, fresh_s: f64) -> HashMap<String, SeatMemo> {
+    #[cfg(test)]
+    TEST_SEATS_MEMOS_CALLS.with(|c| c.set(c.get() + 1));
     let mut out = HashMap::new();
     for (at, seat, memo) in parsed_seats_jsonl(&chat_dir.join("seats.jsonl")) {
         if at.is_some_and(|t| now - t > fresh_s) {
@@ -325,6 +350,19 @@ pub(crate) fn mood_rollup(records: &[Value], state_root: &Path, global_dir: &Pat
             .map(|s| (s.to_owned(), r.get("project").cloned().unwrap_or(Value::Null))))
         .collect();
     fleetd_seats::mood::rollup(&mood_state_dir(state_root, global_dir), &seats, &fleetd_seats::mood::Knobs::read(&Map::new()), now_s())
+}
+
+fn ask_dot(mood_dir: &Path, seat: &str, said_at: Option<f64>, now: f64) -> Value {
+    // fail-open-allow: an ask mark that does not read is a cell that says no ask, never a wrong mood
+    let asks: Vec<f64> = fleetd_infra::fs::read_no_follow(&mood_dir.join("seat-mood").join(format!("{}.asked", seat.to_lowercase())), 1 << 20, false).ok()
+        .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|mark| mark["asks"].as_array().map(|a| a.iter().filter_map(Value::as_f64).filter(|at| *at > said_at.unwrap_or(0.0)).collect()))
+        .unwrap_or_default();
+    match asks.last() {
+        Some(last) if asks.len() > 1 => dot_obj("partial", format!("asked {} times, no answer", asks.len()), Some(age_since(now, *last))),
+        Some(last) => dot_obj("ok", "asked, no answer yet", Some(age_since(now, *last))),
+        None => dot_obj("ok", "not asked since it last said", said_at.map(|at| age_since(now, at))),
+    }
 }
 
 /// How old a mood may be and still be drawn as now's: `mood.old_s`'s own default.
@@ -380,6 +418,16 @@ pub(crate) fn enrich_team(
 ) {
     let now = now_s();
     let memos = chat_dir.map(|d| read_seats_memos(global_dir, d, now, MEMO_FRESH_S)).unwrap_or_default();
+    enrich_team_with_memos(data, census, child_census, &memos, now);
+}
+
+fn enrich_team_with_memos(
+    data: &mut PageData,
+    census: Option<&Census>,
+    child_census: Option<&dyn ChildCensus>,
+    memos: &HashMap<String, SeatMemo>,
+    now: f64,
+) {
     let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) else { return };
     for rec in records.iter_mut() {
         let Some(obj) = rec.as_object_mut() else { continue };
@@ -503,16 +551,91 @@ fn dot_obj(verdict: &str, reading: impl Into<String>, age_s: Option<u64>) -> Val
     Value::Object(m)
 }
 
+const SEEN_DIR_CACHE_MAX: usize = 16;
+type CachedSeenDir = (u64, FileStamp, Vec<(String, PathBuf)>);
+
+#[derive(Default)]
+struct SeenDirCache {
+    tick: u64,
+    dirs: HashMap<PathBuf, CachedSeenDir>,
+}
+
+static SEEN_DIR_CACHE: OnceLock<Mutex<SeenDirCache>> = OnceLock::new();
+
+fn seen_dir_cache() -> &'static Mutex<SeenDirCache> {
+    SEEN_DIR_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "console.roster.seen_dir_cache",
+                "roster.rs:SEEN_DIR_CACHE",
+                "stat-keyed .seen.* directory listing cache",
+            )
+            .bound(SEEN_DIR_CACHE_MAX);
+            let Some(held) = SEEN_DIR_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.dirs.len()))])
+        });
+        Mutex::new(SeenDirCache::default())
+    })
+}
+
+fn list_seen_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let stamp = settled_dir_stamp(dir);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = seen_dir_cache().lock() {
+            if c.dirs.get(dir).is_some_and(|(_, s, _)| *s == st) {
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                if let Some(entry) = c.dirs.get_mut(dir) {
+                    entry.0 = tick;
+                    return entry.2.clone();
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    TEST_SEEN_DIR_SCANS.with(|c| c.set(c.get() + 1));
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else { return files };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some(key) = name.strip_prefix(".seen.") else { continue };
+        files.push((key.to_owned(), entry.path()));
+    }
+    if let Some(st) = stamp {
+        if settled_dir_stamp(dir) == Some(st) {
+            if let Ok(mut c) = seen_dir_cache().lock() {
+                while c.dirs.len() >= SEEN_DIR_CACHE_MAX && !c.dirs.contains_key(dir) {
+                    let Some(oldest) = c.dirs.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
+                        break;
+                    };
+                    c.dirs.remove(&oldest);
+                }
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                c.dirs.insert(dir.to_path_buf(), (tick, st, files.clone()));
+            }
+        }
+    }
+    files
+}
+
 fn read_seen_beats(store: &ChatStore) -> HashMap<String, f64> {
     let mut out = HashMap::new();
     for dir in [store.state_path("seen", ""), store.chat_dir.clone()] {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else { continue };
-            let Some(key) = name.strip_prefix(".seen.") else { continue };
-            let Ok(at) = entry.metadata().and_then(|m| m.modified()).map(|t| t.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())) else { continue };
-            let slot = out.entry(key.to_owned()).or_insert(0.0);
-            if at > *slot { *slot = at; }
+        for (key, path) in list_seen_files(&dir) {
+            let Ok(at) = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map(|t| t.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()))
+            else {
+                continue;
+            };
+            let slot = out.entry(key).or_insert(0.0);
+            if at > *slot {
+                *slot = at;
+            }
         }
     }
     out
@@ -980,43 +1103,210 @@ struct UnansweredStats {
     has_ts: bool,
 }
 
+fn parsed_unanswered_rows(path: &Path) -> Vec<ParsedUnansweredRow> {
+    let stamp = settled_file_stamp(path);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = memo_cache().lock() {
+            if c.unanswered.get(path).is_some_and(|(_, s, _)| *s == st) {
+                let tick = c.next_tick();
+                if let Some(entry) = c.unanswered.get_mut(path) {
+                    entry.0 = tick;
+                    return entry.2.clone();
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    if let Ok((raw, start)) = read_tail_unheld(path, MAX_TAIL_BYTES as usize) {
+        let slice: &[u8] = if start > 0 {
+            if let Some(nl) = raw.iter().position(|&b| b == b'\n') { &raw[nl + 1..] } else { &[] }
+        } else {
+            &raw
+        };
+        for line in slice.split(|&b| b == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else { continue };
+            let ev = obj.get("event").and_then(Value::as_str).unwrap_or("");
+            if crate::unanswered::is_cli_verb_event(ev) {
+                continue;
+            }
+            if let Some(seat) = non_empty(&obj, "seat") {
+                rows.push((field_epoch_s(&obj, &["at", "ts"]), seat.to_owned()));
+            }
+        }
+    }
+    if let Some(st) = stamp {
+        if settled_file_stamp(path) == Some(st) {
+            if let Ok(mut c) = memo_cache().lock() {
+                MemoCache::bound_map(&mut c.unanswered, MEMO_UNANSWERED_CACHE_MAX);
+                let tick = c.next_tick();
+                c.unanswered.insert(path.to_path_buf(), (tick, st, rows.clone()));
+            }
+        }
+    }
+    rows
+}
+
 fn read_unanswered(state_root: &Path, now: f64) -> HashMap<String, UnansweredStats> {
     let mut out: HashMap<String, UnansweredStats> = HashMap::new();
-    let Ok(lines) = read_tail_lines(&state_root.join("hooks-unanswered.jsonl"), MAX_TAIL_BYTES) else { return out };
     let floor = now - RULES_WINDOW_S;
-    for line in lines {
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
-        let ev = obj.get("event").and_then(Value::as_str).unwrap_or("");
-        if crate::unanswered::is_cli_verb_event(ev) { continue; }
-        let ts = field_epoch_s(&obj, &["at", "ts"]).unwrap_or(now);
-        if ts < floor { continue; }
-        if let Some(seat) = non_empty(&obj, "seat") {
-            let e = out.entry(seat.to_owned()).or_default();
-            e.total += 1;
-            if age_since(now, ts) < RECENT_UNANSWERED_S {
-                e.recent += 1;
-            }
-            if !e.has_ts || ts > e.newest_ts {
-                e.newest_ts = ts;
-                e.has_ts = true;
-            }
+    for (ts_opt, seat) in parsed_unanswered_rows(&state_root.join("hooks-unanswered.jsonl")) {
+        let ts = ts_opt.unwrap_or(now);
+        if ts < floor {
+            continue;
+        }
+        let e = out.entry(seat).or_default();
+        e.total += 1;
+        if age_since(now, ts) < RECENT_UNANSWERED_S {
+            e.recent += 1;
+        }
+        if !e.has_ts || ts > e.newest_ts {
+            e.newest_ts = ts;
+            e.has_ts = true;
         }
     }
     out
 }
 
 fn read_moods(state_root: &Path, global_dir: &Path) -> HashMap<String, (String, f64, bool)> {
-    let mut out = HashMap::new();
     let primary = global_dir.join(".state/seat-mood.jsonl");
     let path = if primary.is_file() { primary } else { state_root.join("seat-mood.jsonl") };
-    let Ok(lines) = read_tail_lines(&path, MAX_TAIL_BYTES) else { return out };
-    for line in lines {
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
-        let (Some(seat), Some(mood)) = (non_empty(&obj, "seat"), non_empty_any(&obj, &["mood", "word"])) else { continue };
-        let at = field_epoch_s(&obj, &["at", "ts"]).unwrap_or(0.0);
-        out.insert(seat.to_owned(), (mood.to_owned(), at, obj.get("source").and_then(Value::as_str) == Some("measured")));
+    let stamp = settled_file_stamp(&path);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = memo_cache().lock() {
+            if c.moods.get(&path).is_some_and(|(_, s, _)| *s == st) {
+                let tick = c.next_tick();
+                if let Some(entry) = c.moods.get_mut(&path) {
+                    entry.0 = tick;
+                    return entry.2.clone();
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    if let Ok((raw, start)) = read_tail_unheld(&path, MAX_TAIL_BYTES as usize) {
+        let slice: &[u8] = if start > 0 {
+            if let Some(nl) = raw.iter().position(|&b| b == b'\n') { &raw[nl + 1..] } else { &[] }
+        } else {
+            &raw
+        };
+        for line in slice.split(|&b| b == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else { continue };
+            let (Some(seat), Some(mood)) = (non_empty(&obj, "seat"), non_empty_any(&obj, &["mood", "word"])) else { continue };
+            let at = field_epoch_s(&obj, &["at", "ts"]).unwrap_or(0.0);
+            out.insert(seat.to_owned(), (mood.to_owned(), at, obj.get("source").and_then(Value::as_str) == Some("measured")));
+        }
+    }
+    if let Some(st) = stamp {
+        if settled_file_stamp(&path) == Some(st) {
+            if let Ok(mut c) = memo_cache().lock() {
+                MemoCache::bound_map(&mut c.moods, MEMO_MOODS_CACHE_MAX);
+                let tick = c.next_tick();
+                c.moods.insert(path, (tick, st, out.clone()));
+            }
+        }
     }
     out
+}
+
+const SETTINGS_SUMMARY_CACHE_MAX: usize = 256;
+type CachedSettingsSummary = (u64, FileStamp, std::sync::Arc<SettingsSummary>);
+
+#[derive(Clone, Debug, Default)]
+struct SettingsSummary {
+    hook_programs: Vec<(String, String)>,
+    code_mode_env: bool,
+}
+
+#[derive(Default)]
+struct SettingsSummaryCache {
+    tick: u64,
+    entries: HashMap<PathBuf, CachedSettingsSummary>,
+}
+
+static SETTINGS_SUMMARY_CACHE: OnceLock<Mutex<SettingsSummaryCache>> = OnceLock::new();
+
+fn settings_summary_cache() -> &'static Mutex<SettingsSummaryCache> {
+    SETTINGS_SUMMARY_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "console.roster.settings_summary_cache",
+                "roster.rs:SETTINGS_SUMMARY_CACHE",
+                "stat-keyed compact settings.json summary cache",
+            )
+            .bound(SETTINGS_SUMMARY_CACHE_MAX);
+            let Some(held) = SETTINGS_SUMMARY_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(SettingsSummaryCache::default())
+    })
+}
+
+fn read_settings_summary(path: &Path) -> Result<Option<std::sync::Arc<SettingsSummary>>, String> {
+    let stamp = settled_file_stamp(path);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = settings_summary_cache().lock() {
+            if c.entries.get(path).is_some_and(|(_, s, _)| *s == st) {
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                if let Some(entry) = c.entries.get_mut(path) {
+                    entry.0 = tick;
+                    return Ok(Some(std::sync::Arc::clone(&entry.2)));
+                }
+            }
+        }
+    }
+    let Some(doc) = read_json_obj(path, MAX_SETTINGS_BYTES)? else {
+        return Ok(None);
+    };
+    let mut hook_programs = Vec::new();
+    if let Some(hooks) = doc.get("hooks").and_then(Value::as_object) {
+        for (ev, groups) in hooks {
+            for grp in groups.as_array().into_iter().flatten() {
+                for hook in grp.get("hooks").and_then(Value::as_array).into_iter().flatten() {
+                    let Some(prog) = hook
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .and_then(|c| c.split_whitespace().next())
+                        .filter(|p| p.starts_with('/'))
+                    else {
+                        continue;
+                    };
+                    hook_programs.push((ev.clone(), prog.to_owned()));
+                }
+            }
+        }
+    }
+    let code_mode_env = doc
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|e| e.get(fleetd_seats::seathooks::CODE_MODE_ENV))
+        .is_some_and(|v| v.as_str() == Some("1") || v.as_bool() == Some(true));
+    let summary = std::sync::Arc::new(SettingsSummary { hook_programs, code_mode_env });
+    if let Some(st) = stamp {
+        if settled_file_stamp(path) == Some(st) {
+            if let Ok(mut c) = settings_summary_cache().lock() {
+                while c.entries.len() >= SETTINGS_SUMMARY_CACHE_MAX && !c.entries.contains_key(path) {
+                    let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
+                        break;
+                    };
+                    c.entries.remove(&oldest);
+                }
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                c.entries.insert(path.to_path_buf(), (tick, st, std::sync::Arc::clone(&summary)));
+            }
+        }
+    }
+    Ok(Some(summary))
 }
 
 fn check_hook_paths(rec: &Map<String, Value>) -> Value {
@@ -1032,17 +1322,11 @@ fn check_hook_paths(rec: &Map<String, Value>) -> Value {
     if candidates.is_empty() { return dot_obj("unknown", "no config home or worktree in record", None); }
     let (mut checked, mut missing, mut read_any) = (0usize, Vec::new(), false);
     for path in candidates {
-        let Ok(Some(doc)) = read_json_obj(&path, MAX_SETTINGS_BYTES) else { continue };
+        let Ok(Some(summary)) = read_settings_summary(&path) else { continue };
         read_any = true;
-        let Some(hooks) = doc.get("hooks").and_then(Value::as_object) else { continue };
-        for (ev, groups) in hooks {
-            for grp in groups.as_array().into_iter().flatten() {
-                for hook in grp.get("hooks").and_then(Value::as_array).into_iter().flatten() {
-                    let Some(prog) = hook.get("command").and_then(Value::as_str).and_then(|c| c.split_whitespace().next()).filter(|p| p.starts_with('/')) else { continue };
-                    checked += 1;
-                    if !Path::new(prog).exists() { missing.push(format!("{ev}: {prog}")); }
-                }
-            }
+        for (ev, prog) in &summary.hook_programs {
+            checked += 1;
+            if !Path::new(prog).exists() { missing.push(format!("{ev}: {prog}")); }
         }
     }
     if !missing.is_empty() { dot_obj("disagree", format!("missing hook program: {}", missing.join(", ")), None) }
@@ -1085,59 +1369,81 @@ fn check_skills_dot(rec: &Map<String, Value>, vendor_words: &[String], user_home
     }
 }
 
-fn check_code_mode(rec: &mut Map<String, Value>, seat: &str, opted_seats: &std::collections::HashSet<String>) {
-    if rec.get("code_mode").is_some_and(|v| !v.is_null()) {
-        return;
-    }
-    let harness = rec.get("harness").and_then(Value::as_str).unwrap_or("");
-    if matches!(harness, "vendor-cli" | "claude-proxy") {
-        rec.insert("code_mode".into(), json!("n/a"));
-        return;
-    }
-    if harness != "claude-native" {
-        return;
+/// The Code Mode dot's first half, from the seat's record and its home's settings: `Ok` when Code Mode is set, so the
+/// conversation decides ([`code_mode_talk`]); `Err` is the dot unless the conversation uses it all the same.
+fn code_mode_set(rec: &Map<String, Value>, seat: &str, opted_seats: &std::collections::HashSet<String>) -> Result<(), Value> {
+    match rec.get("harness").and_then(Value::as_str).unwrap_or("") {
+        "claude-native" => {}
+        "" => return Err(dot_obj("unknown", "seat record names no program", None)),
+        _ => return Err(dot_obj("n/a", "not offered", None)),
     }
     let opted = opted_seats.contains(seat);
-    let Some(ch) = non_empty(rec, "config_home") else {
-        if !opted {
-            rec.insert("code_mode".into(), json!("n/a"));
-        }
-        return;
+    let unset = |why: &str| {
+        if opted { dot_obj("disagree", format!("seatconfig.code_mode_seats names this seat, but {why}"), None) }
+        else { dot_obj("n/a", "not set", None) }
     };
-    match read_json_obj(&Path::new(ch).join("settings.json"), MAX_SETTINGS_BYTES) {
-        Ok(Some(doc)) => {
-            let env_on = doc
-                .get("env")
-                .and_then(Value::as_object)
-                .and_then(|e| e.get(fleetd_seats::seathooks::CODE_MODE_ENV))
-                .is_some_and(|v| v.as_str() == Some("1") || v.as_bool() == Some(true));
-            if env_on {
-                rec.insert("code_mode".into(), json!(true));
-            } else if opted {
-                rec.insert("code_mode".into(), json!(false));
-                rec.insert(
-                    "code_mode_why".into(),
-                    json!("seatconfig.code_mode_seats names this seat, but CLAUDE_CODE_EXPERIMENTAL_CODE_MODE is not set"),
-                );
-            } else {
-                rec.insert("code_mode".into(), json!("n/a"));
-            }
+    let Some(ch) = non_empty(rec, "config_home") else {
+        return Err(if opted { dot_obj("unknown", "record names no config home", None) } else { unset("") });
+    };
+    match read_settings_summary(&Path::new(ch).join("settings.json")) {
+        Ok(Some(summary)) => {
+            if summary.code_mode_env { Ok(()) } else { Err(unset("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE is not set")) }
         }
-        Ok(None) => {
-            if opted {
-                rec.insert("code_mode".into(), json!(false));
-                rec.insert(
-                    "code_mode_why".into(),
-                    json!("settings.json absent; CLAUDE_CODE_EXPERIMENTAL_CODE_MODE not set"),
-                );
-            } else {
-                rec.insert("code_mode".into(), json!("n/a"));
-            }
-        }
-        Err(why) => {
-            rec.insert("code_mode_why".into(), json!(format!("settings.json unreadable: {why}")));
-        }
+        Ok(None) => Err(unset("settings.json is absent")),
+        Err(why) => Err(dot_obj("unknown", format!("settings.json unreadable: {why}"), None)),
     }
+}
+
+/// The dot of a seat with Code Mode set: what its conversation's newest own call says. A call from before the program
+/// started says nothing about this one.
+fn code_mode_talk(talk: Option<&Result<TranscriptRulesHit, String>>, started_at: Option<f64>, now: f64) -> Value {
+    let hit = match talk {
+        Some(Ok(hit)) => hit,
+        Some(Err(why)) => return dot_obj("unknown", format!("transcript unreadable: {why}"), None),
+        None => return dot_obj("unknown", "no readable transcript for this seat", None),
+    };
+    match hit.call.filter(|c| started_at.is_none_or(|at| c.at >= at)) {
+        // Just started: nothing to judge, and not a fault that keeps it from being ready.
+        None => dot_obj("n/a", "no call seen since its start", None),
+        Some(c) if c.repl => dot_obj("trusted", format!("used {} ago", crate::render::ago_words(age_since(now, c.at))), None),
+        Some(_) => dot_obj("disagree", "Code Mode is set, this conversation does not use it", None),
+    }
+}
+
+/// The newest call the main conversation made itself: whether it was a Code Mode script's (or the wait on one), and when.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OwnCall {
+    repl: bool,
+    at: f64,
+}
+
+/// The newest [`OwnCall`] in these transcript lines. Calls a script makes inside (ids `repl_`), side chains and virtual
+/// rows are not the conversation's own; the resume notice that pins a session off counts as an ordinary call.
+fn newest_own_call(bytes: &[u8]) -> Option<OwnCall> {
+    bytes.rsplit(|&b| b == b'\n').find_map(|line| {
+        let text = std::str::from_utf8(line).ok()?;
+        if !text.contains("\"tool_use\"") && !text.contains(transcript::CODE_MODE_OFF_NOTE) {
+            return None;
+        }
+        let row: Value = serde_json::from_str(text).ok()?;
+        if ["isSidechain", "isVirtual"].iter().any(|k| row.get(*k) == Some(&Value::Bool(true))) {
+            return None;
+        }
+        let repl = match row.get("type").and_then(Value::as_str)? {
+            "system" if row.get("content").and_then(Value::as_str).is_some_and(|c| c.contains(transcript::CODE_MODE_OFF_NOTE)) => false,
+            "assistant" => {
+                let call = row.pointer("/message/content")?.as_array()?.iter().rev().find(|b| {
+                    b.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && !b.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("repl_"))
+                })?;
+                let name = call.get("name").and_then(Value::as_str)?;
+                name == "Poll" || transcript::REPL_TOOLS.contains(&name)
+            }
+            _ => return None,
+        };
+        let at = UtcTimestamp::parse_iso_utc(row.get("timestamp")?.as_str()?)?.as_unix_f64();
+        Some(OwnCall { repl, at })
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1146,12 +1452,34 @@ struct TranscriptRulesHit {
     after_compaction: bool,
     over_window: bool,
     mtime_s: Option<f64>,
+    call: Option<OwnCall>,
+}
+
+#[derive(Clone)]
+struct IncrementalRulesCursor {
+    offset: u64,
+    head_mark: Vec<u8>,
+    tail_mark: Vec<u8>,
+    found_mask: Vec<bool>,
+    after_compaction: bool,
+    cut: bool,
+    call: Option<OwnCall>,
+}
+
+#[derive(Clone)]
+struct TranscriptRulesEntry {
+    tick: u64,
+    stamp: Option<FileStamp>,
+    dev: u64,
+    ino: u64,
+    inc: Option<IncrementalRulesCursor>,
+    hit: TranscriptRulesHit,
 }
 
 #[derive(Default)]
 struct TranscriptRulesCache {
     tick: u64,
-    entries: HashMap<(PathBuf, u64), (u64, FileStamp, TranscriptRulesHit)>,
+    entries: HashMap<(PathBuf, u64), TranscriptRulesEntry>,
 }
 
 static TRANSCRIPT_RULES_CACHE: OnceLock<Mutex<TranscriptRulesCache>> = OnceLock::new();
@@ -1163,16 +1491,66 @@ fn transcript_rules_cache() -> &'static Mutex<TranscriptRulesCache> {
             let r = Reading::new(
                 "console.roster.transcript_rules_cache",
                 "roster.rs:TRANSCRIPT_RULES_CACHE",
-                "stat-keyed transcript always-on rules presence cache",
+                "stat- and append-cursor-keyed transcript always-on rules presence cache",
             )
             .bound(TRANSCRIPT_RULES_CACHE_MAX);
             let Some(held) = TRANSCRIPT_RULES_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
+                return Some(vec![r.entries(0).bytes(0)]);
             };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c
+                    .entries
+                    .iter()
+                    .map(|((p, _), e)| {
+                        let inc_b = e.inc.as_ref().map_or(0, |ic| {
+                            ic.head_mark.capacity() + ic.tail_mark.capacity() + ic.found_mask.capacity()
+                        });
+                        (p.as_os_str().len() + inc_b + 160) as u64
+                    })
+                    .sum();
+                r.entries(c.entries.len()).bytes(bytes).estimate()
+            })])
         });
         Mutex::new(TranscriptRulesCache::default())
     })
+}
+
+fn read_mark_at(file: &mut fs::File, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn scan_chunk_into_mask(chunk: &[u8], expected: &[String], mask: &mut [bool]) {
+    if chunk.is_empty() || mask.iter().all(|&b| b) {
+        return;
+    }
+    let text = String::from_utf8_lossy(chunk);
+    for (slot, id) in mask.iter_mut().zip(expected.iter()) {
+        if !*slot && has_injected_rule_id(&text, id) {
+            *slot = true;
+        }
+    }
+}
+
+fn store_transcript_rules_entry(key: (PathBuf, u64), mut entry: TranscriptRulesEntry) {
+    if let Ok(mut c) = transcript_rules_cache().lock() {
+        if !c.entries.contains_key(&key) {
+            while c.entries.len() >= TRANSCRIPT_RULES_CACHE_MAX {
+                let Some(oldest) = c.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                c.entries.remove(&oldest);
+            }
+        }
+        c.tick = c.tick.wrapping_add(1);
+        entry.tick = c.tick;
+        c.entries.insert(key, entry);
+    }
 }
 
 fn ids_hash(ids: &[String]) -> u64 {
@@ -1246,26 +1624,15 @@ fn resolve_seat_transcript(rec: &Map<String, Value>, session: &str, user_home: O
         return None;
     }
     if rec.get("harness").and_then(Value::as_str) == Some("vendor-cli") {
-        match crate::seat_culture::vendor_cli_word(rec) {
-            Some("agy") => {
-                let home = crate::seat_culture::effective_home(rec, user_home)?;
-                let p = home
-                    .join(".gemini/antigravity-cli/brain")
-                    .join(session)
-                    .join(".system_generated/logs/transcript.jsonl");
-                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
-                    return Some(p);
-                }
+        if crate::seat_culture::vendor_cli_word(rec) == Some("agy") {
+            let home = crate::seat_culture::effective_home(rec, user_home)?;
+            let p = home
+                .join(".gemini/antigravity-cli/brain")
+                .join(session)
+                .join(".system_generated/logs/transcript.jsonl");
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+                return Some(p);
             }
-            Some("devin") => {
-                let data = crate::seat_culture::launch_dir(rec, "XDG_DATA_HOME")
-                    .or_else(|| crate::seat_culture::effective_home(rec, user_home).map(|h| h.join(".local/share")))?;
-                let p = data.join("devin/cli/transcripts").join(format!("{session}.json"));
-                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
-                    return Some(p);
-                }
-            }
-            _ => {}
         }
         return None;
     }
@@ -1278,18 +1645,221 @@ fn resolve_seat_transcript(rec: &Map<String, Value>, session: &str, user_home: O
     transcript::newest_transcript(ch, session)
 }
 
+#[derive(Clone)]
+struct PackedRulesEntry {
+    tick: u64,
+    stamp: FileStamp,
+    cut: bool,
+    after_compaction: bool,
+    found_ids: BTreeSet<String>,
+    mtime_s: Option<f64>,
+}
+
+#[derive(Default)]
+struct PackedRulesCache {
+    tick: u64,
+    entries: HashMap<PathBuf, PackedRulesEntry>,
+}
+
+static PACKED_RULES_CACHE: OnceLock<Mutex<PackedRulesCache>> = OnceLock::new();
+
+fn packed_rules_cache() -> &'static Mutex<PackedRulesCache> {
+    PACKED_RULES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "console.roster.packed_rules_cache",
+                "roster.rs:PACKED_RULES_CACHE",
+                "rule-set-independent stat-keyed packed (.jsonl.zst) injected-rule-id summary cache",
+            )
+            .bound(PACKED_RULES_CACHE_MAX);
+            let Some(held) = PACKED_RULES_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c
+                    .entries
+                    .iter()
+                    .map(|(p, e)| {
+                        let ids_b: usize = e.found_ids.iter().map(|s| s.capacity() + 24).sum();
+                        (p.as_os_str().len() + ids_b + 128) as u64
+                    })
+                    .sum();
+                r.entries(c.entries.len()).bytes(bytes).estimate()
+            })])
+        });
+        Mutex::new(PackedRulesCache::default())
+    })
+}
+
+fn is_standard_rule_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn extract_injected_rule_ids(text: &str, mut on_id: impl FnMut(&str)) {
+    let bytes = text.as_bytes();
+    for tag in ["PREMISE", "MOVE", "PRIOR", "LEXICON", "REF"] {
+        let mut off = 0usize;
+        while let Some(rel) = text[off..].find(tag) {
+            let pos = off + rel;
+            let preceded_ok = pos == 0 || !(bytes[pos - 1].is_ascii_uppercase() || bytes[pos - 1] == b'_');
+            let mut p = pos + tag.len();
+            if preceded_ok {
+                let max_prefix = (p + 32).min(bytes.len());
+                while p < max_prefix && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                // Optional numeric weight (e.g. `PRIOR 0.90 id:`), only skipped when followed by whitespace.
+                let num_start = p;
+                while p < max_prefix && (bytes[p].is_ascii_digit() || bytes[p] == b'.') {
+                    p += 1;
+                }
+                if p > num_start && p < max_prefix && bytes[p].is_ascii_whitespace() {
+                    while p < max_prefix && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                } else {
+                    p = num_start;
+                }
+                let id_start = p;
+                let max_id = (id_start + 128).min(bytes.len());
+                while p < max_id && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'-' | b'_' | b'.')) {
+                    p += 1;
+                }
+                if p > id_start && bytes.get(p) == Some(&b':') {
+                    on_id(&text[id_start..p]);
+                }
+            }
+            off = pos + tag.len();
+        }
+    }
+}
+
+/// Stream a packed (`.jsonl.zst`) transcript without allocating a 16 MiB tail buffer or populating
+/// `PACKED_TAIL_CACHE`, retaining only the set of injected rule IDs present after the newest
+/// `compact_boundary` inside the final `TRANSCRIPT_RULES_MAX_BYTES` window.
+fn scan_packed_transcript_ids(path: &Path) -> Result<(bool, bool, BTreeSet<String>), String> {
+    let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut line_oversized = false;
+    let mut last_cb_end: Option<u64> = None;
+    let mut rule_offsets: HashMap<String, u64> = HashMap::new();
+
+    let scan_ids = |raw: &[u8], end_off: u64, offsets: &mut HashMap<String, u64>| {
+        let text = String::from_utf8_lossy(raw);
+        extract_injected_rule_ids(&text, |id| {
+            if let Some(slot) = offsets.get_mut(id) {
+                if end_off > *slot {
+                    *slot = end_off;
+                }
+            } else {
+                if offsets.len() >= PACKED_STREAM_MAX_IDS {
+                    let keep_after = end_off.saturating_sub(TRANSCRIPT_RULES_MAX_BYTES);
+                    offsets.retain(|_, off| *off >= keep_after);
+                    if offsets.len() >= PACKED_STREAM_MAX_IDS {
+                        if let Some(oldest) = offsets.iter().min_by_key(|(_, off)| **off).map(|(k, _)| k.clone()) {
+                            offsets.remove(&oldest);
+                        }
+                    }
+                }
+                offsets.insert(id.to_owned(), end_off);
+            }
+        });
+    };
+
+    let finish_line = |buf: &mut Vec<u8>,
+                       oversized: &mut bool,
+                       line_end: u64,
+                       last_cb: &mut Option<u64>,
+                       offsets: &mut HashMap<String, u64>| {
+        if !buf.is_empty() {
+            if !*oversized && buf.windows(b"compact_boundary".len()).any(|w| w == b"compact_boundary") {
+                if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(buf) {
+                    if transcript::compact_boundary(&obj).is_some() {
+                        *last_cb = Some(line_end);
+                    }
+                }
+            }
+            scan_ids(buf, line_end, offsets);
+            buf.clear();
+        }
+        *oversized = false;
+    };
+
+    let total_len = transcript::stream_chunks(path, |chunk_off, chunk| {
+        let mut cursor = 0usize;
+        while cursor < chunk.len() {
+            if let Some(rel_nl) = chunk[cursor..].iter().position(|&b| b == b'\n') {
+                let seg = &chunk[cursor..cursor + rel_nl];
+                let line_end = chunk_off + (cursor + rel_nl) as u64;
+                if line_buf.len().saturating_add(seg.len()) <= PACKED_STREAM_LINE_CAP {
+                    line_buf.extend_from_slice(seg);
+                    finish_line(&mut line_buf, &mut line_oversized, line_end, &mut last_cb_end, &mut rule_offsets);
+                } else {
+                    line_oversized = true;
+                    line_buf.extend_from_slice(&seg[..seg.len().min(PACKED_STREAM_LINE_CAP.saturating_sub(line_buf.len()))]);
+                    scan_ids(&line_buf, line_end, &mut rule_offsets);
+                    scan_ids(seg, line_end, &mut rule_offsets);
+                    line_buf.clear();
+                    line_oversized = false;
+                }
+                cursor += rel_nl + 1;
+            } else {
+                let seg = &chunk[cursor..];
+                if line_buf.len().saturating_add(seg.len()) <= PACKED_STREAM_LINE_CAP {
+                    line_buf.extend_from_slice(seg);
+                } else {
+                    let flush_end = chunk_off + chunk.len() as u64;
+                    line_oversized = true;
+                    scan_ids(&line_buf, flush_end, &mut rule_offsets);
+                    let carry = line_buf.len().min(PACKED_STREAM_OVERLAP);
+                    let mut next = Vec::with_capacity(carry + seg.len().min(PACKED_STREAM_LINE_CAP));
+                    next.extend_from_slice(&line_buf[line_buf.len() - carry..]);
+                    next.extend_from_slice(seg);
+                    if next.len() > PACKED_STREAM_LINE_CAP {
+                        scan_ids(&next, flush_end, &mut rule_offsets);
+                        let keep = next.len().min(PACKED_STREAM_OVERLAP);
+                        line_buf.clear();
+                        line_buf.extend_from_slice(&next[next.len() - keep..]);
+                    } else {
+                        line_buf = next;
+                    }
+                }
+                break;
+            }
+        }
+    })
+    .map_err(|e| e.to_string())?;
+
+    if !line_buf.is_empty() {
+        finish_line(&mut line_buf, &mut line_oversized, total_len, &mut last_cb_end, &mut rule_offsets);
+    }
+
+    let cut = total_len > TRANSCRIPT_RULES_MAX_BYTES;
+    let window_start = total_len.saturating_sub(TRANSCRIPT_RULES_MAX_BYTES);
+    let after_compaction = last_cb_end.is_some_and(|off| off >= window_start);
+    let cutoff = if after_compaction { last_cb_end.unwrap_or(window_start) } else { window_start };
+    let found_ids: BTreeSet<String> = rule_offsets
+        .into_iter()
+        .filter(|(_, off)| *off >= cutoff)
+        .map(|(id, _)| id)
+        .collect();
+    Ok((cut, after_compaction, found_ids))
+}
+
 fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptRulesHit, String> {
     let stamp = settled_file_stamp(path);
     let key_hash = ids_hash(expected);
+    let key = (path.to_path_buf(), key_hash);
     if let Some(st) = stamp {
         if let Ok(mut c) = transcript_rules_cache().lock() {
-            let key = (path.to_path_buf(), key_hash);
-            if c.entries.get(&key).is_some_and(|(_, s, _)| *s == st) {
+            if c.entries.get(&key).is_some_and(|e| e.stamp == Some(st)) {
                 c.tick = c.tick.wrapping_add(1);
                 let tick = c.tick;
                 if let Some(entry) = c.entries.get_mut(&key) {
-                    entry.0 = tick;
-                    return Ok(entry.2);
+                    entry.tick = tick;
+                    return Ok(entry.hit);
                 }
             }
         }
@@ -1307,16 +1877,201 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
     let packed = transcript::is_packed(path);
     let is_jsonl = packed || path.extension().and_then(|s| s.to_str()) == Some("jsonl");
 
+    // Streaming rule-set-independent fast path for packed (`.jsonl.zst`) transcripts: never allocates
+    // 16 MiB or pins 4 MiB windows in `PACKED_TAIL_CACHE`, and reuses extracted IDs across rule-set changes.
+    if packed && expected.iter().all(|id| is_standard_rule_id(id)) {
+        if let Some(st) = stamp {
+            if let Ok(mut c) = packed_rules_cache().lock() {
+                if c.entries.get(path).is_some_and(|e| e.stamp == st) {
+                    c.tick = c.tick.wrapping_add(1);
+                    let tick = c.tick;
+                    if let Some(entry) = c.entries.get_mut(path) {
+                        entry.tick = tick;
+                        let found = expected.iter().filter(|id| entry.found_ids.contains(id.as_str())).count();
+                        let hit = TranscriptRulesHit {
+                            found,
+                            after_compaction: entry.after_compaction,
+                            over_window: entry.cut && !entry.after_compaction && found == 0,
+                            mtime_s: entry.mtime_s,
+                            // A packed conversation is over: its calls say nothing about an agent at work.
+                            call: None,
+                        };
+                        return Ok(hit);
+                    }
+                }
+            }
+        }
+        let (cut, after_compaction, found_ids) = scan_packed_transcript_ids(path)?;
+        let found = expected.iter().filter(|id| found_ids.contains(id.as_str())).count();
+        let hit = TranscriptRulesHit {
+            found,
+            after_compaction,
+            over_window: cut && !after_compaction && found == 0,
+            mtime_s,
+            call: None,
+        };
+        if let Some(st) = stamp.filter(|st| settled_file_stamp(path) == Some(*st)) {
+            if let Ok(mut c) = packed_rules_cache().lock() {
+                if !c.entries.contains_key(path) {
+                    while c.entries.len() >= PACKED_RULES_CACHE_MAX {
+                        let Some(oldest) = c.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                            break;
+                        };
+                        c.entries.remove(&oldest);
+                    }
+                }
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                c.entries.insert(
+                    path.to_path_buf(),
+                    PackedRulesEntry { tick, stamp: st, cut, after_compaction, found_ids, mtime_s },
+                );
+            }
+            store_transcript_rules_entry(
+                key,
+                TranscriptRulesEntry {
+                    tick: 0,
+                    stamp: Some(st),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    inc: None,
+                    hit,
+                },
+            );
+        }
+        return Ok(hit);
+    }
+
+    if !packed && is_jsonl {
+        let cached = transcript_rules_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.entries.get(&key).cloned());
+        if let Some(prev) = cached {
+            if let Some(inc) = prev.inc.filter(|ic| ic.found_mask.len() == expected.len()) {
+                let mut file = open_read(path).map_err(|e| e.to_string())?;
+                let fmeta = file.metadata().map_err(|e| e.to_string())?;
+                let (dev, ino, flen) = (fmeta.dev(), fmeta.ino(), fmeta.len());
+                if dev == prev.dev
+                    && ino == prev.ino
+                    && flen >= inc.offset
+                    && flen.saturating_sub(inc.offset) <= TRANSCRIPT_RULES_MAX_BYTES
+                {
+                    let head_ok = read_mark_at(&mut file, 0, inc.head_mark.len())
+                        .ok()
+                        .is_some_and(|b| b == inc.head_mark);
+                    let tail_start = inc.offset.saturating_sub(inc.tail_mark.len() as u64);
+                    let tail_ok = head_ok
+                        && read_mark_at(&mut file, tail_start, inc.tail_mark.len())
+                            .ok()
+                            .is_some_and(|b| b == inc.tail_mark);
+                    if tail_ok {
+                        let to_read = flen.saturating_sub(inc.offset);
+                        let mut delta = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
+                        if to_read > 0 {
+                            file.seek(SeekFrom::Start(inc.offset)).map_err(|e| e.to_string())?;
+                            (&file).take(to_read).read_to_end(&mut delta).map_err(|e| e.to_string())?;
+                        }
+                        let complete_end = delta.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                        let complete = &delta[..complete_end];
+                        let trailing = &delta[complete_end..];
+
+                        let mut comm_mask = inc.found_mask;
+                        let mut comm_after = inc.after_compaction;
+                        let mut comm_cut = inc.cut;
+                        if let Some(cb_rel) = find_last_compact_boundary_offset(complete) {
+                            comm_mask.fill(false);
+                            comm_after = true;
+                            comm_cut = false;
+                            scan_chunk_into_mask(&complete[cb_rel..], expected, &mut comm_mask);
+                        } else {
+                            scan_chunk_into_mask(complete, expected, &mut comm_mask);
+                        }
+
+                        let mut view_mask = comm_mask.clone();
+                        let mut view_after = comm_after;
+                        let mut view_cut = comm_cut;
+                        if !trailing.is_empty() {
+                            if let Some(cb_rel) = find_last_compact_boundary_offset(trailing) {
+                                view_mask.fill(false);
+                                view_after = true;
+                                view_cut = false;
+                                scan_chunk_into_mask(&trailing[cb_rel..], expected, &mut view_mask);
+                            } else {
+                                scan_chunk_into_mask(trailing, expected, &mut view_mask);
+                            }
+                        }
+
+                        let found = view_mask.iter().filter(|&&b| b).count();
+                        let comm_call = newest_own_call(complete).or(inc.call);
+                        let hit = TranscriptRulesHit {
+                            call: newest_own_call(trailing).or(comm_call),
+                            found,
+                            after_compaction: view_after,
+                            over_window: view_cut && !view_after && found == 0,
+                            mtime_s,
+                        };
+                        let new_offset = inc.offset.saturating_add(complete_end as u64);
+                        let new_head = if inc.head_mark.len() == TRANSCRIPT_RULES_MARK_BYTES {
+                            inc.head_mark
+                        } else {
+                            let hlen = (new_offset as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+                            read_mark_at(&mut file, 0, hlen).unwrap_or_default()
+                        };
+                        let new_tail = if complete_end == 0 {
+                            inc.tail_mark
+                        } else if complete_end >= TRANSCRIPT_RULES_MARK_BYTES {
+                            complete[complete_end - TRANSCRIPT_RULES_MARK_BYTES..complete_end].to_vec()
+                        } else {
+                            let tlen = (new_offset as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+                            read_mark_at(&mut file, new_offset.saturating_sub(tlen as u64), tlen).unwrap_or_default()
+                        };
+                        let verified_stamp = stamp.filter(|st| settled_file_stamp(path) == Some(*st));
+                        store_transcript_rules_entry(
+                            key,
+                            TranscriptRulesEntry {
+                                tick: 0,
+                                stamp: verified_stamp,
+                                dev,
+                                ino,
+                                inc: Some(IncrementalRulesCursor {
+                                    offset: new_offset,
+                                    head_mark: new_head,
+                                    tail_mark: new_tail,
+                                    found_mask: comm_mask,
+                                    after_compaction: comm_after,
+                                    cut: comm_cut,
+                                    call: comm_call,
+                                }),
+                                hit,
+                            },
+                        );
+                        return Ok(hit);
+                    }
+                }
+            }
+        }
+    }
+
     let mut chosen_bytes: Vec<u8> = Vec::new();
+    let mut chosen_start: u64 = 0;
+    let mut chosen_dev: u64 = meta.dev();
+    let mut chosen_ino: u64 = meta.ino();
     let mut cut = false;
     let mut cb_off: Option<usize> = None;
+    let mut call: Option<OwnCall> = None;
 
-    for &step in &TRANSCRIPT_RULES_STEPS {
-        let (buf, was_cut) = if packed {
-            transcript::tail(path, step).map_err(|e| e.to_string())?
+    // A packed one is decoded from its first byte whatever is asked, so it is asked once, for the most.
+    for &step in &TRANSCRIPT_RULES_STEPS[if packed { TRANSCRIPT_RULES_STEPS.len() - 1 } else { 0 }..] {
+        let (buf, was_cut, start_off) = if packed {
+            let (b, c) = transcript::tail(path, step).map_err(|e| e.to_string())?;
+            (b, c, 0u64)
         } else {
             let mut file = open_read(path).map_err(|e| e.to_string())?;
-            let flen = file.metadata().map_err(|e| e.to_string())?.len();
+            let fmeta = file.metadata().map_err(|e| e.to_string())?;
+            chosen_dev = fmeta.dev();
+            chosen_ino = fmeta.ino();
+            let flen = fmeta.len();
             let start = flen.saturating_sub(step);
             if start > 0 {
                 file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
@@ -1327,13 +2082,15 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
             if b.len() as u64 >= fleetd_infra::fs::COLD_FADVISE_BYTES {
                 fleetd_infra::fs::fadvise_dontneed_range(&file, start, b.len() as u64);
             }
-            (b, start > 0)
+            (b, start > 0, start)
         };
         let found_cb = if is_jsonl { find_last_compact_boundary_offset(&buf) } else { None };
         chosen_bytes = buf;
+        chosen_start = start_off;
         cut = was_cut;
         cb_off = found_cb;
-        if found_cb.is_some() || !was_cut {
+        call = newest_own_call(&chosen_bytes);
+        if !was_cut || (found_cb.is_some() && call.is_some()) {
             break;
         }
     }
@@ -1342,45 +2099,133 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
         Some(off) => &chosen_bytes[off..],
         None => &chosen_bytes[..],
     };
-    let text = String::from_utf8_lossy(slice);
-    let found = expected.iter().filter(|id| has_injected_rule_id(&text, id)).count();
+    let mut view_mask = vec![false; expected.len()];
+    scan_chunk_into_mask(slice, expected, &mut view_mask);
+    let found = view_mask.iter().filter(|&&b| b).count();
     let hit = TranscriptRulesHit {
         found,
         after_compaction: cb_off.is_some(),
         over_window: cut && cb_off.is_none() && found == 0,
         mtime_s,
+        call,
     };
 
-    if let Some(st) = stamp {
-        if settled_file_stamp(path) == Some(st) {
-            if let Ok(mut c) = transcript_rules_cache().lock() {
-                while c.entries.len() >= TRANSCRIPT_RULES_CACHE_MAX {
-                    let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
-                        break;
-                    };
-                    c.entries.remove(&oldest);
-                }
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                c.entries.insert((path.to_path_buf(), key_hash), (tick, st, hit));
-            }
-        }
+    let inc = if !packed && is_jsonl {
+        let complete_end = chosen_bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let safe_end = chosen_start.saturating_add(complete_end as u64);
+        let (comm_mask, comm_after, comm_cut) = if complete_end == chosen_bytes.len() {
+            (view_mask, cb_off.is_some(), cut)
+        } else {
+            let comm_cb = find_last_compact_boundary_offset(&chosen_bytes[..complete_end]);
+            let comm_slice = match comm_cb {
+                Some(off) => &chosen_bytes[off..complete_end],
+                None => &chosen_bytes[..complete_end],
+            };
+            let mut m = vec![false; expected.len()];
+            scan_chunk_into_mask(comm_slice, expected, &mut m);
+            (m, comm_cb.is_some(), cut && comm_cb.is_none())
+        };
+        let head_len = (safe_end as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+        let tail_len = (safe_end as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+        let head_tail = if chosen_start == 0 {
+            Some((
+                chosen_bytes[..head_len].to_vec(),
+                chosen_bytes[complete_end - tail_len..complete_end].to_vec(),
+            ))
+        } else if let Ok(mut file) = open_read(path) {
+            let head = read_mark_at(&mut file, 0, head_len).ok();
+            let tail = if complete_end >= tail_len {
+                Some(chosen_bytes[complete_end - tail_len..complete_end].to_vec())
+            } else {
+                read_mark_at(&mut file, safe_end.saturating_sub(tail_len as u64), tail_len).ok()
+            };
+            head.zip(tail)
+        } else {
+            None
+        };
+        head_tail.map(|(head_mark, tail_mark)| IncrementalRulesCursor {
+            offset: safe_end,
+            head_mark,
+            tail_mark,
+            found_mask: comm_mask,
+            after_compaction: comm_after,
+            cut: comm_cut,
+            call: newest_own_call(&chosen_bytes[..complete_end]),
+        })
+    } else {
+        None
+    };
+
+    let verified_stamp = stamp.filter(|st| settled_file_stamp(path) == Some(*st));
+    if verified_stamp.is_some() || inc.is_some() {
+        store_transcript_rules_entry(
+            key,
+            TranscriptRulesEntry {
+                tick: 0,
+                stamp: verified_stamp,
+                dev: chosen_dev,
+                ino: chosen_ino,
+                inc,
+                hit,
+            },
+        );
     }
     Ok(hit)
+}
+
+/// Moves when the reading rules above change: a kept answer of another reader is no answer.
+const RULES_READER: u64 = 2;
+
+/// One transcript's answer as the kept read of the agents carries it: path, the asked ids' hash, the file's stamp (dev,
+/// ino, len, mtime, ctime), found, after compaction, over the window, written at, newest own call (in Code Mode, when).
+type KeptRules = (String, u64, (u64, u64, u64, i64, i64, i64, i64), usize, bool, bool, Option<f64>, Option<(bool, f64)>);
+
+/// The answers held for settled files, for the next front (http.rs keep_seats): a packed transcript never changes, and
+/// decoding every one again took most of the first read after a start.
+pub(crate) fn rules_kept() -> Value {
+    let Ok(cache) = transcript_rules_cache().lock() else { return Value::Null };
+    let rows: Vec<KeptRules> = cache
+        .entries
+        .iter()
+        .filter_map(|((path, ids), e)| {
+            let s = e.stamp?;
+            let stamp = (s.dev, s.ino, s.len, s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec);
+            Some((path.to_str()?.to_owned(), *ids, stamp, e.hit.found, e.hit.after_compaction, e.hit.over_window, e.hit.mtime_s, e.hit.call.map(|c| (c.repl, c.at))))
+        })
+        .collect();
+    json!({"reader": RULES_READER, "rows": rows})
+}
+
+pub(crate) fn rules_held() -> bool { transcript_rules_cache().lock().is_ok_and(|c| !c.entries.is_empty()) }
+
+/// Hold what the last front read. Each answer counts only while its file has the very stamp it was read at
+/// (scan_transcript_rules); one that does not parse is as if absent.
+pub(crate) fn hold_kept_rules(kept: &Value) {
+    if kept.get("reader").and_then(Value::as_u64) != Some(RULES_READER) { return; }
+    for row in kept.get("rows").and_then(Value::as_array).into_iter().flatten() {
+        let Ok((path, ids, s, found, after_compaction, over_window, mtime_s, call)) = serde_json::from_value::<KeptRules>(row.clone()) else { continue };
+        let stamp = FileStamp { dev: s.0, ino: s.1, len: s.2, mtime: s.3, mtime_nsec: s.4, ctime: s.5, ctime_nsec: s.6 };
+        let call = call.map(|(repl, at)| OwnCall { repl, at });
+        let hit = TranscriptRulesHit { found, after_compaction, over_window, mtime_s, call };
+        store_transcript_rules_entry((PathBuf::from(path), ids), TranscriptRulesEntry { tick: 0, stamp: Some(stamp), dev: s.0, ino: s.1, inc: None, hit });
+    }
 }
 
 fn check_rules_from_transcript(
     rec: &Map<String, Value>,
     session: &str,
-    user_home: Option<&Path>,
+    talk: Option<&Result<TranscriptRulesHit, String>>,
     expected: &[String],
     now: f64,
 ) -> Value {
     let total = expected.len();
-    let Some(path) = resolve_seat_transcript(rec, session, user_home) else {
+    if rec.get("harness").and_then(Value::as_str) == Some("vendor-cli") && crate::seat_culture::vendor_cli_word(rec) == Some("devin") {
+        return check_rules_from_devin_talk(rec, session, expected, now);
+    }
+    let Some(talk) = talk else {
         return dot_obj("unknown", "no readable transcript for this seat", None);
     };
-    match scan_transcript_rules(&path, expected) {
+    match talk {
         Ok(hit) => {
             let age = hit.mtime_s.map(|t| age_since(now, t));
             if hit.over_window {
@@ -1392,17 +2237,239 @@ fn check_rules_from_transcript(
             }
             let suffix = if hit.after_compaction { " since compaction" } else { "" };
             let reading = format!("{} of {total} rules in transcript{suffix}", hit.found);
-            let verdict = if hit.found >= total {
-                "trusted"
-            } else if hit.found == 0 {
-                "disagree"
-            } else {
-                "partial"
-            };
-            dot_obj(verdict, reading, age)
+            dot_obj(rules_verdict(hit.found, total), reading, age)
         }
         Err(why) => dot_obj("unknown", format!("transcript unreadable: {why}"), None),
     }
+}
+
+fn rules_verdict(found: usize, total: usize) -> &'static str {
+    if found >= total {
+        "trusted"
+    } else if found == 0 {
+        "disagree"
+    } else {
+        "partial"
+    }
+}
+
+#[derive(Clone)]
+struct DevinRulesEntry {
+    tick: u64,
+    known: fleetd_seats::devinstore::LiveTalkKnown,
+    found_mask: Vec<bool>,
+    newest_at: i64,
+    nodes_walked: usize,
+    bytes_walked: usize,
+    cut: bool,
+}
+
+#[derive(Default)]
+struct DevinRulesCache {
+    tick: u64,
+    entries: HashMap<(PathBuf, String, u64), DevinRulesEntry>,
+}
+
+static DEVIN_RULES_CACHE: OnceLock<Mutex<DevinRulesCache>> = OnceLock::new();
+
+fn devin_rules_cache() -> &'static Mutex<DevinRulesCache> {
+    DEVIN_RULES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "console.roster.devin_rules_cache",
+                "roster.rs:DEVIN_RULES_CACHE",
+                "head-cursor-keyed Devin live-talk always-on rules cache",
+            )
+            .bound(DEVIN_RULES_CACHE_MAX);
+            let Some(held) = DEVIN_RULES_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c
+                    .entries
+                    .iter()
+                    .map(|((p, s, _), e)| (p.as_os_str().len() + s.capacity() + e.found_mask.capacity() + 128) as u64)
+                    .sum();
+                r.entries(c.entries.len()).bytes(bytes).estimate()
+            })])
+        });
+        Mutex::new(DevinRulesCache::default())
+    })
+}
+
+fn store_devin_rules_entry(key: (PathBuf, String, u64), mut entry: DevinRulesEntry) {
+    if let Ok(mut c) = devin_rules_cache().lock() {
+        if !c.entries.contains_key(&key) {
+            while c.entries.len() >= DEVIN_RULES_CACHE_MAX {
+                let Some(oldest) = c.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                c.entries.remove(&oldest);
+            }
+        }
+        c.tick = c.tick.wrapping_add(1);
+        entry.tick = c.tick;
+        c.entries.insert(key, entry);
+    }
+}
+
+fn evict_devin_rules_entry(key: &(PathBuf, String, u64)) {
+    if let Ok(mut c) = devin_rules_cache().lock() {
+        c.entries.remove(key);
+    }
+}
+
+/// A running Devin has no transcript file (it is written at exit): its rules are counted in the live store.
+fn check_rules_from_devin_talk(rec: &Map<String, Value>, session: &str, expected: &[String], now: f64) -> Value {
+    let total = expected.len();
+    if !transcript::session_id(session) {
+        return dot_obj("unknown", "seat record names no session", None);
+    }
+    let Some(store_path) = fleetd_seats::devinstore::store_of(rec) else {
+        return dot_obj("unknown", "live talk unreadable: its record names no Devin data home", None);
+    };
+    let key = (store_path, session.to_owned(), ids_hash(expected));
+    let prev = devin_rules_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.entries.get(&key).cloned())
+        .filter(|e| e.found_mask.len() == total);
+    let prev_known = prev.as_ref().map(|e| e.known);
+    let max_bytes = TRANSCRIPT_RULES_MAX_BYTES as usize;
+
+    let mut mask = vec![false; total];
+    let step = match fleetd_seats::devinstore::live_talk_since(rec, session, DEVIN_TALK_MAX_NODES, max_bytes, prev_known, |said| {
+        scan_chunk_into_mask(said.as_bytes(), expected, &mut mask);
+        !mask.iter().all(|&b| b)
+    }) {
+        Ok(step) => step,
+        Err(why) => {
+            evict_devin_rules_entry(&key);
+            return dot_obj("unknown", format!("live talk unreadable: {why}"), None);
+        }
+    };
+
+    let (final_mask, newest_at, cut) = if step.unchanged {
+        let cached = prev.as_ref().expect("unchanged implies cached entry");
+        if let Ok(mut c) = devin_rules_cache().lock() {
+            c.tick = c.tick.wrapping_add(1);
+            let tick = c.tick;
+            if let Some(entry) = c.entries.get_mut(&key) {
+                entry.tick = tick;
+            }
+        }
+        (cached.found_mask.clone(), cached.newest_at, cached.cut)
+    } else if step.reached_known {
+        let cached = prev.as_ref().expect("reached_known implies cached entry");
+        let all_in_delta = mask.iter().all(|&b| b);
+        let merged_nodes = cached.nodes_walked.saturating_add(step.nodes_walked);
+        let merged_bytes = cached.bytes_walked.saturating_add(step.bytes_walked);
+        if all_in_delta {
+            let known = fleetd_seats::devinstore::LiveTalkKnown {
+                ino: step.ino,
+                head: step.head,
+                head_at: step.head_at,
+                head_hash: step.head_hash,
+            };
+            store_devin_rules_entry(
+                key,
+                DevinRulesEntry {
+                    tick: 0,
+                    known,
+                    found_mask: mask.clone(),
+                    newest_at: step.newest_at,
+                    nodes_walked: step.nodes_walked,
+                    bytes_walked: step.bytes_walked,
+                    cut: false,
+                },
+            );
+            (mask, step.newest_at, false)
+        } else if !cached.cut && merged_nodes <= DEVIN_TALK_MAX_NODES && merged_bytes <= max_bytes {
+            for (dst, &src) in mask.iter_mut().zip(cached.found_mask.iter()) {
+                *dst |= src;
+            }
+            let newest = step.newest_at.max(cached.newest_at);
+            let known = fleetd_seats::devinstore::LiveTalkKnown {
+                ino: step.ino,
+                head: step.head,
+                head_at: step.head_at,
+                head_hash: step.head_hash,
+            };
+            store_devin_rules_entry(
+                key,
+                DevinRulesEntry {
+                    tick: 0,
+                    known,
+                    found_mask: mask.clone(),
+                    newest_at: newest,
+                    nodes_walked: merged_nodes,
+                    bytes_walked: merged_bytes,
+                    cut: false,
+                },
+            );
+            (mask, newest, false)
+        } else {
+            // Window bound crossed or prior snapshot was cut: take an exact fresh walk so semantics match uncached live_talk.
+            let mut full_mask = vec![false; total];
+            let full = match fleetd_seats::devinstore::live_talk_since(rec, session, DEVIN_TALK_MAX_NODES, max_bytes, None, |said| {
+                scan_chunk_into_mask(said.as_bytes(), expected, &mut full_mask);
+                !full_mask.iter().all(|&b| b)
+            }) {
+                Ok(full) => full,
+                Err(why) => {
+                    evict_devin_rules_entry(&key);
+                    return dot_obj("unknown", format!("live talk unreadable: {why}"), None);
+                }
+            };
+            let known = fleetd_seats::devinstore::LiveTalkKnown {
+                ino: full.ino,
+                head: full.head,
+                head_at: full.head_at,
+                head_hash: full.head_hash,
+            };
+            store_devin_rules_entry(
+                key,
+                DevinRulesEntry {
+                    tick: 0,
+                    known,
+                    found_mask: full_mask.clone(),
+                    newest_at: full.newest_at,
+                    nodes_walked: full.nodes_walked,
+                    bytes_walked: full.bytes_walked,
+                    cut: full.cut,
+                },
+            );
+            (full_mask, full.newest_at, full.cut)
+        }
+    } else {
+        let known = fleetd_seats::devinstore::LiveTalkKnown {
+            ino: step.ino,
+            head: step.head,
+            head_at: step.head_at,
+            head_hash: step.head_hash,
+        };
+        store_devin_rules_entry(
+            key,
+            DevinRulesEntry {
+                tick: 0,
+                known,
+                found_mask: mask.clone(),
+                newest_at: step.newest_at,
+                nodes_walked: step.nodes_walked,
+                bytes_walked: step.bytes_walked,
+                cut: step.cut,
+            },
+        );
+        (mask, step.newest_at, step.cut)
+    };
+
+    let found = final_mask.iter().filter(|&&b| b).count();
+    let age = Some(age_since(now, newest_at as f64));
+    if cut && found < total {
+        return dot_obj("unknown", format!("{found} of {total} rules in the newest part of a live talk too long to read whole"), age);
+    }
+    dot_obj(rules_verdict(found, total), format!("{found} of {total} rules in live talk"), age)
 }
 
 fn check_mcps_dot(rec: &Map<String, Value>, limit: u64, settings: &dyn RecipeSettings, global_dir: &Path) -> Value {
@@ -1418,14 +2485,22 @@ fn check_mcps_dot(rec: &Map<String, Value>, limit: u64, settings: &dyn RecipeSet
     }
 }
 
+/// This many unanswered hook calls in the last hour are a sign; fewer are one only while the newest call is among them.
+const SILENT_HOOKS_SIGN: u64 = 3;
+
 fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: UnansweredStats, idle: bool) -> Value {
-    if dropped.recent > 0 {
+    let record = (!session.is_empty()).then(|| read_json_obj(&global_dir.join(".state/reflex-state").join(session).join("counters.json"), MAX_SETTINGS_BYTES));
+    // The newest call went unanswered: it is later than every call or turn edge the hook record holds.
+    let answered = record.as_ref().and_then(|r| r.as_ref().ok()?.as_ref()).and_then(|c| {
+        ["call-at", "helper-call-at", "turn-opened-at", "turn-ended-at"].iter().filter_map(|k| field_epoch_s(c, &[*k])).reduce(f64::max)
+    });
+    let newest_silent = dropped.has_ts && answered.is_some_and(|at| dropped.newest_ts > at);
+    if dropped.recent >= SILENT_HOOKS_SIGN || (dropped.recent > 0 && newest_silent) {
         let age = dropped.has_ts.then(|| age_since(now, dropped.newest_ts));
-        let reading = if dropped.total > dropped.recent {
-            format!("{} hook call(s) went unanswered in the last hour ({} in 24h)", dropped.recent, dropped.total)
-        } else {
-            format!("{} hook call(s) went unanswered in the last day", dropped.recent)
-        };
+        let mut reading = format!("{} of its safety checks got no answer in the last hour", dropped.recent);
+        if dropped.total > dropped.recent {
+            reading.push_str(&format!(" ({} in 24h)", dropped.total));
+        }
         let mut cell = dot_obj("disagree", reading, age);
         if let Some(obj) = cell.as_object_mut() {
             obj.insert("unanswered_recent".into(), json!(dropped.recent));
@@ -1433,10 +2508,8 @@ fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: Unan
         }
         return cell;
     }
-    let mut cell = if session.is_empty() {
-        dot_obj("unknown", "seat record names no session", None)
-    } else {
-        match read_json_obj(&global_dir.join(".state/reflex-state").join(session).join("counters.json"), MAX_SETTINGS_BYTES) {
+    let mut cell = if let Some(record) = record {
+        match record {
             Ok(Some(c)) => {
                 let age = field_epoch_s(&c, &["call-at", "turn-opened-at", "turn-ended-at"]).map(|t| age_since(now, t));
                 if age.is_some_and(|a| a as f64 > STALE_TURN_S) {
@@ -1452,11 +2525,13 @@ fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: Unan
             Ok(None) => dot_obj("unknown", "no hook record under its session", None),
             Err(e) => dot_obj("unknown", format!("hook record unreadable: {e}"), None),
         }
+    } else {
+        dot_obj("unknown", "seat record names no session", None)
     };
     if dropped.total > 0 {
         let old_age = dropped.has_ts.then(|| age_since(now, dropped.newest_ts));
         if let Some(obj) = cell.as_object_mut() {
-            obj.insert("unanswered_recent".into(), json!(0));
+            obj.insert("unanswered_recent".into(), json!(dropped.recent));
             obj.insert("unanswered_total".into(), json!(dropped.total));
             if let Some(a) = old_age {
                 obj.insert("unanswered_age_s".into(), json!(a));
@@ -1473,7 +2548,7 @@ fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: Unan
     cell
 }
 
-/// Enrich `/roster` with all 9 capability dots, autofold, can_work, last_turn_age, code_mode, and live children.
+/// Enrich `/roster` with all 10 capability dots, autofold, can_work, last_turn_age, and live children.
 pub(crate) fn enrich_roster(
     data: &mut PageData,
     state_root: &Path,
@@ -1481,22 +2556,29 @@ pub(crate) fn enrich_roster(
     census: Option<&Census>,
     child_census: Option<&dyn ChildCensus>,
 ) {
-    enrich_team(data, census, child_census, Some(&sources.chat_dir), Some(&sources.global_dir));
-    let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) else { return };
     let now = now_s();
+    let memo_fresh_s = sources.settings.number("stopguard.slots_memo_s").ok().filter(|&v| v > 0.0).unwrap_or(MEMO_FRESH_S);
+    let memos = read_seats_memos(Some(&sources.global_dir), &sources.chat_dir, now, memo_fresh_s);
+    let team_memos = if (memo_fresh_s - MEMO_FRESH_S).abs() < f64::EPSILON {
+        None
+    } else {
+        Some(read_seats_memos(Some(&sources.global_dir), &sources.chat_dir, now, MEMO_FRESH_S))
+    };
+    enrich_team_with_memos(data, census, child_census, team_memos.as_ref().unwrap_or(&memos), now);
+    let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) else { return };
     let chat_store = ChatStore::new(&sources.chat_dir, &sources.global_dir);
-    let (chat_roster, chat_failed) = fleetd_chat::roster::roster_checked(&chat_store);
+    let (chat_roster, chat_failed) = fleetd_chat::roster::roster_checked_shared(&chat_store);
     let seen = read_seen_beats(&chat_store);
     let health = sources.seat_health.as_ref().map(|f| f());
     let (rules, activity) = read_rules_window(state_root, &sources.global_dir, now);
     let unanswered = read_unanswered(state_root, now);
-    let memo_fresh_s = sources.settings.number("stopguard.slots_memo_s").ok().filter(|&v| v > 0.0).unwrap_or(MEMO_FRESH_S);
-    let memos = read_seats_memos(Some(&sources.global_dir), &sources.chat_dir, now, memo_fresh_s);
     let moods = read_moods(state_root, &sources.global_dir);
-    let mood_fresh_s = sources.settings.number("mood.fresh_s").ok().filter(|&v| v > 0.0).unwrap_or(DEFAULT_MOOD_FRESH_S);
+    let mood_old_s = sources.settings.number("mood.old_s").ok().filter(|&v| v > 0.0).unwrap_or(DEFAULT_MOOD_OLD_S);
     let mcp_limit = sources.settings.count("mcp.document_bytes").ok().and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0).unwrap_or(DEFAULT_MCP_LIMIT);
     let recipe_settings = HostToRecipe(&*sources.settings);
     let rest_dir = fleetd_seats::lifecycle::rest_dir(&sources.global_dir);
+    let wall_held = fleetd_seats::walldoor::Door::new(&sources.global_dir).held_shared();
+    let mut beacon_snap = fleetd_chat::beacons::ListenSnapshot::new(&chat_store, now);
     let vendor_words: Vec<String> = sources
         .settings
         .get(fleetd_seats::home::VENDOR_SKILLS_KEY)
@@ -1519,6 +2601,7 @@ pub(crate) fn enrich_roster(
         let session = non_empty(obj, "session").or_else(|| chat_row.and_then(|r| non_empty(r, "session"))).unwrap_or("").to_owned();
         let seat_state = non_empty_any(obj, &["state", "status"]).unwrap_or("");
         let idle = is_idle_state(seat_state);
+        let elsewhere = seat_state == fleetd_seats::state::ELSEWHERE;
         let proj_key = non_empty(obj, "project").map(str::to_owned);
         let expected_rules = always_by_project.entry(proj_key.clone()).or_insert_with(|| {
             let rows = fleetd_store::store_model::load_all_rows_shared(&sources.global_dir, proj_key.as_deref(), now);
@@ -1538,11 +2621,11 @@ pub(crate) fn enrich_roster(
         });
 
         let mut dots = Map::new();
-        let beacon = match chat_row.and_then(|r| r.get("attendance")).and_then(Value::as_object) {
-            Some(att) => {
-                let st = att.get("state").and_then(Value::as_str).unwrap_or("unknown");
-                dot_obj(st, non_empty(att, "why").unwrap_or(st), field_epoch_s(att, &["at"]).map(|t| age_since(now, t)))
-            }
+        let beacon = match beacon_snap.listens(&seat, chat_row.and_then(|r| r.get("attendance"))) {
+            Some(l) => match l.armed {
+                Some(pid) => dot_obj("covered", format!("pid {pid} waits for it, armed since the last beacon pass"), None),
+                None => dot_obj(l.word.as_str(), l.why.as_deref().unwrap_or(l.word.as_str()), l.at.map(|t| age_since(now, t))),
+            },
             None => dot_obj("unknown", if chat_failed { "the chat roster did not read" } else { "no attendance row" }, None),
         };
         let health_dot = match &health {
@@ -1553,8 +2636,24 @@ pub(crate) fn enrich_roster(
             Some(Err(why)) => dot_obj("unknown", why.clone(), None),
             None => dot_obj("unknown", "no bones kernel runs in this process", None),
         };
-        let rules_dot = if !expected_rules.is_empty() {
-            check_rules_from_transcript(obj, &session, user_home, expected_rules, now)
+        let rules_off = sources.settings.get(fleetd_infra::seatkeeps::KEY).ok()
+            .and_then(|v| fleetd_infra::seatkeeps::of_value(Some(&v), Some(&seat)))
+            .is_some_and(|kept| !kept.contains("store"));
+        // One read of the seat's conversation, for the rules dot and the Code Mode dot.
+        let code_mode = code_mode_set(obj, &seat, &code_mode_seats);
+        let talk = (obj.get("harness").and_then(Value::as_str) == Some("claude-native") || (!rules_off && !expected_rules.is_empty()))
+            .then(|| resolve_seat_transcript(obj, &session, user_home).map(|p| scan_transcript_rules(&p, expected_rules)))
+            .flatten();
+        // A conversation that uses it is right whatever the home says: a switch to another account changes the home under it.
+        let used = code_mode_talk(talk.as_ref(), obj.get("started_at").and_then(Value::as_f64), now);
+        let code_mode_dot = match code_mode {
+            Err(dot) if used["verdict"] != "trusted" => dot,
+            _ => used,
+        };
+        let rules_dot = if rules_off {
+            dot_obj("n/a", format!("off by setting {}", fleetd_infra::seatkeeps::KEY), None)
+        } else if !expected_rules.is_empty() {
+            check_rules_from_transcript(obj, &session, talk.as_ref(), expected_rules, now)
         } else {
             match rules.get(&seat) {
                 Some(&(fired, turns, last_t)) => dot_obj(
@@ -1574,13 +2673,18 @@ pub(crate) fn enrich_roster(
             _ => dot_obj("unknown", "no fresh free-slots memo", None),
         };
         let mood_dot = match moods.get(&seat) {
-            Some((word, at, measured)) => {
+            Some((word, at, measured)) if *at <= 0.0 || (age_since(now, *at) as f64) <= mood_old_s => {
                 let age = (*at > 0.0).then(|| age_since(now, *at));
-                if age.is_some_and(|a| a as f64 > mood_fresh_s) { dot_obj("unknown", format!("{word}, stale"), age) }
-                else { dot_obj("ok", format!("{word}{}", if *measured { ", measured" } else { "" }), age) }
+                dot_obj("ok", format!("{word}{}", if *measured { ", measured" } else { "" }), age)
             }
-            None => dot_obj("unknown", "the seat has not said", None),
+            said => ask_dot(&mood_state_dir(state_root, &sources.global_dir), &seat, said.map(|(_, at, _)| *at), now),
         };
+        // Between a wake and the re-arm no waiter runs: the beacon pass's WAKING is that grace, so no waiter is owed yet.
+        if beacon["verdict"] == fleetd_chat::beacons::WAKING {
+            if let Some(waiter) = obj.get_mut("traits").and_then(|t| t.get_mut("waiter")).filter(|w| w["color"] == "yellow") {
+                *waiter = json!({"color": "green", "detail": "its wake was just delivered: inside the re-arm grace, re-arm expected"});
+            }
+        }
         dots.insert("beacon".into(), beacon);
         dots.insert("health".into(), health_dot);
         dots.insert("hooks".into(), check_hook_counters(&sources.global_dir, &session, now, unanswered.get(&seat).copied().unwrap_or_default(), idle));
@@ -1590,6 +2694,7 @@ pub(crate) fn enrich_roster(
         dots.insert("mcps".into(), check_mcps_dot(obj, mcp_limit, &recipe_settings, &sources.global_dir));
         dots.insert("lanes".into(), lanes_dot);
         dots.insert("mood".into(), mood_dot);
+        dots.insert("code_mode".into(), code_mode_dot);
         obj.insert("dots".into(), Value::Object(dots));
 
         let mut last_at = seen.get(&seat_key(&seat)).copied();
@@ -1608,10 +2713,9 @@ pub(crate) fn enrich_roster(
             obj.entry("activity_24h").or_insert_with(|| json!(bins));
         }
 
-        let walled = fleetd_seats::walldoor::Door::new(&sources.global_dir)
-            .open_wall_at(&seat, now)
-            .ok()
-            .flatten()
+        let walled = wall_held
+            .as_deref()
+            .and_then(|held| fleetd_seats::walldoor::Door::open_wall_in(held, &seat, now))
             .map(|(end, hold, _)| {
                 json!({"verdict": "walled", "text": format!("pool wall: {hold}"), "end": end})
             });
@@ -1626,9 +2730,35 @@ pub(crate) fn enrich_roster(
                 json!({"verdict": "unknown", "text": format!("rest unreadable: {why}")})
             }
         });
+        let away = matches!(can_work["verdict"].as_str(), Some("walled" | "resting"))
+            || ["asleep", "paused", "unattended", "parked", "saved only", "retired", "archived"]
+                .contains(&obj.get("state").and_then(Value::as_str).unwrap_or("").to_lowercase().as_str());
+        if away {
+            if let Some(dots) = obj.get_mut("dots").and_then(Value::as_object_mut) {
+                dots.insert("mood".into(), dot_obj("n/a", "", None));
+            }
+        }
         obj.insert("can_work".into(), can_work);
-
-        check_code_mode(obj, &seat, &code_mode_seats);
+        if elsewhere {
+            told_signs(obj, &sources.global_dir, &seat, now);
+            if let Some(machine) = fleetd_seats::told::machine(&sources.global_dir, &seat) {
+                obj.insert("machine".into(), json!(machine));
+            }
+            match fleetd_seats::told::quiet(&sources.global_dir, &seat, now) {
+                Some(quiet @ fleetd_seats::told::Quiet::Silent(_)) => {
+                    // The one line to its keeper names the rows that wait for it: no reach alarm does (fleetd-chat reach.rs).
+                    let store = ChatStore::new(&sources.chat_dir, &sources.global_dir);
+                    let settings = fleetd_chat::settings::Settings::new(&sources.global_dir);
+                    let waits = fleetd_chat::reach::unfetched(&store, &settings, &seat, now).map_or_else(String::new, |(rows, age)| {
+                        let since = fleetd_infra::time::Zone::local().clock_12h((now - age) as i64);
+                        format!(" (rows to it not fetched: {rows}, the oldest from {since})")
+                    });
+                    obj.insert("silent".into(), json!(format!("{}{waits}", quiet.words())))
+                }
+                Some(quiet) => obj.insert("asleep".into(), json!(quiet.words())),
+                None => None,
+            };
+        }
 
         if obj.get("agents_why").is_none() {
             if let Some(arr) = obj.get("agents").and_then(Value::as_array) {
@@ -1641,19 +2771,35 @@ pub(crate) fn enrich_roster(
     }
 }
 
-const CHECK_DOT_ORDER: [&str; 9] = ["beacon", "health", "hooks", "hookpaths", "rules", "skills", "mcps", "lanes", "mood"];
-const CHECK_DOT_LABELS: [(&str, &str); 9] = [
-    ("beacon", "beacon liveness"), ("health", "seat health"), ("hooks", "hooks answering"),
-    ("hookpaths", "hook programs"), ("rules", "rules injected"), ("skills", "skills"),
-    ("mcps", "MCPs"), ("lanes", "lanes"), ("mood", "mood"),
-];
-const CHECK_NOT_GREEN: [&str; 3] = ["bad", "warn", "unknown"];
-const CHECK_STALE_TURN_S: f64 = STALE_TURN_S;
-
-fn check_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+fn told_signs(obj: &mut Map<String, Value>, global_dir: &Path, seat: &str, now: f64) {
+    let Ok(Some(told)) = fleetd_seats::told::read(global_dir, seat, now) else { return };
+    if let Some(dots) = obj.get_mut("dots").and_then(Value::as_object_mut) {
+        for key in ["hooks", "hookpaths", "rules", "skills", "mcps", "code_mode", "lanes", "beacon"] {
+            dots.insert(key.into(), dot_obj("unknown", "on another computer, and it does not say", None));
+        }
+        for sign in told.signs(&fleetd_seats::guest::culture_of(global_dir)) {
+            dots.insert(sign.key.into(), dot_obj(sign.verdict, sign.reading, Some(told.age_s)));
+        }
+    }
+    // The badges of the same names were read off this box's files, which are not this seat's.
+    if let Some(traits) = obj.get_mut("traits").and_then(Value::as_object_mut) {
+        for key in ["hooks", "rules", "skills", "mcps", "waiter"] {
+            traits.remove(key);
+        }
+    }
+    if told.fresh {
+        if let Some(model) = told.word("model") {
+            obj.insert("model".into(), json!(model));
+        }
+        if let Some(helpers) = told.number("helpers") {
+            obj.insert("running".into(), json!(helpers));
+            obj.remove("cap");
+        }
+    }
+    obj.insert("told".into(), json!({"fresh": told.fresh, "when": told.when()}));
 }
 
+const CHECK_DOT_ORDER: [&str; 10] = ["beacon", "health", "hooks", "hookpaths", "rules", "skills", "mcps", "lanes", "mood", "code_mode"];
 /// One capability dot's colour: the cell's own `dot` when it carries one, else its `verdict` through the page's map.
 fn check_dot_color(cell: &Value) -> &'static str {
     cell.get("dot").and_then(Value::as_str).map(crate::pages_people_trace::norm_dot)
@@ -1697,59 +2843,272 @@ pub(crate) fn seat_check_doc(data: &PageData, seat: &str) -> Value {
         }
     }
 
-    let mut bad: Vec<Value> = Vec::new();
-    fn dot_label(key: &str) -> &str {
-        CHECK_DOT_LABELS.iter().find(|(k, _)| *k == key).map(|(_, l)| *l).unwrap_or(key)
-    }
-    for d in &dots {
-        let color = d.get("dot").and_then(Value::as_str).unwrap_or("unknown");
-        if CHECK_NOT_GREEN.contains(&color) {
-            bad.push(json!([d["key"], dot_label(d["key"].as_str().unwrap_or("")), color,
-                d.get("reading").and_then(Value::as_str).unwrap_or("")]));
-        }
-    }
-    // Memory carry: real powercompact verdict from traits["carry"] (replaces dead autofold-decisions.json).
-    if let Some(carry) = row.get("traits").and_then(|t| t.get("carry")).and_then(Value::as_object) {
-        let color = carry.get("color").and_then(Value::as_str).unwrap_or("unknown");
-        let detail = carry
-            .get("detail")
-            .and_then(Value::as_str)
-            .or_else(|| carry.get("status").and_then(Value::as_str))
-            .unwrap_or(if color == "green" { "ok" } else { "not read" });
-        match color {
-            "red" => bad.push(json!(["carry", "Memory carry", "bad", detail])),
-            "yellow" => bad.push(json!(["carry", "Memory carry", "warn", detail])),
-            _ => {}
-        }
-    }
-    // can work now: the wall-park/rest verdict object enrich_roster writes.
-    if let Some(cw) = row.get("can_work").and_then(Value::as_object) {
-        let verdict = cw.get("verdict").and_then(Value::as_str).unwrap_or("unknown");
-        let text = cw.get("text").and_then(Value::as_str).unwrap_or("").to_owned();
-        match verdict {
-            "walled" | "refused" => bad.push(json!(["can_work", "can work now", "bad", text])),
-            "resting" | "unknown" => bad.push(json!(["can_work", "can work now", "warn", text])),
-            _ => {}
-        }
-    }
-    // code mode: false is a resume that pinned the ordinary tools; unread is grey, "n/a" (vendor-cli/proxy/non-opted) is not a fault.
-    match row.get("code_mode") {
-        Some(Value::Bool(false)) => bad.push(json!(["code_mode", "code mode", "bad",
-            check_str(&row, &["code_mode_why"]).unwrap_or("a resume pinned the ordinary tools")])),
-        Some(Value::Bool(true)) => {}
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("n/a") => {}
-        _ => bad.push(json!(["code_mode", "code mode", "unknown",
-            check_str(&row, &["code_mode_why"]).unwrap_or("not read")])),
-    }
-    // last turn: stale past STALE_TURN_S, or never read — an idle/resting seat owes no fresh turn.
-    let idle = is_idle_state(row.get("state").and_then(Value::as_str).unwrap_or(""));
-    let stale = row.get("last_turn_age").and_then(Value::as_f64).is_none_or(|a| a > CHECK_STALE_TURN_S);
-    if stale && !idle {
-        bad.push(json!(["last_turn", "last turn", "warn",
-            check_str(&row, &["last_turn_why"]).unwrap_or("stale")]));
+    // What is not all right is the page's own list, never a second judgment: this seat's row, read as the column reads it.
+    let mut facts: Map<String, Value> = data.facts.iter().filter(|(k, _)| *k != "records").map(|(k, v)| (k.clone(), v.clone())).collect();
+    facts.insert("records".into(), json!([row]));
+    let one = PageData { state: data.state.clone(), sources: Vec::new(), facts };
+    let signs: Map<String, Value> = match crate::seat_card::dots_of(&one) {
+        Err(why) => return json!({"state": "unknown", "why": why}),
+        Ok(rows) => rows.into_iter().flat_map(|r| r.dots).collect(),
+    };
+    let text = |sign: &Value, k: &str| sign.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let (unread, faults): (Vec<_>, Vec<_>) = signs.iter().partition(|(_, sign)| text(sign, "color") == "unknown");
+    let mut bad: Vec<Value> = faults.iter().map(|(key, sign)| {
+        json!([key, key, if text(sign, "color") == "red" { "bad" } else { "warn" }, text(sign, "detail")])
+    }).collect();
+    // The column says nothing of a seat with no fault, unless more than three of its signs did not read.
+    if bad.is_empty() && unread.len() > 3 {
+        let keys: Vec<&str> = unread.iter().map(|(key, _)| key.as_str()).collect();
+        bad.push(json!(["unread", "unread", "unknown", format!("{} signs not read: {}", keys.len(), keys.join(", "))]));
     }
     let green = bad.is_empty();
     json!({"state": "ok", "seat": seat, "row": row, "dots": dots, "green": green, "bad": bad})
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SETTINGS_JSON_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SEEN_DIR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SEATS_MEMOS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod roster_hotspots_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    struct StubSettings;
+    impl SeatSettings for StubSettings {
+        fn get(&self, key: &str) -> Result<Value, String> {
+            Err(format!("key {key} does not resolve"))
+        }
+    }
+
+    fn unique_tmp(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("fleet-roster-hotspots-{tag}-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// danger: stuck: check_hook_paths and code_mode_set re-parse full settings.json DOMs on every seat per /seats build (~7 MiB/build).
+    #[test]
+    fn settings_summary_cache_avoids_reparsing_settled_settings_json_and_invalidates_on_edit() {
+        let root = unique_tmp("settings-cache");
+        let wt = root.join("wt");
+        let ch = root.join("home");
+        let bin = root.join("hook-ok");
+        fs::create_dir_all(wt.join(".claude")).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let make_doc = |prog: &Path, code_mode: &str| {
+            let pad = "p".repeat(1024);
+            json!({
+                "env": {
+                    fleetd_seats::seathooks::CODE_MODE_ENV: code_mode,
+                    "PAD": pad
+                },
+                "hooks": {
+                    "PreToolUse": [{"hooks": [{"command": format!("{} --flag", prog.display())}]}]
+                }
+            })
+            .to_string()
+        };
+        let ch_settings = ch.join("settings.json");
+        let wt_settings = wt.join(".claude/settings.json");
+        fs::write(&ch_settings, make_doc(&bin, "1")).unwrap();
+        fs::write(&wt_settings, make_doc(&bin, "0")).unwrap();
+
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let opted: HashSet<String> = ["seat-a".to_owned()].into_iter().collect();
+
+        TEST_SETTINGS_JSON_PARSES.with(|c| c.set(0));
+        for _ in 0..20 {
+            let rec = json!({
+                "seat": "seat-a",
+                "harness": "claude-native",
+                "worktree": wt.display().to_string(),
+                "config_home": ch.display().to_string(),
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let dot = check_hook_paths(&rec);
+            assert_eq!(dot["verdict"], "trusted");
+            assert_eq!(dot["reading"], "2 hook program(s) exist");
+            assert!(code_mode_set(&rec, "seat-a", &opted).is_ok());
+        }
+        let parses = TEST_SETTINGS_JSON_PARSES.with(|c| c.get());
+        assert!(
+            parses <= 2,
+            "20 warm check_hook_paths+code_mode_set passes must parse each settled settings.json at most once (parsed {parses} times)"
+        );
+
+        // Editing config_home/settings.json must invalidate immediately for both hooks and code_mode.
+        let missing = root.join("hook-missing");
+        let stage = ch.join("settings.json.tmp");
+        fs::write(&stage, make_doc(&missing, "0")).unwrap();
+        fs::rename(&stage, &ch_settings).unwrap();
+        let rec = json!({
+            "seat": "seat-a",
+            "harness": "claude-native",
+            "worktree": wt.display().to_string(),
+            "config_home": ch.display().to_string(),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(check_hook_paths(&rec)["verdict"], "disagree");
+        let err_dot = code_mode_set(&rec, "seat-a", &opted).unwrap_err();
+        assert_eq!(err_dot["verdict"], "disagree");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: read_seen_beats scans all 5000+ chat_dir entries on every /seats build even when chat_dir holds zero .seen.* files.
+    #[test]
+    fn read_seen_beats_caches_settled_chat_dir_and_tracks_new_and_updated_seen_files() {
+        let root = unique_tmp("seen-cache");
+        let global = root.join("global");
+        let chat = root.join("chat");
+        let store = ChatStore::new(&chat, &global);
+        let seen_dir = store.state_path("seen", "");
+        fs::create_dir_all(&seen_dir).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        for i in 0..400 {
+            fs::write(chat.join(format!("room-{i:04}.jsonl")), "").unwrap();
+        }
+        let bob = seen_dir.join(".seen.bob");
+        fs::write(&bob, "1").unwrap();
+        let t1 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(&bob).unwrap().set_modified(t1).unwrap();
+
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        let cold = read_seen_beats(&store);
+        assert_eq!(cold.get("bob").copied(), Some(1_700_000_000.0));
+        assert!(!cold.contains_key("alice"));
+
+        TEST_SEEN_DIR_SCANS.with(|c| c.set(0));
+        for _ in 0..10 {
+            let warm = read_seen_beats(&store);
+            assert_eq!(warm.get("bob").copied(), Some(1_700_000_000.0));
+        }
+        let warm_scans = TEST_SEEN_DIR_SCANS.with(|c| c.get());
+        assert_eq!(warm_scans, 0, "10 warm read_seen_beats calls on settled dirs must do 0 read_dir scans (did {warm_scans})");
+
+        // In-place mtime update on an existing .seen.* file must still be observed immediately.
+        let t2 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_500);
+        fs::File::options().write(true).open(&bob).unwrap().set_modified(t2).unwrap();
+        let updated = read_seen_beats(&store);
+        assert_eq!(updated.get("bob").copied(), Some(1_700_000_500.0));
+
+        // Adding a brand-new .seen.alice in chat_dir must invalidate dir stamp immediately.
+        let alice = chat.join(".seen.alice");
+        fs::write(&alice, "1").unwrap();
+        let with_alice = read_seen_beats(&store);
+        assert!(with_alice.contains_key("alice"), "new .seen.* file in chat_dir must be seen immediately");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: enrich_roster called read_seats_memos twice (once inside enrich_team, once in enrich_roster) on every /seats build.
+    #[test]
+    fn enrich_roster_reads_seats_memos_once_per_build() {
+        let root = unique_tmp("memos-once");
+        let global = root.join("global");
+        let state = root.join("state");
+        let chat = root.join("chat");
+        fs::create_dir_all(global.join(".state")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        let now = now_s();
+        fs::write(
+            chat.join("seats.jsonl"),
+            format!("{}\n", json!({"at": now - 10.0, "seat": "s1", "free": 2, "cap": 4, "running": 2})),
+        )
+        .unwrap();
+
+        let mut facts = Map::new();
+        facts.insert("records".into(), json!([{"seat": "s1", "state": "Working", "harness": "vendor-cli"}]));
+        let mut data = PageData::ready(Vec::new(), facts);
+        let sources = RosterSources {
+            global_dir: global.clone(),
+            chat_dir: chat.clone(),
+            settings: Arc::new(StubSettings),
+            seat_health: None,
+        };
+
+        TEST_SEATS_MEMOS_CALLS.with(|c| c.set(0));
+        enrich_roster(&mut data, &state, &sources, None, None);
+        let calls = TEST_SEATS_MEMOS_CALLS.with(|c| c.get());
+        assert_eq!(calls, 1, "enrich_roster must read seats memos once per build, not twice (called {calls} times)");
+        let rec = &data.facts["records"][0];
+        assert_eq!(rec["cap"], json!(4));
+        assert_eq!(rec["running"], json!(2));
+        assert_eq!(rec["dots"]["lanes"]["verdict"], "ok");
+
+        // Verify heap census registers both new bounded caches once touched.
+        let _ = read_seen_beats(&ChatStore::new(&chat, &global));
+        let _ = read_settings_summary(&root.join("missing-settings.json"));
+        let _ = settings_summary_cache();
+        let _ = seen_dir_cache();
+        let registered = fleetd_infra::heap::registered();
+        assert!(registered.iter().any(|r| r.owner == "console.roster.settings_summary_cache"));
+        assert!(registered.iter().any(|r| r.owner == "console.roster.seen_dir_cache"));
+
+        // Verify wall_held + roster_checked_shared + ListenSnapshot end-to-end in enrich_roster.
+        let pid = u64::from(std::process::id());
+        let beacons_dir = global.join(".state/beacons");
+        fs::create_dir_all(&beacons_dir).unwrap();
+        fs::write(
+            beacons_dir.join(format!("s1.{pid}.json")),
+            json!({"seat": "s1", "pid": pid, "phase": "waiting", "armed": now - 5.0, "waiter": {"follow": true}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            chat.join(".roster.json"),
+            json!({"s1": {"attendance": {"state": "DEAF", "at": now - 60.0, "why": "no live beacon"}}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            global.join(".state/wall-door.json"),
+            json!({"s1": {"since": now - 10.0, "until": now + 600.0, "hold": "watch"}}).to_string(),
+        )
+        .unwrap();
+        let mut facts2 = Map::new();
+        facts2.insert("records".into(), json!([{"seat": "s1", "state": "Working", "harness": "vendor-cli"}]));
+        let mut data2 = PageData::ready(Vec::new(), facts2);
+        enrich_roster(&mut data2, &state, &sources, None, None);
+        let rec2 = &data2.facts["records"][0];
+        assert_eq!(rec2["can_work"]["verdict"], "walled");
+        assert_eq!(rec2["dots"]["beacon"]["verdict"], "covered");
+
+        // Between the wake and the re-arm the beacon pass says WAKING: neither the beacon nor the waiter is a sign.
+        fs::remove_file(beacons_dir.join(format!("s1.{pid}.json"))).unwrap();
+        fs::remove_file(global.join(".state/wall-door.json")).unwrap();
+        let none = json!({"color": "yellow", "detail": "no waiter running: nothing wakes this seat, rows wait unread"});
+        for (word, signs) in [("WAKING", vec![]), ("DEAF", vec!["beacon", "waiter"])] {
+            fs::write(
+                chat.join(".roster.json"),
+                json!({"s1": {"attendance": {"state": word, "at": now_s(), "why": "one-shot rang; re-arm expected"}}}).to_string(),
+            )
+            .unwrap();
+            let mut facts = Map::new();
+            facts.insert("records".into(), json!([{"seat": "s1", "state": "Listening", "harness": "vendor-cli", "traits": {"waiter": none}}]));
+            let mut page = PageData::ready(Vec::new(), facts);
+            enrich_roster(&mut page, &state, &sources, None, None);
+            page.state = "ok".into();
+            let told = crate::seat_card::dots_of(&page).unwrap().remove(0).dots;
+            let heard: Vec<&str> = ["beacon", "waiter"].into_iter().filter(|k| told.get(*k).is_some_and(|s| s["color"] != "unknown")).collect();
+            assert_eq!(heard, signs, "{word}: {told:?}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -1899,7 +3258,6 @@ mod seat_check_tests {
             },
             "traits": {"carry": {"color": "green", "detail": "delivered"}},
             "can_work": {"verdict": "ok", "text": "can work now"},
-            "code_mode": true,
             "last_turn_age": 10,
         });
         let doc = seat_check_doc(&page_data(json!([row.clone(), {"seat": "beta"}])), "alpha");
@@ -1913,7 +3271,7 @@ mod seat_check_tests {
         assert_eq!(dots[1]["dot"], "bad", "firing is the page's bad verdict: {dots:?}");
         let bad = doc["bad"].as_array().unwrap();
         assert_eq!(bad.len(), 1, "only the health dot is not green: {bad:?}");
-        assert_eq!(bad[0], json!(["health", "seat health", "bad", "sensor firing"]));
+        assert_eq!(bad[0], json!(["stuck", "stuck", "bad", "looks stuck: seat health: sensor firing"]));
     }
 
     #[test]
@@ -1923,7 +3281,6 @@ mod seat_check_tests {
             "dots": {"beacon": {"dot": "ok", "reading": "live"}},
             "traits": {"carry": {"color": "green", "detail": "delivered"}},
             "can_work": {"verdict": "ok", "text": "can work now"},
-            "code_mode": "n/a",
             "last_turn_age": 5,
         });
         let doc = seat_check_doc(&page_data(json!([row])), "alpha");
@@ -2005,6 +3362,296 @@ mod seat_check_tests {
         .unwrap();
         let updated = read_seats_memos(Some(&root.join("global")), &chat, now, MEMO_FRESH_S);
         assert_eq!(updated.get("beta"), Some(&(Some(4), Some(6), Some(2))));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: scan_transcript_rules re-reads 1+4+16 MiB per active seat on every append, burning >1 MB/s real disk IO on fleetd-console-fill
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_transcript_rules_uses_incremental_append_delta_and_catches_compaction_and_rewrite() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("fleet-roster-rules-inc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("sess.jsonl");
+        let pad = "x".repeat(4000);
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(f, "{}", json!({"type":"system","content":"PREMISE rule-a: keep clean"})).unwrap();
+        for _ in 0..1300 {
+            writeln!(f, "{}", json!({"type":"assistant","content":pad})).unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+        assert!(fs::metadata(&path).unwrap().len() > 5 * 1024 * 1024);
+
+        let expected = vec!["rule-a".to_owned(), "rule-b".to_owned()];
+        let cold = scan_transcript_rules(&path, &expected).unwrap();
+        assert_eq!((cold.found, cold.after_compaction), (1, false));
+
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for i in 0..5 {
+            let mut app = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            if i == 2 {
+                writeln!(app, "{}", json!({"type":"system","content":"MOVE rule-b: act"})).unwrap();
+            } else {
+                writeln!(app, "{}", json!({"type":"user","content":format!("turn-{i}")})).unwrap();
+            }
+            drop(app);
+            let h = scan_transcript_rules(&path, &expected).unwrap();
+            assert_eq!(h.found, if i >= 2 { 2 } else { 1 });
+            assert!(!h.after_compaction);
+        }
+        let delta = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0);
+        assert!(delta < 64 * 1024, "5 small appends read {delta} B (expected < 64 KiB)");
+
+        // Appending a compact_boundary resets pre-compaction matches.
+        let mut app = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(app, "{}", json!({"type":"system","subtype":"compact_boundary"})).unwrap();
+        writeln!(app, "{}", json!({"type":"system","content":"PRIOR 0.9 rule-b: post"})).unwrap();
+        drop(app);
+        let post = scan_transcript_rules(&path, &expected).unwrap();
+        assert_eq!((post.found, post.after_compaction), (1, true));
+
+        // In-place rewrite / truncation invalidates the incremental cursor.
+        fs::write(&path, format!("{}\n", json!({"type":"user","content":"fresh"}))).unwrap();
+        let rewritten = scan_transcript_rules(&path, &expected).unwrap();
+        assert_eq!((rewritten.found, rewritten.after_compaction), (0, false));
+
+        // Kept for the next front: held while the file has the very stamp, read again once it moved. The count is
+        // falsified to 2 so that a hit is told from a fresh read.
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        scan_transcript_rules(&path, &expected).unwrap();
+        let mut kept = rules_kept();
+        let rows = kept["rows"].as_array_mut().unwrap();
+        rows.retain(|r| r[0].as_str() == path.to_str());
+        assert_eq!(rows.len(), 1, "the settled answer is kept");
+        rows[0][3] = json!(2);
+        evict_rules_path(&path);
+        hold_kept_rules(&kept);
+        assert_eq!(scan_transcript_rules(&path, &expected).unwrap().found, 2, "an unchanged file is not read again");
+        let mut app = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(app, "{}", json!({"type":"system","content":"PREMISE rule-a: again"})).unwrap();
+        drop(app);
+        evict_rules_path(&path);
+        hold_kept_rules(&kept);
+        assert_eq!(scan_transcript_rules(&path, &expected).unwrap().found, 1, "a changed file is read again");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: check_rules_from_devin_talk re-walks unchanged/appended Devin SQLite chains on every /seats fill
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn check_rules_from_devin_talk_caches_unchanged_and_appended_sessions_and_invalidates_edits() {
+        let root = std::env::temp_dir().join(format!("fleet-roster-devin-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let db_dir = root.join("devin-cli/devin/cli");
+        fs::create_dir_all(&db_dir).unwrap();
+        let conn = rusqlite::Connection::open(db_dir.join("sessions.db")).unwrap();
+        conn.execute_batch(
+            "pragma journal_mode=wal;
+             create table sessions (id text primary key, main_chain_id integer);
+             create table message_nodes (session_id text, node_id integer, parent_node_id integer, chat_message text, created_at integer, unique(session_id, node_id));",
+        )
+        .unwrap();
+        let pad = "p".repeat(4000);
+        let now = 1_798_200_000i64;
+        let put = |c: &rusqlite::Connection, s: &str, id: i64, p: Option<i64>, msg: &str, t: i64| {
+            c.execute("insert into message_nodes values (?,?,?,?,?)", rusqlite::params![s, id, p, msg, t]).unwrap();
+        };
+        let tx = conn.unchecked_transaction().unwrap();
+        put(&tx, "sess-idle", 0, None, r#"{"role":"system","content":"PREMISE rule-a: alpha"}"#, now - 600);
+        let pad_msg = json!({"role": "assistant", "content": pad}).to_string();
+        for n in 1..600i64 {
+            put(&tx, "sess-idle", n, Some(n - 1), &pad_msg, now - 600 + n);
+        }
+        tx.execute("insert into sessions values ('sess-idle', 599), ('sess-other', 0)", []).unwrap();
+        tx.commit().unwrap();
+
+        let rec = json!({"harness":"vendor-cli","config_home":root.join("devin-cli/config"),"agent_cmd":"devin --auto"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let exp = vec!["rule-a".to_owned(), "rule-b".to_owned()];
+        let cold = check_rules_from_devin_talk(&rec, "sess-idle", &exp, now as f64);
+        assert_eq!((&cold["verdict"], &cold["reading"]), (&json!("partial"), &json!("1 of 2 rules in live talk")));
+
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for i in 0..10i64 {
+            put(&conn, "sess-other", i + 1, Some(i), r#"{"role":"user","content":"sibling"}"#, now + i);
+            conn.execute("update sessions set main_chain_id = ? where id = 'sess-other'", [i + 1]).unwrap();
+            let warm = check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + i) as f64);
+            assert_eq!(warm["verdict"], "partial");
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0);
+        assert!(warm_rchar < 512 * 1024, "10 warm calls read {warm_rchar} B");
+
+        let b1 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        put(&conn, "sess-idle", 600, Some(599), r#"{"role":"user","content":"go"}"#, now + 20);
+        put(&conn, "sess-idle", 601, Some(600), r#"{"role":"system","content":"MOVE rule-b: beta"}"#, now + 21);
+        conn.execute("update sessions set main_chain_id = 601 where id = 'sess-idle'", []).unwrap();
+        let app = check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + 25) as f64);
+        let app_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b1);
+        assert_eq!((&app["verdict"], &app["reading"]), (&json!("trusted"), &json!("2 of 2 rules in live talk")));
+        assert!(app_rchar < 512 * 1024, "2-node append read {app_rchar} B");
+
+        put(&conn, "sess-idle", 700, None, r#"{"role":"user","content":"fresh"}"#, now + 30);
+        conn.execute("update sessions set main_chain_id = 700 where id = 'sess-idle'", []).unwrap();
+        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + 35) as f64)["verdict"], "disagree");
+
+        conn.execute("update message_nodes set chat_message = ? where session_id='sess-idle' and node_id=700", [r#"{"role":"system","content":"PREMISE rule-a: edit"}"#]).unwrap();
+        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + 40) as f64)["verdict"], "partial");
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + 50) as f64)["verdict"], "unknown");
+    }
+
+    /// Build a valid single-frame uncompressed zstd stream (matching `sensors::packed_tests::stored_frame`),
+    /// splitting payloads into raw blocks <= 128 KiB so multi-MiB `.jsonl.zst` fixtures decode cleanly.
+    fn stored_zst_blocks(bytes: &[u8]) -> Vec<u8> {
+        // Zstd frame header: magic (4B) + FHD=0x00 (single_segment=0, no dict, no fcs) + window descriptor 0x38.
+        let mut out = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+        let max_block = 64 * 1024;
+        let mut off = 0usize;
+        loop {
+            let end = (off + max_block).min(bytes.len());
+            let last = u32::from(end == bytes.len());
+            let chunk = &bytes[off..end];
+            // Block header (3B LE): bit0=last, bits1..2=0 (raw block), bits3..23=block_size.
+            let head = ((u32::try_from(chunk.len()).unwrap() << 3) | last).to_le_bytes();
+            out.extend_from_slice(&head[..3]);
+            out.extend_from_slice(chunk);
+            if last == 1 {
+                break;
+            }
+            off = end;
+        }
+        out
+    }
+
+    /// danger: stuck: scan_transcript_rules decodes 16 MiB tails of >4 MiB packed .jsonl.zst transcripts on every rule-set change, missing PACKED_TAIL_CACHE (4 MiB cap) and pinning 34+ MiB live inuse heap
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_transcript_rules_packed_zst_streams_without_reread_on_rule_change() {
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-roster-packed-stream-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let zst_path = root.join("asleep-seat.jsonl.zst");
+
+        // Build >5 MiB uncompressed JSONL (> PACKED_TAIL_WINDOW_CAP = 4 MiB) with a compact_boundary and rules after it.
+        let pad_line = format!("{}\n", json!({"type": "assistant", "content": "p".repeat(4000)}));
+        let mut plain = String::with_capacity(5_500_000);
+        plain.push_str(&format!("{}\n", json!({"type": "system", "content": "PREMISE pre-compact: old"})));
+        for _ in 0..1300 {
+            plain.push_str(&pad_line);
+        }
+        plain.push_str(&format!("{}\n", json!({"type": "system", "subtype": "compact_boundary"})));
+        plain.push_str(&format!("{}\n", json!({"type": "system", "content": "PREMISE rule-alpha: keep\nPRIOR 0.90 rule-beta: gate"})));
+        assert!(plain.len() > 5 * 1024 * 1024);
+        fs::write(&zst_path, stored_zst_blocks(plain.as_bytes())).unwrap();
+
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        let cold = scan_transcript_rules(&zst_path, &["rule-alpha".into(), "rule-beta".into(), "pre-compact".into()]).unwrap();
+        assert_eq!((cold.found, cold.after_compaction, cold.over_window), (2, true, false));
+
+        // Varying expected rule sets must NOT re-decompress the >5 MiB packed transcript (was 4 x 5 MiB = 20+ MiB).
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let sets: [&[&str]; 4] = [
+            &["rule-alpha", "rule-beta", "rule-gamma"],
+            &["rule-alpha"],
+            &["rule-beta", "pre-compact"],
+            &["rule-gamma", "rule-delta"],
+        ];
+        let mut counts = Vec::new();
+        for set in sets {
+            let owned: Vec<String> = set.iter().map(|s| (*s).to_owned()).collect();
+            let hit = scan_transcript_rules(&zst_path, &owned).unwrap();
+            counts.push((hit.found, hit.after_compaction));
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0);
+        assert_eq!(counts, vec![(2, true), (1, true), (1, true), (0, true)]);
+        assert!(
+            warm_rchar < 64 * 1024,
+            "4 rule-set lookups over unchanged >5 MiB .jsonl.zst read {warm_rchar} B (expected < 64 KiB, not 20+ MiB re-decompression)"
+        );
+        assert!(
+            fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.roster.packed_rules_cache"),
+            "console.roster.packed_rules_cache must be registered in fleetd_infra::heap::registered()"
+        );
+
+        // Replacing the .zst invalidates immediately.
+        let replacement = format!("{}\n", json!({"type": "system", "content": "MOVE rule-gamma: fresh"}));
+        fs::write(&zst_path, stored_zst_blocks(replacement.as_bytes())).unwrap();
+        let after = scan_transcript_rules(&zst_path, &["rule-alpha".into(), "rule-gamma".into()]).unwrap();
+        assert_eq!((after.found, after.after_compaction), (1, false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: read_unanswered and read_moods pin raw 512 KiB JSONLs in FILE_CACHE and allocate+reparse every line on every /seats build
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_unanswered_and_moods_cache_parsed_without_pinning_file_cache_and_invalidate_on_edit() {
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-roster-unans-mood-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let state = root.join("state");
+        let global = root.join("global");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(global.join(".state")).unwrap();
+        let now = 1_798_200_000.0;
+
+        let mut unans = String::new();
+        for i in 0..900 {
+            let row = json!({"seat": format!("seat-{}", i % 10), "event": "PreToolUse", "at": now - 60.0 - (i as f64) * 10.0, "pad": "u".repeat(420)});
+            unans.push_str(&row.to_string());
+            unans.push('\n');
+        }
+        let unans_path = state.join("hooks-unanswered.jsonl");
+        fs::write(&unans_path, unans.as_bytes()).unwrap();
+        assert!(unans.len() > 400_000);
+
+        let mut moods = String::new();
+        for i in 0..300 {
+            let row = json!({"seat": format!("seat-{}", i % 10), "mood": "steady", "at": now - 30.0 + (i as f64) * 0.01, "pad": "m".repeat(350)});
+            moods.push_str(&row.to_string());
+            moods.push('\n');
+        }
+        let moods_path = global.join(".state/seat-mood.jsonl");
+        fs::write(&moods_path, moods.as_bytes()).unwrap();
+        assert!(moods.len() > 100_000);
+
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let u0 = read_unanswered(&state, now);
+        let m0 = read_moods(&state, &global);
+        assert!(u0.get("seat-0").is_some_and(|s| s.total > 0 && s.recent > 0));
+        assert_eq!(m0.get("seat-0").map(|v| v.0.as_str()), Some("steady"));
+        assert!(
+            !crate::backing::file_cache_contains(&unans_path),
+            "read_unanswered must not pin raw hooks-unanswered.jsonl in FILE_CACHE"
+        );
+        assert!(
+            !crate::backing::file_cache_contains(&moods_path),
+            "read_moods must not pin raw seat-mood.jsonl in FILE_CACHE"
+        );
+
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..16 {
+            assert_eq!(read_unanswered(&state, now).get("seat-0").map(|s| (s.recent, s.total)), u0.get("seat-0").map(|s| (s.recent, s.total)));
+            assert_eq!(read_moods(&state, &global), m0);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0);
+        assert!(warm_rchar < 16 * 1024, "16 warm read_unanswered+read_moods calls read {warm_rchar} B (expected < 16 KiB)");
+
+        // Dynamic aging on cache hit: advancing `now` drops recent counts past 1h without re-reading disk.
+        let later = read_unanswered(&state, now + RECENT_UNANSWERED_S as f64 + 120.0);
+        assert_eq!(later.get("seat-0").map(|s| s.recent), Some(0));
+
+        // Edit/append invalidates immediately.
+        fs::write(&moods_path, format!("{}\n", json!({"seat": "seat-0", "mood": "bright", "at": now}))).unwrap();
+        let m1 = read_moods(&state, &global);
+        assert_eq!(m1.get("seat-0").map(|v| v.0.as_str()), Some("bright"));
         let _ = fs::remove_dir_all(&root);
     }
 }

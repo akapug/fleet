@@ -90,17 +90,8 @@ fn refused_out(product: &Product, sub: &str, why: &str) -> CliWriteOutcome {
 
 fn unknown_key_detail(product: &Product, key: &str, project: Option<&str>) -> String {
     let mut detail = format!("{key} is not a settings key ({})", product.not_a_key(key));
-    // A dead key — the file holds it and no catalog of this release knows it — is refused like any unknown key, but
-    // the refusal names the verb that ends it.
-    if product.holds_dead_key(key, project) {
-        let where_s = match project {
-            Some(p) => format!("project {p}'s override"),
-            None => format!("{}'s host override", product.name),
-        };
-        detail.push_str(&format!(
-            "; it sits in {where_s} unread — `{} settings revert {key} --because TEXT` ends it",
-            product.name
-        ));
+    if let Some(note) = product.dead_key_note(key, project) {
+        detail.push_str(&note);
     }
     detail
 }
@@ -153,7 +144,7 @@ fn run(
         "get" => from_tuple(run_get(product, &tail, project.as_deref())),
         "explain" => from_tuple(run_explain(product, &tail)),
         "set" => run_set(product, &tail, project.as_deref(), who, writes.unwrap(), scope),
-        "revert" => run_revert(product, &tail, project.as_deref(), who, writes.unwrap()),
+        "revert" => run_revert(product, &tail, project.as_deref(), who, writes.unwrap(), scope),
         _ => wrote_err(2, format!("{} settings: unknown subverb '{sub}' ({})", product.name, product.usage)),
     }
 }
@@ -191,13 +182,15 @@ fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, V
     if let Some(junk) = unknown_arg_in(tail) {
         return unknown_arg_err(product, "get", junk);
     }
+    let at_start = |k: &str| if product.cat.read_at_start(k) { ", read at start" } else { "" };
     let Some(key) = tail.first() else {
         let lines = product
             .entries(project)
             .into_iter()
             .map(|(k, v, src)| match product.cat.fabd_reads(&k) {
+                Some("start") => format!("{k}: read by fabd alone (read at start); `{} settings get {k}` asks it", product.name),
                 Some(_) => format!("{k}: read by fabd alone; `{} settings get {k}` asks it", product.name),
-                None => format!("{k} = {} ({})", val::repr_py(&v), product.source_said(&k, project, &src)),
+                None => format!("{k} = {} ({}{})", val::repr_py(&v), product.source_said(&k, project, &src), at_start(&k)),
             })
             .collect();
         return (0, lines, vec![]);
@@ -206,7 +199,7 @@ fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, V
         return unknown_key_err(product, "get", key, project);
     };
     let canon = product.cat.resolve_key(key).unwrap_or(key);
-    let mut lines = vec![format!("{canon} = {} ({})", val::repr_py(&v), product.source_said(canon, project, &src))];
+    let mut lines = vec![format!("{canon} = {} ({}{})", val::repr_py(&v), product.source_said(canon, project, &src), at_start(canon))];
     lines.extend(product.row_lines(canon, &v));
     (0, lines, vec![])
 }
@@ -409,6 +402,7 @@ fn run_history(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
     let bad_last = || tuple_err(2, format!("{} settings history: --last needs a positive integer", product.name));
     let mut key: Option<String> = None;
     let mut last: Option<usize> = None;
+    let mut json = false;
     let mut i = 0;
     while i < tail.len() {
         match take_flag_if(tail, &mut i, "--last", true) {
@@ -417,6 +411,10 @@ fn run_history(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
                 Ok(n) if n > 0 => last = Some(n),
                 _ => return bad_last(),
             },
+            Ok(None) if tail[i] == "--json" => {
+                json = true;
+                i += 1;
+            }
             Ok(None) if tail[i].starts_with('-') || key.is_some() => {
                 return unknown_arg_err(product, "history", &tail[i]);
             }
@@ -426,7 +424,12 @@ fn run_history(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
             }
         }
     }
-    (0, product.history_lines(key.as_deref(), last), vec![])
+    let lines = if json {
+        product.history_lines_json(key.as_deref(), last)
+    } else {
+        product.history_lines(key.as_deref(), last)
+    };
+    (0, lines, vec![])
 }
 
 #[derive(Default)]
@@ -576,21 +579,20 @@ fn run_set(
                 }
                 opts.drop_name = Some(name.as_str());
                 opts.refuse_clear = false;
-                return with_swings(
-                    product,
-                    canon,
-                    finish_write(product, "set", product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit), project),
-                );
+                let res = product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit);
+                return with_notes(product, canon, vec![], finish_write(product, "set", res, project));
             }
         }
         opts.word_edit = Some(WordEdit { add: &parsed.add, drop: &parsed.drop });
         opts.until = parsed.until.as_deref();
         opts.refuse_clear = false;
-        return with_swings(
-            product,
-            canon,
-            finish_write(product, "set", product.set_key(canon, Value::Array(vec![]), who, &opts, admit), project),
-        );
+        let rows = super::swings::changes_of(&product.changes_path(), product.name, canon, project);
+        let res = product.set_key(canon, Value::Array(vec![]), who, &opts, admit);
+        let stood = match &res {
+            WriteResult::Wrote { old_value, new_value, .. } => words_back(product, canon, &rows, &parsed.add, old_value, new_value),
+            _ => vec![],
+        };
+        return with_notes(product, canon, stood, finish_write(product, "set", res, project));
     }
 
     let (key, raw_val) = if parsed.empty && parsed.operands.len() == 1 {
@@ -609,6 +611,9 @@ fn run_set(
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or("text");
     let value = parse_cli_value(kind, raw_val, parsed.empty);
     opts.until = parsed.until.as_deref();
+    // `set_key` takes the value by move; the tell reads the same value afterwards, so it keeps its own.
+    let asked = value.clone();
+    let rows = super::swings::changes_of(&product.changes_path(), product.name, canon, project);
     let res = product.set_key(canon, value, who, &opts, admit);
     let res = match res {
         WriteResult::AdmitDenied(why)
@@ -620,18 +625,64 @@ fn run_set(
         }
         other => other,
     };
-    with_swings(product, canon, finish_write(product, "set", res, project))
+    // The value the key stands at now: the one the write moved to, or the asked one where it did not move.
+    let stood = match &res {
+        WriteResult::Unchanged(_) => stood_at(product, canon, &rows, &asked, false),
+        WriteResult::Wrote { old_value, new_value, .. } if val::py_eq(old_value, new_value) => {
+            stood_at(product, canon, &rows, &asked, false)
+        }
+        WriteResult::Wrote { new_value, .. } => stood_at(product, canon, &rows, new_value, true),
+        _ => None,
+    };
+    with_notes(product, canon, stood.into_iter().collect(), finish_write(product, "set", res, project))
 }
 
-fn with_swings(product: &Product, key: &str, outcome: CliWriteOutcome) -> CliWriteOutcome {
-    let CliWriteOutcome::Wrote { rc, mut out, err } = outcome else {
-        return outcome;
+/// The shipped default of `key`, as a ledger row's side reads it.
+fn default_of(product: &Product, key: &str) -> serde_json::Value {
+    product.cat.entry(key).and_then(|e| e.get("default")).map_or(serde_json::Value::Null, val::to_serde)
+}
+
+fn stood_at(product: &Product, key: &str, rows: &[serde_json::Value], value: &Value, moved: bool) -> Option<String> {
+    let (value, default) = (val::to_serde(value), default_of(product, key));
+    // A number is itself however it is written: 1 and 1.0.
+    let same = |held: &serde_json::Value| match (held.as_f64(), value.as_f64()) {
+        (Some(a), Some(b)) => a == b,
+        _ => *held == value,
     };
-    if rc != 0 {
-        return CliWriteOutcome::Wrote { rc, out, err };
+    let line = super::swings::stood_before(rows, &default, key, same).or_else(|| {
+        (!moved && same(&default) && rows.is_empty())
+            .then(|| format!("  no write of this release ever put {key} here, so this is the shipped default"))
+    })?;
+    Some(format!("{line}. Next: {} settings history {key}", product.name))
+}
+
+/// The same for each word this `--add` put back into a list that did not hold it.
+fn words_back(product: &Product, key: &str, rows: &[serde_json::Value], add: &[String], old: &Value, new: &Value) -> Vec<String> {
+    let (default, old, new) = (default_of(product, key), val::to_serde(old), val::to_serde(new));
+    add.iter()
+        .filter_map(|word| {
+            let has = |list: &serde_json::Value| list.as_array().is_some_and(|all| all.iter().any(|w| w.as_str() == Some(word)));
+            if has(&old) || !has(&new) {
+                return None;
+            }
+            let line = super::swings::stood_before(rows, &default, &format!("\"{word}\" in {key}"), has)?;
+            Some(format!("{line}. Next: {} settings history {key}", product.name))
+        })
+        .collect()
+}
+
+fn with_notes(product: &Product, key: &str, stood: Vec<String>, outcome: CliWriteOutcome) -> CliWriteOutcome {
+    match outcome {
+        CliWriteOutcome::Unchanged(line) => {
+            CliWriteOutcome::Unchanged(std::iter::once(line).chain(stood).collect::<Vec<_>>().join("\n"))
+        }
+        CliWriteOutcome::Wrote { rc: 0, mut out, err } => {
+            out.extend(stood);
+            out.extend(super::swings::note(product, key));
+            CliWriteOutcome::Wrote { rc: 0, out, err }
+        }
+        other => other,
     }
-    out.extend(super::swings::note(product, key));
-    CliWriteOutcome::Wrote { rc, out, err }
 }
 
 fn run_revert(
@@ -640,6 +691,7 @@ fn run_revert(
     project: Option<&str>,
     who: &str,
     admit: &dyn Fn(&str) -> Result<(), String>,
+    scope: Option<&Scope>,
 ) -> CliWriteOutcome {
     let parsed = match parse_write_flags(product, "revert", tail, true) {
         Ok(p) => p,
@@ -661,15 +713,32 @@ fn run_revert(
         expected_version: None,
         held_by: parsed.held_by.as_deref(),
         accept_loss: parsed.accept_loss.as_deref(),
+        scope,
         ..RevertOpts::default()
     };
     let keys = (!parsed.all).then_some(parsed.operands.as_slice());
-    finish_write(
-        product,
-        "revert",
-        product.revert_keys(keys, parsed.all, who, &opts, admit),
-        project,
-    )
+    let single = (!parsed.all && parsed.operands.len() == 1).then(|| {
+        let raw = parsed.operands[0].as_str();
+        let canon = product.cat.resolve_key(raw).unwrap_or(raw).to_owned();
+        let rows = super::swings::changes_of(&product.changes_path(), product.name, &canon, project);
+        (canon, rows)
+    });
+    let res = product.revert_keys(keys, parsed.all, who, &opts, admit);
+    let stood = match (&single, &res) {
+        (Some((canon, rows)), WriteResult::Wrote { out, old_value, new_value, .. })
+            if product.cat.has(canon) && !out.iter().any(|l| l.contains("the old name of")) =>
+        {
+            stood_at(product, canon, rows, new_value, !val::py_eq(old_value, new_value))
+        }
+        _ => None,
+    };
+    match (finish_write(product, "revert", res, project), stood) {
+        (CliWriteOutcome::Wrote { rc: 0, mut out, err }, Some(line)) => {
+            out.push(line);
+            CliWriteOutcome::Wrote { rc: 0, out, err }
+        }
+        (other, _) => other,
+    }
 }
 
 fn finish_write(product: &Product, sub: &str, res: WriteResult, project: Option<&str>) -> CliWriteOutcome {
@@ -726,16 +795,21 @@ pub fn parse_cli_value(kind: &str, raw: &str, empty: bool) -> Value {
             };
             Value::Array(parts)
         }
-        "ranks" => {
+        "ranks" | "object" => {
             if let Ok(v @ Value::Object(_)) = val::loads_strict(t) {
                 return v;
             }
+            let whole = kind == "ranks";
             let pairs: Vec<(String, Value)> = t
                 .split(',')
                 .filter_map(|part| {
                     let (k, v) = part.trim().split_once('=')?;
                     let vs = v.trim();
-                    let val_v = if vs.parse::<i64>().is_ok() { Value::Int(vs.to_string()) } else { Value::Str(vs.to_string()) };
+                    let val_v = if vs.parse::<i64>().is_ok() || (!whole && vs.parse::<f64>().ok().is_some_and(f64::is_finite)) {
+                        Value::Int(vs.to_string())
+                    } else {
+                        Value::Str(vs.to_string())
+                    };
                     Some((k.trim().to_string(), val_v))
                 })
                 .collect();

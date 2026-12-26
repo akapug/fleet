@@ -18,6 +18,13 @@ use std::time::Duration;
 /// Under the fleet home: NAME.jsonl is the log of project NAME, NAME/ its object store.
 pub const DIR: &str = "_global/land";
 
+/// An ask by hand that ends within this is taken to have reached its author. It is set under the front's wait (the client's
+/// 30 s less 2): one wrongly taken for lost is only said twice.
+const HEARD_MS: u64 = 20_000;
+
+/// So long a refusal that nobody heard waits for the next ask. After a restart nothing says which were heard, so none waits.
+const UNHEARD_MS: u64 = 3_600_000;
+
 /// Copying a whole repository in, the first time.
 const FETCH_WALL: Duration = Duration::from_secs(600);
 
@@ -62,9 +69,14 @@ impl Asked {
 /// A project's log, its store and the part that enters.
 pub type Held = (Arc<Rows>, PathBuf, Arc<dyn Enter>);
 
+/// The last row that was read of a project's log, and the refusals owed by then: when each was made, by change.
+type Owed = (u64, BTreeMap<ChangeId, u64>);
+
 pub struct Desk {
     dir: PathBuf,
     rooms: Mutex<BTreeMap<String, Arc<Room>>>,
+    /// By project that was let go of with a refusal still owed: `Book::before` for when it is opened again.
+    owed: Mutex<BTreeMap<String, Owed>>,
 }
 
 struct Room {
@@ -104,7 +116,16 @@ struct Book {
     judged: BTreeMap<Oid, String>,
     /// What went out and comes back with this commit.
     back: BTreeMap<Oid, String>,
+    /// By commit: chosen tests that said themselves they could not tell and stay due behind main.
+    could_not_tell: BTreeMap<Oid, String>,
     inside: BTreeSet<String>,
+    /// By change: when it was refused, while no ask by hand has been given that refusal. Kept in memory only.
+    unheard: BTreeMap<ChangeId, u64>,
+    /// Until the first read of the log has passed it: the row this process had read when it let go of the project, and what
+    /// it owed then. Up to that row the read owes nothing else, for the log does not say which of its refusals were heard.
+    before: Option<Owed>,
+    /// The time of the newest row read.
+    newest_ms: u64,
     /// Earliest `Event::Asked` timestamp by `(branch, tip)`, matching [`took_ms`].
     first_asked_ms: HashMap<(String, Oid), u64>,
     /// Latest non-undo `Event::Landed` timestamp by `ChangeId`, matching [`took_ms`].
@@ -156,33 +177,50 @@ pub fn store_of(fleet_home: &Path, project: &str) -> PathBuf {
 
 impl Desk {
     pub fn new(fleet_home: &Path) -> Self {
-        Self { dir: fleet_home.to_owned(), rooms: Mutex::default() }
+        Self { dir: fleet_home.to_owned(), rooms: Mutex::default(), owed: Mutex::default() }
     }
 
     /// Lets go of a project's log and store, unless another change of it is on its way here.
     pub fn leave(&self, project: &str) {
         let mut rooms = held(&self.rooms);
         if rooms.get(project).is_some_and(|room| Arc::strong_count(room) == 1) {
-            rooms.remove(project);
+            if let Some(room) = rooms.remove(project) {
+                let mut book = held(&room.book);
+                // fail-open-allow: a row that is not read is owed to nobody, and its tip is checked anew
+                let _ = book.read(&room.log);
+                let (newest, mut owed) = (book.newest_ms, std::mem::take(&mut book.unheard));
+                owed.retain(|_, at| newest.saturating_sub(*at) < UNHEARD_MS);
+                if !owed.is_empty() {
+                    held(&self.owed).insert(project.to_owned(), (book.read_to, owed));
+                }
+            }
         }
     }
 
     fn room(&self, project: &str) -> Result<Arc<Room>, Fault> {
+        self.room_keeping(project, None)
+    }
+
+    fn room_keeping(&self, project: &str, keep_days: Option<u64>) -> Result<Arc<Room>, Fault> {
         let mut rooms = held(&self.rooms);
         if let Some(room) = rooms.get(project) {
+            if let Some(days) = keep_days {
+                room.log.set_keep_days(days);
+            }
             return Ok(Arc::clone(room));
         }
         let path = log_of(&self.dir, project);
         std::fs::create_dir_all(self.dir.join(DIR)).map_err(|e| Fault(format!("{}: {e}", path.display())))?;
-        let log = Arc::new(Rows::open(&path)?);
-        let room = Arc::new(Room { log, store: store_of(&self.dir, project), enter: Mutex::default(), book: Mutex::default(), left: Condvar::new(), ready: Mutex::default() });
+        let log = Arc::new(Rows::open_keeping(&path, keep_days)?);
+        let book = Book { before: Some(held(&self.owed).remove(project).unwrap_or((u64::MAX, BTreeMap::new()))), ..Book::default() };
+        let room = Arc::new(Room { log, store: store_of(&self.dir, project), enter: Mutex::default(), book: Mutex::new(book), left: Condvar::new(), ready: Mutex::default() });
         rooms.insert(project.to_owned(), Arc::clone(&room));
         Ok(room)
     }
 
     /// Was this very commit handed in before? Its branch then has an answer in the log.
     fn knows(&self, project: &Project, tip: &Oid) -> Result<bool, Fault> {
-        let room = self.room(&project.name)?;
+        let room = self.room_keeping(&project.name, Some(project.log_keep_days))?;
         let mut book = held(&room.book);
         book.read(&room.log)?;
         Ok(book.last.values().any(|(c, _)| c.tip == *tip))
@@ -190,7 +228,7 @@ impl Desk {
 
     /// The project's log, its store and the part that enters, for a process that runs the other parts over them too.
     pub fn hold(&self, project: &Project, parts: &Parts) -> Result<Held, Fault> {
-        let room = self.room(&project.name)?;
+        let room = self.room_keeping(&project.name, Some(project.log_keep_days))?;
         room.stand_ready(&project.url)?;
         let enter = room.part(project, parts)?;
         Ok((Arc::clone(&room.log), room.store.clone(), enter))
@@ -198,7 +236,18 @@ impl Desk {
 
     /// Hands one change to the part that enters it, and answers what became of it.
     pub fn enter(&self, project: &Project, asked: Asked, parts: &Parts, time: &dyn Time) -> Result<(Change, Entered), Fault> {
-        self.hand_in(project, asked, parts, time, false)?.ok_or_else(|| Fault("a newer commit of this branch is handed in".into()))
+        let began = time.now_ms();
+        let (change, entered) = self.hand_in(project, asked, parts, time, false)?.ok_or_else(|| Fault("a newer commit of this branch is handed in".into()))?;
+        if matches!(entered, Entered::Refused(_)) && time.now_ms().saturating_sub(began) <= HEARD_MS {
+            let room = self.room(&project.name)?;
+            let mut book = held(&room.book);
+            book.read(&room.log)?;
+            // A newer refusal of this id can stand in the log by now, and that one is still owed.
+            if book.last.get(branch_of(&change.id)).is_some_and(|(c, _)| c.id == change.id && c.asked_at_ms == change.asked_at_ms) {
+                book.unheard.remove(&change.id);
+            }
+        }
+        Ok((change, entered))
     }
 
     /// See [took_ms].
@@ -219,8 +268,9 @@ impl Desk {
         book.read(&room.log)?;
         let judged = book.judged.get(&change.tip).cloned();
         let read_as = book.read_as.get(&change.tip).filter(|_| landed).cloned();
+        let could_not_tell = book.could_not_tell.get(&change.tip).filter(|_| landed).cloned();
         let past = book.past.get(&change.tip).into_iter().flatten().cloned();
-        Ok(book.back.get(&change.tip).cloned().into_iter().chain(judged).chain(read_as).chain(past).collect())
+        Ok(book.back.get(&change.tip).cloned().into_iter().chain(judged).chain(read_as).chain(could_not_tell).chain(past).collect())
     }
 
     /// The change of this commit, if it was refused only for want of a reader and has been read since.
@@ -261,14 +311,19 @@ impl Desk {
 
     fn hand_in(&self, project: &Project, asked: Asked, parts: &Parts, time: &dyn Time, by_itself: bool) -> Result<Option<(Change, Entered)>, Fault> {
         // One that was handed in and is on main already gets its answer again, or hears that it was taken out.
-        let room = self.room(&project.name)?;
+        let room = self.room_keeping(&project.name, Some(project.log_keep_days))?;
         if asked.tip == asked.base && !self.knows(project, &asked.tip)? {
             room.stand_ready(&project.url)?;
-            if room.part(project, parts)?.brought(&asked.tip)?.is_none() {
-                return Err(Fault(format!("{} holds nothing that {} has not. Next: commit the change", asked.branch, project.trunk)));
+            let part = room.part(project, parts)?;
+            if part.brought(&asked.tip)?.is_none() {
+                // Fast forwarded onto the commit that took its own landing out, it has that way back to hear of.
+                return Err(Fault(match part.taken_back(&asked.branch, &asked.tip)? {
+                    Some(out) => words::say_taken_back(&out),
+                    None => format!("{} holds nothing that {} has not. Next: commit the change", asked.branch, project.trunk),
+                }));
             }
         }
-        let mut came = room.come_in(&asked, false, by_itself)?;
+        let mut came = room.come_in(&asked, false, by_itself, time.now_ms())?;
         room.stand_ready(&project.url)?;
         if matches!(came, Came::Answered(_, Entered::Landed(_))) {
             // It landed, and an older part of it can have gone out since. One that went only with another change comes in again.
@@ -277,7 +332,7 @@ impl Desk {
                 return Err(Fault(why));
             }
             if !lacks.is_empty() {
-                came = room.come_in(&asked, true, by_itself)?;
+                came = room.come_in(&asked, true, by_itself, time.now_ms())?;
             }
         }
         let (inside, id) = match came {
@@ -387,14 +442,19 @@ impl Desk {
     fn reads(room: &Room, project: &Project, tip: &str, by: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Oid, String), Fault> {
         let mut book = held(&room.book);
         book.read(&room.log)?;
-        let sha = tip.len() >= 7 && tip.bytes().all(|b| b.is_ascii_hexdigit());
-        let mut found = book.last.values().map(|(c, _)| c).filter(|c| sha && c.tip.as_str().starts_with(tip));
+        let sha = is_sha(tip);
+        // One commit may be handed in under two names, and a short name may fit two commits.
+        let tips = fits(tip, book.last.values().map(|(c, _)| &c.tip));
+        let found = book.last.values().map(|(c, _)| c).filter(|c| tips.len() == 1 && tips.contains(&c.tip)).max_by_key(|c| c.asked_at_ms);
         let family = |seat: &str| {
             family_of(seat)
                 .filter(|f| !is_unknown(f) && f != readers::PERSON)
                 .ok_or_else(|| Fault(format!("no record names the model family of {seat}, so nothing says that two families saw this. Next: fleet seat set {seat} --family NAME")))
         };
-        let (Some(change), None) = (found.next(), found.next()) else {
+        if tips.len() > 1 {
+            return Err(two_fit(tip, &tips));
+        }
+        let Some(change) = found else {
             if let Some(tip) = Oid::try_from(tip.to_owned()).ok().filter(|_| sha) {
                 let own = family(by)?;
                 let said = format!("{by} ({own}) has read {tip}, which is not handed in yet: the door finds this when it comes from another family");
@@ -421,8 +481,12 @@ impl Desk {
     /// is not held, writes no row, and points the reader to a child commit or `fleet land unread fix`.
     pub fn no(&self, project: &Project, tip: &str, by: &str, why: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Vec<String>, bool), Fault> {
         let room = self.room(&project.name)?;
-        let sha = tip.len() >= 7 && tip.bytes().all(|b| b.is_ascii_hexdigit());
+        let sha = is_sha(tip);
         let rows = room.log.after(0, usize::MAX)?;
+        let tips = fits(tip, rows.iter().filter_map(|e| if let Event::Asked(c) = &e.event { Some(&c.tip) } else { None }));
+        if tips.len() > 1 {
+            return Err(two_fit(tip, &tips));
+        }
         let asked = rows.iter().rev().find_map(|e| match &e.event {
             Event::Asked(c) if sha && c.tip.as_str().starts_with(tip) => Some(c),
             _ => None,
@@ -526,6 +590,11 @@ impl Desk {
         withdraw(&*self.room(&project.name)?.log, name, by, time.now_ms())
     }
 
+    /// [giveup], where no process stands for this project.
+    pub fn giveup(&self, project: &Project, lane: &str, by: &str, is_lead: bool, why: &str, time: &dyn Time) -> Result<String, Fault> {
+        giveup(&*self.room(&project.name)?.log, lane, by, is_lead, why, time.now_ms())
+    }
+
     /// What the log says the take-out `commit` brought back.
     pub fn brought_back(&self, project: &Project, commit: &Oid) -> Result<Vec<String>, Fault> {
         Ok(words::brought_back(&self.room(&project.name)?.log.after(0, usize::MAX)?, commit))
@@ -589,8 +658,9 @@ impl Drop for Inside<'_> {
 impl Room {
     /// Waits for nobody but the same branch. A branch keeps its change's id until that change is on main. `again`: the same
     /// commit goes in though it has landed, as a new change. One that waited for the same commit takes its answer, a refusal too.
-    /// `by_itself`: nobody asks for it now, so a newer commit of its branch ends it.
-    fn come_in(&self, asked: &Asked, again: bool, by_itself: bool) -> Result<Came<'_>, Fault> {
+    /// A refusal that no ask by hand was given answers the next such ask of the same words, with no new check.
+    /// `by_itself`: nobody asks for it now, so a newer commit of its branch ends it, and it takes no refusal from a person.
+    fn come_in(&self, asked: &Asked, again: bool, by_itself: bool, now_ms: u64) -> Result<Came<'_>, Fault> {
         let mut book = held(&self.book);
         let mut waited = false;
         while book.inside.contains(&asked.branch) {
@@ -602,7 +672,15 @@ impl Room {
             None => ChangeId(asked.branch.clone()),
             Some((change, _)) if by_itself && change.tip != asked.tip => return Ok(Came::Replaced),
             Some((change, State::Landed(landed))) if change.tip == asked.tip && !again => return Ok(Came::Answered(Box::new(change.clone()), Entered::Landed(landed.clone()))),
-            Some((change, State::Refused(why))) if change.tip == asked.tip && waited && !again => return Ok(Came::Answered(Box::new(change.clone()), Entered::Refused(why.clone()))),
+            Some((change, State::Refused(why))) if change.tip == asked.tip && !again && (waited || !by_itself && book.owes(change, asked, now_ms)) => {
+                let (change, why) = (change.clone(), why.clone());
+                // Taken under the same lock that found it, so no second ask finds it too. One that waited may be gone
+                // itself by now: for it the time it took decides, in `enter`.
+                if !by_itself && !waited {
+                    book.unheard.remove(&change.id);
+                }
+                return Ok(Came::Answered(Box::new(change), Entered::Refused(why)));
+            }
             // One that went out only with another has no fault of its own, and comes in as it is. So does once what no person took
             // out, for its author may know that it was the wrong one. The second time it does not.
             Some((change, State::Out(because))) if change.tip == asked.tip && change.through.is_none() && !(crate::engine::is_own_out(because) && times_out(&self.log.after(0, usize::MAX)?, change) < 2) => {
@@ -712,6 +790,32 @@ pub fn withdraw(log: &dyn Log, name: &str, by: &str, now_ms: u64) -> Result<Stri
     Ok(format!("withdrawn: the undo of {} that {asker} asked is not asked again, and it stays on main. A try that runs now may still finish", change.0))
 }
 
+/// Records that a refused change on `lane` is given up so nobody is rung about it any more.
+/// Only its author or the project's lead may say so. Written as an `Event::Beat` so older engines
+/// read the log all the same; a later `fleet land enter` on `lane` starts a new ask.
+pub fn giveup(log: &dyn Log, lane: &str, by: &str, is_lead: bool, why: &str, now_ms: u64) -> Result<String, Fault> {
+    let why = why.trim();
+    if !why.chars().any(char::is_alphanumeric) {
+        return Err(Fault("fleet land giveup needs WHY in words".into()));
+    }
+    let rows = log.after(0, usize::MAX)?;
+    let mut state = crate::watch::LeftState::default();
+    for row in &rows {
+        state.take(row);
+    }
+    let Some((branch, change)) = state.open_refusal(lane)? else {
+        return Err(Fault(format!("{lane} has no refused change waiting to be given up")));
+    };
+    let author = seat_of(&change.author);
+    let caller = seat_of(by);
+    if !is_lead && !caller.eq_ignore_ascii_case(author) {
+        return Err(Fault(format!("{branch} is {author}'s, and only its author or the project's lead may give it up")));
+    }
+    let record = words::GivenUp { lane: branch.clone(), by: by.to_owned(), why: why.to_owned() };
+    log.append(now_ms, Event::Beat { part: "enter".into(), round: 0, did: words::say_giveup(&record), ended: None })?;
+    Ok(format!("given up: {branch} (by {by}): {why}"))
+}
+
 /// The landing somebody means who wants `name` out, a change, a branch or a commit on main, and where its row stands. A branch
 /// that landed more than once means the one of its changes that is on main. Where several are, nobody can know which: that is
 /// refused with all of them. None: nothing landed by this name.
@@ -745,16 +849,30 @@ fn next(id: &ChangeId) -> ChangeId {
 }
 
 impl Book {
+    /// Whether this ask is the one to hear the refusal of `change`. Other words (--because, --message) are a new question.
+    fn owes(&self, change: &Change, asked: &Asked, now_ms: u64) -> bool {
+        self.unheard.get(&change.id).is_some_and(|at| now_ms.saturating_sub(*at) < UNHEARD_MS)
+            && change.because == asked.because
+            && change.read_first == asked.read_first
+            && (asked.message.is_none() || change.message == asked.message)
+    }
+
     fn read(&mut self, log: &Rows) -> Result<(), Fault> {
         for row in log.after(self.read_to, usize::MAX)? {
             let (seq, at_ms) = (row.seq, row.at_ms);
             self.read_to = seq;
+            self.newest_ms = self.newest_ms.max(at_ms);
+            // A row newer than what was read before the project was let go of is owed like any.
+            if let Some((_, owed)) = self.before.take_if(|(left, _)| seq > *left) {
+                self.unheard = owed;
+            }
             self.reads.take(&row);
             let (id, state) = match &row.event {
                 Event::Asked(change) => {
                     self.first_asked_ms.entry((branch_of(&change.id).to_owned(), change.tip.clone())).or_insert(at_ms);
                     let by = change.through.as_ref().and_then(|t| self.landed.get(&t.change));
                     let state = by.map_or(State::Open, |(l, _)| State::Landed(Box::new(l.clone())));
+                    self.unheard.remove(&change.id);
                     self.last.insert(branch_of(&change.id).to_owned(), (change.clone(), state));
                     continue;
                 }
@@ -768,7 +886,13 @@ impl Book {
                         continue;
                     }
                 }
-                Event::Refused { change, why, .. } => (change.clone(), State::Refused(why.clone())),
+                Event::Refused { change, why, .. } => {
+                    // One for want of a reader is judged anew at every ask (hand_in), which costs no check.
+                    if !matches!(why, Refusal::ReadFirst(_)) {
+                        self.unheard.insert(change.clone(), at_ms);
+                    }
+                    (change.clone(), State::Refused(why.clone()))
+                }
                 Event::TakenOut { change, commit, because, .. } => {
                     if let Some(landed) = self.landed.get_mut(change) {
                         landed.1 = Some(commit.clone());
@@ -796,6 +920,9 @@ impl Book {
                     if let Some((tip, words)) = words::read_as(did) {
                         self.read_as.insert(tip, words.to_owned());
                     }
+                    if let Some((tip, words)) = words::could_not_tell(did) {
+                        self.could_not_tell.insert(tip, words.to_owned());
+                    }
                     continue;
                 }
                 _ => continue,
@@ -803,6 +930,9 @@ impl Book {
             if let Some(last) = self.last.get_mut(branch_of(&id)).filter(|(c, _)| c.id == id) {
                 last.1 = state;
             }
+        }
+        if let Some((_, owed)) = self.before.take() {
+            self.unheard = owed;
         }
         Ok(())
     }
@@ -880,6 +1010,20 @@ pub fn read_since(log: &[Entry]) -> Vec<(u64, Change)> {
     all
 }
 
+fn is_sha(name: &str) -> bool {
+    name.len() >= 7 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The commits among these whose id begins so.
+fn fits<'a>(name: &str, tips: impl Iterator<Item = &'a Oid>) -> BTreeSet<Oid> {
+    tips.filter(|t| is_sha(name) && t.as_str().starts_with(name)).cloned().collect()
+}
+
+fn two_fit(name: &str, tips: &BTreeSet<Oid>) -> Fault {
+    let all: Vec<&str> = tips.iter().map(Oid::as_str).collect();
+    Fault(format!("{name} fits {} commits that were handed in: {}. Next: name the one that is meant", all.len(), all.join(", ")))
+}
+
 /// Whether another commit of this branch was asked for after this one was last.
 pub fn replaced(log: &[Entry], asked: &Asked) -> bool {
     let of = log.iter().rev().find_map(|e| if let Event::Asked(c) = &e.event { (branch_of(&c.id) == asked.branch).then_some(&c.tip) } else { None });
@@ -934,6 +1078,11 @@ const LOCKED_PAUSE: Duration = Duration::from_millis(500);
 fn keep(store: &Path, asked: &Asked) -> Result<(), Fault> {
     let to = format!("+{0}:refs/asked/{0}", asked.tip);
     git(store, &["fetch".as_ref(), "--quiet".as_ref(), "--no-tags".as_ref(), "--no-write-fetch-head".as_ref(), "--".as_ref(), asked.from.as_os_str(), to.as_ref()])
+}
+
+/// Copies a commit into the project's store under no name: it is tried, and nobody hands it in.
+pub fn bring(store: &Path, from: &Path, tip: &Oid) -> Result<(), Fault> {
+    git(store, &["fetch".as_ref(), "--quiet".as_ref(), "--no-tags".as_ref(), "--no-write-fetch-head".as_ref(), "--".as_ref(), from.as_os_str(), tip.as_str().as_ref()])
 }
 
 /// A git that died with its box, or was killed, leaves its lock, and every later one stops at it. Whoever holds the log is the
@@ -1074,6 +1223,7 @@ mod tests {
             waited: Vec::new(),
             undoes: undoes.map(|u| ChangeId(u.into())),
             unread: false,
+            none_owed: None,
         }
     }
 
@@ -1108,6 +1258,7 @@ mod tests {
             jobs: Default::default(),
             door_core_ms: 0,
             chosen_core_ms: 0,
+            log_keep_days: crate::kinds::DEFAULT_LOG_KEEP_DAYS,
         }
     }
 
@@ -1232,6 +1383,35 @@ mod tests {
         // Desk::read appends Event::Read at last_seq + 1 and then refreshes room.book for at_ms.
         assert_eq!(held(&room.book).read_to, last_seq + 1, "Desk::read must refresh room.book incrementally instead of scanning log from 0");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_name_is_the_one_handed_in_commit_that_it_fits() {
+        let dir = temp_home("short-name");
+        let desk = Desk::new(&dir);
+        let room = desk.room("p").unwrap();
+        let project = sample_project();
+        let ask = |id: &str, tip: &Oid, at: u64| {
+            let c = Change { tip: tip.clone(), ..sample_change(id, 'a', at, None) };
+            room.log.append(at, Event::Asked(c)).unwrap();
+        };
+        let family = |seat: &str| Some(if seat == "bob" { "gpt" } else { "claude" }.to_owned());
+        let read = |tip: &str| desk.read(&project, tip, "bob", &family, &FixedTime(9_000));
+        let tip = Oid::try_from("ab".repeat(20)).unwrap();
+        ask("lane/one", &tip, 1_000);
+        ask("lane/one-again", &tip, 2_000);
+        let (lines, _) = read("abababa").unwrap();
+        assert!(lines[0].contains(&format!("lane/one-again ({tip})")), "one commit under two names is one: {lines:?}");
+        let other = Oid::try_from("ab".repeat(19) + "cd").unwrap();
+        ask("lane/two", &other, 3_000);
+        let rows = room.log.after(0, usize::MAX).unwrap().len();
+        let no = desk.no(&project, "abababa", "bob", "wrong", &family, &FixedTime(9_000));
+        for why in [read("abababa").unwrap_err().0, no.unwrap_err().0] {
+            assert!(why.contains(tip.as_str()) && why.contains(other.as_str()), "{why}");
+        }
+        assert_eq!(room.log.after(0, usize::MAX).unwrap().len(), rows, "nothing is written for either");
+        assert!(read(other.as_str()).unwrap().0[0].contains("lane/two"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,7 +6,7 @@ use crate::registry::Page;
 use crate::settings::ConsoleSettings;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -68,6 +68,23 @@ fn light_value(row: &Value, entry: Option<&Map<String, Value>>) -> Value {
         "reason": text("reason"), "by": text("by"),
         "ts": said.and_then(|s| s.get("ts")).cloned().unwrap_or(Value::Null),
     })
+}
+
+/// The authored lead of each of these projects (team::lead), with the two files read once for all of them: read
+/// once for each of 22 projects, they were half of a signed-in draw of Chat.
+pub(crate) fn leads(global: &Path, projects: &BTreeSet<&str>) -> BTreeSet<String> {
+    let doc = |path: &Path| read_json_document(path, 8 << 20).ok().map(|(v, _)| v);
+    let read = || Some((
+        fleetd_seats::team::home_policy(global).ok()?,
+        doc(&fleetd_infra::fs::shared_target(&global.join("registry.json")).ok()?)?,
+        doc(&fleetd_seats::team::authored_path(global))?,
+    ));
+    let Some((policy, registry, authored)) = read() else { return BTreeSet::new() };
+    let Some(authored) = authored.as_object() else { return BTreeSet::new() };
+    projects.iter().filter_map(|key| {
+        let at = registry["projects"].get(*key)?["path"].as_str().unwrap_or("");
+        fleetd_seats::team::team_in(authored, key, at, &policy).ok()??.lead()
+    }).collect()
 }
 
 /// Home's Projects tile counts (`green`, `active`, `total`) over the registry document, applying the same

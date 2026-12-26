@@ -135,19 +135,6 @@ pub trait Roster: Send + Sync {
         self.with_authorized(caller, capability, &mut || {})
     }
 
-    /// Current live, unrevoked identity row for `public_key_hex` from the live identity store, with its effective
-    /// capabilities net of the live deny policy. `Ok(None)` when the key is unknown or revoked, or when no live identity
-    /// store backs this roster (fail closed); `Err` when the store did not read, which decides nothing about the key.
-    fn identity_by_key(&self, _public_key_hex: &str) -> Result<Option<Value>, Refusal> {
-        Ok(None)
-    }
-
-    /// The authoritative domain id of the front / identity store serving this call, or None when no store-backed
-    /// domain is attached to this roster.
-    fn domain_id(&self) -> Option<String> {
-        None
-    }
-
     /// Recheck and publish one already prepared mutation without releasing the identity store in between.
     /// Acquire any ledger locks first. The callback must not call back into the roster or the store, and must not wait on
     /// a disk: every identity read in the process waits for it. Open before this call, and sync after it.

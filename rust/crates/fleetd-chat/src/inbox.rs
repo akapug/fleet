@@ -40,7 +40,7 @@ pub struct OpenAsk {
 pub(crate) type Oldest = Option<(f64, String)>;
 
 /// One seat's batch owed reading: its count, its oldest row, and — when asked — the rows themselves; or why it did not read.
-type Batched = Result<(i64, Oldest, Vec<OwedRow>), String>;
+type Batched = Result<(i64, Oldest, Vec<OwedRow>, i64), String>;
 
 /// One seat's comms owed reading: how many addressed rows it owes and its oldest one's time and id; or why it did not read.
 pub(crate) type CommsOwed = Result<Option<(i64, f64, String)>, String>;
@@ -158,7 +158,7 @@ pub(crate) fn is_invite(row: &Row, names: &[String]) -> bool {
 }
 
 impl Pending<'_> {
-    fn owner_names(&self) -> Vec<String> {
+    pub(crate) fn owner_names(&self) -> Vec<String> {
         let names: Vec<String> = self.settings.words("chat.owner_names").iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
         if !names.is_empty() {
             return names;
@@ -230,16 +230,28 @@ impl Pending<'_> {
                 query_names.insert(format!("room:{lane}"));
             }
         }
-        let owes: Vec<_> = crate::owedindex::query_batch(
+        let raw_owes = crate::owedindex::query_batch_meta_with(
             self.store,
             &[crate::owedindex::Query::To { names: query_names, only_from_fold: None }],
+            false,
+            false,
             &mut faults,
         )
         .pop()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|o| crate::readop::dm_row_party_allowed(self.store, &my_lanes, None, &o.room, &o.row, false))
-        .collect();
+        .unwrap_or_default();
+        let mut dm_allowed_memo: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let owes: Vec<_> = raw_owes
+            .into_iter()
+            .filter(|o| {
+                let s = crate::store::slug(&o.room);
+                if !s.starts_with(crate::store::DM_PREFIX) {
+                    return true;
+                }
+                *dm_allowed_memo
+                    .entry(s.clone())
+                    .or_insert_with(|| crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &s))
+            })
+            .collect();
         let touched_rooms: BTreeSet<String> = owes.iter().map(|o| crate::store::slug(&o.room)).collect();
         crate::readop::filter_dm_faults(self.store, &mut faults, &my_lanes, &touched_rooms, false);
         let keys = roster_keys(&rows);
@@ -247,23 +259,70 @@ impl Pending<'_> {
         let seats: Option<BTreeSet<String>> = (!failed).then(|| keys.keys().cloned().collect());
         let owners = self.owner_names();
         let mut items: Vec<Item> = Vec::new();
-        let mut acks_by_room: BTreeMap<String, BTreeMap<(String, String), String>> = BTreeMap::new();
+        let mut acks_by_room: std::collections::HashMap<String, (std::sync::Arc<crate::pending::AckMap>, Option<String>)> =
+            std::collections::HashMap::new();
+        let mut lazy_files = crate::owedindex::OpenFiles::default();
         for owe in &owes {
-            let m = &owe.row;
-            let room = owe.room.clone();
-            let is_dm = crate::store::slug(&room).starts_with(crate::store::DM_PREFIX);
-            if names_match(get(m, "from"), &names) && !crate::deliverable::is_helper_dm(m) {
+            let room = &owe.room;
+            let is_dm = crate::store::slug(room).starts_with(crate::store::DM_PREFIX);
+            if names_match(&owe.frm, &names) && !owe.helper_dm {
                 continue;
             }
-            let Some(rc) = recipient_for(m, is_dm, &me, &names, &keys).map(|rc| on_roster(rc, &me, &keys)) else { continue };
-            let acks = acks_by_room.entry(room.clone()).or_insert_with(|| {
-                crate::pending::ack_states_by_sender(self.store, &room).0
-            });
+            let rc = if let Some(m) = &owe.row {
+                recipient_for(m, is_dm, &me, &names, &keys)
+            } else if is_dm {
+                if owe.has_dm {
+                    owe.to.iter().find(|c| names_match(c, &names)).cloned()
+                } else {
+                    Some(me.clone())
+                }
+            } else {
+                owe.to
+                    .iter()
+                    .find_map(|c| names_match(c, &names).then(|| keys.get(c)).flatten().cloned())
+            };
+            let Some(rc) = rc.map(|rc| on_roster(rc, &me, &keys)) else { continue };
+            let (acks, ack_fault) = acks_by_room
+                .entry(room.clone())
+                .or_insert_with(|| crate::pending::ack_map_shared(self.store, room));
+            if let Some(why) = ack_fault {
+                faults.push(crate::pending::Fault { kind: "acks".into(), r#where: room.clone(), reason: why.clone() });
+            }
             let mut row_faults = Vec::new();
-            let st = self.consume_state(m, owe, &rc, acks, &mut memo, failed, &mut row_faults);
+            let st = self.consume_state_meta(
+                room,
+                owe.dev,
+                owe.ino,
+                owe.end,
+                &owe.rid,
+                &owe.frm,
+                owe.ts_epoch,
+                &rc,
+                acks,
+                &mut memo,
+                failed,
+                &mut row_faults,
+            );
             faults.extend(row_faults);
+            if st == "acted" || st == "baselined" || (st == "seen" && owe.declared_fyi_only) {
+                continue;
+            }
+            let loaded;
+            let m = match &owe.row {
+                Some(row) => row,
+                None => match crate::owedindex::load_meta_row(self.store, &mut lazy_files, owe) {
+                    Ok(row) => {
+                        loaded = row;
+                        &loaded
+                    }
+                    Err(why) => {
+                        faults.push(crate::pending::Fault { kind: "row".into(), r#where: room.clone(), reason: why.to_owned() });
+                        continue;
+                    }
+                },
+            };
             let text = get(m, "text");
-            if st == "acted" || st == "baselined" || (st == "seen" && address::declared_fyi(text) && !address::declared_act(text)) {
+            if st == "seen" && address::declared_fyi_for(text, &names) {
                 continue;
             }
             let id = get(m, "id").to_string();
@@ -289,7 +348,7 @@ impl Pending<'_> {
                     }
                 }
             };
-            let state = match st.as_str() {
+            let state = match st {
                 "seen" => "read",
                 "unknown" => "unknown",
                 _ => "unread",
@@ -301,8 +360,8 @@ impl Pending<'_> {
                 state,
                 ts: m.get("ts").cloned(),
                 text: body,
-                next: self.next_step(m, &room, &own, &names, v),
-                room,
+                next: self.next_step(m, room, &own, &names, v),
+                room: room.clone(),
                 cls: self.class_of(m, &names, seats.as_ref(), &owners, v),
                 row: m.clone(),
                 folded: None,
@@ -358,9 +417,10 @@ impl Pending<'_> {
         }
         let mut batch_faults = Vec::new();
         let owed_batches =
-            crate::owedindex::query_batch_meta_with(self.store, &queries, comms_liveness, want_rows, &mut batch_faults);
+            crate::owedindex::query_batch_meta_with(self.store, &queries, comms_liveness, false, &mut batch_faults);
         let keys = roster_keys(&rows);
-        let owners = comms_liveness.then(|| self.owner_names());
+        let owners = self.owner_names();
+        let dropped_before = crate::rotate_flush::dropped_before(self.store, self.settings, now);
         let ask_after = self.settings.int("chat.owed_ask_after_s");
         let ask_seen_after = self.settings.int("chat.owed_ask_seen_after_s");
         let ask_zone = crate::askdue::zone(self.settings);
@@ -369,6 +429,7 @@ impl Pending<'_> {
         let mut work_edges: std::collections::HashMap<String, Option<f64>> = std::collections::HashMap::new();
         let mut acks_by_room: std::collections::HashMap<String, (std::sync::Arc<crate::pending::AckMap>, Option<String>)> =
             std::collections::HashMap::new();
+        let mut lazy_row_files = crate::owedindex::OpenFiles::default();
         let mut out = BTreeMap::new();
         for ((seat, names, my_lanes), raw_owes) in seat_meta.into_iter().zip(owed_batches) {
             let mut dm_allowed_memo: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
@@ -389,6 +450,7 @@ impl Pending<'_> {
             crate::readop::filter_dm_faults(self.store, &mut seat_faults, &my_lanes, &touched_rooms, false);
             let me = canonical(&seat).unwrap_or_else(|| seat.clone());
             let mut count = 0i64;
+            let mut unjudged = 0i64;
             let mut oldest: Option<(f64, &str)> = None;
             let mut owed: Vec<OwedRow> = Vec::new();
             for owe in &owes {
@@ -401,7 +463,7 @@ impl Pending<'_> {
                     if owe.closed_meld_outcome || owe.room_meld_closed {
                         continue;
                     }
-                    if self.is_service_sender(&owe.frm, &keys, owners.as_deref().unwrap_or(&[])) {
+                    if self.is_service_sender(&owe.frm, &keys, &owners) {
                         continue;
                     }
                 }
@@ -441,25 +503,55 @@ impl Pending<'_> {
                     &mut row_faults,
                 );
                 seat_faults.extend(row_faults);
-                if st == "acted" || st == "baselined" || (st == "seen" && owe.declared_fyi_only) {
+                if st == "acted" || st == "baselined" || ((comms_liveness || st == "seen") && owe.declared_fyi_only) {
                     continue;
                 }
-                if comms_liveness && owe.declared_fyi_only {
+                let lazy_row = if owe.row.is_none()
+                    && comms_liveness
+                    && owe.explicit_ask
+                    && !owe.closed_meld_outcome
+                    && !owe.room_meld_closed
+                {
+                    match crate::owedindex::load_meta_row(self.store, &mut lazy_row_files, owe) {
+                        Ok(row) => Some(row),
+                        Err(why) => {
+                            seat_faults.push(crate::pending::Fault {
+                                kind: "row".into(),
+                                r#where: room.clone(),
+                                reason: why.to_owned(),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let row_ref = owe.row.as_ref().or(lazy_row.as_ref());
+                let fyi_for_me = owe.declared_fyi_only
+                    || row_ref.is_some_and(|m| address::declared_fyi_for(get(m, "text"), &names));
+                if st == "seen" && fyi_for_me {
+                    continue;
+                }
+                if comms_liveness && fyi_for_me {
                     continue;
                 }
                 if comms_liveness && st == "seen" {
                     if !owe.explicit_ask {
                         continue;
                     }
-                    if let Some(m) = &owe.row {
+                    if let Some(m) = row_ref {
                         let is_dm_act = is_dm && !owe.has_dm && address::declared_act(get(m, "text"));
                         if !(is_ask(m, &names) || crate::pending::is_invite(m, &names) || is_dm_act) {
                             continue;
                         }
                     }
                 }
+                if dropped_before.is_some_and(|cut| owe.ts_epoch.is_some_and(|ts| ts < cut)) && !owners.contains(&owe.frm) {
+                    unjudged += 1;
+                    continue;
+                }
                 count += 1;
-                let at = match (&owe.row, owe.ts_epoch) {
+                let at = match (row_ref, owe.ts_epoch) {
                     (Some(m), Some(ts)) if is_ask(m, &names) => {
                         let engaged = st == "seen" && {
                             let edge = *work_edges
@@ -481,16 +573,30 @@ impl Pending<'_> {
                     seat_faults.push(crate::pending::Fault { kind: "timestamp".into(), r#where: room.clone(), reason: "owed row has no readable timestamp".into() });
                 }
                 if want_rows {
+                    let display_loaded = if row_ref.is_none() {
+                        match crate::owedindex::load_meta_row(self.store, &mut lazy_row_files, owe) {
+                            Ok(row) => Some(row),
+                            Err(why) => {
+                                seat_faults.push(crate::pending::Fault {
+                                    kind: "row".into(),
+                                    r#where: room.clone(),
+                                    reason: why.to_owned(),
+                                });
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let display_row = row_ref.or(display_loaded.as_ref());
                     owed.push(OwedRow {
                         id: owe.rid.clone(),
                         room: room.clone(),
-                        from: owe
-                            .row
-                            .as_ref()
+                        from: display_row
                             .and_then(crate::render::helper_sender_label)
                             .unwrap_or_else(|| owe.frm.clone()),
                         at: at.map(|a| a as i64).or(owe.ts_epoch),
-                        text: owe.row.as_ref().map(|m| get(m, "text").to_string()),
+                        text: display_row.map(|m| get(m, "text").to_string()),
                     });
                 }
             }
@@ -498,7 +604,7 @@ impl Pending<'_> {
                 owed.sort_by_key(|r| (r.at.unwrap_or(i64::MAX), r.id.clone()));
             }
             let res = if seat_faults.is_empty() {
-                Ok((count, oldest.map(|(at, id)| (at, id.to_string())), owed))
+                Ok((count, oldest.map(|(at, id)| (at, id.to_string())), owed, unjudged))
             } else {
                 Err(seat_faults.iter().map(|f| format!("{}: {}", f.r#where, f.reason)).collect::<Vec<_>>().join("; "))
             };
@@ -512,14 +618,14 @@ impl Pending<'_> {
     /// seat whose roster, owed index, ack file, or cursor read hit a fault (fail-closed: never `Some(0)`).
     pub fn owed_counts(&self, seats: &[String]) -> BTreeMap<String, Option<i64>> {
         let want = BatchWant { rows: false, require_age: false, comms_liveness: false };
-        self.owed_batch(seats, want).into_iter().map(|(s, r)| (s, r.ok().map(|(c, _, _)| c))).collect()
+        self.owed_batch(seats, want).into_iter().map(|(s, r)| (s, r.ok().map(|(c, ..)| c))).collect()
     }
 
     /// Oldest unanswered owed inbox row timestamp (epoch seconds) per seat in one batch pass, or `Err(why)` on fault.
     #[cfg(test)]
     pub(crate) fn oldest_owed_at(&self, seats: &[String]) -> BTreeMap<String, Result<Option<f64>, String>> {
         let want = BatchWant { rows: false, require_age: true, comms_liveness: false };
-        self.owed_batch(seats, want).into_iter().map(|(s, r)| (s, r.map(|(_, oldest, _)| oldest.map(|(at, _)| at)))).collect()
+        self.owed_batch(seats, want).into_iter().map(|(s, r)| (s, r.map(|(_, oldest, ..)| oldest.map(|(at, _)| at)))).collect()
     }
 
     /// How many addressed rows each seat owes, and its oldest one's time and id, in one batch pass, or `Err(why)` on fault.
@@ -530,16 +636,17 @@ impl Pending<'_> {
         let want = BatchWant { rows: false, require_age: true, comms_liveness: true };
         self.owed_batch(seats, want)
             .into_iter()
-            .map(|(s, r)| (s, r.map(|(count, oldest, _)| oldest.map(|(at, id)| (count, at, id)))))
+            .map(|(s, r)| (s, r.map(|(count, oldest, ..)| oldest.map(|(at, id)| (count, at, id)))))
             .collect()
     }
 
     /// The rows `seat` owes an answer to, oldest first: the INBOUND half of `fleet chat pending`. The count and the rows
-    /// come from ONE pass under [`Self::comms_owed`]'s filter, so the verb and Layer 7 cannot name two numbers.
-    pub fn comms_owed_rows(&self, seat: &str) -> Result<(i64, Vec<OwedRow>), String> {
+    /// come from ONE pass under [`Self::comms_owed`]'s filter, so the verb and Layer 7 cannot name two numbers. The last
+    /// number is the asks too old to judge (`rotate_flush::dropped_before`): neither counted nor listed.
+    pub fn comms_owed_rows(&self, seat: &str) -> Result<(i64, Vec<OwedRow>, i64), String> {
         let want = BatchWant { rows: true, require_age: true, comms_liveness: true };
         match self.owed_batch(std::slice::from_ref(&seat.to_string()), want).remove(seat) {
-            Some(Ok((count, _, rows))) => Ok((count, rows)),
+            Some(Ok((count, _, rows, unjudged))) => Ok((count, rows, unjudged)),
             Some(Err(why)) => Err(why),
             None => Err("the owed rows did not read".into()),
         }
@@ -567,25 +674,168 @@ impl Pending<'_> {
     }
 
     fn open_asks_at(&self, seat: &str, now: i64) -> Result<Vec<OpenAsk>, String> {
-        let (items, faults, _) = self.owed_items(seat, &BTreeMap::new(), &Verifier::new(self.store));
-        let names: Vec<String> = std::iter::once(seat.to_string()).chain(roster::aliases_for(self.store, seat)).collect();
+        let (rows, failed) = roster::roster_checked_shared(self.store);
+        let roster_now = crate::readop::now_epoch();
+        let mut inbox_names = vec![seat.to_string()];
+        for a in roster::aliases_for(self.store, seat).into_iter().chain(roster::alias_names(seat, &rows, roster_now)) {
+            if !inbox_names.iter().any(|n| recipient_matches(n, &a)) {
+                inbox_names.push(a);
+            }
+        }
+        let ask_names: Vec<String> = std::iter::once(seat.to_string()).chain(roster::aliases_for(self.store, seat)).collect();
+        let me = canonical(seat).unwrap_or_else(|| seat.to_string());
+        let my_lanes: BTreeSet<String> = inbox_names.iter().map(|n| dm_room(n)).collect();
+        let mut faults = Vec::new();
+        if failed {
+            faults.push(crate::pending::Fault { kind: "roster".into(), r#where: "the seat roster".into(), reason: "unreadable".into() });
+        }
+        let mut query_names: BTreeSet<String> = inbox_names.iter().filter_map(|n| canonical(n)).collect();
+        for lane in &my_lanes {
+            if crate::readop::dm_lane_allowed_for(self.store, &my_lanes, lane) {
+                query_names.insert(format!("room:{lane}"));
+            }
+        }
+        let raw_owes = crate::owedindex::query_batch_meta_with(
+            self.store,
+            &[crate::owedindex::Query::To { names: query_names, only_from_fold: None }],
+            false,
+            false,
+            &mut faults,
+        )
+        .pop()
+        .unwrap_or_default();
+        let mut dm_allowed_memo: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let owes: Vec<_> = raw_owes
+            .into_iter()
+            .filter(|o| {
+                let s = crate::store::slug(&o.room);
+                if !s.starts_with(crate::store::DM_PREFIX) {
+                    return true;
+                }
+                *dm_allowed_memo
+                    .entry(s.clone())
+                    .or_insert_with(|| crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &s))
+            })
+            .collect();
+        let touched_rooms: BTreeSet<String> = owes.iter().map(|o| crate::store::slug(&o.room)).collect();
+        crate::readop::filter_dm_faults(self.store, &mut faults, &my_lanes, &touched_rooms, false);
+        let keys = roster_keys(&rows);
+        let seats: Option<BTreeSet<String>> = (!failed).then(|| keys.keys().cloned().collect());
+        let owners = self.owner_names();
         let horizon = self.settings.int("chat.owed_ask_horizon_s");
         let read_horizon = self.settings.int("chat.read_ask_horizon_s");
         let asks = |text: &str| crate::needs_act::asks(self.settings, text);
-        let mut open: Vec<&Item> = items.iter().filter(|it| {
-            let text = get(&it.row, "text");
-            matches!(it.cls, "owner" | "act" | "seat")
-                && epoch(it.ts.as_ref()).is_some_and(|at| (0..=horizon).contains(&(now - at)))
-                && (crate::pending::waits_for_answer(&it.row, &names)
-                    || (epoch(it.ts.as_ref()).is_some_and(|at| now - at < read_horizon) && crate::pending::waits_for_read(&it.row, &names, &asks))
-                    || (it.cls == "owner" && crate::pending::names_seat(&it.row, text, &names)
-                        && !address::declared_fyi(text) && asks(text)))
-        }).collect();
-        open.sort_by_key(|it| (it.cls != "owner", std::cmp::Reverse(epoch(it.ts.as_ref()))));
-        let closed = |room: &str| room.starts_with("meld-") && !room.starts_with(crate::meld::standing::PREFIX)
-            && crate::meld::is_closed_room(self.store, crate::rows::read_checked(self.store, room).rows.clone());
-        let open: Vec<OpenAsk> = open.into_iter().filter(|it| !closed(&it.room))
-            .map(|it| OpenAsk { id: it.id.clone(), room: it.room.clone(), from: get(&it.row, "from").to_string(), seen: it.state == "read" }).collect();
+        let mut memo = ConsumeMemo::new(&rows);
+        let mut acks_by_room: std::collections::HashMap<String, (std::sync::Arc<crate::pending::AckMap>, Option<String>)> =
+            std::collections::HashMap::new();
+        let mut candidates: Vec<(&crate::owedindex::OweMeta, &'static str)> = Vec::new();
+        for owe in &owes {
+            let room = &owe.room;
+            let is_dm = crate::store::slug(room).starts_with(crate::store::DM_PREFIX);
+            if names_match(&owe.frm, &inbox_names) && !owe.helper_dm {
+                continue;
+            }
+            // Horizon filter in RAM first: skips historical rows without touching acks, cursors, or row spans.
+            if !owe.ts_epoch.is_some_and(|at| (0..=horizon).contains(&(now - at))) {
+                continue;
+            }
+            // Service-sender filter in RAM matching class_of (owner/act/seat only).
+            if !failed && !owe.frm.is_empty() && !owners.contains(&owe.frm) && (is_machine(&owe.frm) || !keys.contains_key(&owe.frm)) {
+                continue;
+            }
+            let rc = if let Some(m) = &owe.row {
+                recipient_for(m, is_dm, &me, &inbox_names, &keys)
+            } else if is_dm {
+                if owe.has_dm {
+                    owe.to.iter().find(|c| names_match(c, &inbox_names)).cloned()
+                } else {
+                    Some(me.clone())
+                }
+            } else {
+                owe.to
+                    .iter()
+                    .find_map(|c| names_match(c, &inbox_names).then(|| keys.get(c)).flatten().cloned())
+            };
+            let Some(rc) = rc.map(|rc| on_roster(rc, &me, &keys)) else { continue };
+            let (acks, ack_fault) = acks_by_room
+                .entry(room.clone())
+                .or_insert_with(|| crate::pending::ack_map_shared(self.store, room));
+            if let Some(why) = ack_fault {
+                faults.push(crate::pending::Fault { kind: "acks".into(), r#where: room.clone(), reason: why.clone() });
+            }
+            let mut row_faults = Vec::new();
+            let st = self.consume_state_meta(
+                room,
+                owe.dev,
+                owe.ino,
+                owe.end,
+                &owe.rid,
+                &owe.frm,
+                owe.ts_epoch,
+                &rc,
+                acks,
+                &mut memo,
+                failed,
+                &mut row_faults,
+            );
+            faults.extend(row_faults);
+            if st == "acted" || st == "baselined" || (st == "seen" && owe.declared_fyi_only) {
+                continue;
+            }
+            candidates.push((owe, st));
+        }
+        // Check closed minted melds ONCE per candidate room using owedindex's cached RoomState::meld_closed
+        // (never calling rows::read_checked per item!).
+        let candidate_rooms: BTreeSet<&str> = candidates.iter().map(|(o, _)| o.room.as_str()).collect();
+        let closed_melds = crate::owedindex::closed_melds(self.store, candidate_rooms);
+        let v = Verifier::new(self.store);
+        let mut lazy_files = crate::owedindex::OpenFiles::default();
+        let mut matched: Vec<(bool, Option<i64>, OpenAsk)> = Vec::new();
+        for (owe, st) in candidates {
+            if closed_melds.contains(owe.room.as_str()) {
+                continue;
+            }
+            let loaded;
+            let m = match &owe.row {
+                Some(row) => row,
+                None => match crate::owedindex::load_meta_row(self.store, &mut lazy_files, owe) {
+                    Ok(row) => {
+                        loaded = row;
+                        &loaded
+                    }
+                    Err(why) => {
+                        faults.push(crate::pending::Fault { kind: "row".into(), r#where: owe.room.clone(), reason: why.to_owned() });
+                        continue;
+                    }
+                },
+            };
+            let text = get(m, "text");
+            if st == "seen" && address::declared_fyi_for(text, &inbox_names) {
+                continue;
+            }
+            let cls = self.class_of(m, &inbox_names, seats.as_ref(), &owners, &v);
+            let at = epoch(m.get("ts"));
+            let ok = matches!(cls, "owner" | "act" | "seat")
+                && at.is_some_and(|at| (0..=horizon).contains(&(now - at)))
+                && (crate::pending::waits_for_answer(m, &ask_names)
+                    || (at.is_some_and(|at| now - at < read_horizon) && crate::pending::waits_for_read(m, &ask_names, &asks))
+                    || (cls == "owner" && crate::pending::names_seat(m, text, &ask_names)
+                        && !address::declared_fyi(text) && asks(text)));
+            if ok {
+                matched.push((
+                    cls != "owner",
+                    at,
+                    OpenAsk {
+                        id: get(m, "id").to_string(),
+                        room: owe.room.clone(),
+                        from: get(m, "from").to_string(),
+                        seen: st == "seen",
+                    },
+                ));
+            }
+        }
+        matched.sort_by_key(|(not_owner, at, _)| (*not_owner, std::cmp::Reverse(*at)));
+        let open: Vec<OpenAsk> = matched.into_iter().map(|(_, _, a)| a).collect();
         if open.is_empty() && !faults.is_empty() {
             return Err(faults.iter().map(|f| format!("{}: {}", f.r#where, f.reason)).collect::<Vec<_>>().join("; "));
         }
@@ -1218,5 +1468,114 @@ mod tests {
             "a seen ask whose seat stands still keeps the 30-minute span: {got:?}");
         assert_eq!(of("seat-unseen"), Some(Ok(Some((1, ts, "u1".to_string())))),
             "an unseen ask keeps the 30-minute span: {got:?}");
+    }
+
+    #[test]
+    fn fourth_case_8d00371cdd8b_act_vs_fyi_scope_both_orders() {
+        let (root, store, settings) = comms_fixture("actfyi", &["seat-orca", "seat-meta", "seat-claude", "peer-a"]);
+        let rows = [
+            json!({"id": "8d00371cdd8b", "from": "peer-a", "ts": "2026-12-24T08:00:00Z",
+                   "text": "@seat-orca [ACT] @seat-meta @seat-claude [FYI] ready for READ FIRST"}),
+            json!({"id": "8d00371cdd8c", "from": "peer-a", "ts": "2026-12-24T08:01:00Z",
+                   "text": "[ACT] @seat-orca [FYI] @seat-meta @seat-claude ready in prefix order"}),
+            json!({"id": "8d00371cdd8d", "from": "peer-a", "ts": "2026-12-24T08:02:00Z",
+                   "text": "@seat-meta @seat-claude [FYI] @seat-orca [ACT] reversed postfix"}),
+            json!({"id": "8d00371cdd8e", "from": "peer-a", "ts": "2026-12-24T08:03:00Z",
+                   "text": "[FYI] @seat-meta @seat-claude [ACT] @seat-orca reversed prefix"}),
+        ];
+        for r in &rows {
+            let m = r.as_object().unwrap();
+            assert!(crate::pending::is_ask(m, &["seat-orca".into()]), "orca must owe {r}");
+            assert!(!crate::pending::is_ask(m, &["seat-meta".into()]), "meta is FYI only: {r}");
+            assert!(!crate::pending::is_ask(m, &["seat-claude".into()]), "claude is FYI only: {r}");
+        }
+        crate::testkit::write_room_rows(&store, "main", &rows);
+        crate::owedindex::warm_index(&store);
+        let pending = Pending { store: &store, settings: &settings };
+        let seats = ["seat-orca".to_string(), "seat-meta".to_string(), "seat-claude".to_string()];
+        // Unread ("sent") comms liveness: FYI addressees owe 0; [ACT] addressee owes all 4.
+        let got = pending.comms_owed(&seats);
+        assert_eq!(got.get("seat-orca").and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref().map(|x| x.0)), Some(4), "{got:?}");
+        assert_eq!(got.get("seat-meta"), Some(&Ok(None)), "FYI seat-meta must owe 0 (sent): {got:?}");
+        assert_eq!(got.get("seat-claude"), Some(&Ok(None)), "FYI seat-claude must owe 0 (sent): {got:?}");
+        // Seen comms liveness + owed_counts: FYI addressees still owe 0; [ACT] addressee owes 4.
+        let seen_ts = fleetd_infra::time::strict_ts_epoch("2026-12-24T09:00:00Z").unwrap();
+        crate::testkit::write_roster(&store, json!({
+            "seat-orca": {"last_seen": seen_ts}, "seat-meta": {"last_seen": seen_ts},
+            "seat-claude": {"last_seen": seen_ts}, "peer-a": {"last_seen": seen_ts},
+        }));
+        let got_seen = pending.comms_owed(&seats);
+        assert_eq!(got_seen.get("seat-orca").and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref().map(|x| x.0)), Some(4), "{got_seen:?}");
+        assert_eq!(got_seen.get("seat-meta"), Some(&Ok(None)), "FYI seat-meta must owe 0 (seen): {got_seen:?}");
+        assert_eq!(got_seen.get("seat-claude"), Some(&Ok(None)), "FYI seat-claude must owe 0 (seen): {got_seen:?}");
+        let counts = pending.owed_counts(&seats);
+        assert_eq!(counts.get("seat-orca"), Some(&Some(4)), "{counts:?}");
+        assert_eq!(counts.get("seat-meta"), Some(&Some(0)), "FYI seat-meta owed_counts must be 0: {counts:?}");
+        assert_eq!(counts.get("seat-claude"), Some(&Some(0)), "FYI seat-claude owed_counts must be 0: {counts:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: Layer-7 comms_owed must not re-read historical acted/baselined [ACT] spans from disk and starve the bones clock.
+    #[test]
+    fn comms_owed_skips_disk_span_reads_for_acted_explicit_asks() {
+        let (root, store, settings) = comms_fixture(
+            "comms-owed-lazy-span",
+            &["worker-0", "worker-1", "worker-2", "worker-3", "lead-a"],
+        );
+        let seats: Vec<String> = (0..4).map(|i| format!("worker-{i}")).collect();
+        let mut rows = Vec::new();
+        for i in 0..20 {
+            let rid = format!("hist-act-{i:04}");
+            rows.push(json!({
+                "id": rid,
+                "from": "lead-a",
+                "ts": format!("2026-12-24T08:00:{:02}Z", i),
+                "text": format!("[ACT] @worker-0 @worker-1 @worker-2 @worker-3 historical ask {i}"),
+            }));
+            for s in &seats {
+                rows.push(json!({
+                    "id": format!("ack-{i:04}-{s}"),
+                    "from": s,
+                    "ts": format!("2026-12-24T08:01:{:02}Z", i),
+                    "ack": rid,
+                    "ackstate": "done",
+                    "text": "done",
+                }));
+            }
+            // Service-sender [ACT] rows are ignored by comms_owed and must never trigger eager disk row reads.
+            rows.push(json!({
+                "id": format!("svc-act-{i:04}"),
+                "from": "fleetd",
+                "ts": format!("2026-12-24T08:01:{:02}Z", i),
+                "text": format!("[ACT] @worker-0 @worker-1 @worker-2 @worker-3 service alert {i}"),
+            }));
+        }
+        rows.push(json!({
+            "id": "open-act-live",
+            "from": "lead-a",
+            "ts": "2026-12-24T08:02:00Z",
+            "text": "[ACT] @worker-0 still needs an answer",
+        }));
+        crate::testkit::write_room_rows(&store, "main", &rows);
+        crate::owedindex::warm_index(&store);
+
+        let pending = Pending { store: &store, settings: &settings };
+        let spans_before = crate::owedindex::ROW_SPAN_READS.with(std::cell::Cell::get);
+        let got = pending.comms_owed(&seats);
+        let spans_after = crate::owedindex::ROW_SPAN_READS.with(std::cell::Cell::get);
+        let span_delta = spans_after - spans_before;
+
+        assert!(
+            matches!(got.get("worker-0"), Some(Ok(Some((1, _, id)))) if id == "open-act-live"),
+            "worker-0 must still see the 1 open [ACT] row: {got:?}"
+        );
+        for s in &seats[1..] {
+            assert_eq!(got.get(s), Some(&Ok(None)), "{s} has no open owed rows: {got:?}");
+        }
+        assert!(
+            span_delta <= 1,
+            "comms_owed over 20 already-acted [ACT] rows x 4 seats + 1 open [ACT] must read at most 1 row span (read {span_delta})"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

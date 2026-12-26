@@ -141,14 +141,22 @@ pub(crate) fn plan_room_move(old: &str, new: &str) -> Result<RoomMove, String> {
         Err(e) => return Err(format!("{old} does not read ({e})")),
     }
     let canon = fs::canonicalize(at).map_err(|e| format!("{old} does not resolve ({e})"))?;
-    let top = git(at, &["rev-parse", "--show-toplevel"], true).word().ok_or_else(|| format!("{old} is no git checkout"))?;
+    let top = fleetd_infra::revlist_cache::show_toplevel_no_spawn(at)
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| git(at, &["rev-parse", "--show-toplevel"], true).word())
+        .ok_or_else(|| format!("{old} is no git checkout"))?;
     if Path::new(&top) != canon {
         return Err(format!("{old} sits inside the checkout {top}, not at its top, and git moves a worktree whole"));
     }
-    let dirs = git(at, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], true);
-    let (git_dir, common) = match dirs.word().as_deref().map(|w| w.lines().map(str::to_owned).collect::<Vec<_>>()).as_deref() {
-        Some([d, c]) => (d.clone(), c.clone()),
-        _ => return Err(format!("{old}'s git dirs do not read ({})", dirs.err.trim())),
+    let (git_dir, common) = match fleetd_infra::revlist_cache::gitdirs_no_spawn(at) {
+        Some((d, c)) => (d.to_string_lossy().into_owned(), c.to_string_lossy().into_owned()),
+        None => {
+            let dirs = git(at, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], true);
+            match dirs.word().as_deref().map(|w| w.lines().map(str::to_owned).collect::<Vec<_>>()).as_deref() {
+                Some([d, c]) => (d.clone(), c.clone()),
+                _ => return Err(format!("{old}'s git dirs do not read ({})", dirs.err.trim())),
+            }
+        }
     };
     if git_dir == common {
         return Err(format!("{old} is its repository's main checkout ({common}), which git does not move"));
@@ -207,12 +215,16 @@ fn repo_of_room(path: &Path) -> Option<PathBuf> {
     })
 }
 
+/// [`repo_of_room`] for a room that is not there yet, by its real path, else by its own words.
+pub(crate) fn repo_of_new_room(new: &str) -> Option<PathBuf> {
+    repo_of_room(&resolve_room_path(new, false)).or_else(|| repo_of_room(Path::new(new)))
+}
+
 /// Whether `new` lies in the room directory of another repository than the one `old` is a checkout of. Git moves no worktree
 /// from one repository to another.
 pub(crate) fn of_another_repo(old: &str, new: &str) -> bool {
     let common = |at: &Path| git(at, &["rev-parse", "--path-format=absolute", "--git-common-dir"], true).word();
-    let main = repo_of_room(&resolve_room_path(new, false)).or_else(|| repo_of_room(Path::new(new)));
-    main.is_some_and(|main| matches!((common(Path::new(old)), common(&main)), (Some(a), Some(b)) if a != b))
+    repo_of_new_room(new).is_some_and(|main| matches!((common(Path::new(old)), common(&main)), (Some(a), Some(b)) if a != b))
 }
 
 /// Seconds a new room waits for its trunk's fetch.
@@ -230,7 +242,7 @@ pub(crate) fn plan_room_make(new: &str) -> Result<RoomMake, String> {
         Ok(_) => return Err(format!("{new} is already there and not an empty folder, and --move makes the room fresh: name a path that is not there (a plain --cwd binds a folder that exists)")),
     }
     let resolved = resolve_room_path(new, false);
-    let main = repo_of_room(&resolved).or_else(|| repo_of_room(Path::new(new))).ok_or_else(|| format!("{new} lies under no <repo>-wt room directory of a repository's main checkout, so no repository owns a room there: name NEW as <repo>-wt/seats/<name>"))?;
+    let main = repo_of_new_room(new).ok_or_else(|| format!("{new} lies under no <repo>-wt room directory of a repository's main checkout, so no repository owns a room there: name NEW as <repo>-wt/seats/<name>"))?;
     let trunk = fleetd_infra::trunk::start_from(&main, Some(std::time::Instant::now() + ROOM_FETCH))
         .map_err(|why| format!("the trunk of {} could not be fetched ({why}), and a room cut from its last fetch may be old", main.display()))?;
     let (base, sha) = trunk.map(|t| (t.short().to_owned(), t.sha)).ok_or_else(|| format!("{} names no origin/main to make the room at", main.display()))?;
@@ -362,7 +374,10 @@ pub(crate) fn home_branch(settings: &Map<String, Value>, seat: &str, top: &Path)
     if template.is_empty() {
         return None;
     }
-    let common = git(top, &["rev-parse", "--path-format=absolute", "--git-common-dir"], true).word().unwrap_or_default();
+    let common = fleetd_infra::revlist_cache::gitdirs_no_spawn(top)
+        .map(|(_, c)| c.to_string_lossy().into_owned())
+        .or_else(|| git(top, &["rev-parse", "--path-format=absolute", "--git-common-dir"], true).word())
+        .unwrap_or_default();
     let common = common.trim_end_matches('/');
     let repo = Path::new(common).parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Some(template.replace("{seat}", seat).replace("{repo}", &repo))

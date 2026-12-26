@@ -17,7 +17,9 @@ function bottom(){
   r.scrollTop=r.scrollHeight;
   if(getComputedStyle(r).overflowY=="visible")r.lastElementChild?.scrollIntoView();
 }
-const K=f=>""+[f.form?.dataset.write,f.form?.dataset.seat,f.name],
+// What he typed is found again by its card and its field, never by the field's name alone.
+const cid=x=>x.closest("[data-id]")?.dataset.id,
+  K=f=>""+[cid(f),f.form?.dataset.write,f.form?.dataset.seat,f.name],
   F=()=>all("main :is(textarea,input[name],select[name])");
 async function refresh(){
   if(win)return win.refresh();
@@ -36,7 +38,7 @@ function swap(p){
     .filter(f=>f.value!==(f.options?(f.querySelector("[selected]")||f.options[0])?.value??"":f.defaultValue))
     .map(f=>[K(f),f.value])),
     // A fold is found again by its words, and by its card where every card has one.
-    H=x=>x.closest("[data-id]")?.dataset.id+x.firstChild.textContent,
+    H=x=>cid(x)+x.firstChild.textContent,
     o=new Set([...all("main details[open]>summary")].map(H));
   for(const s of ["main",".asof"])if($(s))$(s).innerHTML=$(s,p).innerHTML;
   for(const x of all("main details>summary"))if(o.has(H(x)))x.parentNode.open=1;

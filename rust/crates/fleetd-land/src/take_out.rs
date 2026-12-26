@@ -3,6 +3,8 @@
 //! It starts on the red itself, never on a timer, and it runs ONE test, always fresh:
 //!   1. The same test again on the same commit, and on its last green. A pass on the first is an unsteady test and accuses
 //!      nobody; that is the most frequent end, so it is asked before any search is paid for.
+//!      The same round asks the head without each change that the red's own words name ([NAMED_FIRST]): where that alone
+//!      is the proof, nothing is searched. A name is no proof, and a wrong one costs its runs and no round.
 //!   2. The search. With few suspects, the head without each of them, all at once: one round, and each pass already is the
 //!      evidence a take-out needs. With many, the commits main itself had, some at a time: fewer builds, more rounds. What
 //!      costs is a build, not a run: so every hunt works on the head the standing runner built last, and of the heads that
@@ -26,7 +28,7 @@ use crate::enter_merge::Merger;
 use crate::joined::{wait_confirm_head, Builds, Confirm};
 use crate::kinds::{Answer, Because, ChangeId, Check, Entered, Fault, Landed, Oid, Place, Proof, Refusal, TestId, Touched};
 use crate::log::{Ending, Entry, Event, Log, Rows};
-use crate::said::{common, reasons, Reason};
+use crate::said::{common, reasons, wrote, Green, Reason};
 use crate::seams::{Ask, Enter, For, Listed, Outcome, Red, Run, Time};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -34,6 +36,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const HOUR_MS: u64 = 3_600_000;
+
+/// A row from further ahead was written by a clock that stood wrong: it holds nothing until that time comes by itself.
+fn in_the_hour(at_ms: u64, now_ms: u64) -> bool {
+    at_ms.abs_diff(now_ms) < HOUR_MS
+}
 
 /// The project's numbers. There is no default here: they come from its settings or the part does not start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +295,8 @@ pub const SAYS: &str = " The test says: ";
 
 /// A red that ended on one pass says so with the head it passed on: a red of an older head says nothing new.
 pub const GREEN_ON: &str = "green once on ";
+/// Ends the why of a red that is one with another of its head: they are counted once, as the one it names.
+pub(crate) const ONE_RED: &str = "; one red with ";
 
 /// The hunt that ended so has said all there is: another one would come to the same until a cure is handed in.
 pub fn has_said_all(end: Ending, why: Option<&str>) -> bool {
@@ -411,6 +420,8 @@ pub(crate) enum StillRed {
     Red,
     /// Passed or disappeared on the confirmation head: cured, stop and do not take out. The head, where it passed.
     Cured(Option<Oid>),
+    /// Main needs no search of it, said by the look before a round: cured, and this is what is written down of it.
+    Spared(String),
     /// A head at or after `N0` stayed unanswered past the type-check wall: do not take out; leave the red open.
     TimedOut(String),
 }
@@ -425,6 +436,9 @@ pub(crate) trait BisectPick: Send + Sync {
     fn pick(&self, test: &TestId, wall_ms: u64, candidates: Vec<BisectPoint>) -> Result<Vec<(usize, Proof)>, Fault>;
     /// Asked before a further round (`paced = true`) or right before a take-out (`paced = false`).
     fn still_red(&self, red: &Red, paced: bool) -> Result<StillRed, Fault>;
+    /// The same before a further round, asked while `round` asks its runs and not before them. A look that does not say red
+    /// calls off what the round has sent.
+    fn beside(&self, red: &Red, round: &mut dyn FnMut()) -> Result<StillRed, Fault>;
     /// Anchors at the current newest landing index `n0` and waits (bounded by the engine's type-check wall) for a
     /// confirmation head. Returns `Ok(None)` when the log has no landings yet.
     fn wait_confirm_head(&self) -> Result<Option<Confirm>, Fault>;
@@ -462,6 +476,9 @@ pub(crate) fn bisect_window(points: &[usize], initial_points: usize, steps_done:
     out
 }
 
+/// So many of those that a red's words name are asked in the opening round.
+const NAMED_FIRST: usize = 3;
+
 /// One red on the bench.
 struct Case<'a> {
     part: &'a Blame<'a>,
@@ -493,8 +510,12 @@ struct Case<'a> {
     /// Why the red that is hunted is red. A red that says something else tells nothing of it. None: its words are not to be had,
     /// and each red counts.
     says: Option<Reason>,
+    /// What the hunted test printed where it passed, asked once: every red of this hunt is cut by the same one.
+    green: std::sync::OnceLock<Arc<Green>>,
     /// The head on which the look at main passed, where that ended the hunt. The pass itself is no row of the log.
     green_on: Option<Oid>,
+    /// What the look beside a round said of a red that it spared, where that ended the hunt.
+    spared: Option<String>,
     /// The hunt ended open, and not for want of a good search: a head's type check hit the wall, or others went out each time the
     /// change was to be proven. A search made again alone would only say the same later.
     search_is_good: bool,
@@ -528,7 +549,13 @@ impl Blame<'_> {
             case = again;
         }
         let says = case.says.map(|s| s.line);
-        self.ended_on(red, &end, says.as_deref(), case.green_on.as_ref())?;
+        match case.spared.take().filter(|_| end == End::Cured) {
+            Some(why) => {
+                let row = Event::Hunted { test: red.test.clone(), first_red: red.first_red.commit.clone(), end: Ending::Cured, guilty: None, why: Some(why) };
+                self.log.append(self.time.now_ms(), row)?;
+            }
+            None => self.ended_on(red, &end, says.as_deref(), case.green_on.as_ref())?,
+        }
         Ok(Hunt { end, proofs: case.proofs, rounds: case.rounds, says, by_itself: case.alone || case.by_itself })
     }
 
@@ -537,7 +564,7 @@ impl Blame<'_> {
         self.ended_on(red, end, says, None)
     }
 
-    fn ended_on(&self, red: &Red, end: &End, says: Option<&str>, green_on: Option<&Oid>) -> Result<(), Fault> {
+    pub(crate) fn ended_on(&self, red: &Red, end: &End, says: Option<&str>, green_on: Option<&Oid>) -> Result<(), Fault> {
         let how = match end {
             End::Out { .. } => Ending::TookOut,
             End::Cured => Ending::Cured,
@@ -569,7 +596,7 @@ impl Blame<'_> {
     }
 
     fn case_with<'a>(&'a self, red: &'a Red, picker: Option<&'a dyn BisectPick>) -> Case<'a> {
-        Case { part: self, red, picker, looks: picker, alone: false, by_itself: false, between: red.between.clone(), head: None, built: BTreeSet::new(), line: BTreeMap::new(), heads: Vec::new(), gone: BTreeSet::new(), proofs: Vec::new(), rounds: 0, unbuilt: BTreeMap::new(), says: None, green_on: None, search_is_good: false, builds: None }
+        Case { part: self, red, picker, looks: picker, alone: false, by_itself: false, between: red.between.clone(), head: None, built: BTreeSet::new(), line: BTreeMap::new(), heads: Vec::new(), gone: BTreeSet::new(), proofs: Vec::new(), rounds: 0, unbuilt: BTreeMap::new(), says: None, green: std::sync::OnceLock::new(), green_on: None, spared: None, search_is_good: false, builds: None }
     }
 
     /// Whether these may go out together for this red, asked now: a guilty change with the later ones that stand on it.
@@ -600,7 +627,17 @@ impl Blame<'_> {
         (out, on_main)
     }
 
-    fn can_reach(&self, red: &Red, l: &Landed) -> bool {
+    /// The newest head of main where this test passed, if every head it is red on is older: main has cured it.
+    pub(crate) fn cured_on(&self, red: &Red) -> Result<Option<Oid>, Fault> {
+        let rows = self.log.after(0, usize::MAX)?;
+        let check = Check::Test(red.test.clone());
+        let failed: BTreeSet<&Oid> = rows.iter().filter_map(|e| if let Event::Answered(p) = &e.event { (p.answer == Answer::Failed && p.check == check).then_some(&p.place.commit) } else { None }).collect();
+        let newest = landings(&rows).rev().map(|(_, l)| &l.place.commit).find(|c| **c == red.first_red.commit || failed.contains(c));
+        Ok(newest.and_then(|red_on| passed_after(&rows, &red.test, red_on)))
+    }
+
+    /// Where nobody can say, it can.
+    pub(crate) fn can_reach(&self, red: &Red, l: &Landed) -> bool {
         self.reach.reaches(&red.test, &l.touched) != Some(false)
     }
 
@@ -621,7 +658,7 @@ impl Blame<'_> {
     fn out_this_hour(&self) -> Result<usize, Fault> {
         let now = self.time.now_ms();
         let on_a_test = |e: &Event| matches!(e, Event::TakenOut { because: Because::Test(_), .. });
-        Ok(self.log.after(0, usize::MAX)?.iter().filter(|e| on_a_test(&e.event) && e.at_ms.saturating_add(HOUR_MS) > now).count())
+        Ok(self.log.after(0, usize::MAX)?.iter().filter(|e| on_a_test(&e.event) && in_the_hour(e.at_ms, now)).count())
     }
 
     /// How long until another change may go out for a test. 0: now.
@@ -629,7 +666,7 @@ impl Blame<'_> {
         let now = self.time.now_ms();
         let on_a_test = |e: &Event| matches!(e, Event::TakenOut { because: Because::Test(_), .. });
         let rows = self.log.after(0, usize::MAX)?;
-        let mut until: Vec<u64> = rows.iter().filter(|e| on_a_test(&e.event)).map(|e| e.at_ms.saturating_add(HOUR_MS)).filter(|end| *end > now).collect();
+        let mut until: Vec<u64> = rows.iter().filter(|e| on_a_test(&e.event) && in_the_hour(e.at_ms, now)).map(|e| e.at_ms.saturating_add(HOUR_MS)).collect();
         until.sort_unstable_by(|a, b| b.cmp(a));
         // With room for n, the n-th newest has to be an hour old. No room at all never frees.
         Ok(match self.set.out_an_hour {
@@ -698,6 +735,24 @@ fn undoes_of<'r>(rows: &'r [Entry], l: &'r Landed) -> impl Iterator<Item = &'r L
 
 fn landings(rows: &[Entry]) -> impl DoubleEndedIterator<Item = (u64, &Landed)> {
     rows.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some((e.seq, l)) } else { None })
+}
+
+/// The newest head of main after this one where the log has the test green.
+fn passed_after(rows: &[Entry], test: &TestId, since: &Oid) -> Option<Oid> {
+    let check = Check::Test(test.clone());
+    let passed: BTreeSet<&Oid> = rows
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::Answered(p) => (p.answer == Answer::Passed && p.check == check).then_some(&p.place.commit),
+            Event::PassedBatch(b) => b.tests.iter().any(|item| item.test == *test).then_some(&b.place.commit),
+            _ => None,
+        })
+        .collect();
+    // Older logs have a commit twice: the first row is its place.
+    let mut seen = BTreeSet::new();
+    let line: Vec<&Oid> = landings(rows).map(|(_, l)| &l.place.commit).filter(|c| seen.insert(*c)).collect();
+    let from = line.iter().position(|c| *c == since)?;
+    line[from + 1..].iter().rev().find(|c| passed.contains(**c)).map(|c| (*c).clone())
 }
 
 pub(crate) fn landed(rows: &[Entry], change: &ChangeId) -> Option<Landed> {
@@ -841,20 +896,30 @@ impl Case<'_> {
         let (mut out, mut before) = (vec![0], self.part.set.green_runs);
         if n > 1 {
             // Both stand already, so a red that is nobody's costs no build.
-            let head = self.proof_head();
-            let mut places = vec![head.clone(); self.part.set.red_runs];
-            places.extend(vec![self.heads[0].clone(); self.part.set.green_runs]);
-            let mut proofs = self.ask(&places)?;
+            let (head, green) = (self.proof_head(), vec![self.heads[0].clone(); self.part.set.green_runs]);
+            let round = |reds: usize| [vec![head.clone(); reds], green.clone()].concat();
+            // The head without each change that the first red's own words name goes in the same round.
+            let named = self.named(&head)?;
+            // With a proof arm in it the round holds this red's test alone, and is proof as it stands. Without one it only says
+            // that the search goes on: the head is asked once, and all its runs come alone, in [Self::each] and [Self::confirm].
+            let shared = self.picker.is_some() && named.is_empty();
+            let mut reds = if shared { 1 } else { self.part.set.red_runs };
+            let mut places = round(reds);
+            let opening = places.len();
+            places.extend(named.iter().flat_map(|(_, place)| vec![place.clone(); self.part.set.cure_runs]));
+            let mut proofs = self.beside(|case| if named.is_empty() { case.ask(&places) } else { case.ask_first(&places, opening) })?;
             // A head that is not red in a shared job is asked alone: a neighbour can make it pass, and no proof arm follows.
-            if self.picker.is_some() && said(&proofs[..self.part.set.red_runs]) != Said::Fail {
-                proofs = self.ask_solo(&places)?;
+            if shared && said(&proofs[..reds]) != Said::Fail {
+                reds = self.part.set.red_runs;
+                proofs = self.ask_solo(&round(reds))?;
             }
-            let (at_red, at_green) = proofs.split_at(self.part.set.red_runs);
+            let (opened, without_named) = proofs.split_at(reds + green.len());
+            let (at_red, at_green) = opened.split_at(reds);
             match (said(at_red), said(at_green)) {
                 (Said::Pass, _) if head != self.heads[n] => return Ok(End::Cured),
                 (Said::Pass | Said::Both, _) | (_, Said::Both) => return Ok(End::Unsteady),
                 (Said::Fail, Said::Fail) => {
-                    if self.picker.is_some() {
+                    if shared {
                         // Confirm `last_green` alone before calling `NoChange` so a neighbor in the opening job never
                         // hides a real culprit behind a spurious failure on `last_green`.
                         let solo_green = self.ask_solo(&vec![self.heads[0].clone(); self.part.set.green_runs])?;
@@ -873,7 +938,9 @@ impl Case<'_> {
             }
             self.says = self.why(at_red);
             self.begin_at_its_own_red()?;
-            self.still_red()?;
+            if let Some(end) = self.by_name(&named, without_named, at_red)? {
+                return Ok(end);
+            }
             if let Some(end) = self.each(at_red)? {
                 return Ok(end);
             }
@@ -954,7 +1021,7 @@ impl Case<'_> {
         let passed = |head: &Place| if &head.commit == first_red { End::Unsteady } else { End::Cured };
         let mut places = vec![self.proof_head(); self.part.set.red_runs];
         places.extend(vec![one.place.clone(); self.part.set.red_runs]);
-        let proofs = self.ask_solo(&places)?;
+        let proofs = self.beside(|case| case.ask_solo(&places))?;
         let (now, there) = proofs.split_at(self.part.set.red_runs);
         match (said(now), said(there)) {
             (Said::Pass, _) => return Ok(Some(passed(&now[0].place))),
@@ -1004,7 +1071,8 @@ impl Case<'_> {
                     let stay = self.part.set.stays(&one).is_some();
                     let leaving = self.part.going.begin(std::iter::once(&one).filter(|_| !stay));
                     if self.part.holds(self.red, &head.commit, &leaving)? {
-                        if is_gone(&self.part.log.after(0, usize::MAX)?, &one) {
+                        let rows = self.part.log.after(0, usize::MAX)?;
+                        if self.green_since(&rows, &head.commit) || is_gone(&rows, &one) {
                             return Ok(Some(End::Cured));
                         }
                         self.still_red_before_out()?;
@@ -1053,7 +1121,12 @@ impl Case<'_> {
 
     fn all_said(&self, proofs: &[Proof]) -> Vec<Reason> {
         let red: BTreeMap<&str, &Proof> = proofs.iter().filter(|p| p.answer == Answer::Failed).map(|p| (p.job.as_str(), p)).collect();
-        red.into_values().filter_map(|p| self.part.run.words(p)).flat_map(|log| reasons(&log, &self.red.test)).collect()
+        let green = self.green.get_or_init(|| {
+            // fail-open-allow: without it a red keeps all its words
+            let rows = self.part.log.after(0, usize::MAX).unwrap_or_default();
+            crate::heads::greens(&rows, &BTreeSet::from([self.red.test.clone()]), &|p| self.part.run.words(p)).remove(&self.red.test).unwrap_or_default()
+        });
+        red.into_values().filter_map(|p| self.part.run.words(p)).flat_map(|log| reasons(&log, green, &self.red.test)).collect()
     }
 
     /// What this red says, when it is not what the hunted one says. None: it is, or nobody knows.
@@ -1117,35 +1190,49 @@ impl Case<'_> {
     /// Main may have cured it since the search began: then it ends before the next round ([BisectPick::still_red]).
     fn still_red(&mut self) -> Result<(), Stop> {
         match self.looks {
-            Some(looks) => match looks.still_red(self.red, true)? {
-                StillRed::Red => Ok(()),
-                StillRed::Cured(on) => {
-                    self.green_on = on;
-                    Err(End::Cured.into())
-                }
-                StillRed::TimedOut(why) => {
-                    self.search_is_good = true;
-                    Err(End::Open(why).into())
-                }
-            },
+            Some(looks) => {
+                let said = looks.still_red(self.red, true)?;
+                self.heard_look(said)
+            }
             None => Ok(()),
+        }
+    }
+
+    /// [Self::still_red] beside a round: where main has cured it, what the round said is dropped.
+    fn beside<T>(&mut self, round: impl FnOnce(&mut Self) -> Result<T, Stop>) -> Result<T, Stop> {
+        let Some(looks) = self.looks else { return round(self) };
+        let (red, mut round, mut came) = (self.red, Some(round), None);
+        let said = looks.beside(red, &mut || came = round.take().map(|round| round(self)))?;
+        self.heard_look(said)?;
+        came.unwrap_or_else(|| Err(Fault("the round beside the look did not run".into()).into()))
+    }
+
+    /// What the look at main said ends the hunt, or lets it go on.
+    fn heard_look(&mut self, said: StillRed) -> Result<(), Stop> {
+        match said {
+            StillRed::Red => Ok(()),
+            StillRed::Cured(on) => {
+                self.green_on = on;
+                Err(End::Cured.into())
+            }
+            StillRed::Spared(why) => {
+                self.spared = Some(why);
+                Err(End::Cured.into())
+            }
+            StillRed::TimedOut(why) => {
+                self.search_is_good = true;
+                Err(End::Open(why).into())
+            }
         }
     }
 
     /// Main may have cured it during the last round / confirmation: asked solo on the confirmation head right before take-out.
     fn still_red_before_out(&mut self) -> Result<(), Stop> {
         match self.looks {
-            Some(looks) => match looks.still_red(self.red, false)? {
-                StillRed::Red => Ok(()),
-                StillRed::Cured(on) => {
-                    self.green_on = on;
-                    Err(End::Cured.into())
-                }
-                StillRed::TimedOut(why) => {
-                    self.search_is_good = true;
-                    Err(End::Open(why).into())
-                }
-            },
+            Some(looks) => {
+                let said = looks.still_red(self.red, false)?;
+                self.heard_look(said)
+            }
             None => Ok(()),
         }
     }
@@ -1213,6 +1300,66 @@ impl Case<'_> {
         if near.is_empty() { all } else { near }
     }
 
+    /// The suspects that the first red's own words name, at most [NAMED_FIRST], each with the head without it. A name takes
+    /// nobody out: it only says which proof is asked for before anybody searches.
+    fn named(&mut self, head: &Place) -> Result<Vec<(usize, Place)>, Stop> {
+        let rows = self.part.log.after(0, usize::MAX)?;
+        let (check, at) = (Check::Test(self.red.test.clone()), &self.red.first_red.commit);
+        let there = |e: &Entry| if let Event::Answered(p) = &e.event { (p.check == check && p.place.commit == *at && p.answer == Answer::Failed).then(|| p.clone()) } else { None };
+        let first: Vec<Proof> = rows.iter().filter_map(there).collect();
+        let Some(said) = self.why(&first) else { return Ok(Vec::new()) };
+        let near: Vec<usize> = self.near().into_iter().filter(|&i| self.between[i].undoes.is_none() && !is_gone(&rows, &self.between[i])).collect();
+        let suspects: Vec<&Landed> = near.iter().map(|&i| &self.between[i]).collect();
+        let mut made = Vec::new();
+        for n in crate::heads::named_by(&said.line, &suspects, self.part.trees, NAMED_FIRST) {
+            // One that does not come out alone is left to the search.
+            if let Made::Place(without) = self.part.trees.without(head, &[suspects[n]])? {
+                made.push((near[n], without));
+            }
+        }
+        made.sort_unstable_by_key(|&(i, _)| i);
+        Ok(made)
+    }
+
+    /// The end where the opening round has proven one of the named already. None: none of them is, and the search goes on.
+    fn by_name(&mut self, named: &[(usize, Place)], proofs: &[Proof], as_it_is: &[Proof]) -> Result<Option<End>, Stop> {
+        let answers: Vec<(usize, &[Proof])> = named.iter().map(|&(i, _)| i).zip(proofs.chunks(self.part.set.cure_runs)).collect();
+        // As in [Self::each]: one without an answer may be the newer half of a pair.
+        if answers.iter().any(|(_, ps)| matches!(said(ps), Said::Both | Said::Nothing)) {
+            return Ok(None);
+        }
+        let cure: Vec<(usize, &[Proof])> = answers.into_iter().filter(|(_, ps)| said(ps) == Said::Pass).collect();
+        let Some(&(newest, _)) = cure.last() else { return Ok(None) };
+        // A suspect newer than `newest` that was not tried in `named` (unnamed, past NAMED_FIRST, or clashing) may be
+        // the newer half of a pair with `newest`: prove `newest`'s own landing on main was already red with this same
+        // failure before taking `newest` out.
+        let newer_untested = self
+            .near()
+            .into_iter()
+            .any(|j| j > newest && self.between[j].undoes.is_none() && !named.iter().any(|&(k, _)| k == j));
+        if newer_untested {
+            let Made::Place(place) = self.tree(newest + 1, &[])? else {
+                return Ok(None);
+            };
+            let at_newest = self.beside(|case| case.ask_solo(&[place]))?;
+            if !matches!(at_newest.first(), Some(p) if p.answer == Answer::Failed && self.another(p).is_none()) {
+                return Ok(None);
+            }
+        }
+        self.newest_cure(cure, as_it_is.to_vec())
+    }
+
+    /// The newest of these, each of which alone turns the head green, goes out; the earlier ones are the other half of a pair.
+    /// Oldest first. None: there is none.
+    fn newest_cure(&mut self, mut cure: Vec<(usize, &[Proof])>, as_it_is: Vec<Proof>) -> Result<Option<End>, Stop> {
+        let Some((newest, green)) = cure.pop() else { return Ok(None) };
+        self.by_itself = true;
+        let change = self.between[newest].clone();
+        let together: Vec<ChangeId> = cure.iter().map(|(i, _)| self.between[*i].change.clone()).collect();
+        let end = End::Out { changes: vec![change.change.clone()], together };
+        self.goes(vec![change], &as_it_is, green, end).map(Some)
+    }
+
     /// Few suspects: the head without each of them, all at once. Each pass is all the evidence a take-out needs, so the newest
     /// of them goes out; the earlier ones are the other half of a pair. None: too many for that, or none alone turns it green.
     fn each(&mut self, as_it_is: &[Proof]) -> Result<Option<End>, Stop> {
@@ -1230,7 +1377,7 @@ impl Case<'_> {
             }
         }
         let places: Vec<Place> = made.iter().flat_map(|(_, p)| vec![p.clone(); runs]).collect();
-        let proofs = self.ask_solo(&places)?;
+        let proofs = self.beside(|case| case.ask_solo(&places))?;
         let (mut cure, mut unbuilt) = (Vec::new(), false);
         for ((i, place), ps) in made.iter().zip(proofs.chunks(runs)) {
             match said(ps) {
@@ -1246,14 +1393,13 @@ impl Case<'_> {
         if unbuilt {
             return Ok(None);
         }
-        let Some((newest, green)) = cure.pop() else { return Ok(None) };
-        self.by_itself = true;
-        let change = self.between[newest].clone();
-        let together: Vec<ChangeId> = cure.iter().map(|(i, _)| self.between[*i].change.clone()).collect();
-        let end = End::Out { changes: vec![change.change.clone()], together };
+        if cure.is_empty() {
+            return Ok(None);
+        }
         // In batched mode `as_it_is` came from a shared opening job; re-confirm `head` alone so a neighbor in that
         // job can never take an innocent change off main.
         let as_it_is = if self.picker.is_some() {
+            self.by_itself = true;
             let solo_red = self.ask_solo(&vec![head.clone(); self.part.set.red_runs])?;
             match said(&solo_red) {
                 Said::Fail => solo_red,
@@ -1265,7 +1411,7 @@ impl Case<'_> {
         } else {
             as_it_is.to_vec()
         };
-        self.goes(vec![change], &as_it_is, green, end).map(Some)
+        self.newest_cure(cure, as_it_is)
     }
 
     /// Out with these, if they are still on main and the test is still red there. When another one went out after the head of
@@ -1299,29 +1445,44 @@ impl Case<'_> {
             let Some(guilt) = Guilt::proven(&self.red.test, out.clone(), &as_it_is, &green, &twice) else {
                 return Ok(End::Open("red and green, and not proven".into()));
             };
-            self.still_red_before_out()?;
-            // Only enter `Going` once guilt is proven on two boxes: an unproven hunt must never make another
-            // concurrent hunt think the change is already leaving main.
+            // Whether others overtook the proof is found out first: a proof made again asks the newest head itself. Only what
+            // would go now, on the proof in hand, is looked at before it goes.
             let stay = out.iter().any(|c| self.part.set.stays(c).is_some());
+            let mut looked = false;
+            loop {
+                // Only enter `Going` once guilt is proven on two boxes: an unproven hunt must never make another
+                // concurrent hunt think the change is already leaving main.
+                let leaving_ref = leaving.get_or_insert_with(|| self.part.going.begin(out.iter().filter(|_| !stay)));
+                let rows = self.part.log.after(0, usize::MAX)?;
+                let (gone, going) = Blame::went_since(&rows, &since, leaving_ref);
+                if self.green_since(&rows, &since) || out.iter().all(|l| is_gone(&rows, l) || is_mine(&going, l)) {
+                    return Ok(End::Cured);
+                }
+                // Another hunt has these by the hand already, or a landing was taken out / replaced. The rest is asked for without them.
+                let dropped: Vec<ChangeId> = out.iter().filter(|l| is_gone(&rows, l) || is_mine(&going, l)).map(|l| l.change.clone()).collect();
+                keep(&mut out, &mut end, |c| !dropped.contains(c));
+                // A newer head alone is no reason to ask again, only a change that could be behind this red. Each round takes a
+                // while, and more go out in it: from the second on the word of the reach is taken for those between as well.
+                let could = |l: &Landed| self.part.can_reach(self.red, l) || again == 0 && self.between.iter().any(|b| b.place.commit == l.place.commit);
+                let counts = |l: &Landed| !known.contains(&l.place.commit) && !is_mine(&out, l) && could(l) && !newer(&rows, &since, l);
+                if !dropped.is_empty() || gone.iter().chain(&going).any(counts) {
+                    let behind = |all: &[Landed]| all.iter().filter(|l| counts(l)).cloned().collect::<Vec<_>>();
+                    kept = moved(&behind(&gone), &behind(&going));
+                    break;
+                }
+                if looked {
+                    self.part.take_out(&guilt)?;
+                    return Ok(end);
+                }
+                // While the first proof is looked at, nobody is told that it is leaving. What goes or sets out meanwhile is
+                // read again after it.
+                if again == 0 {
+                    leaving = None;
+                }
+                self.still_red_before_out()?;
+                looked = true;
+            }
             let leaving_ref = leaving.get_or_insert_with(|| self.part.going.begin(out.iter().filter(|_| !stay)));
-            let rows = self.part.log.after(0, usize::MAX)?;
-            let (gone, going) = Blame::went_since(&rows, &since, leaving_ref);
-            if self.green_since(&rows, &since) || out.iter().all(|l| is_gone(&rows, l) || is_mine(&going, l)) {
-                return Ok(End::Cured);
-            }
-            // Another hunt has these by the hand already, or a landing was taken out / replaced. The rest is asked for without them.
-            let dropped: Vec<ChangeId> = out.iter().filter(|l| is_gone(&rows, l) || is_mine(&going, l)).map(|l| l.change.clone()).collect();
-            keep(&mut out, &mut end, |c| !dropped.contains(c));
-            // A newer head alone is no reason to ask again, only a change that could be behind this red. Each round takes a while,
-            // and more go out in it: from the second on the word of the reach is taken for those between as well.
-            let could = |l: &Landed| self.part.can_reach(self.red, l) || again == 0 && self.between.iter().any(|b| b.place.commit == l.place.commit);
-            let counts = |l: &Landed| !known.contains(&l.place.commit) && !is_mine(&out, l) && could(l) && !newer(&rows, &since, l);
-            if dropped.is_empty() && !gone.iter().chain(&going).any(counts) {
-                self.part.take_out(&guilt)?;
-                return Ok(end);
-            }
-            let behind = |all: &[Landed]| all.iter().filter(|l| counts(l)).cloned().collect::<Vec<_>>();
-            kept = moved(&behind(&gone), &behind(&going));
             let (head_at, head) = match self.wait_confirm_head()? {
                 None => return Err(Fault("main has no head in the log".into()).into()),
                 Some(Confirm::Head { at, landed, .. }) => (at, landed.place),
@@ -1413,18 +1574,11 @@ impl Case<'_> {
     }
 
     /// Somebody saw it green on a head of main after this one.
-    fn green_since(&self, rows: &[Entry], since: &Oid) -> bool {
-        let mut line: BTreeMap<&Oid, usize> = BTreeMap::new();
-        rows.iter().any(|e| match &e.event {
-            Event::Landed(l) => {
-                let n = line.len();
-                line.entry(&l.place.commit).or_insert(n);
-                false
-            }
-            Event::Answered(p) => p.answer == Answer::Passed && p.check == Check::Test(self.red.test.clone()) && line.contains_key(since) && line.get(&p.place.commit) > line.get(since),
-            Event::PassedBatch(b) => line.contains_key(since) && line.get(&b.place.commit) > line.get(since) && b.tests.iter().any(|item| item.test == self.red.test),
-            _ => false,
-        })
+    fn green_since(&mut self, rows: &[Entry], since: &Oid) -> bool {
+        let on = passed_after(rows, &self.red.test, since);
+        let green = on.is_some();
+        self.green_on = on.or(self.green_on.take());
+        green
     }
 
     /// Main red with all of these in two jobs, on two boxes, at two times. Not yet long enough ago: it is asked later. Else it is
@@ -1483,6 +1637,10 @@ impl Case<'_> {
     /// The change that turned main red for good, with those of "out" away: green before it, red with it.
     fn first_break(&mut self, out: &[usize]) -> Result<usize, Stop> {
         let near = self.near();
+        // A sentence of the red that one suspect wrote: the heads around its landing are asked first. Their answers decide, as ever.
+        let told = self.says.as_ref().filter(|_| out.is_empty()).and_then(|said| {
+            wrote(&said.text, near.iter().filter(|&&i| self.between[i].undoes.is_none()).map(|&i| (i, self.part.trees.lines(&self.between[i]))))
+        });
         let (mut green, mut red) = (0, self.between.len());
         // Heads without an answer, as one in the middle of a group that does not build by itself: another one near it is asked.
         // Three rounds without any are the boxes' fault.
@@ -1492,7 +1650,6 @@ impl Case<'_> {
         let mut initial_points: Option<usize> = None;
         let mut bisect_steps: usize = 0;
         while red - green > 1 {
-            self.still_red()?;
             // What came up to the newest of them can not be told apart, so only what is after it is searched.
             let low = others.range(green + 1..red).next_back().map_or(green, |(p, _)| *p);
             if red - low == 1 {
@@ -1512,6 +1669,10 @@ impl Case<'_> {
             } else {
                 near.iter().flat_map(|&i| [i, i + 1]).filter(inside).collect()
             };
+            let around: BTreeSet<usize> = told.iter().flat_map(|&i| [i, i + 1]).filter(inside).collect();
+            if !around.is_empty() {
+                points = around;
+            }
             if points.is_empty() {
                 points = (low + 1..red).filter(inside).collect();
             }
@@ -1558,7 +1719,7 @@ impl Case<'_> {
                     return Err(End::Open(format!("its core time is used up: {spent} ms")).into());
                 }
                 let check = Check::Test(self.red.test.clone());
-                let picked = picker.pick(&self.red.test, self.part.set.wall_ms, candidates)?;
+                let picked = self.beside(|case| Ok(picker.pick(&case.red.test, case.part.set.wall_ms, candidates)?))?;
                 self.rounds += 1;
                 let mut asked = Vec::new();
                 let mut proofs = Vec::new();
@@ -1605,7 +1766,7 @@ impl Case<'_> {
                     return Err(End::Open("the commits between do not come apart".into()).into());
                 }
                 let places: Vec<Place> = asked.iter().map(|(_, p)| p.clone()).collect();
-                let proofs = self.ask(&places)?;
+                let proofs = self.beside(|case| case.ask(&places))?;
                 bisect_steps += 1;
                 (asked, proofs)
             };
@@ -1646,7 +1807,6 @@ impl Case<'_> {
     fn confirm(&mut self, out: &mut Vec<usize>, before: usize) -> Result<Option<End>, Stop> {
         let (red_runs, cure_runs, head) = (self.part.set.red_runs, self.part.set.cure_runs, self.proof_head());
         loop {
-            self.still_red()?;
             // Those that went out since this head are away in every tree, and need no proof.
             let rows = self.part.log.after(0, usize::MAX)?;
             // One that was out before this head is not on it. Taken back once more it would take back what has come in like it since,
@@ -1662,7 +1822,8 @@ impl Case<'_> {
                 if !on.is_empty() {
                     return Ok(Some(End::Cured));
                 }
-                return Ok(match said(&self.ask_solo(&vec![head.clone(); red_runs])?) {
+                let places = vec![head.clone(); red_runs];
+                return Ok(match said(&self.beside(|case| case.ask_solo(&places))?) {
                     Said::Pass => Some(End::Cured),
                     Said::Both => Some(End::Unsteady),
                     Said::Nothing => Some(End::Open("no answer on the head after the take-out".into())),
@@ -1680,6 +1841,7 @@ impl Case<'_> {
                 match self.part.trees.without(&head, &away)? {
                     Made::Place(p) => places.extend(vec![p; cure_runs]),
                     Made::Clash(paths) if k == 0 => {
+                        self.still_red()?;
                         // Nothing else will show that it is this one.
                         if let ([i], true) = (&on[..], self.says.is_some()) {
                             let i = *i;
@@ -1693,7 +1855,7 @@ impl Case<'_> {
                 }
             }
             places.extend(vec![self.heads[0].clone(); before]);
-            let proofs = self.ask_solo(&places)?;
+            let proofs = self.beside(|case| case.ask_solo(&places))?;
             let (as_it_is, rest) = proofs.split_at(red_runs);
             let (tried, before_it) = rest.split_at(cure_runs * lots.len());
             match said(before_it) {
@@ -1853,6 +2015,16 @@ impl Case<'_> {
     }
 
     fn ask_retries(&mut self, check: &Check, places: &[Place], not_on: &BTreeSet<String>, tries: usize, solo: bool) -> Result<Vec<Proof>, Stop> {
+        self.ask_rounds(check, places, not_on, tries, solo, places.len())
+    }
+
+    /// Proof round of which only the first "again" places are asked again when nobody answers: what stands behind them is
+    /// asked in passing, and costs no round of its own.
+    fn ask_first(&mut self, places: &[Place], again: usize) -> Result<Vec<Proof>, Stop> {
+        self.ask_rounds(&Check::Test(self.red.test.clone()), places, &BTreeSet::new(), self.part.set.ask_again + 1, true, again)
+    }
+
+    fn ask_rounds(&mut self, check: &Check, places: &[Place], not_on: &BTreeSet<String>, tries: usize, solo: bool, again: usize) -> Result<Vec<Proof>, Stop> {
         let spent: u64 = self.proofs.iter().map(|p| p.core_ms).sum();
         if spent > self.part.set.core_ms_a_red {
             return Err(End::Open(format!("its core time is used up: {spent} ms")).into());
@@ -1867,8 +2039,8 @@ impl Case<'_> {
         let mut answers: Vec<Option<Proof>> = vec![None; places.len()];
         // A job of this red's test alone, or one that may hold other tests too.
         let shared = !solo && !self.alone && self.picker.is_some() && matches!(check, Check::Test(_));
-        for _ in 0..tries {
-            let open: Vec<usize> = (0..places.len())
+        for round in 0..tries {
+            let open: Vec<usize> = (0..if round == 0 { places.len() } else { again })
                 .filter(|&i| !matches!(&answers[i], Some(p) if !matches!(p.answer, Answer::NotAnswered(_))))
                 .collect();
             if open.is_empty() {

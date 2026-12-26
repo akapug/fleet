@@ -219,6 +219,118 @@ fn a_helper_that_did_not_come_back_is_carried_into_the_next_restart() {
     assert_eq!(next.helpers.iter().map(|h| (h.id.as_str(), h.fate)).collect::<Vec<_>>(), [(HELPER, Fate::Cut)]);
 }
 
+/// Only a helper still owed is carried into the next restart.
+#[test]
+fn an_earlier_stops_helper_that_ended_since_or_is_of_another_conversation_is_let_go() {
+    let cut_at_t0 = || {
+        let s = Seat::new();
+        s.running(HELPER);
+        stopped(&s.root, "s", "sid", &s.dirs(), T0 - 100.0, T0).unwrap();
+        s
+    };
+    let ids = |door: Door| door.helpers.into_iter().map(|h| h.id).collect::<Vec<_>>();
+    let ask = |s: &Seat, dirs: &[PathBuf]| ids(open(&s.root, "s", "sid", dirs, T0 + 50.0, ASK, KNOBS, T0 + 60.0, None).unwrap());
+
+    // Still owed, started or not: its files stand here and it wrote nothing since the stop.
+    let s = cut_at_t0();
+    assert_eq!(ask(&s, &s.dirs()), [HELPER]);
+    // The conversation the seat is on now holds nothing of it: a message to its id would find no transcript.
+    let s = cut_at_t0();
+    let other = s.root.join("other/subagents");
+    std::fs::create_dir_all(&other).unwrap();
+    assert!(ask(&s, &[other]).is_empty(), "a helper of a conversation left behind");
+    // The one the process left in place is still looked in.
+    let s = cut_at_t0();
+    std::fs::create_dir_all(s.root.join("other/subagents")).unwrap();
+    assert_eq!(ask(&s, &[s.root.join("other/subagents"), s.dir.clone()]), [HELPER]);
+    // It was continued after the stop and has ended since, whether or not the count saw it.
+    for begun in [false, true] {
+        let s = cut_at_t0();
+        if begun { started(&s.root, "s", KNOBS, T0 + 5.0).unwrap(); }
+        s.wrote(HELPER, "assistant", json!([{"type": "text", "text": "done"}]), T0 + 20.0);
+        s.meta(HELPER, json!({"finished": true}));
+        assert!(ask(&s, &s.dirs()).is_empty(), "ended since the stop, started={begun}");
+    }
+}
+
+// danger: lost-data: a helper cut in the previous session is stranded across a second restart and silently dropped on the third.
+#[test]
+fn carried_cut_helper_reaches_new_session_on_second_restart_and_survives_third() {
+    let s = Seat::new();
+    s.running(HELPER);
+    stopped(&s.root, "s", "s1", &s.dirs(), T0 - 100.0, T0).unwrap();
+    started(&s.root, "s", KNOBS, T0 + 5.0).unwrap();
+
+    // Seat moved to s2 with s1 as session_prev (`dirs = [s2, s1]`); Restart #2 runs before HELPER is continued.
+    let s2 = s.root.join("s2/subagents");
+    std::fs::create_dir_all(&s2).unwrap();
+    let moved = vec![s2.clone(), s.dir.clone()];
+    let d2 = stopped(&s.root, "s", "s2", &moved, T0 + 5.0, T0 + 60.0).unwrap();
+    assert_eq!(d2.helpers.iter().map(|h| (h.id.as_str(), h.fate)).collect::<Vec<_>>(), [(HELPER, Fate::Cut)]);
+    assert!(continues_in(&s2, HELPER), "stopped() must carry earlier-cut owed helper files into the new session folder");
+
+    // Restart #3 runs after s2's own start (`session_prev_at < started_at`, so `dirs = [s2]` alone).
+    started(&s.root, "s", KNOBS, T0 + 65.0).unwrap();
+    let d3 = open(&s.root, "s", "s2", std::slice::from_ref(&s2), T0 + 65.0, ASK, KNOBS, T0 + 120.0, None).unwrap();
+    assert_eq!(d3.helpers.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), [HELPER]);
+}
+
+// danger: lost-data: an expired intervening Wait/Cut restart ask must not silently drop a helper cut by an earlier stop.
+#[test]
+fn carried_cut_helper_survives_an_abandoned_intervening_wait_ask() {
+    let s = Seat::new();
+    s.running(HELPER);
+    stopped(&s.root, "s", "sid", &s.dirs(), T0 - 100.0, T0).unwrap();
+    started(&s.root, "s", KNOBS, T0 + 5.0).unwrap();
+
+    // A drain opens a Wait door carrying HELPER, then expires without stopping the process.
+    let drain = Ask { by: "drain", work: None, at_once: false, drain: true };
+    let d2 = open(&s.root, "s", "sid", &s.dirs(), T0 + 5.0, drain, KNOBS, T0 + 60.0, None).unwrap();
+    assert_eq!(d2.phase, Phase::Wait);
+    assert_eq!(d2.helpers.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), [HELPER]);
+
+    // After DRAIN_ASK_S (600 s), the drain ask no longer stands; the next ask must still carry HELPER.
+    let d3 = open(&s.root, "s", "sid", &s.dirs(), T0 + 5.0, ASK, KNOBS, T0 + 700.0, None).unwrap();
+    assert_eq!(d3.helpers.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), [HELPER]);
+}
+
+// danger: stuck: a finished workflow child from an earlier stop must be let go, not re-named on every later restart.
+#[test]
+fn finished_workflow_child_from_earlier_stop_is_let_go() {
+    let s = Seat::new();
+    let wf_dir = s.dir.join("workflows/wf1");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    let child_id = "wf1/a1";
+    let write_wf = |kind: &str, content: Value, at: f64| {
+        use std::io::Write as _;
+        let line = json!({"type": kind, "timestamp": crate::record::epoch_ts(at).unwrap(), "message": {"content": content}});
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(wf_dir.join("agent-a1.jsonl")).unwrap();
+        writeln!(f, "{line}").unwrap();
+    };
+    std::fs::write(wf_dir.join("agent-a1.meta.json"), json!({"agentType": "builder"}).to_string()).unwrap();
+    write_wf("user", json!("WF BRIEF"), T0 - 50.0);
+
+    // Seed an earlier Stopped+Started door where wf1/a1 was cut at T0.
+    let mut d = Door::asked(None, "s", "sid", &s.dirs(), "lead", T0 - 100.0, T0, false);
+    d.phase = Phase::Started;
+    d.started_at = Some(T0 + 5.0);
+    d.until = T0 + 1805.0;
+    d.helpers.push(Helper {
+        id: child_id.into(), what: "wf child".into(), kind: "builder".into(), model: "m-1".into(),
+        parent: None, brief: "WF BRIEF".into(), folder: None, lane: None, last_act: None,
+        calls: Vec::new(), job: None, note: None, told_at: None, runs: Runs::Working, fate: Fate::Cut,
+    });
+    crate::wake::write_atomic_json(&path(&s.root, "s"), &serde_json::to_value(&d).unwrap()).unwrap();
+
+    // Before it writes again, it stays owed.
+    assert!(owed(&s.dirs(), child_id, T0 + 5.0));
+    // After it continues and finishes past T0 + 5, owed() must let it go.
+    write_wf("assistant", json!([{"type": "text", "text": "done"}]), T0 + 20.0);
+    std::fs::write(wf_dir.join("agent-a1.meta.json"), json!({"agentType": "builder", "finished": true}).to_string()).unwrap();
+    let next = open(&s.root, "s", "sid", &s.dirs(), T0 + 5.0, ASK, KNOBS, T0 + 60.0, None).unwrap();
+    assert!(next.helpers.is_empty(), "finished workflow child must be let go: {:?}", next.helpers);
+}
+
 // danger: lost-data: a helper that runs is read as nobody, and its seat's process ends over it
 #[test]
 fn what_does_not_read_is_unknown_and_only_what_is_missing_is_nobody() {
@@ -490,4 +602,78 @@ fn a_transcript_that_did_not_read_is_said_so_and_never_read_as_no_call() {
     door.unread = vec![format!("the transcript of {HELPER} did not read")];
     let said = first_turn(&door, &s.root).unwrap();
     assert!(said.contains("Your transcript did not read, so what you were running is not known"), "{said}");
+}
+
+/// danger: stuck: helperdoor::in_pane and seat-wake/census count callers read 8 MiB CALLS_BYTES per active helper on every poll
+#[test]
+fn in_pane_counts_active_large_helpers_without_reading_calls_window() {
+    let s = Seat::new();
+    let home = s.root.join("cfg");
+    let proj = home.join("projects/p");
+    let sub = proj.join("sid/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(proj.join("sid.jsonl"), "{}\n").unwrap();
+    let since = T0 - 100.0;
+    let rec = json!({
+        "seat": "s", "handle": "pane-1", "program": "claude",
+        "config_home": home, "session": "sid", "started_at": since,
+    });
+    std::fs::write(s.root.join("s.json"), rec.to_string()).unwrap();
+    let pad = "x".repeat(4000);
+    let filler_line = format!("{}\n", json!({"type": "progress", "timestamp": crate::record::epoch_ts(T0 - 40.0).unwrap(), "pad": pad}));
+    let filler = filler_line.repeat(2400); // ~9.7 MiB > CALLS_BYTES (8 MiB)
+    let u = json!({"type": "user", "timestamp": crate::record::epoch_ts(T0 - 50.0).unwrap(), "message": {"content": "work task/24093"}});
+    let a = json!({"type": "assistant", "timestamp": crate::record::epoch_ts(T0 - 10.0).unwrap(), "cwd": s.root, "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "echo hi"}}]}});
+    let mut rows = Vec::new();
+    for i in 0..5 {
+        let id = format!("act{i:02}");
+        std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": format!("helper {i}")}).to_string()).unwrap();
+        let p = sub.join(format!("agent-{id}.jsonl"));
+        std::fs::write(&p, format!("{u}\n{filler}{a}\n")).unwrap();
+        rows.push((id, p, HelperVerdict::Runs(Runs::Working)));
+    }
+    let census: SubagentCensus = std::sync::Arc::new(move |_| Ok(rows.clone()));
+    // Active helpers are unsettled (mtime within 2s), matching live seat-wake / /seats polls.
+    let mark = fleetd_infra::proc::thread_read_mark();
+    for _ in 0..5 {
+        let got = in_pane(&s.root, "pane-1", Some(&census)).unwrap();
+        assert_eq!(got, Some(("s".to_owned(), 5)));
+    }
+    let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+    assert!(delta < 4 * 1024 * 1024, "5 active count polls over 5x 9.7 MiB helpers must not read 8 MiB CALLS_BYTES (< 4 MiB, got {delta} B)");
+}
+
+/// danger: false-green: living_summary and living_brief must agree with living on counts, unread, brief, folder, and lane without reading CALLS_BYTES
+#[test]
+fn living_summary_and_brief_match_living_without_calls_window() {
+    let s = Seat::new();
+    let pad = "p".repeat(4000);
+    let filler = format!("{}\n", json!({"type": "progress", "timestamp": crate::record::epoch_ts(T0 - 40.0).unwrap(), "pad": pad})).repeat(1000); // ~4 MiB: > TAIL_BYTES (256 KiB), < CALLS_BYTES (8 MiB)
+    let u = json!({"type": "user", "timestamp": crate::record::epoch_ts(T0 - 50.0).unwrap(), "message": {"content": "work task/24093"}});
+    let open_repl = json!({"type": "assistant", "timestamp": crate::record::epoch_ts(T0 - 45.0).unwrap(), "message": {"content": [{"type": "tool_use", "id": "r1", "name": "REPL", "input": {"code": "long-job"}}]}});
+    let disp = json!({"type": "user", "timestamp": crate::record::epoch_ts(T0 - 44.0).unwrap(), "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": "(dispatched #7)"}]}});
+    let tail_rec = json!({"type": "assistant", "timestamp": crate::record::epoch_ts(T0 - 5.0).unwrap(), "cwd": s.root, "message": {"content": [{"type": "text", "text": "nearly done"}]}});
+    s.meta("a1", json!({"description": "build slice"}));
+    std::fs::write(s.dir.join("agent-a1.jsonl"), format!("{u}\n{open_repl}\n{disp}\n{filler}{tail_rec}\n")).unwrap();
+    // Torn meta must produce identical unread across summary, brief, and full.
+    std::fs::write(s.dir.join("agent-a2.meta.json"), "{torn").unwrap();
+    std::fs::write(s.dir.join("agent-a2.jsonl"), format!("{tail_rec}\n")).unwrap();
+
+    let mark = fleetd_infra::proc::thread_read_mark();
+    let sum = living_summary(&s.dirs(), T0 - 100.0, None);
+    let brf = living_brief(&s.dirs(), T0 - 100.0, None);
+    let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+    assert!(delta < 1024 * 1024, "summary+brief over 9.7 MiB helper must stay under 1 MiB (got {delta} B)");
+
+    let full = living(&s.dirs(), T0 - 100.0, None);
+    assert_eq!((sum.helpers.len(), brf.helpers.len(), full.helpers.len()), (1, 1, 1));
+    assert_eq!(sum.unread, full.unread);
+    assert_eq!(brf.unread, full.unread);
+    assert_eq!((sum.helpers[0].id.as_str(), sum.helpers[0].what.as_str()), (full.helpers[0].id.as_str(), full.helpers[0].what.as_str()));
+    assert_eq!(brf.helpers[0].brief, full.helpers[0].brief);
+    assert_eq!(brf.helpers[0].folder, full.helpers[0].folder);
+    assert_eq!(brf.helpers[0].lane, full.helpers[0].lane);
+    assert_eq!(brf.helpers[0].note, full.helpers[0].note);
+    assert!(brf.helpers[0].calls.is_empty(), "brief skips CALLS_BYTES open calls");
+    assert!(full.helpers[0].calls.iter().any(|c| c.contains("long-job")), "full keeps CALLS_BYTES open calls: {:?}", full.helpers[0].calls);
 }

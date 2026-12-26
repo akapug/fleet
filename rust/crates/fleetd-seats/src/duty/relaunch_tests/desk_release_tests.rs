@@ -200,8 +200,8 @@ fn a_home_that_waits_over_a_day_is_told_once_a_day_with_what_it_holds() {
     let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
     assert!(env.duty.desk_waits_at(now).is_empty() && told.lock().unwrap().is_empty(), "nothing to a seat that has no changed files");
     fs::write(home.join("note"), "mine").unwrap();
-    let said = env.duty.desk_waits_at(now + 3600.0);
-    assert!(said.is_empty() && told.lock().unwrap().is_empty(), "the judged home is read no more inside its window: {said:?}");
+    let said = env.duty.desk_waits_at(now + 600.0);
+    assert!(said.is_empty() && told.lock().unwrap().is_empty(), "the judged home is not read again at once: {said:?}");
     let said = env.duty.desk_waits_at(now + 86_400.0);
     let rows = told.lock().unwrap().clone();
     assert_eq!(rows.len(), 1, "{said:?} {rows:?}");
@@ -408,4 +408,362 @@ fn dead_seats_do_not_starve_live_seats_in_desk_waits_and_judged_survives_release
 
     duty.watches.stop();
     let _ = fs::remove_dir_all(&root);
+}
+
+/// danger: stuck: archived and desired_down seats stay unjudged forever in desk_waits_at, forcing a full /proc census walk on every 30s seat-wake tick (~1 GB/h, ~598ms/call)
+#[test]
+fn desk_waits_skips_archived_and_desired_down_seats_without_walking_census() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = std::env::temp_dir().join(format!("t14093-desk-arch-down-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (global, state_root, proc_root) = (root.join("_global"), root.join("_global/fleetd-front"), root.join("proc"));
+    for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(global.join("settings.json"), json!({"seats.desk_wait_tell_s": 86_400}).to_string()).unwrap();
+
+    let reg = crate::duty::register_at(&global, &state_root);
+    let mut rec_arch = Map::new();
+    rec_arch.insert("v".into(), json!(2));
+    rec_arch.insert("seat".into(), json!("seat-arch"));
+    rec_arch.insert("harness".into(), json!("claude-native"));
+    rec_arch.insert("worktree".into(), json!(root.join("wt-arch").to_string_lossy()));
+    crate::record::put_map(&reg, "seat-arch", &mut rec_arch).unwrap();
+    crate::record::archive_mark(&global, "seat-arch", "retired", "test", "owner", 1_700_000_000.0).unwrap();
+
+    let mut rec_down = Map::new();
+    rec_down.insert("v".into(), json!(2));
+    rec_down.insert("seat".into(), json!("seat-down"));
+    rec_down.insert("harness".into(), json!("claude-native"));
+    rec_down.insert("worktree".into(), json!(root.join("wt-down").to_string_lossy()));
+    rec_down.insert("desired_down".into(), json!(true));
+    crate::record::put_map(&reg, "seat-down", &mut rec_down).unwrap();
+
+    let walks = Arc::new(AtomicUsize::new(0));
+    let walks_c = Arc::clone(&walks);
+    let mut duty = SeatsDuty::new(&global, &state_root, None).with_runtime(
+        proc_root,
+        Arc::new(move |_| {
+            walks_c.fetch_add(1, Ordering::SeqCst);
+            Census::default()
+        }),
+        Arc::new(|| Ok(Vec::new())),
+    );
+    let (tell, _) = inbox();
+    duty.seat_tell = Some(tell);
+
+    let now = 1_700_000_100.0;
+    assert!(duty.desk_waits_at(now).is_empty());
+    assert!(duty.desk_waits_at(now + 30.0).is_empty());
+    assert_eq!(walks.load(Ordering::SeqCst), 0, "archived/desired_down seats must not trigger census walks");
+
+    duty.watches.stop();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn desk_waits_skips_object_desired_down_and_caches_dead_seats_and_looks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = std::env::temp_dir().join(format!("t14093-desk-obj-dead-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (global, state_root, proc_root) = (root.join("_global"), root.join("_global/fleetd-front"), root.join("proc"));
+    for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(global.join("settings.json"), json!({"seats.desk_wait_tell_s": 86_400}).to_string()).unwrap();
+
+    // Seed a 64 KiB desk-looks.json so uncached re-reads show up cleanly in rchar.
+    let mut judged = Map::new();
+    let now = 1_700_000_100.0;
+    for i in 0..1600 {
+        judged.insert(format!("already-judged-seat-{i:04}"), json!(now));
+    }
+    let looks_path = global.join(".state/desk-looks.json");
+    fs::write(&looks_path, json!({"release": "r1", "judged": judged}).to_string()).unwrap();
+
+    let reg = crate::duty::register_at(&global, &state_root);
+    // 1. Real production `desired_down` object (not bool!).
+    let mut rec_down = Map::new();
+    rec_down.insert("v".into(), json!(2));
+    rec_down.insert("seat".into(), json!("seat-down-obj"));
+    rec_down.insert("harness".into(), json!("claude-proxy"));
+    rec_down.insert("worktree".into(), json!(root.join("wt-down").to_string_lossy()));
+    rec_down.insert("desired_down".into(), json!({"at": "2026-10-27T07:42:49Z", "by": "operator", "reason": null}));
+    crate::record::put_map(&reg, "seat-down-obj", &mut rec_down).unwrap();
+
+    let walks = Arc::new(AtomicUsize::new(0));
+    let walks_c = Arc::clone(&walks);
+    let mut duty = SeatsDuty::new(&global, &state_root, None).with_runtime(
+        proc_root.clone(),
+        Arc::new(move |_| {
+            walks_c.fetch_add(1, Ordering::SeqCst);
+            Census::default()
+        }),
+        Arc::new(|| Ok(Vec::new())),
+    );
+    let (tell, _) = inbox();
+    duty.seat_tell = Some(tell);
+
+    // Object desired_down alone must trigger ZERO census walks.
+    assert!(duty.desk_waits_at(now).is_empty());
+    assert_eq!(walks.load(Ordering::SeqCst), 0, "object desired_down seat must not trigger census walks");
+
+    // 2. Add a non-desired_down, non-archived dead seat (no live pid): 1st tick may walk once to prove gone,
+    // subsequent 30s ticks within cooldown must perform 0 walks and read ~0 bytes from settled desk-looks.json.
+    let mut rec_dead = Map::new();
+    rec_dead.insert("v".into(), json!(2));
+    rec_dead.insert("seat".into(), json!("seat-dead-unjudged"));
+    rec_dead.insert("harness".into(), json!("claude-native"));
+    rec_dead.insert("worktree".into(), json!(root.join("wt-dead").to_string_lossy()));
+    crate::record::put_map(&reg, "seat-dead-unjudged", &mut rec_dead).unwrap();
+
+    // Advance test clock so settled FileStamp caches engage.
+    let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+    assert!(duty.desk_waits_at(now + 10.0).is_empty());
+    assert_eq!(walks.load(Ordering::SeqCst), 1, "first observation of unknown dead seat walks once");
+
+    let mark = fleetd_infra::proc::thread_read_mark();
+    for step in 1..=10 {
+        assert!(duty.desk_waits_at(now + 10.0 + (step as f64) * 30.0).is_empty());
+    }
+    let warm_rchar = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+    assert_eq!(walks.load(Ordering::SeqCst), 1, "steady 30s ticks over dead seats must not re-walk census");
+    assert!(
+        warm_rchar < 16_384,
+        "10 warm desk_waits_at ticks over 64 KiB desk-looks.json must hit FileStamp cache (< 16 KiB), read {warm_rchar} B"
+    );
+
+    // 3. Updating the seat's record (e.g., fleet seat start writes a new pid/session) must invalidate gone-cache immediately.
+    rec_dead.insert("session".into(), json!("sess-started-now"));
+    crate::record::put_map(&reg, "seat-dead-unjudged", &mut rec_dead).unwrap();
+    assert!(duty.desk_waits_at(now + 400.0).is_empty());
+    assert_eq!(walks.load(Ordering::SeqCst), 2, "record change must invalidate gone-cache immediately");
+
+    // 4. After GONE_RECHECK_S (1800s) elapses, an unchanged dead seat is re-checked once (catches external manual starts).
+    assert!(duty.desk_waits_at(now + 400.0 + 1801.0).is_empty());
+    assert_eq!(walks.load(Ordering::SeqCst), 3, "gone-cache must expire after cooldown to catch external starts");
+
+    // 5. External edit to desk-looks.json invalidates looks cache immediately (clearing judged makes seat due again).
+    fs::write(&looks_path, json!({"release": "r2", "judged": {}}).to_string()).unwrap();
+    let mut rec_judged = Map::new();
+    rec_judged.insert("v".into(), json!(2));
+    rec_judged.insert("seat".into(), json!("already-judged-seat-0000"));
+    rec_judged.insert("harness".into(), json!("claude-native"));
+    rec_judged.insert("worktree".into(), json!(root.join("wt-judged").to_string_lossy()));
+    crate::record::put_map(&reg, "already-judged-seat-0000", &mut rec_judged).unwrap();
+    assert!(duty.desk_waits_at(now + 400.0 + 1802.0).is_empty());
+    assert_eq!(walks.load(Ordering::SeqCst), 4, "editing desk-looks.json must invalidate looks cache immediately");
+
+    // 6. Both new caches must be registered in heap census.
+    let owners: Vec<String> = fleetd_infra::heap::registered().into_iter().map(|r| r.owner).collect();
+    assert!(owners.iter().any(|o| o == "seats.desk.looks"), "seats.desk.looks must register in heap census: {owners:?}");
+    assert!(owners.iter().any(|o| o == "seats.desk.gone"), "seats.desk.gone must register in heap census: {owners:?}");
+
+    duty.watches.stop();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ten_seat_wake_calls_in_a_row_are_timed_with_the_reminder_on_and_off() {
+    use fleetd_bones::Bones;
+    use std::time::{Duration, Instant};
+
+    /// The plant: `SEATS` registered seats, each running (a census row) in its own home, each with a reflex-state
+    /// directory. No live seat is read and no seat is woken: the census is the one handed to `with_runtime`.
+    /// It answers the census, so a seat's home is judged against a process that is really there.
+    fn plant(root: &Path, seats: usize, reminder: Value) -> Census {
+        let (global, state_root, proc_root) = (root.join("_global"), root.join("_global/fleetd-front"), root.join("proc"));
+        for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state"), &root.join("homes")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(global.join("settings.json"),
+            json!({"seats.desk_wait_tell_s": reminder, "seats.launch_stale_behind_max": 2, "seats.pane_host": "none"}).to_string()).unwrap();
+        let trunk = root.join("trunk");
+        fs::create_dir_all(&trunk).unwrap();
+        git(&trunk, &["init", "-q"]);
+        fs::write(trunk.join("a.txt"), "0").unwrap();
+        git(&trunk, &["add", "a.txt"]);
+        git(&trunk, &["commit", "-qm", "c0"]);
+        let reg = crate::duty::register_at(&global, &state_root);
+        let mut census = Census::default();
+        for i in 0..seats {
+            let (seat, sess) = (format!("s{i:02}"), format!("sess-s{i:02}"));
+            let home = root.join("homes").join(&seat);
+            git(&root.join("homes"), &["clone", "-q", trunk.to_str().unwrap(), home.to_str().unwrap()]);
+            let dir = global.join(".state/reflex-state").join(&sess);
+            fs::create_dir_all(&dir).unwrap();
+            let at = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+            fs::write(dir.join("counters.json"), json!({"call-at": at - 20.0, "turn-opened-at": at - 30.0, "turn-ended-at": at - 10.0}).to_string()).unwrap();
+            let mut rec = Map::new();
+            rec.insert("v".into(), json!(2));
+            rec.insert("seat".into(), json!(seat.clone()));
+            rec.insert("harness".into(), json!("claude-native"));
+            rec.insert("worktree".into(), json!(home.to_string_lossy()));
+            rec.insert("session".into(), json!(sess));
+            crate::record::put_map(&reg, &seat, &mut rec).unwrap();
+            // The census row: this seat's process is running, so the look judges it and not a seat that is gone.
+            census.rows.push(Row {
+                pid: 1000 + i as i32, ppid: 1, starttime: 777, comm: "claude".into(), kind: Kind::Anthropic, cli: "claude",
+                seat: Some(seat.clone()), home: None, session: Some(sess), session_via: None, attribution: "env",
+                family_env: None, session_shared: false, harness_pid: None, cwd: None, pane: None, leader: None,
+                parent_pid: None, headless: false, child: false,
+            });
+            census.by_seat.insert(seat, vec![1000 + i as i32]);
+        }
+        census
+    }
+
+    /// One arm: drive the tick `calls` times through the resident's clock and read the ten wall seconds and the
+    /// clock's own `Cost` (its cpu, max and read over those calls).
+    fn arm(tag: &str, seats: usize, reminder: Value, calls: usize) -> (Vec<f64>, String) {
+        let root = std::env::temp_dir().join(format!("t14759-{tag}-{}-{}", std::process::id(), calls));
+        let _ = fs::remove_dir_all(&root);
+        let census = plant(&root, seats, reminder);
+        let proc_root = root.join("proc");
+        let census = Arc::new(Mutex::new(census));
+        let read = Arc::clone(&census);
+        let listed: Arc<Mutex<Vec<crate::wake::rebind::PaneInfo>>> = Arc::default();
+        let panes = Arc::clone(&listed);
+        let mut duty = SeatsDuty::new(&root.join("_global"), &root.join("_global/fleetd-front"), None)
+            .with_runtime(proc_root, Arc::new(move |_| read.lock().unwrap().clone()), Arc::new(move || Ok(panes.lock().unwrap().clone())));
+        let (tell, _) = inbox();
+        duty.seat_tell = Some(tell);
+        let duty = Arc::new(duty);
+        let bones = Bones::start(&root).unwrap();
+        crate::waketick::mount(&bones, Arc::clone(&duty)).unwrap();
+        let mut walls = Vec::new();
+        for n in 1..=calls {
+            let began = Instant::now();
+            bones.ask(crate::waketick::TICK).unwrap();
+            let deadline = began + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                if bones.job(crate::waketick::TICK).is_some_and(|j| j.runs >= n as u64) { break; }
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            walls.push(began.elapsed().as_secs_f64());
+        }
+        let cost = bones.job(crate::waketick::TICK).map(|j| j.cost);
+        bones.stop();
+        let _ = fs::remove_dir_all(&root);
+        let ms = |d: Option<std::time::Duration>| d.map_or("?".to_owned(), |d| format!("{:.1}", d.as_secs_f64() * 1000.0));
+        let reading = match cost {
+            Some(c) => format!("cpu {:.1}ms max {:.1}ms wall {:.1}ms calls {} read {}B", ms(Some(c.cpu)), ms(Some(c.max)), ms(Some(c.wall)), c.calls, c.read.unwrap_or(0)),
+            None => "no cost read".to_owned(),
+        };
+        let shown: Vec<u64> = walls.iter().map(|w| (w * 1000.0) as u64).collect();
+        (walls, format!("MEASURE {tag}: walls {shown:?} | {reading}"))
+    }
+
+    const SEATS: usize = 29;
+    const CALLS: usize = 10;
+    let mut all = Vec::new();
+    // The reminder ON is the row's criterion; OFF is the same ten calls with the telling turned off, for comparison.
+    for (tag, reminder) in [("reminder-ON", json!(86_400)), ("reminder-OFF", json!(0))] {
+        let (walls, line) = arm(tag, SEATS, reminder, CALLS);
+        let sum: f64 = walls.iter().sum();
+        let worst = walls.iter().cloned().fold(0.0f64, f64::max);
+        all.push(format!("MEASURE {tag}: sum {:.3} s, worst single {:.3} s, mean {:.3} s", sum, worst, sum / CALLS as f64));
+        all.push(line);
+        // The row's own criterion: ten in a row stay under 2.5 s. Asserted on the SUM (the reading the row's `next`
+        // takes), which is the stricter of the two, and on the worst single call, which is the reading the earlier
+        // proof took. Both are said above so a red names which one failed.
+        assert!(sum < 2.5, "{tag}: ten seat-wake calls in a row took {sum:.3} s, past the 2.5 s bar");
+        assert!(worst < 2.5, "{tag}: one seat-wake call took {worst:.3} s, past the 2.5 s bar");
+    }
+    for line in &all { eprintln!("{line}"); }
+}
+
+// danger: stuck: a running seat's home was judged once per release, so between two releases a clean one fell hundreds of
+// commits behind while the seat went on working from it, and nothing looked again.
+#[test]
+fn a_running_seats_clean_home_past_the_limit_moves_between_two_releases() {
+    let mut env = Env::new("desk-between", "", false, false, json!({"seats.launch_stale_behind_max": 2}));
+    let home = behind(&env);
+    turn_ended(&env);
+    assert!(pass(&env).0.starts_with("1 moved to main"));
+    let (trunk, now) = (env.root.join("trunk"), fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64());
+    let main = |env: &Env| git(&env.root.join("trunk"), &["rev-parse", "main"]);
+    let (tell, told) = inbox();
+    env.duty.seat_tell = Some(tell);
+    // The seat waker's two looks, in its own order, `later` seconds from now.
+    let looks = |env: &Env, later: f64| { env.duty.desks_again_at(now + later); env.duty.desk_waits_at(now + later); env.duty.desks_again_at(now + later); };
+    let goes_on = |home: &Path| {
+        for _ in 0..3 { git(&trunk, &["commit", "-q", "--allow-empty", "-m", "more"]); }
+        git(home, &["fetch", "-q", "origin"]);
+    };
+    goes_on(&home);
+    looks(&env, 0.0);
+    assert_eq!(git(&home, &["rev-parse", "HEAD"]), main(&env), "moved with no release going live");
+    goes_on(&home);
+    looks(&env, 60.0);
+    assert_ne!(git(&home, &["rev-parse", "HEAD"]), main(&env), "not looked at again at every look");
+    looks(&env, 1_000.0);
+    assert_eq!(git(&home, &["rev-parse", "HEAD"]), main(&env));
+    assert!(told.lock().unwrap().is_empty(), "a move says nothing");
+    // On a branch of its own: left as it is, and said once, not at every look.
+    git(&home, &["checkout", "-q", "-b", "mine"]);
+    goes_on(&home);
+    let was = git(&home, &["rev-parse", "HEAD"]);
+    for later in [2_000.0, 2_030.0, 2_060.0] { looks(&env, later); }
+    assert_eq!(git(&home, &["rev-parse", "HEAD"]), was);
+    let told = told.lock().unwrap().clone();
+    assert!(told.len() == 1 && told[0].1.contains("it stands on branch mine"), "{told:?}");
+}
+
+#[test]
+fn expert_seats_are_skipped_and_repeat_unfetched_clean_home_waits_the_full_window() {
+    let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+    let wait_has = |env: &Env, seat: &str| -> bool {
+        let raw = fs::read_to_string(env.duty.global_dir.join(".state/desk-looks.json")).unwrap_or_default();
+        let doc: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        doc.get("wait").and_then(Value::as_object).is_some_and(|w| w.contains_key(seat))
+    };
+
+    // 1. Expert seat (`expertwake::MARK`): never queued by desk_waits_at and never told to run `fleet seat refresh`.
+    let mut expert_env = Env::new("desk-expert-skip", "", false, false, json!({"seats.launch_stale_behind_max": 2}));
+    let expert_home = behind(&expert_env);
+    git(&expert_home, &["fetch", "-q", "origin"]);
+    turn_ended(&expert_env);
+    let rec_path = expert_env.duty.global_dir.join("fleetd-front/seats/me.json");
+    let mut rec: serde_json::Map<String, Value> = serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
+    rec.insert(crate::duty::expertwake::MARK.to_owned(), json!(true));
+    fs::write(&rec_path, serde_json::to_string(&rec).unwrap()).unwrap();
+    let (tell_e, told_e) = inbox();
+    expert_env.duty.seat_tell = Some(tell_e);
+    assert!(expert_env.duty.desk_waits_at(now).is_empty());
+    assert!(!wait_has(&expert_env, "me"), "expert seat must never be queued for desks_again");
+    fs::write(expert_home.join("note"), "mine").unwrap();
+    assert!(expert_env.duty.desk_waits_at(now + 100_000.0).is_empty());
+    assert!(told_e.lock().unwrap().is_empty(), "expert seat must never be told to refresh");
+
+    // 2. Clean home > limit whose remote cannot be fetched: after the first tell on a release, a repeat unfetched
+    // look in the next telling window must advance `judged` by the full window rather than spinning every 15 min.
+    let mut env = Env::new("desk-unfetched-spin", "", false, false, json!({"seats.launch_stale_behind_max": 2, "seats.desk_wait_tell_s": 86_400}));
+    let home = behind(&env);
+    git(&home, &["fetch", "-q", "origin"]);
+    turn_ended(&env);
+    git(&home, &["remote", "set-url", "origin", "/nonexistent/desk-unfetched-spin.git"]);
+    let (tell, told) = inbox();
+    env.duty.seat_tell = Some(tell);
+
+    // First look: tells once and advances judged to `now`.
+    env.duty.desk_waits_at(now);
+    assert!(wait_has(&env, "me"), "first clean stale look queues desks_again");
+    env.duty.desks_again_at(now);
+    assert!(!wait_has(&env, "me"));
+    assert_eq!(told.lock().unwrap().len(), 1, "first unfetched failure tells once");
+
+    // Next telling window (+86400s): second unfetched failure says nothing (already told on this release),
+    // and must advance judged to the full window so +1000s later does NOT re-queue a failing git fetch.
+    let next_day = now + 86_400.0;
+    env.duty.desk_waits_at(next_day);
+    assert!(wait_has(&env, "me"));
+    env.duty.desks_again_at(next_day);
+    assert!(!wait_has(&env, "me"));
+    assert_eq!(told.lock().unwrap().len(), 1, "still told only once per release");
+
+    env.duty.desk_waits_at(next_day + 1_000.0);
+    assert!(!wait_has(&env, "me"), "repeat unfetched clean home must wait the full telling window, not spin every 15 min");
 }

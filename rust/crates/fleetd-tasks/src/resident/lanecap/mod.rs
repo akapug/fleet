@@ -162,6 +162,9 @@ fn follow_stamp_settled(stamp: &FollowStamp) -> bool {
 #[derive(Default)]
 struct UnclaimedCache {
     stamp: Option<FollowStamp>,
+    /// Last read `(dev, ino)` kept even across concurrent appends (`!stable`) so the next look
+    /// verifies head/tail probes and reads only the delta instead of re-reading `cap` (8 MiB).
+    inode: Option<(u64, u64)>,
     cap: u64,
     offset: u64,
     head_probe: Vec<u8>,
@@ -318,6 +321,7 @@ impl Offerable {
 
 /// The unclaimed rows an idle seat may be offered at `now`: a row the rules hold out waits on somebody.
 fn offerable_rows_by_project(global: &Path, cap: u64, cache: &mut UnclaimedCache, now: f64, rules: Rules, order: Settings) -> Offerable {
+    let rules = rules.with_global(global);
     let mut by_project = unclaimed_rows_by_project_cached(global, cap, cache);
     let mut rows = RowMap::new(); // the last line of a row holds
     for row in cache.lines.iter().map(|l| &l.row).chain(cache.trailing.as_ref().map(|(_, row)| row)) {
@@ -403,18 +407,16 @@ fn unclaimed_rows_by_project_cached(
         let cur_stamp = FollowStamp::from_meta(&fmeta);
         let file_len = cur_stamp.len;
 
-        // Incremental append fast path: same inode, grew past prior complete-line offset within `cap`,
-        // and the 128-byte boundary probe ending at `cache.offset` matches verbatim.
-        let can_append = cache
-            .stamp
-            .is_some_and(|s| s.dev == cur_stamp.dev && s.ino == cur_stamp.ino)
+        // Incremental / unsettled same-length probe fast path: same inode, unchanged or grown past prior
+        // complete-line offset within `cap`, and the 128-byte head + tail boundary probes match verbatim.
+        let can_probe = cache.inode == Some((cur_stamp.dev, cur_stamp.ino))
             && cache.cap == cap
-            && file_len > cache.offset
+            && file_len >= cache.offset
             && file_len - cache.offset <= cap
             && cache.offset >= cache.tail_probe.len() as u64
             && (cache.offset == 0 || !cache.tail_probe.is_empty());
 
-        if can_append {
+        if can_probe {
             let head_ok = if cache.head_probe.is_empty() {
                 true
             } else {
@@ -433,6 +435,12 @@ fn unclaimed_rows_by_project_cached(
                 && buf.len() >= probe_len
                 && buf[..probe_len] == cache.tail_probe[..]
             {
+                if file_len == cache.offset && cache.trailing.is_none() {
+                    let stable = std::fs::symlink_metadata(&path)
+                        .is_ok_and(|post| post.file_type().is_file() && FollowStamp::from_meta(&post) == cur_stamp);
+                    cache.stamp = stable.then_some(cur_stamp);
+                    return cache.by_project.clone();
+                }
                 if cache.head_probe.len() < FOLLOW_PROBE_BYTES {
                     cache.head_probe = read_head_probe_file(&mut file, file_len).unwrap_or_default();
                 }
@@ -528,6 +536,7 @@ fn unclaimed_rows_by_project_cached(
             .is_ok_and(|post| post.file_type().is_file() && FollowStamp::from_meta(&post) == cur_stamp);
         *cache = UnclaimedCache {
             stamp: stable.then_some(cur_stamp),
+            inode: Some((cur_stamp.dev, cur_stamp.ino)),
             cap,
             offset: new_offset,
             head_probe,
@@ -555,11 +564,15 @@ fn takes_offers(traits: &[String], seat: &str, role: Option<&str>) -> bool {
     fleetd_infra::role_traits::Traits::new(traits, seat, role).on(fleetd_infra::role_traits::OFFERS)
 }
 
+fn a_senior_role(role: Option<&str>) -> bool {
+    role.is_some_and(|r| ["lead", "expert"].iter().any(|senior| r.trim().eq_ignore_ascii_case(senior)))
+}
+
 /// The standing briefs of `project`: each `bones.lanecap.standing_work` entry (shipped: none) whose glob matches and whose
 /// brief names its fixed `MEASURE:`. None for a seat recorded as lead or expert, or whose role takes no offer
 /// (`seats.role_traits`, trait offers).
 fn standing_for(settings: &Map<String, Value>, seat: &str, role: Option<&str>, project: &str) -> Vec<String> {
-    if role.is_some_and(|r| ["lead", "expert"].iter().any(|senior| r.trim().eq_ignore_ascii_case(senior)))
+    if a_senior_role(role)
         || settings.get(INCIDENTS_LEAD_KEY).and_then(Value::as_str).is_some_and(|lead| lead.trim() == seat)
         || !takes_offers(&trait_rows(settings), seat, role)
     {
@@ -690,9 +703,9 @@ impl IdleAlertState {
                 .seats
                 .iter()
                 .filter_map(|(seat, project, run, eff)| {
-                    // A seat whose role_traits answer offers:off takes no work fleet routes to it: no idle offer DM.
                     if self.finishing.contains(seat)
                         || draining(seat)
+                        || a_senior_role(self.roles.get(seat).map(String::as_str))
                         || !takes_offers(&traits, seat, self.roles.get(seat).map(String::as_str))
                     {
                         return None;
@@ -788,6 +801,7 @@ impl IdleAlertState {
         for key in keys {
             let (fam, seat, sig) = (&key.0, &key.1, &key.2);
             if self.records_dir.as_deref().is_some_and(|dir| offer::seat_held_out_why(dir, seat, now, bound_h).is_some())
+                || a_senior_role(self.roles.get(seat).map(String::as_str))
                 || !takes_offers(&traits, seat, self.roles.get(seat).map(String::as_str))
             {
                 self.offers.remove(&key);
@@ -879,6 +893,13 @@ impl Body for Tick {
         }
         drop(held);
         let pace = (self.pace)();
+        let offerable = Rules::of(&v, (self.ask_pattern)().as_deref())
+            .and_then(|rules| Ok((rules.with_global(&self.global), Settings::from_values(&v)?)))
+            .map(|(rules, order)| offerable_rows_by_project(&self.global, FOLLOW_CAP_BYTES, &mut self.unclaimed, now, rules, order));
+        let waiting: Option<BTreeMap<String, i64>> = offerable
+            .as_ref()
+            .ok()
+            .map(|o| o.by_project.iter().map(|(project, ids)| (project.clone(), ids.len() as i64)).collect());
         let row = sample(&SampleInput {
             now,
             seats: &rows,
@@ -887,20 +908,29 @@ impl Body for Tick {
             pace: &pace,
             memo_s,
             gone_after_s: (gone > 0.0).then_some(gone),
+            waiting: waiting.as_ref(),
         });
         if record(&self.global.join(".state"), &row, max_bytes) {
             let global = &self.global;
             let cache = &mut self.unclaimed;
             let (ask_pattern, mut unread) = (&self.ask_pattern, None);
+            let mut cached_offerable = Some(offerable);
             self.idle.evaluate_with_unclaimed(
                 row,
                 now,
                 &v,
-                || match Rules::of(&v, ask_pattern().as_deref()).and_then(|rules| Ok((rules, Settings::from_values(&v)?))) {
-                    Ok((rules, order)) => offerable_rows_by_project(global, FOLLOW_CAP_BYTES, cache, now, rules, order),
-                    Err(why) => {
-                        unread = Some(why);
-                        Offerable { unread: true, ..Offerable::default() }
+                || {
+                    let next = cached_offerable.take().unwrap_or_else(|| {
+                        Rules::of(&v, ask_pattern().as_deref())
+                            .and_then(|rules| Ok((rules.with_global(global), Settings::from_values(&v)?)))
+                            .map(|(rules, order)| offerable_rows_by_project(global, FOLLOW_CAP_BYTES, cache, now, rules, order))
+                    });
+                    match next {
+                        Ok(got) => got,
+                        Err(why) => {
+                            unread = Some(why);
+                            Offerable { unread: true, ..Offerable::default() }
+                        }
                     }
                 },
                 &self.deliver,
@@ -1317,6 +1347,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // danger: reached-people: an idle seat wakes a large agent on a row another seat already proposed to close.
+    #[test]
+    fn a_row_with_a_standing_close_proposal_is_offered_to_nobody() {
+        let dir = std::env::temp_dir().join(format!("g5-lanecap-closeprop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |id: &str, more: Value| {
+            let mut row = json!({"id": id, "state": "open", "project": "alpha", "ts": 100.0});
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            row.to_string()
+        };
+        let lines = [
+            row("task/free", json!({})),
+            // The seen case: proposed by another seat, no answer since.
+            row("task/proposed", json!({"ev": "close_proposal", "by": "seat-a",
+                "close_proposal": {"project": "alpha", "by": "seat-a", "at": 100.0, "reason": "done"}})),
+            // An answered proposal: another seat spoke on it after, so it stands no more.
+            row("task/answered", json!({"ev": "comment", "by": "seat-b", "at": 200.0,
+                "comments": [{"by": "seat-b", "at": 200.0, "text": "kept"}],
+                "close_proposal": {"project": "alpha", "by": "seat-a", "at": 100.0}})),
+            // An expired proposal: its hold lapsed, so it is work again.
+            row("task/expired", json!({"ev": "close_proposal", "by": "seat-a",
+                "close_proposal": {"project": "alpha", "by": "seat-a", "at": 100.0, "hold_until": 900.0}})),
+            // A null field and a prose-only mention: the FIELD alone is a proposal; prose is nobody's.
+            row("task/null", json!({"close_proposal": null})),
+            row("task/prose", json!({"next": "close proposed by seat-a, waits for the lead"})),
+        ];
+        std::fs::write(dir.join("follow.jsonl"), lines.join("\n") + "\n").unwrap();
+        let mut cache = UnclaimedCache::default();
+        let offered = offerable_rows_by_project(&dir, FOLLOW_CAP_BYTES, &mut cache, 1000.0, rules(), order())
+            .by_project
+            .remove("alpha")
+            .unwrap_or_default();
+        assert_eq!(offered, ["task/answered", "task/expired", "task/free", "task/null", "task/prose"], "{offered:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: reached-people: an expert seat opened for one question wakes a large agent over unclaimed build rows.
+    #[test]
+    fn an_expert_or_lead_seat_is_offered_no_row_and_an_ordinary_free_seat_still_is() {
+        for (role, offered) in [("expert", false), ("lead", false), ("worker", true), ("", true), ("WORKER", true)] {
+            let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
+            let (sent, deliver) = captured();
+            let cfg = settings(100.0, 0.5, 300.0);
+            let mut state = IdleAlertState::default();
+            if !role.is_empty() {
+                state.roles.insert("worker-a".to_owned(), role.to_owned());
+            }
+            state.evaluate(sample_row(1000.0, 2, 5), 1000.0, &cfg, &unclaimed, &deliver);
+            state.evaluate(sample_row(1095.0, 2, 5), 1095.0, &cfg, &unclaimed, &deliver);
+            let got = sent.lock().unwrap();
+            assert_eq!(got.len(), usize::from(offered), "role {role:?}: {got:?}");
+            if offered {
+                assert_eq!(got[0].0, "worker-a");
+                assert!(got[0].2.starts_with("lanes-idle-offer/"), "{got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn offerable_rows_by_project_lifts_block_on_project_lead_unblocked() {
+        let dir = std::env::temp_dir().join(format!("g5-lanecap-unblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo-alpha");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            dir.join("registry.json"),
+            json!({"version": 1, "projects": {"alpha": {"name": "alpha", "path": repo.to_string_lossy()}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("registry-authored.json"),
+            json!({"projects": {"alpha": {"path": repo.to_string_lossy(), "team": {"v": 1, "members": [{"seat": "alpha-lead", "family": "claude", "role": "lead"}], "shares": {"claude": 100}}}}}).to_string(),
+        )
+        .unwrap();
+        let row = |id: &str, unblocker: &str| {
+            json!({
+                "id": id,
+                "state": "open",
+                "project": "alpha",
+                "comments": [
+                    {"by": "seat-a", "at": 100.0, "text": "BLOCKED: waits on v0.1.2"},
+                    {"by": unblocker, "at": 200.0, "text": "UNBLOCKED: v0.1.2 is live"}
+                ]
+            })
+            .to_string()
+        };
+        let lines = [
+            row("task/lead-unblocked", "alpha-lead"),
+            row("task/stranger-unblocked", "random-bystander"),
+        ];
+        std::fs::write(dir.join("follow.jsonl"), lines.join("\n") + "\n").unwrap();
+        let mut cache = UnclaimedCache::default();
+        let offered = offerable_rows_by_project(&dir, FOLLOW_CAP_BYTES, &mut cache, 1000.0, rules(), order())
+            .by_project
+            .remove("alpha")
+            .unwrap_or_default();
+        assert_eq!(
+            offered,
+            ["task/lead-unblocked"],
+            "project lead UNBLOCKED: must lift block in lanecap offerable_rows_by_project while bystander stays blocked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A row the placement door would refuse a seat is not offered to it: morph is no strong family. What it may take is
     /// named in the refill's order, so a high id of a high priority stands first and a P3 waits.
     #[test]
@@ -1392,6 +1527,70 @@ mod tests {
         queue::remove(&records, "worker-a");
         state2.evaluate(sample_row(1100.0, 1, 5), 1100.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 1, "after fresh start completes, offer is on again");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: unsettled follow.jsonl with unchanged length falls through can_append and re-reads 8 MiB per lane-capacity call
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsettled_same_len_follow_uses_probe_instead_of_full_tail_reread() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-lanecap-unsettled-probe-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("follow.jsonl");
+        let pad = "x".repeat(900);
+        let mut body = String::with_capacity(1_500_000);
+        for i in 0..1400 {
+            body.push_str(&json!({"id": format!("task/{i}"), "state": "done", "project": "fleet", "pad": pad}).to_string());
+            body.push('\n');
+        }
+        body.push_str(&json!({"id": "task/9001", "state": "open", "project": "fleet", "priority": "P1"}).to_string());
+        body.push('\n');
+        std::fs::write(&path, &body).unwrap();
+
+        let cap = 1 << 20; // 1 MiB tail cap
+        let mut cache = UnclaimedCache::default();
+        let first = unclaimed_rows_by_project_cached(&dir, cap, &mut cache);
+        assert_eq!(first.get("fleet").map(Vec::as_slice), Some(&["task/9001".to_owned()][..]));
+
+        // File is freshly written (unsettled, mtime < 1 s): 5 repeat reads with unchanged length
+        // must verify the 128-byte head/tail probes (< 32 KiB total) instead of re-reading 5 x 1 MiB.
+        let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..5 {
+            let got = unclaimed_rows_by_project_cached(&dir, cap, &mut cache);
+            assert_eq!(got, first);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before);
+        assert!(
+            warm_rchar < 32 * 1024,
+            "5 unsettled same-len calls must probe (< 32 KiB), got {warm_rchar} B"
+        );
+
+        // Appending a new open row while still unsettled must read only O(delta) and see the new row.
+        let before_app = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{}", json!({"id": "task/9002", "state": "open", "project": "fleet", "priority": "P1"})).unwrap();
+        }
+        let after_app = unclaimed_rows_by_project_cached(&dir, cap, &mut cache);
+        let app_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before_app);
+        assert_eq!(
+            after_app.get("fleet").map(Vec::as_slice),
+            Some(&["task/9001".to_owned(), "task/9002".to_owned()][..])
+        );
+        assert!(app_rchar < 32 * 1024, "unsettled append must read only delta (< 32 KiB), got {app_rchar} B");
+
+        // Same-length in-place tail rewrite must be caught by tail_probe mismatch.
+        let mut raw = std::fs::read(&path).unwrap();
+        let needle = b"\"state\":\"open\"";
+        let pos = raw.windows(needle.len()).rposition(|w| w == needle).expect("tail state");
+        raw[pos..pos + needle.len()].copy_from_slice(b"\"state\":\"done\"");
+        std::fs::write(&path, &raw).unwrap();
+        let after_rewrite = unclaimed_rows_by_project_cached(&dir, cap, &mut cache);
+        assert_eq!(after_rewrite.get("fleet").map(Vec::as_slice), Some(&["task/9001".to_owned()][..]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

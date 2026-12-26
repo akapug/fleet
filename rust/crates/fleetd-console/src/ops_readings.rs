@@ -608,74 +608,62 @@ pub(crate) fn read_health_readings(src: &Sources, op: Option<&LocalOp>, now: f64
 
 // ------------------------------------------------------------------ Land readings (moved from Gate 5)
 
-fn main_day(line: &str) -> Option<(u32, u32)> {
-    let (red, rest) = line.strip_prefix("over 24h: red ")?.split_once(" min in ")?;
-    let (episodes, rest) = rest.split_once(" episode(s), unknown ")?;
-    let (unknown, rest) = rest.split_once(" min, covered ")?;
-    let covered = rest.strip_suffix(" of 1440 min")?;
-    let count = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u32>().ok()).flatten();
-    count(episodes)?;
-    let (red, unknown, covered) = (count(red)?, count(unknown)?, count(covered)?);
-    (covered <= 1440 && red.checked_add(unknown)? <= covered).then_some((red, covered))
-}
-
-/// What `fleet q main` says, one project at a time: its name ("" where the answer gives none) and its lines. The answer puts
-/// the worst project first, so whoever is first changes from one minute to the next.
-fn mains(lines: &[String]) -> Vec<(&str, &[String])> {
-    let named = |head: &'_ str| -> Option<(usize, usize)> {
-        [(" test(s) of ", ","), ("no test of ", " is red"), ("the landing system of ", " stands still")].iter().find_map(|(before, after)| {
-            let from = head.find(before)? + before.len();
-            Some((from, from + head[from..].find(after)?))
-        })
-    };
-    let heads: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("main ")).map(|(i, _)| i).collect();
-    heads.iter().enumerate().map(|(n, &at)| {
-        let end = heads.get(n + 1).copied().unwrap_or(lines.len());
-        (named(&lines[at]).map_or("", |(a, b)| &lines[at][a..b]), &lines[at..end])
-    }).collect()
-}
-
-/// The one project the Land record speaks of: fleet's own, which the shipped land.next.projects names. The settings file
-/// merges its rows into that list by name, in any order, so its first row is any project. Where fleet's own does not answer,
-/// the first the file names; where none of those does, the first by name. So the page stays with it whichever main is worst.
-fn own_main<'a>(lines: &'a [String], settings: Option<&Map<String, Value>>) -> (&'a str, &'a [String]) {
+/// What `fleet q main --json` says of the one project the Land record speaks of: fleet's own, which the shipped
+/// land.next.projects names. The settings file merges its rows into that list by name, in any order, so its first row is any
+/// project. Where fleet's own does not answer, the first the file names; where none of those does, the first by name. So
+/// the page stays with it whichever main is worst. Null where no landing system stands here.
+fn own_main(op: Option<&LocalOp>, settings: Option<&Map<String, Value>>) -> Result<Value, String> {
     const KEY: &str = "land.next.projects";
-    let all = mains(lines);
+    let (line, _) = query_lines(op, &["q", "main", "--json"])?;
+    let all: Vec<Value> = serde_json::from_str(&line).map_err(|e| format!("invalid main JSON: {e}"))?;
     let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc().default_of(KEY).map(fleetd_store::settings::val::to_serde);
     let mut order = [shipped.as_ref(), settings.and_then(|m| m.get(KEY))].into_iter().flatten()
         .filter_map(Value::as_array).flatten().filter_map(|row| Some(row.as_str()?.split_once('=')?.0.trim()));
-    order.find_map(|own| all.iter().find(|(name, _)| *name == own)).or_else(|| all.iter().min_by_key(|(name, _)| *name)).copied().unwrap_or(("", lines))
+    Ok(order.find_map(|own| all.iter().find(|m| s(m, "project") == own)).or_else(|| all.iter().min_by_key(|m| s(m, "project"))).cloned().unwrap_or_default())
 }
 
-/// What `fleet q main` says of one project while it is red: how many tests fail, since when, and which. Their
-/// names go under a name that a reader without a session never gets (crate::signed).
-fn failing_on_main(lines: &[String], now: f64) -> Option<Map<String, Value>> {
-    let (_, rest) = lines.first()?.strip_prefix("main RED since ")?.split_once(" (")?;
-    let (minutes, rest) = rest.split_once(" min): ")?;
-    let (tests, _) = rest.split_once(" test(s) of ")?;
-    let names: Vec<&str> = lines[1..].iter().take_while(|l| !l.starts_with("main "))
-        .filter_map(|l| Some(l.trim_start().strip_prefix("RED ")?.split_once(" for ")?.0)).collect();
-    json!({"tests": tests.parse::<u64>().ok()?, "since": now - minutes.parse::<f64>().ok()? * 60.0, "detail": names}).as_object().cloned()
+/// Home's fact for [`main_sentence`].
+pub(crate) fn main_fact(global: &std::path::Path, op: Option<&LocalOp>) -> Value {
+    own_main(op, load_settings(&Sources::live(global)).ok().as_ref()).unwrap_or_else(|why| json!({"state": "unknown", "why": why}))
+}
+
+/// The one sentence /landed and Home both say of a red main: since when and why. Nothing while it is green, or where no
+/// landing system stands.
+pub(crate) fn main_sentence(main: &Value, now: f64, zone: &fleetd_infra::time::Zone) -> String {
+    let words = match (main["state"].as_str(), main["since"].as_f64()) {
+        (None | Some("green"), _) => return String::new(),
+        (Some("red"), Some(since)) => {
+            let tests = main["tests"].as_u64().filter(|n| *n > 0).map(|n| if n == 1 { "1 test fails".to_owned() } else { format!("{n} tests fail") });
+            let check = (main["check"] == true).then(|| "the check behind main fails".to_owned());
+            format!("Main is red since {}: {}.", crate::look_feed::stamp(since, now, zone), [tests, check].into_iter().flatten().collect::<Vec<_>>().join(" and "))
+        }
+        _ => "Whether main is red is not known.".to_owned(),
+    };
+    format!("<p class=\"lead\">{words}</p>")
+}
+
+/// [`main_sentence`] on Home, where only a red that the landing did not cure by itself is news: most are gone within minutes.
+pub(crate) fn old_red_sentence(main: &Value, now: f64, zone: &fleetd_infra::time::Zone) -> String {
+    let old = main["since"].as_f64().is_some_and(|since| now - since > 3600.0);
+    if old { main_sentence(main, now, zone) } else { String::new() }
 }
 
 /// " of fleet": whose main a reading is of; nothing where the answer named no project.
 fn of_project(r: &Value) -> String { match s(r, "project") { "" => String::new(), name => format!(" of {name}") } }
 
-/// Whether main is red, since when, whom that stops, and what the day's red minutes count, said before the readings.
+/// Whether main is red, since when and why, and what the day's red minutes count, said before the readings.
 /// The way in keeps a change out only for a test that does not already fail on main (fleetd-land enter/returns.rs), and the
 /// suites run behind it, so a red main turns nobody away.
 pub(crate) fn main_in_words(readings: &[Value], withheld: bool, now: f64, zone: &fleetd_infra::time::Zone) -> String {
     let row = |key: &str| readings.iter().find(|r| r["bar_key"] == json!(key));
-    let mut out = String::new();
-    if let Some((tests, since, r)) = readings.iter().find_map(|r| Some((r["tests"].as_u64()?, r["since"].as_f64()?, r))) {
-        let _ = write!(out, "<p class=\"lead\"><b>{tests} test{}{}</b> now fail{} on main, the first of them since {}. Nobody is stopped from landing by it.</p>", if tests == 1 { "" } else { "s" }, esc(&of_project(r)), if tests == 1 { "s" } else { "" }, crate::look_feed::stamp(since, now, zone));
-        let names: String = r["detail"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|t| format!("<li><code>{}</code></li>", esc(t))).collect();
+    let main = readings.iter().find_map(|r| r.get("main")).unwrap_or(&Value::Null);
+    let mut out = main_sentence(main, now, zone);
+    if main["tests"].as_u64().is_some_and(|n| n > 0) {
+        let names: String = main["detail"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|t| format!("<li><code>{}</code></li>", esc(t))).collect();
         if !names.is_empty() { let _ = write!(out, "<details><summary>Which tests</summary><ul class=\"lines\">{names}</ul></details>"); }
         else if withheld { let _ = write!(out, "<p class=\"sub\">Which tests: {}.</p>", crate::signed::SIGN_IN); }
         let landed = row("goal.main.lands_per_day_min").and_then(|r| r["value"].as_u64()).map_or_else(String::new, |n| format!(": {n} did in the last 24 hours, all projects together"));
         let _ = write!(out, "<p>The whole test run comes after a change is on main. A test that fails there keeps no other change from landing{landed}. Fleet looks for the change that broke it, and a new version of fleet can wait until few enough fail. Home and Health do not count this among what is wrong.</p>");
-    } else if let Some(r) = readings.iter().find(|r| r["project"].is_string() && r["value"] == "GREEN") {
-        let _ = write!(out, "<p class=\"lead\">No test{} fails on main now.</p>", esc(&of_project(r)));
     }
     if let Some((red, r)) = row("goal.main.red_minutes_24h_max").and_then(|r| Some((r["value"].as_u64()?, r))) {
         let of = r["of_minutes"].as_u64().map_or_else(String::new, |n| format!(" of the {n} that were watched"));
@@ -711,10 +699,11 @@ fn plain_label(label: &str) -> Option<&'static str> {
     PLAIN.iter().find(|(start, _)| label.starts_with(start)).map(|(_, plain)| *plain)
 }
 
-fn red_budget(summary: Result<Option<&str>, &str>, bar_map: &Value) -> Value {
+fn red_budget(day: Result<Option<(u32, u32)>, &str>, bar_map: &Value) -> Value {
     let max = bar(Some(bar_map), "goal.main.red_minutes_24h_max");
     let cover_pct = bar(Some(bar_map), "goal.bar.main_cover_min_pct");
-    let day = summary.ok().flatten().and_then(main_day);
+    let summary = day;
+    let day = day.ok().flatten();
     let ok = day.and_then(|(red, covered)| {
         let within = f64::from(red) <= max;
         (!within || f64::from(covered) * 100.0 >= cover_pct * 1440.0).then_some(within)
@@ -736,7 +725,7 @@ fn red_budget(summary: Result<Option<&str>, &str>, bar_map: &Value) -> Value {
 
 /// Main and land delivery readings owned by `/landed` (moved from Gate 5). `listed` are the landings the page lists, which
 /// call a project by its folder's name; the readings say that same name.
-pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64, listed: &[Value]) -> Vec<Value> {
+pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64, listed: &[Value]) -> (Vec<Value>, bool) {
     let settings = load_settings(src).ok();
     let bar_map = Value::Object(bars(settings.as_ref(), now));
     let mut out = Vec::new();
@@ -749,34 +738,34 @@ pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64, 
         // It answers 0 landed until its first look after a start, and says so beside the number (fleetd-gates watch/stand.rs).
         match v["unread_why"].as_str() { Some(why) => Err(why.to_owned()), None => Ok(v) }
     });
-    let main_all = query_all_lines(op, &["q", "main"]);
-    let mut project = String::new();
-    let main_q = main_all.map(|lines| {
-        let (name, own) = own_main(&lines, settings.as_ref());
-        let shown = listed.iter().rev().find(|r| s(r, "land_project") == name).map(|r| s(r, "project")).filter(|n| !n.is_empty());
-        project = shown.unwrap_or(name).to_owned();
-        own.to_vec()
-    });
-    let mut red = red_budget(main_q.as_ref().map(|lines| lines.get(1).map(String::as_str)).map_err(String::as_str), &bar_map);
-    if let Some(day) = main_q.as_ref().ok().and_then(|lines| main_day(lines.get(1)?)) { red["of_minutes"] = json!(day.1); }
-    let failing = main_q.as_ref().ok().and_then(|lines| failing_on_main(lines, now));
-    let main_head = main_q.and_then(|lines| lines.into_iter().next().filter(|s| !s.is_empty()).ok_or_else(|| "empty query answer".into()));
-    let (state, ok) = match main_head.as_deref() {
-        Ok(line) if line.starts_with("main green at ") => (json!("GREEN"), json!(true)),
-        Ok(line) if line.starts_with("main RED since ") => (json!("RED"), json!(false)),
+    let main_q = own_main(op, settings.as_ref());
+    let answered = lands.is_ok() && main_q.is_ok();
+    let name = main_q.as_ref().map_or("", |m| s(m, "project"));
+    let shown = listed.iter().rev().find(|r| s(r, "land_project") == name).map(|r| s(r, "project")).filter(|n| !n.is_empty());
+    let project = shown.unwrap_or(name).to_owned();
+    let day = main_q.as_ref().map(|m| {
+        let min = |key: &str| m[key].as_u64().and_then(|n| u32::try_from(n).ok());
+        min("red_min").zip(min("covered_min"))
+    }).map_err(String::as_str);
+    let mut red = red_budget(day, &bar_map);
+    if let Ok(Some((_, covered))) = day { red["of_minutes"] = json!(covered); }
+    let (state, ok) = match main_q.as_ref().map(|m| m["state"].as_str()) {
+        Ok(Some("green")) => (json!("GREEN"), json!(true)),
+        Ok(Some("red")) => (json!("RED"), json!(false)),
         _ => (Value::Null, Value::Null),
     };
     let main_green = ok.clone();
     if !project.is_empty() { red["project"] = json!(project); }
+    let why = match &main_q { Ok(m) if m["line"].is_string() => s(m, "line").to_owned(), Ok(_) => "no landing system stands here".into(), Err(why) => why.clone() };
     out.push(leg(reading(
         "main now (fleet q main)",
         state,
         ok,
         "fleet q main",
-        Some(clip(&main_head.unwrap_or_else(|why| why), 200)),
+        Some(clip(&why, 200)),
         Some("green"),
     )));
-    if let (Some(row), Some(failing)) = (out.last_mut().and_then(Value::as_object_mut), failing) { row.extend(failing); }
+    if let Some(row) = out.last_mut() { row["main"] = main_q.unwrap_or_else(|why| json!({"state": "unknown", "why": why})); }
     if let Some(row) = out.last_mut().filter(|_| !project.is_empty()) { row["project"] = json!(project); }
 
     let doc = lands.as_ref().unwrap_or(&Value::Null);
@@ -846,7 +835,7 @@ pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64, 
         "goal.main.lands_per_day_min",
         json!(lands_min),
     ));
-    out
+    (out, answered)
 }
 
 // ------------------------------------------------------------------ Release readings (moved from Gates 5, 8, 9, 10)
@@ -1505,9 +1494,11 @@ pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now
 // ------------------------------------------------------------------ Shared HTML table renderer
 
 /// Render a list of operational readings as one phone-friendly HTML table:
-/// Reading, Status pill (`PASS`/`FAIL`/`UNKNOWN`/`OWNER'S CALL`), Value, Bar (with setting key). `withheld` is whether
+/// Reading, Status pill (`PASS`/`FAIL`/`UNKNOWN`/`OWNER'S CALL`), Value, Goal (with setting key). `withheld` is whether
 /// the page took texts off for a reader without a session (crate::signed).
 pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String {
+    /// The one word for the last column, on every table of readings.
+    const GOAL: &str = "Goal";
     use crate::signed::{said, Column, SIGN_IN};
     if readings.is_empty() {
         return "<p class=\"sub\">No readings bound.</p>".into();
@@ -1521,7 +1512,7 @@ pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String 
     };
     let values: Vec<Option<String>> = readings.iter().map(value).collect();
     let bar = |r| said(withheld, r, &["bar"]);
-    let (value_col, bar_col) = (Column::of("Value", values.iter().map(|v| Some(v.as_deref().unwrap_or("not read")))), Column::of("Bar", readings.iter().map(bar)));
+    let (value_col, bar_col) = (Column::of("Value", values.iter().map(|v| Some(v.as_deref().unwrap_or("not read")))), Column::of(GOAL, readings.iter().map(bar)));
     let mut rows = String::new();
     for (r, value) in readings.iter().zip(&values) {
         let label = s(r, "label");
@@ -1541,6 +1532,8 @@ pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String 
             Some(v) => v.to_owned(),
         };
         let bar_text = match (r.get("bar_key"), bar(r)) {
+            // A goal printed elsewhere on the page is read here too, and a key's name says nothing beside hidden words.
+            (_, Some(b)) if b == SIGN_IN => r.get("bar_value").and_then(Value::as_f64).map_or_else(|| SIGN_IN.to_owned(), |n| n.to_string()),
             (Some(Value::String(k)), Some(b)) => format!("{b} ({k})"),
             (Some(Value::String(k)), None) => k.clone(),
             (_, b) => b.unwrap_or("none").to_owned(),
@@ -1549,11 +1542,12 @@ pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String 
             plain_label(label).map_or_else(|| format!("<td data-l=\"Reading\"><b>{}</b></td>", esc(label)), |plain| format!("<td data-l=\"Reading\" title=\"{}\"><b>{plain}{}</b></td>", esc(label), esc(&of_project(r)))),
             format!("<td data-l=\"State\"><span class=\"pill {tone}\">{word}</span></td>"),
             format!("<td data-l=\"Value\">{}</td>", esc(&clip(&val, 260))),
-            format!("<td data-l=\"Bar\">{}</td>", esc(&clip(&bar_text, 180))),
+            format!("<td data-l=\"{GOAL}\">{}</td>", esc(&clip(&bar_text, 180))),
         ];
         let _ = write!(rows, "<tr>{}</tr>", value_col.row(bar_col.row(cells, 3), 2).concat());
     }
-    let heads = value_col.row(bar_col.row(vec!["<th>Reading</th>", "<th>State</th>", "<th>Value</th>", "<th>Bar</th>"], 3), 2).concat();
+    let head = format!("<th>{GOAL}</th>");
+    let heads = value_col.row(bar_col.row(vec!["<th>Reading</th>", "<th>State</th>", "<th>Value</th>", head.as_str()], 3), 2).concat();
     format!("{}{}<div class=\"scroll\"><table class=\"readings\"><thead><tr>{heads}</tr></thead><tbody>{rows}</tbody></table></div>", value_col.line(), bar_col.line())
 }
 
@@ -1693,13 +1687,10 @@ mod tests {
         };
         let op: LocalOp = std::sync::Arc::new(|_, req| {
             let words = fleetd_infra::duty::words(&req).unwrap_or_default().join(" ");
-            if words == "q main" {
+            if words == "q main --json" {
                 return Ok(fleetd_infra::duty::CliAnswer::out(
                     0,
-                    vec![
-                        "main green at abc1234".into(),
-                        "over 24h: red 0 min in 0 episode(s), unknown 0 min, covered 1440 of 1440 min".into(),
-                    ],
+                    vec![json!([{"project": "toy", "state": "green", "red_min": 0, "covered_min": 1440}]).to_string()],
                 )
                 .to_value());
             }
@@ -1723,7 +1714,7 @@ mod tests {
             Err(format!("unbound {words}"))
         });
         let now = 1_800_000_000.0;
-        let rows = read_land_readings(&src, Some(&op), now, &[]);
+        let rows = read_land_readings(&src, Some(&op), now, &[]).0;
         let find = |lbl: &str| rows.iter().find(|r| r["label"] == json!(lbl)).unwrap_or_else(|| panic!("missing {lbl} in {rows:?}"));
         assert_eq!(find("main now (fleet q main)")["ok"], json!(true));
         assert_eq!(find("main red minutes, last 24 h (covered 1440 of 1440 min)")["ok"], json!(true));
@@ -1747,7 +1738,7 @@ mod tests {
         let op: LocalOp = std::sync::Arc::new(|_, req| {
             let words = fleetd_infra::duty::words(&req).unwrap_or_default().join(" ");
             match words.as_str() {
-                "q main" => Ok(fleetd_infra::duty::CliAnswer::out(0, vec!["main green at abc1234".into()]).to_value()),
+                "q main --json" => Ok(fleetd_infra::duty::CliAnswer::out(0, vec!["[]".into()]).to_value()),
                 "q lands --json" => Ok(fleetd_infra::duty::CliAnswer::out(
                     0,
                     vec![json!({
@@ -1764,7 +1755,7 @@ mod tests {
                 _ => Err(format!("unbound {words}")),
             }
         });
-        let rows = read_land_readings(&src, Some(&op), 1_800_000_000.0, &[]);
+        let rows = read_land_readings(&src, Some(&op), 1_800_000_000.0, &[]).0;
         let find = |lbl: &str| rows.iter().find(|r| r["label"] == json!(lbl)).unwrap_or_else(|| panic!("missing {lbl} in {rows:?}"));
         let count = find("lands on main, last 24 h");
         assert_eq!(count["value"], json!(37), "{count}");
@@ -1829,46 +1820,40 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("settings.json"), r#"{"land.next.projects":["mine={}"]}"#).unwrap();
         let src = Sources { global: root.clone(), proc_root: "/nonexistent/p".into(), proc_self: "/nonexistent/s".into(), cgroup_root: "/nonexistent/c".into(), home: None };
-        let read = |lands: Value, main: &'static [&'static str]| {
+        let read = |lands: Value, main: Value| {
             let op: LocalOp = std::sync::Arc::new(move |_, req| {
                 let lines = match fleetd_infra::duty::words(&req).unwrap_or_default().join(" ").as_str() {
-                    "q main" => main.iter().map(|l| (*l).to_owned()).collect(),
+                    "q main --json" => vec![main.to_string()],
                     "q lands --json" => vec![lands.to_string()],
                     other => return Err(format!("unbound {other}")),
                 };
                 Ok(fleetd_infra::duty::CliAnswer::out(0, lines).to_value())
             });
-            read_land_readings(&src, Some(&op), 1_800_000_000.0, &[json!({"land_project": "mine", "project": "fleet"})])
+            read_land_readings(&src, Some(&op), 1_800_000_000.0, &[json!({"land_project": "mine", "project": "fleet"})]).0
         };
         let words = |rows: &[Value]| main_in_words(rows, false, 1_800_000_000.0, &fleetd_infra::time::Zone::utc());
         let count = |rows: &[Value]| rows.iter().find(|r| r["bar_key"] == "goal.main.lands_per_day_min").cloned().unwrap();
-        const OTHER_FIRST: &[&str] = &[
-            "main RED since 12-25 00:01Z (94 min): 2 test(s) of another-one, main at fe6d7dac32ce",
-            "over 24h: red 176 min in 3 episode(s), unknown 0 min, covered 753 of 1440 min",
-            "main green at 14af005a8084: no test of mine is red, 42 of 42 have answered there",
-            "over 24h: red 7 min in 1 episode(s), unknown 0 min, covered 1440 of 1440 min",
-        ];
-        const OWN_FIRST: &[&str] = &[
-            "main RED since 12-25 01:32Z (3 min): 1 test(s) of mine, main at 1bacbe5063f9",
-            "over 24h: red 10 min in 2 episode(s), unknown 0 min, covered 1440 of 1440 min",
-        ];
+        let main = |project: &str, tests: u64, check: bool, red_min: u64| {
+            let state = if tests > 0 || check { "red" } else { "green" };
+            json!({"project": project, "state": state, "since": 1_799_999_000.0, "tests": tests, "check": check, "red_min": red_min, "covered_min": 1440})
+        };
         let asleep = "the watch over the landing systems has not looked yet";
-        let rows = read(json!({"hours": 24.0, "unread_why": asleep, "landed": 0, "recovery": {"status": "unread"}, "rows": []}), OTHER_FIRST);
+        let unread_lands = || json!({"hours": 24.0, "unread_why": asleep, "landed": 0, "recovery": {"status": "unread"}, "rows": []});
+        let rows = read(unread_lands(), json!([main("another-one", 2, false, 176), main("mine", 0, false, 7)]));
         let unread = count(&rows);
         assert!(unread["value"].is_null() && unread["ok"].is_null() && s(&unread, "why").contains(asleep), "{unread}");
-        assert!(words(&rows).contains("No test of fleet fails on main now") && words(&rows).contains("for 7 minutes"), "{}", words(&rows));
-        let whole = json!({"hours": 24.0, "unread_why": null, "landed": 5, "recovery": {"status": "ok"}, "rows": []});
-        let rows = read(whole, OWN_FIRST);
+        assert!(!words(&rows).contains("Main is red") && words(&rows).contains("test of fleet was failing on main for 7 minutes"), "{}", words(&rows));
+        let whole = || json!({"hours": 24.0, "unread_why": null, "landed": 5, "recovery": {"status": "ok"}, "rows": []});
+        let rows = read(whole(), json!([main("mine", 1, false, 10)]));
         assert_eq!(count(&rows)["value"], json!(5));
-        assert!(words(&rows).contains("1 test of fleet</b> now fails on main"), "the name the page's own list gives it: {}", words(&rows));
-        std::fs::write(root.join("settings.json"), r#"{"land.next.projects":["another-one={}","fleet={}"]}"#).unwrap();
-        let rows = read(json!({"hours": 24.0, "unread_why": asleep, "landed": 0, "recovery": {"status": "unread"}, "rows": []}), &[
-            "main RED since 12-25 00:01Z (94 min): 2 test(s) of another-one, main at fe6d7dac32ce",
-            "over 24h: red 176 min in 3 episode(s), unknown 0 min, covered 753 of 1440 min",
-            "main green at 14af005a8084: no test of fleet is red, its tests are not listed yet",
-            "over 24h: red 7 min in 1 episode(s), unknown 0 min, covered 1440 of 1440 min",
-        ]);
-        assert!(words(&rows).contains("No test of fleet fails on main now"), "{}", words(&rows));
+        assert!(words(&rows).contains("Main is red since <time") && words(&rows).contains("</time>: 1 test fails."), "{}", words(&rows));
+        let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc().default_of("land.next.projects").map(fleetd_store::settings::val::to_serde).unwrap();
+        let shipped = shipped[0].as_str().unwrap().split_once('=').unwrap().0;
+        std::fs::write(root.join("settings.json"), json!({"land.next.projects": ["another-one={}", format!("{shipped}={{}}")]}).to_string()).unwrap();
+        let rows = read(unread_lands(), json!([main("another-one", 2, false, 176), main(shipped, 0, false, 7)]));
+        assert!(!words(&rows).contains("Main is red") && words(&rows).contains("for 7 minutes"), "green says nothing: {}", words(&rows));
+        let rows = read(whole(), json!([main(shipped, 0, true, 94)]));
+        assert!(words(&rows).contains("</time>: the check behind main fails."), "{}", words(&rows));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -197,7 +197,7 @@ pub fn fab_liveness(cap: &Map<String, Value>, probe_state: Option<&str>) -> (boo
     };
     let stall_text = cap.get("stalled").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
     match observed {
-        "UP" => (true, stall_text.map(str::to_owned)),
+        "UP" | "VISITED" => (true, stall_text.map(str::to_owned)),
         s if STALLED_PROBE_STATES.contains(&s) => (true, Some(format!("fab's probe did not answer in time ({s})"))),
         _ => (false, None),
     }

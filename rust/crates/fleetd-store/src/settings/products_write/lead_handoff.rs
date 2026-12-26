@@ -196,7 +196,7 @@ fn snapshot_file(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn restore_file(path: &Path, pre: Option<&[u8]>) -> Result<(), String> {
-    match pre {
+    let res = match pre {
         Some(bytes) => replace_atomic(path, bytes, ReplaceOptions { mode: 0o600 })
             .map_err(|e| format!("restore {}: {e}", path.display())),
         None => match fs::remove_file(path) {
@@ -204,7 +204,9 @@ fn restore_file(path: &Path, pre: Option<&[u8]>) -> Result<(), String> {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("remove {}: {e}", path.display())),
         },
-    }
+    };
+    super::products::invalidate_memo(path);
+    res
 }
 
 fn restore_ledger(path: &Path, pre_len: Option<u64>) -> Result<(), String> {

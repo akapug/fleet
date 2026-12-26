@@ -165,6 +165,9 @@ func printCapacityText(reply map[string]any, nodes any, compact bool) {
 		}
 		fmt.Printf("%-10s %-11s %-11s %-15s %-21s %s\n",
 			fabclient.PyStr(node["host"]), state, freeCores, source, runCell, "-")
+		if note, _ := node["shut_note"].(string); note != "" {
+			fmt.Printf("  %s %s\n", fabclient.PyStr(node["host"]), note)
+		}
 	}
 	for _, line := range meterLines {
 		fmt.Println(line)

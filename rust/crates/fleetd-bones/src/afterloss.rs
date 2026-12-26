@@ -1,7 +1,7 @@
 //!   tick `after-only-loss`  every `bones.afteronly.sample_s`: what each loss counter of this front's own `hook.stats` added since the
 //!   last pass of the same process, folded into the episode kept in `<fleet global>/.state/after-only-loss.json`.
 
-use crate::holder::{Asked, Away, Holders};
+use crate::holder::{Asked, Duties, Holders};
 use crate::clock::{Body, Ctx, Mount, Outcome};
 use crate::settings::{file_values, value};
 use crate::Bones;
@@ -87,14 +87,14 @@ pub struct AfterLossSettings {
 
 impl AfterLossSettings {
     pub fn read(values: &Map<String, Value>) -> Result<AfterLossSettings, String> {
-        AfterLossSettings::read_at(values, &(Arc::new(|_: &str| None) as Away))
+        AfterLossSettings::read_at(values, &Duties::new(Path::new(""), Arc::new(|_| None), Arc::new(|_| None)))
     }
 
-    fn read_at(values: &Map<String, Value>, away: &Away) -> Result<AfterLossSettings, String> {
+    fn read_at(values: &Map<String, Value>, duties: &Duties) -> Result<AfterLossSettings, String> {
         let now = crate::settings::now_secs();
         let get = |key: &str| value(values, key);
         let lead = crate::settings::timed_value(values, "incidents.lead_seat", now)?;
-        let asked = Holders::read(values, now).ask("afteronly", away, || lead.as_str().map(str::to_owned));
+        let asked = duties.ask_by(&Holders::read(values, now), "afteronly", None, || lead.as_str().map(str::to_owned));
         let (seat, why) = asked.map_or((None, None), |a| (Some(a.seat), a.why));
         Ok(AfterLossSettings {
             enabled: get("bones.afteronly.enabled")?.as_bool().unwrap_or_default(),
@@ -202,12 +202,12 @@ struct Tick {
     stats: Stats,
     tell: Tell,
     state_root: PathBuf,
-    away: Away,
+    duties: Duties,
 }
 
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let s = match AfterLossSettings::read_at(&file_values(&self.state_root), &self.away) {
+        let s = match AfterLossSettings::read_at(&file_values(&self.state_root), &self.duties) {
             Ok(s) => s,
             Err(why) => {
                 ctx.wake_in(Duration::from_secs(60));
@@ -236,7 +236,7 @@ pub fn mount(bones: &Bones, stats: Stats, tell: Tell) -> Result<(), String> {
         due_in: Some(safe_duration_secs(s.sample_s)),
         at_start: false,
         doc: "each answered hook call whose after-work never reached the hook record (hook.stats settle_evicted, after_failed, after_only_*) pages the seat that holds `afteronly` once an episode".into(),
-        body: Box::new(Tick { alarm, stats, tell, state_root: root, away: bones.duties().away }),
+        body: Box::new(Tick { alarm, stats, tell, state_root: root, duties: bones.duties() }),
     })
 }
 

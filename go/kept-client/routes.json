@@ -1261,7 +1261,10 @@
         "fleet seat agent-mint",
         "fleet seat lead-handoff",
         "fleet seat type",
-        "fleet seat key"
+        "fleet seat key",
+        "fleet seat guest",
+        "fleet seat best",
+        "fleet seat settled"
       ],
       "doc": "The seat register: fleetd's <state root>/seats/<seat>.json, written and read by fleetd alone. A seat still named only by an earlier fleet's spawn.json is imported once, at fleetd start or on its first read, with its launch words and desired-down mark; the old file is never written or read again. Every lifecycle verb (add, set, rehome, spawn, resume, stop, relaunch, rest, up, down, launch, supervise, rebind, model, silent-drop) and `fleet launch` act on that record; a `fleet seat` word fleetd does not serve answers that it is not in fleet 0.1 yet."
     },
@@ -1420,7 +1423,7 @@
     "skills": {
       "prefix": "fleet skills",
       "writer": "new",
-      "doc": "The skills census (bare and dupes) is read here; `sync [--apply]` runs this release's scripts/seat_config.py --skills-only in the caller's process, which links each config home's skills/ to the hub and the hub's culture entries through front.",
+      "doc": "The skills census (bare and dupes) is read here; `sync [--apply]` links the skills/ folder of each agent's config home to the one shared skills folder (the hub), as well as each folder `seats.vendor_cli_skills_home` names; without `--apply` it changes nothing.",
       "reads": [
         "fleet skills"
       ],
@@ -1786,7 +1789,8 @@
         "fab task place",
         "fab task update",
         "fab task report",
-        "fab task handoff"
+        "fab task handoff",
+        "fab task reopen"
       ],
       "doc": "Native goal/task record in the runtime module, with authenticated evidence and lifecycle writes in the runtime module. history ID prints the record's own event list (Follow.history), one line per entry, --json the whole list; a routed-only row keeps snapshots, not events, and says so. priorities reads that record and handoff names its new owner through the existing authenticated task operations; exact child routes override the not_yet task parent without serving other task verbs. claim ID writes `claimed:SEAT` through the exclusive one-taker door (Follow.claim, the helper pool's own mark) and refuses a row another seat holds, naming the holder. close ID [--open-children-stay] REASON... and observed ID --evidence TEXT [--close] use that same record and its server-owned scope, child and QA checks; observed RECORDS the check and leaves the row OPEN, and only close or observed --close ENDS it. update changes priority, or --project NAME --because TEXT rehomes the row under a witnessed project_move event (fleet or a registry-published project only). update ID --due WHEN|--recheck DUR --because TEXT revises a native clock through Follow's parser and grace/page transition, witnessed as clock_move {from,to,by,at,because}; only its owner, authored project lead or seats.integrator_seat may extend each deadline, bounded per move by task.due_move_max_h (default 24 hours). The exact update parser supports --due=WHEN too; a legacy row without a native clock refuses instead of inventing an unarmed clock. standdown ID REASON... --until WHEN holds a native task until a future instant without changing its state, act, owner or clock. place ID is the placement door: a listed row placed on a seat with room as the row's own claim, moved, held or released, each refusal named and nothing written. producer report binds an exact request to a principal-scoped event, counting each new event once on an open cause in its identity scope and display project. New reports require an explicit native act and due/recheck clock with valid ownership; a counted occurrence never resets the existing task's act, owner or clock. Unsupported --by-run, --screenshot and --page spellings refuse at the server; neither client falls back to an older writer."
     },
@@ -1994,7 +1998,8 @@
         "fleet seat agent-mint": 60000,
         "fleet seat face": 60000,
         "fleet seat type": 120000,
-        "fleet upgrades": 1200000
+        "fleet upgrades": 1200000,
+        "fab task reopen": 120000
       },
       "ready": "notify",
       "start_timeout_s": 300,
@@ -2686,6 +2691,9 @@
     "fleet seat mood set": "new",
     "fleet seat mood kudos": "new",
     "fleet seat face": "new",
+    "fleet seat guest": "new",
+    "fleet seat best": "new",
+    "fleet seat settled": "new",
     "fleet seat add": "new",
     "fleet seat agent-mint": "new",
     "fleet seat lead-handoff": "new",
@@ -2750,7 +2758,8 @@
     "fleet digest": "new",
     "fleet toggle": "new",
     "fleet actuators": "new",
-    "fleet door": "new"
+    "fleet door": "new",
+    "fab task reopen": "new"
   },
   "hooks": {
     "doc": "Who answers each hook event a seat's harness sends: fleetd, a body in the runtime module served by fleetd.hook_events. An event no body answers goes unanswered, counted in hook.stats; no old command answers it. the runtime module fails on an event fleetd's judge answers with none.",
@@ -3003,7 +3012,7 @@
     "fab task": {
       "owner": "",
       "why": "Observed retired spelling; explanation only, never execution.",
-      "successor": "use `fab task list` for native task reads; the bare legacy group remains unavailable",
+      "successor": "use `fab task show task/N --json` for the row's comments and every other native task read; the bare legacy group remains unavailable",
       "provenance": "journal/2026-11-15-path-usage-census.md:70; ebdcc3352345:routes.json not_yet; routes.json domains.task.reads"
     },
     "fab work archive-refs": {

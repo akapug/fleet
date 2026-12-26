@@ -84,7 +84,7 @@ impl Door<'_> {
     pub(super) fn words_of(&self, c: &Change, asked: &Request, head: &Oid) -> Result<RequestWords, Fault> {
         let now = self.forge()?.pull(asked.number)?;
         if let Stands::Merged(by) = &now.stands {
-            let take = Take { tip: c.tip.clone(), over: self.over(c).map_err(Fault)?, joins_history: true, message: "nothing".into() };
+            let take = Take { tip: c.tip.clone(), over: self.over(c).map_err(Fault)?.0, joins_history: true, message: "nothing".into() };
             return match self.git.merge(head, &take) {
                 Merge::AlreadyIn => Ok(RequestWords::Merged(by.clone())),
                 _ => Err(Fault(merged_before(asked.number, by, &self.project.trunk))),

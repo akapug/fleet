@@ -486,17 +486,27 @@ pub(crate) fn claude_sessions(home: &str, cwd: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(claude_project(home, cwd)) else {
         return Vec::new();
     };
-    let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let mut by_id: std::collections::BTreeMap<String, std::time::SystemTime> = std::collections::BTreeMap::new();
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else { continue };
-        if name.len() == 42 && name.ends_with(".jsonl") && !name.starts_with("agent-") {
+        let Some(stem) = fleetd_infra::transcript::stem(&name) else { continue };
+        if stem.len() == 36 && !stem.starts_with("agent-") {
             if let Ok(meta) = entry.metadata() {
                 if let Ok(mtime) = meta.modified() {
-                    found.push((mtime, name[..36].to_owned()));
+                    by_id
+                        .entry(stem.to_owned())
+                        .and_modify(|best| {
+                            if mtime > *best {
+                                *best = mtime;
+                            }
+                        })
+                        .or_insert(mtime);
                 }
             }
         }
     }
+    let mut found: Vec<(std::time::SystemTime, String)> =
+        by_id.into_iter().map(|(session, mtime)| (mtime, session)).collect();
     found.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     found.into_iter().take(3).map(|(_, session)| session).collect()
 }
@@ -541,11 +551,16 @@ pub fn claude_project(home: &str, cwd: &str) -> String {
 /// conversation of the same root lists it as its subagent, the record [`agy_presence`] reads; None for a top-level one, and
 /// when the root does not read.
 pub fn agy_child(transcript: &std::path::Path) -> Option<String> {
+    agy_parent(transcript).map(|(own, _)| own)
+}
+
+/// [`agy_child`]'s conversation and the one that lists it: (its own id, its parent's).
+pub fn agy_parent(transcript: &std::path::Path) -> Option<(String, String)> {
     let own = transcript.ancestors().nth(3)?;
     let id = own.file_name()?.to_str()?;
     let record = format!(".system_generated/subagents/{id}.json");
-    std::fs::read_dir(own.parent()?).ok()?.flatten().any(|e| e.file_name() != own.file_name().unwrap_or_default() && e.path().join(&record).is_file())
-        .then(|| id.to_owned())
+    std::fs::read_dir(own.parent()?).ok()?.flatten().find(|e| e.file_name() != own.file_name().unwrap_or_default() && e.path().join(&record).is_file())
+        .and_then(|e| Some((id.to_owned(), e.file_name().to_str()?.to_owned())))
 }
 
 pub fn agy_presence(proc_root: &std::path::Path, pid: i32) -> Result<(String, String), String> {
@@ -2549,6 +2564,26 @@ mod subagent_transcript_tests {
         let only_sub = claude_sessions(&root.to_string_lossy(), cwd);
         assert!(only_sub.is_empty(), "subagent-only dir must yield no session: {only_sub:?}");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_sessions_lists_packed_zst_transcripts_without_duplicating_14274() {
+        let root = std::env::temp_dir().join(format!("g5-census-zst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd = "/tmp/demo-zst";
+        let proj = std::path::PathBuf::from(claude_project(&root.to_string_lossy(), cwd));
+        std::fs::create_dir_all(&proj).unwrap();
+        let packed_id = "11111111-2222-3333-4444-555555555555";
+        let both_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        std::fs::write(proj.join(format!("{packed_id}.jsonl.zst")), b"zst").unwrap();
+        std::fs::write(proj.join(format!("{both_id}.jsonl")), b"{}\n").unwrap();
+        std::fs::write(proj.join(format!("{both_id}.jsonl.zst")), b"zst").unwrap();
+        std::fs::write(proj.join("agent-00000000-0000-0000-0000-000000.jsonl.zst"), b"zst").unwrap();
+        let found = claude_sessions(&root.to_string_lossy(), cwd);
+        assert_eq!(found.len(), 2, "must include packed session and deduplicate plain+packed twin: {found:?}");
+        assert!(found.contains(&packed_id.to_owned()), "missing packed session: {found:?}");
+        assert!(found.contains(&both_id.to_owned()), "missing deduplicated session: {found:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

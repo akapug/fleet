@@ -87,7 +87,7 @@ struct Member {
     take: Take,
     /// Its last merge, onto main or onto the one before it.
     merged: Merged,
-    chosen: Vec<TestId>,
+    chosen: (Vec<TestId>, Option<NoneOwed>),
     from_ms: u64,
 }
 
@@ -319,8 +319,8 @@ impl Before for Passed<'_> {
         self.change.0.clone()
     }
 
-    fn behind(&self, who: &str) {
-        self.door.stands(self.change, Step::Behind(who.into()));
+    fn behind(&self, who: &str, take_out: bool) {
+        self.door.stands(self.change, Step::Behind(words::behind(who, take_out)));
     }
 
     fn going(&self, merged: &Merged) {
@@ -870,7 +870,8 @@ impl Door<'_> {
     fn made_of(&self, one: &One) -> Made {
         let mut waited = Vec::new();
         wait(&mut waited, WaitedOn::Types, self.now().saturating_sub(one.who.from_ms));
-        Made { touched: one.touched.clone(), chosen: one.who.chosen.clone(), waited, unread: false }
+        let (chosen, none_owed) = one.who.chosen.clone();
+        Made { touched: one.touched.clone(), chosen, none_owed, waited, unread: false, could_not_tell: vec![], tip: None }
     }
 
     /// Those of a group that have passed, onto main as it is now. Who stood on one that is not in hears nothing yet. None:
@@ -933,7 +934,8 @@ impl Door<'_> {
 }
 
 impl Way<'_> {
-    /// Its pass, checked with those that wait too. Alone, as before: a danger, what is no one's part, and where main is red.
+    /// Its pass, checked with those that wait too. Alone, as before: a danger, one whose author asked for a reading first, what is no
+    /// one's part, and where main is red.
     pub(super) fn pass_together(&self, merged: &Merged) -> Result<Pass, Fault> {
         let door = self.door;
         self.back(&merged.place, Some(&merged.paths));
@@ -942,7 +944,7 @@ impl Way<'_> {
             return Ok(self.pass_alone(merged));
         }
         let (touched, _) = self.touched(merged)?;
-        let plain = touched.dangers.is_empty() && merged.stale.is_empty() && super::parts::built(&touched.parts) && !door.project.types.is_empty() && door.project.publish_after != PublishAfter::ChosenTests;
+        let plain = touched.dangers.is_empty() && !self.change.is_some_and(|c| c.read_first) && merged.stale.is_empty() && super::parts::built(&touched.parts) && !door.project.types.is_empty() && door.project.publish_after != PublishAfter::ChosenTests;
         // One that a no was said of is checked alone, where it is heard.
         let no = match self.change {
             Some(c) => !door.noes(&c.tip, &c.author, &c.author_family)?.is_empty(),

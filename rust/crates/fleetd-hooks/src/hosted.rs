@@ -450,6 +450,7 @@ impl Composition {
                     self.deferred.push(crate::deferral::Deferral {
                         rule: answer.id.clone(),
                         cause: crate::deferral::deferral_cause(why),
+                        detail: crate::deferral::deferral_detail(why),
                         refuses,
                     });
                     return Ok(());
@@ -484,7 +485,9 @@ impl Composition {
                         }
                     }
                     fault if self.event.is_some_and(|ev| leaves_the_others(ev, tool, *fault, why)) => {
-                        self.notes.push(unsettled_note(&format!("{}: {why}", fault.name())));
+                        if !(id == "hub-cost" && *fault == Fault::FactUnresolved && why.contains("exceeds cap")) {
+                            self.notes.push(unsettled_note(&format!("{}: {why}", fault.name())));
+                        }
                     }
                     _ => return Err(unresolved(id, fault.name(), why)),
                 }
@@ -501,7 +504,7 @@ impl Composition {
             (held, true) => held,
             (held, false) => Some(held.into_iter().chain(self.undecided.drain(..)).collect::<Vec<_>>().join("\n")),
         };
-        self.notes.extend(self.deferred.iter().filter(|d| !d.refuses).map(crate::deferral::note));
+        self.notes.extend(self.deferred.iter().filter(|d| !d.refuses).filter_map(crate::deferral::note_if_loud));
         if let Some(hinted) = self.hinted.take() {
             if self.refusal.is_some() || self.missing {
                 // Another rule holds this spawn: the brief's lines ride its one retry, not a note on a helper that started.
@@ -520,7 +523,7 @@ impl Composition {
                 .refused_by
                 .as_deref()
                 .filter(|_| self.event == Some(Event::PreToolUse))
-                .and_then(|rule| options.pa.for_refusal(rule, call.payload()));
+                .and_then(|rule| options.pa.for_refusal(rule, call.payload(), reason));
             let reason = match pa {
                 Some(line) => format!("{reason}\n{line}"),
                 None => reason.clone(),

@@ -94,10 +94,25 @@ impl FileStamp {
         now_s.is_finite() && now_s - self.changed_ns() as f64 * 1e-9 >= RACY_S
     }
 
+    /// `mtime` as one nanosecond number since 1970: the seconds and nanosecond halves folded, in the one place
+    /// they are folded. A caller whose stamps carry nanoseconds reads them through this, not by its own multiply.
+    pub fn mtime_ns(&self) -> i128 {
+        Self::fold_ns(self.mtime, self.mtime_nsec)
+    }
+
+    /// [`Self::mtime_ns`] over `ctime`.
+    pub fn ctime_ns(&self) -> i128 {
+        Self::fold_ns(self.ctime, self.ctime_nsec)
+    }
+
     /// The later of its two times, in nanoseconds since 1970.
     pub fn changed_ns(&self) -> i128 {
-        let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
-        ns(self.mtime, self.mtime_nsec).max(ns(self.ctime, self.ctime_nsec))
+        self.mtime_ns().max(self.ctime_ns())
+    }
+
+    /// Seconds and nanoseconds of one time folded into nanoseconds since 1970.
+    fn fold_ns(s: i64, n: i64) -> i128 {
+        i128::from(s) * 1_000_000_000 + i128::from(n)
     }
 }
 

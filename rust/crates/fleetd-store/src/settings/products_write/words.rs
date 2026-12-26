@@ -206,14 +206,12 @@ impl Product {
     /// Who last put each word on `canon`, by the ledger.
     fn word_writers(&self, canon: &str, project: Option<&str>) -> BTreeMap<String, String> {
         let mut by = BTreeMap::new();
-        for (_, row) in swings::read_rows(&self.changes_path(), canon) {
-            if row.get("project").and_then(Value::as_str) != project {
+        for row in swings::read_rows(&self.changes_path(), canon) {
+            if row.project.as_deref() != project {
                 continue;
             }
-            let who = row.get("who").or_else(|| row.get("by")).and_then(Value::as_str);
-            let (Some(who), Some([was, new])) = (who, row.get("change").and_then(val::as_list)) else { continue };
-            let had = strs(was);
-            by.extend(strs(new).into_iter().filter(|w| !had.contains(w)).map(|w| (w, who.to_owned())));
+            let Some(who) = row.who else { continue };
+            by.extend(row.words_added.into_iter().map(|w| (w, who.clone())));
         }
         by
     }

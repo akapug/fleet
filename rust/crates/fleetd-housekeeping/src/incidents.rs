@@ -342,6 +342,23 @@ pub const ENTRIES: &[IncidentSpec] = &[
     },
 ];
 
+/// The code an incident is about, by which the seat records say whose it is. What is not told apart here is of the machine
+/// and its units, which this crate looks after.
+pub fn code_of(id: &str) -> &'static str {
+    match id {
+        "land-still" | "main-red" => "rust/crates/fleetd-land",
+        "chat-signing-gap" => "rust/crates/fleetd-chat",
+        "console-tailnet-down" | "web-chat-down" => "rust/crates/fleetd-console",
+        "resident-vitals" => "rust/crates/fleetd-bones/src/stack_pass",
+        "seat-skills-link" | "agent-link-stomped" | "dead-lead" => "rust/crates/fleetd-seats/src",
+        _ if id.ends_with("-hooks") => "rust/crates/fleetd-seats/src",
+        "quota-underburn" | "baseload-switch-log" | "login-expiry" => "rust/crates/fleetd-planner",
+        "start-history-silent" => "rust/crates/fleetd-hooks",
+        "edit-clippy-blind" => "rust/crates/fleetd-hooks/src/editcheck",
+        _ => "rust/crates/fleetd-housekeeping",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeReading {
     pub status: Status,

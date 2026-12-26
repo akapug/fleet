@@ -84,6 +84,14 @@ export interface ShellCommand {
   /** With more than one of `cwds`: the one it runs in when every cd before it ran, then every other directory a cd before
    *  it names (each must exist for that to be so); empty when that is not one directory. `cwd` does not say it. */
   readonly cwd_reached?: readonly string[];
+  /** Disk directories that must exist for `cwd_reached` to hold (set when a cd targeted a `mktemp -d` folder whose parent
+   *  must exist on disk before the script runs; when omitted, `cwd_reached` itself is checked). */
+  readonly cwd_need?: readonly string[];
+  /** The `cd` target spelling (e.g. `"$d"`) that made `cwds` empty/unknown. */
+  readonly cwd_unknown_cd?: string;
+  /** True when `cwd_unknown_cd` came from a `cd` without `&&`, so a failed `cd` may leave the command in the
+   *  starting folder. */
+  readonly cwd_unknown_may_stay?: boolean;
   /** The wrapper programs it ran under (`env`, `sudo`, `timeout`, ...), outermost first. */
   readonly wrapped: readonly string[];
   /** [text, delimiter was quoted] of the here document it reads; null when none. */
@@ -98,6 +106,8 @@ export interface ShellRead {
   readonly scripts: readonly (readonly [string, string])[];
   /** Why part of the text went unread (`quote`, `heredoc`, `too deep`, `RecursionError`, ...), or null. */
   readonly unread: string | null;
+  /** 1-based line number in the command text where `unread` was first recorded, when known. */
+  readonly unread_line?: number;
   /** The names the text bound to a literal, as the reader settled them. */
   readonly bound: { readonly [name: string]: string };
   /** Each word a variable was given (`x=...`, `export x=...`, a `for x in` list), literal or not. */
@@ -177,6 +187,27 @@ export interface FactTable {
       | { readonly ok: true; readonly names: readonly string[]; readonly read: number }
       | { readonly ok: false; readonly overflow: boolean; readonly read: number };
   };
+  /** `fleetd-hooks::facts::read_walk`: the relative paths under `path` of every entry the walk emits, in name order.
+   *  `path` must be absolute, `follow` decides lstat against stat for a directory's kind, `cap` bounds the entries
+   *  visited (0..20000) and the emitted paths. `names`/`markers` keep only the entries they name, case-folded; either
+   *  one present turns on filtering. `max_bytes` also sums the regular files the walk passes and carries `bytes`;
+   *  `max_depth` stops descending past it (`0` answers at once); `entries: true` also carries the entries visited.
+   *  `ok` is false when a directory will not read, with `overflow` true only when a bound was reached. */
+  "path.walk": {
+    args: [{
+      readonly path: string;
+      readonly follow: boolean;
+      readonly cap: number;
+      readonly names?: readonly string[];
+      readonly markers?: readonly string[];
+      readonly max_bytes?: number;
+      readonly max_depth?: number;
+      readonly entries?: boolean;
+    }];
+    answer:
+      | { readonly ok: true; readonly rels: readonly string[]; readonly bytes?: number; readonly entries?: number }
+      | { readonly ok: false; readonly overflow: boolean };
+  };
   /** The notes of a repo memory folder a write repeats (memorygc.duplicates, scored by fleetd-housekeeping
    *  memory_gc::telling_words): each sibling .md but `only` and an index, a single-link regular file that reads as UTF-8,
    *  scored against `text`; [name, score] for each at or past `bar`, in name order, the score unrounded. The host keeps
@@ -200,7 +231,7 @@ export interface FactTable {
    *  environment, depth 4. Pure parsing; the rule reads the file itself (`path.read`). */
   "shell.read": { args: [{ readonly text: string; readonly cwd: string | null; readonly home?: string }]; answer: ShellRead };
   /** The commands a Python body spawns (`py_spawns.rs::spawned_commands`), or null when the body defers. */
-  "shell.python": { args: [{ readonly code: string; readonly cwd: string; readonly home: string }]; answer: readonly ShellCommand[] | null };
+  "shell.python": { args: [{ readonly code: string; readonly cwd: string | null; readonly home: string }]; answer: readonly ShellCommand[] | null };
   /** A value from the call's environment, resolved by the host rather than read by the rule. */
   "env": { args: [name: string]; answer: string | null };
   "env.grep": {
@@ -297,12 +328,14 @@ export interface FactTable {
    * project's key or `name`. */
   "shared.followed": { args: []; answer: string | null };
   "shared.opted_in": { args: [{ readonly top: string; readonly projects: readonly string[] }]; answer: boolean };
+  "shared.tracked": { args: [{ readonly paths: readonly string[] }]; answer: { readonly top: string; readonly path: string } | null };
   /** `fabd.workclaims.read_claims_strict(<chat>/.claims.json)`: the decoded lease ledger (`state`, null when it could
    * not be read), `now_mono` — the monotone clock its rows expire against — and `unreadable`, the reason the ledger
    * could not be read or decoded, which the rung refuses fail-closed on. `state` is null exactly when `unreadable` is a
    * sentence, so a missing ledger is never read as an empty one. */
   "claims.state": { args: []; answer: ClaimsState };
   "git.ignored": { args: [dir: string, path: string]; answer: boolean | null };
+  "git.tracked": { args: [{ readonly dir: string; readonly paths: readonly string[] }]; answer: boolean };
   /** Each local `git push` of the call as `_git.git(call, "push")` finds it, with what `git.calls` leaves out: every word
    * after `git` (`args`, text only), the names assigned before it (`assigns`), and a glob reading on the push's words. */
   "git.push_words": { args: []; answer: readonly GitPush[] };
@@ -318,6 +351,9 @@ export interface FactTable {
     args: [{ readonly at: string; readonly paths: readonly string[]; readonly limit: number; readonly commits: number; readonly budget_ms: number }];
     answer: readonly PathLogRow[] | null;
   };
+  /** Whose realm each of `paths` is, asked from the folder `at`, by the claims in the seat records (fleetd-seats realms.rs):
+   * only a path ONE seat claims, and never the caller's own; [] when none is. */
+  "realm.of": { args: [{ readonly at: string; readonly paths: readonly string[] }]; answer: readonly { readonly path: string; readonly seat: string }[] };
   /** seat_attribution `_published_tips`' reads past its own word checks: the push destination of the remote `target`
    * names (null: the one `branch.<b>.pushRemote`, `remote.pushDefault`, `branch.<b>.remote` or "origin" names), its one
    * push url, and the commits of its live refs this clone holds. `ok` false when any of that did not read cleanly; when only
@@ -732,21 +768,17 @@ export interface FactTable {
   };
   /** Raw git tree metadata (`hubcost_facts.rs`): repo root, tracked file count from git index header, 16-hex root commit. */
   "hubcost.tree": { args: [dir: string]; answer: HubcostTree };
+  "hubcost.pa_search": {
+    args: [{ readonly dirs: readonly string[]; readonly program: string }];
+    answer: HubcostPaSearch;
+  };
   /** Raw published cost-book cells (`hubcost_facts.rs`): zero thresholds or verdicts, only requested raw 12-float cells. */
-  "hubcost.book_entries": { args: [{ readonly shapes: readonly string[]; readonly families: readonly string[] }]; answer: HubcostBookEntries };
+  "hubcost.book_entries": { args: [{ readonly keys: readonly (readonly [string, number, string | null])[]; readonly families: readonly string[] }]; answer: HubcostBookEntries };
   /** Raw environment paths for building a pure `TrapPlan` in the TS rule (`hubcost_facts.rs`). */
   "hubcost.trap_env": { args: []; answer: HubcostTrapEnv };
   /** `hubcost.keys_for(call.read.commands, call.cwd, said)`: every command of the call (remote included, which the
    * remote-suite read needs), each with its shape, its ledger key, and the facts `start_reason`/`host_step` read. */
   "hubcost.commands": { args: []; answer: { readonly commands: readonly KeyedCommand[] } };
-  /** `hubcost.verdict(keys, conf)`: the first heavy key and the first long key of the cost book, each or null. */
-  "hubcost.verdict": { args: [{ readonly keys: readonly (readonly [string, number, string | null])[] }]; answer: BookVerdict };
-  /** `hubcost.over_bar(keys, bar)`: the first key whose running CPU cost here reached `bar` (`hub_cost.hub_only_cpu_s`),
-   * as [key, cell], or null. */
-  "hubcost.over_bar": {
-    args: [{ readonly keys: readonly (readonly [string, number, string | null])[]; readonly bar: number }];
-    answer: readonly [readonly [string, number, string | null], readonly number[]] | null;
-  };
   /** `hub_cost.heavy_cpu_s` and `hub_cost.background_wall_s` (`hubcost.Conf`), the two thresholds the body formats. */
   "hubcost.conf": { args: []; answer: { readonly heavy_cpu_s: number; readonly background_wall_s: number } };
   /** `hubcost._host(commands, call.cwd, said, ...)`: the transport program the WHOLE call runs, or null. */
@@ -758,8 +790,6 @@ export interface FactTable {
    * making its fifo is an EFFECT the verdict declares once final, never this reader (NOT HOSTABLE, meld-1795669827). An
    * answer of null means the call's path cannot be named safely, exactly as `hubcost.trap` answers '' for it. */
   "hubcost.trap": { args: [{ readonly loop: boolean; readonly declared: number | null }]; answer: TrapPlan | null };
-  /** `away.owner_door(call.environ)`. */
-  "hubcost.owner_door": { args: []; answer: boolean };
   /** `actors.sidechain_agent(call.payload) is not None`. */
   "hubcost.sidechain": { args: []; answer: boolean };
   /** MainPID of each named systemd user unit (`{ [unit]: MainPID }`, positive integer PIDs only; inactive/unknown
@@ -792,20 +822,41 @@ export interface SessionState {
   readonly epoch: { readonly source: string | null; readonly vouch: string | null; readonly at: number } | null;
 }
 
-/** What `width.room` answers: a seat's helper places now, the ready rows it owns, first to take first (three at most), and the
- *  open `[ACT]` asks somebody sent it within `lead.hand_ask_window_s`, newest first (two at most). */
 export interface WidthRoom {
   readonly width: number;
   readonly running: number;
   readonly free: number;
   readonly ready: readonly string[];
+  /** Those of `ready` whose priority is P0 or P1, so the starter can leave one place free while they wait. */
+  readonly urgent?: readonly string[];
   readonly asks: readonly { readonly id: string; readonly from: string }[];
+  readonly helpers?: readonly { readonly row?: string; readonly age?: string }[];
 }
 
 export interface HubcostTree {
   readonly root: string | null;
   readonly files: number;
   readonly repo: string | null;
+}
+
+/** One searched dir's `hubcost.pa_search` census (`capacity_hubcost.rs` `pa_dir_census`). */
+export interface HubcostPaSearchDir {
+  readonly dir: string;
+  /** The dir is itself a checkout (holds `.git`), so its own tree key applies and the pa-search read does not. */
+  readonly self: boolean;
+  /** Git repositories one or two levels down (a `.git` file or directory; `.git`/`node_modules`/`target` skipped). */
+  readonly repos: number;
+  /** Plain directories the same look examined. */
+  readonly plain: number;
+  /** The look finished inside its entry budget; false past it (then the counts are a lower bound). */
+  readonly complete: boolean;
+}
+
+export interface HubcostPaSearch {
+  readonly dirs: readonly HubcostPaSearchDir[];
+  /** The pa server binary the call would exec (the `<cli>-mcp-server.bin` link beside the resolved CLI, then the
+   * launcher, then the CLI), with its mtime in nanoseconds; null when no install resolves on the call's PATH. */
+  readonly server: { readonly path: string; readonly mtime_ns: number } | null;
 }
 
 export type HubcostBookEntries =
@@ -902,7 +953,7 @@ export interface DoorStoreEntries {
  * `sensorgate._log` row to write after the answer when it is said or staged. */
 export type DoorSensorAdmit =
   | { readonly status: "ok"; readonly reading: string | null; readonly row: Json | null }
-  | { readonly status: "not_moved"; readonly reason: string };
+  | { readonly status: "not_moved"; readonly reason: string; readonly detail?: string };
 
 export interface AngleWaitState {
   readonly seen: { readonly [angle: string]: number };
@@ -911,6 +962,7 @@ export interface AngleWaitState {
   readonly current: string | null;
   readonly said: readonly string[];
   readonly started: { readonly [tool_use_id: string]: number };
+  readonly red_at?: number;
 }
 
 /** One lane `lanes.unlanded` names: not merged into its base. */
@@ -1435,12 +1487,6 @@ export interface RuleModule {
   judge(facts: Facts, host: Host): Verdict;
 }
 
-/** One `hubcost.verdict` answer: the first heavy key and the first long key, each `[key, cell, why]` or null. */
-export interface BookVerdict {
-  readonly heavy: readonly [readonly [string, number, string | null], readonly number[], string] | null;
-  readonly long: readonly [readonly [string, number, string | null], readonly number[], string] | null;
-}
-
 /**
  * One command the hub-cost guard judged, with the resident's shape and the facts `start_reason`/`host_step` read for it
  * (`hubcost.keys_for`). The `hubcost.commands` fact carries every command of the call, remote included: only one with a
@@ -1466,13 +1512,10 @@ export interface KeyedCommand {
   readonly host: string | null;
 }
 
-/** One shell word as `hubcost.shape` and its `_ls_mode`/`_cost_token` read it (`shellread.Word`'s flags). */
-export interface KeyedWord {
-  readonly text: string;
-  readonly dynamic: boolean;
-  readonly glob: boolean;
-  readonly split: boolean;
-}
+/** One shell word as `hubcost.shape` and its `_ls_mode`/`_cost_token` read it. `shellread::Word::to_json`
+ *  (`fleetd-infra/src/shell/model.rs:710`) answers all five of `shellread.Word`'s flags, `literal_prefix` among them,
+ *  so a `hubcost.commands` word carries every flag [`ShellReadWord`] declares. */
+export interface KeyedWord extends ShellReadWord {}
 
 /** `needs_remedy`'s two name lists, as `hub_cost.needs` declares them. */
 export interface NodeNeeds {

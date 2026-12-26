@@ -593,7 +593,6 @@ fn owed_window(store: &ChatStore, settings: &Settings, room: &str, seat: &str, s
         Err(_) => return Err(()),
     };
     let (dev, ino) = (got.dev.unwrap_or(0), got.ino.unwrap_or(0));
-    let acked = delivery::acked_at(store, room, &got.entries, seat, &SessionKey::Of(Some(session.to_string())));
     let wake_cur = cursor::checked(store, room, seat, Some(session), true).0.unwrap_or(Value::Null);
     let mut size = None;
     if (wake_cur.get("dev").and_then(Value::as_u64), wake_cur.get("ino").and_then(Value::as_u64)) == (Some(dev), Some(ino)) {
@@ -603,7 +602,10 @@ fn owed_window(store: &ChatStore, settings: &Settings, room: &str, seat: &str, s
             }
         }
     }
-    let reach = Reaching::new(dev, ino, &wake_cur, seat, room, settings, sc, acked, true, false, got.replaced, size, false);
+    let mut reach = Reaching::new(dev, ino, &wake_cur, seat, room, settings, sc, BTreeSet::new(), true, false, got.replaced, size, false);
+    if got.entries.iter().any(|(row, start, end)| reach.needs_acked(row.as_ref(), *start, *end)) {
+        reach.set_acked(delivery::acked_at(store, room, &got.entries, seat, &SessionKey::Of(Some(session.to_string()))));
+    }
     let entries = got
         .entries
         .iter()
@@ -957,8 +959,18 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
         Err(_) => return RoomCheck::Uncertain,
     };
     let (dev, ino) = (got.dev.unwrap_or(0), got.ino.unwrap_or(0));
-    let acked = delivery::acked_at(store, room, &got.entries, seat, &SessionKey::Of(Some(session.to_string())));
-    let reach = Reaching::new(dev, ino, &wake_cur, seat, room, settings, sc, acked.clone(), true, false, got.replaced, None, false);
+    let wake_past_eof_any = !hold && !cursorless && window_s > 0 && !got.truncated && got.file_size.is_some_and(|s| {
+        (wake_cur.get("dev").and_then(Value::as_u64), wake_cur.get("ino").and_then(Value::as_u64)) == (Some(dev), Some(ino))
+            && wake_cur.get("off").and_then(Value::as_u64).unwrap_or(0) > s
+    });
+    let mut reach = Reaching::new(dev, ino, &wake_cur, seat, room, settings, sc, BTreeSet::new(), true, false, got.replaced, None, false);
+    let acked = if wake_past_eof_any || got.entries.iter().any(|(row, start, end)| reach.needs_acked(row.as_ref(), *start, *end)) {
+        let a = delivery::acked_at(store, room, &got.entries, seat, &SessionKey::Of(Some(session.to_string())));
+        reach.set_acked(a.clone());
+        a
+    } else {
+        BTreeSet::new()
+    };
     let entries = &got.entries;
     let at = Stood { got: &got, from: &delivery_cur, wake: &wake_cur, reach: &reach, acked: &acked };
     let mut crossed: Vec<(Option<Row>, u64, u64)> = Vec::new();
@@ -1512,7 +1524,7 @@ mod tests {
         }
         spend(&store, &first.moves).unwrap();
         let mention = json!({"from":SEAT, "text":"@seat-b understood"});
-        assert_eq!(delivery::shown_answers(&store, mention.as_object().unwrap()).unwrap(), json!([row["id"]]),
+        assert_eq!(delivery::shown_answers(&store, "ops", mention.as_object().unwrap()).unwrap(), json!([row["id"]]),
                    "the line was said whole; a cursor that moved meanwhile does not unsay it");
         let _ = fs::remove_dir_all(&root);
     }
@@ -1738,7 +1750,7 @@ mod tests {
         assert_eq!(staged.get("off").and_then(Value::as_u64), Some(0), "a pass writes no cursor before its answer is final");
         assert_eq!(pass(&store, &ask("ops"), false).outcome, Outcome::Quiet, "a line on its way holds the next pass");
         let mention = json!({"from":SEAT, "text":"@seat-b understood"});
-        let answers = || delivery::shown_answers(&store, mention.as_object().unwrap()).unwrap();
+        let answers = || delivery::shown_answers(&store, "ops", mention.as_object().unwrap()).unwrap();
         assert_eq!(answers(), json!([]));
         spend(&store, &first.moves).unwrap();
         assert_eq!(answers(), json!([row["id"]]));

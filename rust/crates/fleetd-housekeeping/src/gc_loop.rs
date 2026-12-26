@@ -21,9 +21,9 @@ pub const STALE_ALARM_TITLE: &str = "resident gc loop stale";
 /// This owner's name in the pieces off document.
 pub const PIECE: &str = "gc";
 
-pub const ALL_STEPS: [&str; 14] = ["retention", "work-gc", "work-reap", "worktree-gc", "retire-rooms", "disk", "pack-index",
+pub const ALL_STEPS: [&str; 15] = ["retention", "work-gc", "work-reap", "worktree-gc", "retire-rooms", "disk", "pack-index",
                                    "trash-reap", "ledger-verify", "memory-gc", crate::seat_archive::STEP, crate::settings_lapse::STEP,
-                                   ORCA_PROJECTS, crate::devin_stores::STEP];
+                                   ORCA_PROJECTS, crate::devin_stores::STEP, crate::config_read::STEP];
 /// The step that removes the pane host's projects whose folder is gone (fleetd_seats::hostprojects).
 pub const ORCA_PROJECTS: &str = "orca-projects";
 /// The scheduled-pass gates of the two steps that move data into the trash: off, a scheduled pass only reports what it
@@ -47,7 +47,7 @@ pub const GC_USAGE: &str = concat!(
     "usage: fleet gc [--dry | --apply] [--json] [--wait]\n",
     "       fleet gc --status [--json]\n",
     "       fleet gc --pass ID [--json]\n",
-    "       fleet gc --step STEP [--apply | --dry] [--json] [--wait]      (STEP: retention, work-gc, work-reap, worktree-gc, retire-rooms, disk, pack-index, trash-reap, ledger-verify, memory-gc, seat-archive, settings-lapse, orca-projects, devin-stores)\n",
+    "       fleet gc --step STEP [--apply | --dry] [--json] [--wait]      (STEP: retention, work-gc, work-reap, worktree-gc, retire-rooms, disk, pack-index, trash-reap, ledger-verify, memory-gc, seat-archive, settings-lapse, orca-projects, devin-stores, config-read)\n",
     "       fleet gc --step trash-reap [--apply | --dry] [--early] [--json] [--wait]\n",
     "       fleet gc --step disk --apply [--manifest PATH --manifest-sha256 HEX] [--json] [--wait]\n",
     "       fleet gc --step trash-reap --manifest PATH --manifest-sha256 HEX --only LIST [--json]   (deletes nothing)\n",
@@ -67,6 +67,8 @@ pub const GC_USAGE: &str = concat!(
     "  only reports unless seats.orca_prune_missing_projects is on; off reads nothing).\n",
     "  devin-stores counts each Devin session store's size, conversations and dead-unnamed-idle sessions once a day,\n",
     "  read-only; past devin.stores.alarm_gb or devin.stores.dead_alarm one line goes to the store's seat lead.\n",
+    "  config-read walks the registered repos' shared `.git/config` and asks git whether it can still read it;\n",
+    "  on failure it names the offending line to the repo's keeper.\n",
     "  A step runs under the resident that owns gc: the verb answers a receipt at once (`started`, or `joined` the\n",
     "  pass already running) and never waits for work that outlasts the request. --wait follows the pass's events up\n",
     "  to gcloop.wait_s and prints its verdicts if it ends in time; --pass ID reads a pass's result after it ends."
@@ -959,6 +961,28 @@ impl GcHome {
                     out.error = Some(format!("{} devin store{} unreadable", got.errors, plural(got.errors, "", "s")));
                 }
             }
+            crate::config_read::STEP => {
+                // Walk the registered repos' shared .git/config and ask git whether it can still read it; on failure
+                // name the offending line to the repo's keeper, once per episode.
+                let prev = self.step_record(crate::config_read::STEP).get("config_read").cloned();
+                let got = crate::config_read::run_with_prev(
+                    &self.global,
+                    &self.fab_global,
+                    settings,
+                    apply,
+                    prev.as_ref(),
+                    &|room, text| match &self.post {
+                        Some(p) => p(room, text),
+                        None => Ok(()),
+                    },
+                );
+                out.acts = got.acts.iter().map(|(a, b)| pair(a, b)).collect();
+                out.lines = got.lines;
+                out.extra.insert("config_read".into(), got.doc);
+                if got.errors > 0 {
+                    out.error = Some(format!("{} repo{}'s .git/config cannot be read", got.errors, plural(got.errors, "", "s")));
+                }
+            }
             ORCA_PROJECTS => {
                 let duty = fleetd_seats::SeatsDuty::new(&self.global, &self.chat_root, Some(self.chat_dir.clone()));
                 let (mode, bad) = duty.host_projects_mode();
@@ -1293,7 +1317,7 @@ impl GcHome {
                         if let Some(told) = kept.get("told") {
                             rec.insert("told".into(), told.clone());
                         }
-                        for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed", "landed", "pushed", "slices", "ending", "devin_stores"] {
+                        for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed", "landed", "pushed", "slices", "ending", "devin_stores", "config_read"] {
                             if let Some(value) = got.extra.get(key) {
                                 rec.insert(key.into(), value.clone());
                             }

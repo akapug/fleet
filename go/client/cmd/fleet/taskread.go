@@ -2,10 +2,12 @@ package main
 
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
@@ -75,6 +77,23 @@ func serveTaskRead(verb string) func(args []string, call routeCall) routeOutcome
 		}
 		if args == nil {
 			args = []string{}
+		}
+		if verb == "comment" && slices.Contains(args, "--stdin") {
+			stripped := make([]string, 0, len(args))
+			for _, a := range args {
+				if a != "--stdin" {
+					stripped = append(stripped, a)
+				}
+			}
+			body, err := readStdinBounded(os.Stdin, stdinBodyWait)
+			if err != nil {
+				return routeOutcome{served: true, exit: 2}
+			}
+			if len(bytes.TrimSpace(body)) == 0 {
+				fmt.Fprintln(os.Stderr, "fab task comment: --stdin carried no text")
+				return routeOutcome{served: true, exit: 2}
+			}
+			args = append(stripped, string(bytes.TrimSpace(body)))
 		}
 		c, err := sock.DialKeyForOp(call.socket, "task."+verb, timeout, key)
 		if err != nil {

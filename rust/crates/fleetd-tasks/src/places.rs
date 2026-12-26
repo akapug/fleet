@@ -182,7 +182,7 @@ fn act(record: &mut Record, st: &Settings, call: &Call, by: &str, at: f64) -> Re
         )));
     }
     let wrote = record.locked(|r| {
-        let rec = r.get(&call.id).cloned();
+        let rec = r.full(&call.id)?;
         let plan = match judge(st, rec.as_ref(), call, by, at) {
             Ok(plan) => plan,
             Err(halt) => return Ok(Err(halt)),
@@ -521,10 +521,16 @@ pub enum RowPlacement<'a> {
 }
 
 /// Classify a task row's placement custody at `at`, reusing `door_claim` and `!lapsed` directly.
-pub fn row_placement<'a>(row: &'a Value, at: f64) -> RowPlacement<'a> {
+#[cfg(test)]
+fn row_placement<'a>(row: &'a Value, at: f64) -> RowPlacement<'a> {
     let Some(rec) = row.as_object() else {
         return RowPlacement::None;
     };
+    row_placement_map(rec, at)
+}
+
+/// Classify a task row's placement custody at `at` directly over a row `Map` with zero `Value::Object` cloning.
+pub fn row_placement_map<'a>(rec: &'a Map<String, Value>, at: f64) -> RowPlacement<'a> {
     if obj(rec, "placed").is_some_and(|p| s(p, "state") == "held") {
         return RowPlacement::Held;
     }
@@ -549,8 +555,10 @@ pub fn row_placement<'a>(row: &'a Value, at: f64) -> RowPlacement<'a> {
     }
 }
 
+/// One line of a door's ledger beneath the state root. `pub(crate)` because the task close door writes through the SAME
+/// writer (crate::verbs::close::record_refusal): a refusal that leaves nothing on disk cannot be counted over a window.
 // writes: fleet's own
-fn log(path: &Path, doc: &Value) {
+pub(crate) fn log(path: &Path, doc: &Value) {
     let Ok(line) = serde_json::to_string(doc) else {
         return;
     };

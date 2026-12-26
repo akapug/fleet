@@ -14,7 +14,7 @@ use crate::git::{Git, How};
 use crate::settings::Settings;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// The names one line carries, the oldest first.
 const NAMED: usize = 3;
@@ -58,6 +58,186 @@ struct State {
 #[derive(Default)]
 pub struct Unhanded {
     state: Mutex<State>,
+}
+
+/// Maximum repositories held in the incremental trunk-history cache.
+const TRUNK_HISTORY_CAP: usize = 32;
+
+struct MainCommit {
+    committed: i64,
+    authored: String,
+    tasks: Vec<String>,
+    landed_lane: Option<String>,
+}
+
+struct TrunkHistory {
+    seq: u64,
+    tip_sha: String,
+    since_epoch: i64,
+    commits: Vec<MainCommit>,
+}
+
+#[derive(Default)]
+struct TrunkCache {
+    seq: u64,
+    entries: HashMap<(PathBuf, String), TrunkHistory>,
+}
+
+struct TrunkSummary {
+    on_main: HashSet<String>,
+    named_at: HashMap<String, i64>,
+    landed: Vec<String>,
+}
+
+static TRUNK_HISTORY_CACHE: OnceLock<Mutex<TrunkCache>> = OnceLock::new();
+
+fn trunk_history_cache() -> &'static Mutex<TrunkCache> {
+    TRUNK_HISTORY_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.work.unhanded_trunk_cache",
+                "work/unhanded.rs:TRUNK_HISTORY_CACHE",
+                "TRUNK_HISTORY_CAP",
+            )
+            .bound(TRUNK_HISTORY_CAP);
+            let Some(held) = TRUNK_HISTORY_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c.entries.values().map(|h| {
+                    h.commits.iter().map(|m| {
+                        (m.authored.len()
+                            + m.tasks.iter().map(String::len).sum::<usize>()
+                            + m.landed_lane.as_ref().map_or(0, String::len)
+                            + 64) as u64
+                    }).sum::<u64>() + 128
+                }).sum();
+                r.entries(c.entries.len()).bytes(bytes)
+            })])
+        });
+        Mutex::new(TrunkCache::default())
+    })
+}
+
+fn parse_main_commits(raw: &str) -> Vec<MainCommit> {
+    let mut out = Vec::new();
+    for row in raw.split('\x1e') {
+        let mut f = row.splitn(4, '\x1f');
+        let (Some(at), Some(committed), Some(subject), Some(body)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+        let committed: i64 = committed.parse().unwrap_or(0);
+        let tasks: Vec<String> = tasks_named(body).map(str::to_owned).collect();
+        let landed_lane = subject
+            .strip_prefix("land lane/")
+            .map(|rest| rest.split([':', ' ', '~']).next().unwrap_or("").to_owned());
+        out.push(MainCommit {
+            committed,
+            authored: format!("{at} {subject}"),
+            tasks,
+            landed_lane,
+        });
+    }
+    out
+}
+
+fn summarize_trunk(commits: &[MainCommit], cutoff: i64) -> TrunkSummary {
+    let (mut on_main, mut named_at, mut landed) = (HashSet::new(), HashMap::<String, i64>::new(), Vec::new());
+    for c in commits {
+        if c.committed < cutoff {
+            continue;
+        }
+        on_main.insert(c.authored.clone());
+        for task in &c.tasks {
+            let last = named_at.entry(task.clone()).or_default();
+            *last = (*last).max(c.committed);
+        }
+        if let Some(lane) = &c.landed_lane {
+            landed.push(lane.clone());
+        }
+    }
+    TrunkSummary { on_main, named_at, landed }
+}
+
+type GitRead<'a> = dyn Fn(&[&str], Option<&[u8]>) -> Result<String, String> + 'a;
+
+fn load_trunk_history(
+    root: &Path,
+    trunk: &str,
+    now: f64,
+    git: &Git,
+    read: &GitRead<'_>,
+) -> Result<TrunkSummary, String> {
+    let tip_sha = match fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, trunk) {
+        Some(sha) => sha,
+        None => read(&["rev-parse", "--verify", trunk], None)?.trim().to_owned(),
+    };
+    let cutoff = now.floor() as i64 - (2 * STALE_H * 3600) as i64;
+    let key = (std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()), trunk.to_owned());
+    let cache = trunk_history_cache();
+    let prev_sha = {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let next_seq = guard.seq.wrapping_add(1);
+        if let Some(entry) = guard.entries.get_mut(&key) {
+            if entry.since_epoch <= cutoff && entry.tip_sha == tip_sha {
+                entry.commits.retain(|c| c.committed >= cutoff);
+                entry.since_epoch = cutoff;
+                entry.seq = next_seq;
+                let summary = summarize_trunk(&entry.commits, cutoff);
+                guard.seq = next_seq;
+                return Ok(summary);
+            }
+            if entry.since_epoch <= cutoff {
+                Some(entry.tip_sha.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(prev) = prev_sha {
+        let ff = fleetd_infra::revlist_cache::is_ancestor(root, &prev, &tip_sha, || {
+            let got = git.call(root, &["merge-base", "--is-ancestor", &prev, &tip_sha], How { read: true, ..How::default() });
+            match got.code {
+                0 => Ok(true),
+                1 => Ok(false),
+                _ => Err(got.err),
+            }
+        });
+        if matches!(ff, Ok(true)) {
+            let range = format!("{prev}..{tip_sha}");
+            let delta = read(&["log", "--format=%x1e%at%x1f%ct%x1f%s%x1f%B", &range], None)?;
+            let added = parse_main_commits(&delta);
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let next_seq = guard.seq.wrapping_add(1);
+            if let Some(entry) = guard.entries.get_mut(&key) {
+                if entry.tip_sha == prev && entry.since_epoch <= cutoff {
+                    entry.commits.extend(added);
+                    entry.commits.retain(|c| c.committed >= cutoff);
+                    entry.tip_sha = tip_sha;
+                    entry.since_epoch = cutoff;
+                    entry.seq = next_seq;
+                    let summary = summarize_trunk(&entry.commits, cutoff);
+                    guard.seq = next_seq;
+                    return Ok(summary);
+                }
+            }
+        }
+    }
+    let lately = format!("--since={}.hours.ago", 2 * STALE_H);
+    let main = read(&["log", &lately, "--format=%x1e%at%x1f%ct%x1f%s%x1f%B", &tip_sha], None)?;
+    let commits = parse_main_commits(&main);
+    let summary = summarize_trunk(&commits, cutoff);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.entries.len() >= TRUNK_HISTORY_CAP && !guard.entries.contains_key(&key) {
+        if let Some(oldest) = guard.entries.iter().min_by_key(|(_, e)| e.seq).map(|(k, _)| k.clone()) {
+            guard.entries.remove(&oldest);
+        }
+    }
+    let next_seq = guard.seq.wrapping_add(1);
+    guard.seq = next_seq;
+    guard.entries.insert(key, TrunkHistory { seq: next_seq, tip_sha, since_epoch: cutoff, commits });
+    Ok(summary)
 }
 
 /// One commit beyond the trunk.
@@ -196,23 +376,6 @@ impl Unhanded {
             };
             Some((sha, commit))
         }).collect();
-        // What the trunk got lately: commits by identity, the tasks they name and when, the lanes they landed.
-        let lately = format!("--since={}.hours.ago", 2 * STALE_H);
-        let main = read(&["log", &lately, "--format=%x1e%at%x1f%ct%x1f%s%x1f%B", &trunk], None)?;
-        let (mut on_main, mut named_at, mut landed) = (HashSet::new(), HashMap::<&str, i64>::new(), Vec::new());
-        for row in main.split('\x1e') {
-            let mut f = row.splitn(4, '\x1f');
-            let (Some(at), Some(committed), Some(subject), Some(body)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
-            on_main.insert(format!("{at} {subject}"));
-            let committed: i64 = committed.parse().unwrap_or(0);
-            for task in tasks_named(body) {
-                let last = named_at.entry(task).or_default();
-                *last = (*last).max(committed);
-            }
-            if let Some(rest) = subject.strip_prefix("land lane/") {
-                landed.push(rest.split([':', ' ', '~']).next().unwrap_or(""));
-            }
-        }
         // Each lane's commits beyond the trunk, and all that stand below each tip.
         let mut mine = BTreeMap::<&str, (&str, i64, Vec<&Commit>)>::new();
         let mut below = HashSet::<&str>::new();
@@ -240,16 +403,24 @@ impl Unhanded {
         let key = |lane: &str, tip: &str| format!("{}|{lane}|{tip}", root.display());
         let dull = self.state.lock().unwrap_or_else(PoisonError::into_inner).dull.clone();
         let mut one_a_tip = HashSet::new();
-        mine.retain(|lane, (tip, at, own)| {
+        mine.retain(|lane, (tip, at, _)| {
             !below.contains(*tip)
                 && one_a_tip.insert(*tip)
                 && seen.now - *at as f64 >= quiet
                 && !leased.contains(*lane)
                 && !seen.told.contains_key(&key(lane, tip))
                 && !dull.contains_key(&(root.to_path_buf(), (*tip).to_owned()))
-                && !own.iter().all(|c| on_main.contains(&c.authored))
-                && !own.iter().flat_map(|c| tasks_named(&c.subject)).any(|t| named_at.get(t).is_some_and(|last| last > at))
-                && !landed.iter().any(|other| cut_again(lane, other))
+        });
+        if mine.is_empty() {
+            return Ok(());
+        }
+        // What the trunk got lately (cached incrementally per `(repo, trunk)` tip OID): commits by identity, the tasks
+        // they name and when, and the lanes they landed.
+        let main = load_trunk_history(root, &trunk, seen.now, &git, &read)?;
+        mine.retain(|lane, (_, at, own)| {
+            !own.iter().all(|c| main.on_main.contains(&c.authored))
+                && !own.iter().flat_map(|c| tasks_named(&c.subject)).any(|t| main.named_at.get(t).is_some_and(|last| last > at))
+                && !main.landed.iter().any(|other| cut_again(lane, other))
         });
         if mine.is_empty() {
             return Ok(());

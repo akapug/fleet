@@ -22,6 +22,7 @@ func ownerSeatUsage(action string) string {
 	if action == "rest" {
 		return "usage: fleet seat rest SEAT --because TEXT [--until DURATION|ISO] [--owner-page]\n" +
 			"       fleet seat rest SEAT --end [--owner-page]\n" +
+			"       fleet seat rest SEAT --ends TEXT   (needs a seat key; what ends it, e.g. --ends \"when the review lands\")\n" +
 			"Without a seat key, prints a link to the owner's confirmation page; nothing changes in the terminal. " +
 			"--owner-page requests that page even with a seat key. Without it, a keyed caller keeps the existing seat-rest route."
 	}

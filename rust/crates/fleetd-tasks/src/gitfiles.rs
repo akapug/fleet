@@ -22,7 +22,7 @@
 //! (0 declines everything: the rollback).
 
 use crate::git::{How, Ran};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -46,12 +46,63 @@ const RULES: [(&str, &str); 6] =
 const SYMREF_DEPTH: usize = 5;
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
+/// Whether `args` matches a local-config query `answer_local_config` can serve (checked BEFORE `Repo::open`
+/// so unsupported `git config` invocations such as `--replace-all` or non-local `--get-all` never read `.git/config`).
+fn supports_local_config_args(args: &[&str], how: How) -> bool {
+    match args {
+        ["config", "--local", "-z" | "--null", "--list"]
+        | ["config", "--local", "--get-all", _]
+        | ["config", "--local", "--get", _]
+        | ["config", "--local", "--type=bool", "--get", _] => true,
+        ["config", "--name-only", "--get-regexp", pattern]
+            if *pattern == RETIRE_FILTER_ATTR_PATTERN || *pattern == RETIRE_FILTER_ATTR_PATTERN_LEGACY =>
+        {
+            effective_env_os("GIT_CONFIG_GLOBAL", how)
+                .is_some_and(|v| v == std::ffi::OsStr::new("/dev/null"))
+                && effective_env_os("GIT_CONFIG_NOSYSTEM", how).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `args` matches a read-only git query `answer_with_repo` can serve (checked BEFORE `Repo::open`
+/// so unsupported commands like `worktree add`, `status`, `ls-files`, `config --replace-all`, `for-each-ref`,
+/// and `rev-parse HEAD^{commit}` decline in 0 B instead of reading a large unsettled `.git/config`).
+fn supports_answer_args(args: &[&str], stripped_quiet: bool, how: How) -> bool {
+    match args {
+        ["worktree", "list", "--porcelain", "-z"]
+        | ["rev-parse", "--show-toplevel"]
+        | ["rev-parse", "--absolute-git-dir"]
+        | ["rev-parse", "--path-format=absolute", "--git-dir"]
+        | ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+        | ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"]
+        | ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]
+        | ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"]
+        | ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--show-toplevel"]
+        | ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"]
+        | ["rev-parse", "--is-shallow-repository"]
+        | ["symbolic-ref", "--short", "-q" | "--quiet", "HEAD"]
+        | ["symbolic-ref", "-q" | "--quiet", "--short", "HEAD"]
+        | ["remote"] => true,
+        ["config", ..] if !stripped_quiet => supports_local_config_args(args, how),
+        ["rev-parse", "--verify", "-q" | "--quiet", name]
+        | ["rev-parse", "--verify", "-q" | "--quiet", "--end-of-options", name]
+        | ["rev-parse", "--verify", name]
+        | ["show-ref", "--verify", "--quiet", name]
+        | ["show-ref", "--verify", "--hash", name]
+        | ["rev-parse", "--abbrev-ref", "--symbolic-full-name", name] => name.starts_with("refs/"),
+        ["symbolic-ref", "-q" | "--quiet", name] => *name == "HEAD" || name.starts_with("refs/"),
+        _ => false,
+    }
+}
+
 /// git's answer to `git -C cwd ARGS` read from the repository's files, or None to let git answer. `cap` bounds every
 /// file read (`work.git_file_bytes`).
 pub fn answer(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
     if cap == 0 || how.stdin.is_some() || has_steering_env(how) {
         return None;
     }
+    let (args, stripped_quiet) = strip_quiet_flags(args);
     if let ["check-ref-format", name] = args {
         if !std::fs::metadata(cwd).is_ok_and(|m| m.is_dir()) {
             return None;
@@ -62,19 +113,66 @@ pub fn answer(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
             err: String::new(),
         });
     }
-    if let ["config", "--file", file, rest @ ..] = args {
-        let (code, out) = answer_config_file(cwd, file, rest, cap)?;
-        let out = if how.raw { out } else { out.trim().to_owned() };
-        return Some(Ran { code, out, err: String::new() });
+    if !stripped_quiet {
+        if let ["config", "--file", file, rest @ ..] = args {
+            let (code, out) = answer_config_file(cwd, file, rest, cap)?;
+            let out = if how.raw { out } else { out.trim().to_owned() };
+            return Some(Ran { code, out, err: String::new() });
+        }
+    }
+    if !supports_answer_args(args, stripped_quiet, how) {
+        return None;
     }
     let repo = Repo::open(cwd, cap)?;
+    answer_with_repo(&repo, args, stripped_quiet, how)
+}
+
+fn answer_with_repo(repo: &Repo, args: &[&str], stripped_quiet: bool, how: How) -> Option<Ran> {
     let (code, out) = match args {
         ["worktree", "list", "--porcelain", "-z"] => (0, repo.worktrees()?),
-        ["config", ..] => answer_local_config(&repo, args, how)?,
-        ["rev-parse", "--verify", "-q", name] if name.starts_with("refs/") => match repo.resolve(name)? {
-            Some(sha) => (0, format!("{sha}\n")),
-            None => (1, String::new()),
+        ["config", ..] if !stripped_quiet => answer_local_config(repo, args, how)?,
+        ["rev-parse", "--verify", "-q" | "--quiet", name]
+        | ["rev-parse", "--verify", "-q" | "--quiet", "--end-of-options", name]
+            if name.starts_with("refs/") =>
+        {
+            match repo.resolve(name)? {
+                Some(sha) => (0, format!("{sha}\n")),
+                None => (1, String::new()),
+            }
+        }
+        ["rev-parse", "--verify", name] if name.starts_with("refs/") => {
+            // Without -q, a missing ref prints a fatal diagnostic on stderr; decline to git.
+            (0, format!("{}\n", repo.resolve(name)??))
+        }
+        ["rev-parse", "--show-toplevel"] => (0, format!("{}\n", repo.checkout_top.as_ref()?.to_str()?)),
+        ["rev-parse", "--absolute-git-dir"]
+        | ["rev-parse", "--path-format=absolute", "--git-dir"] => (0, format!("{}\n", repo.gitdir.to_str()?)),
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"] => (0, format!("{}\n", repo.common.to_str()?)),
+        ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"] => {
+            (0, format!("{}\n{}\n", repo.common.to_str()?, repo.checkout_top.as_ref()?.to_str()?))
+        }
+        ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"] => {
+            (0, format!("{}\n{}\n", repo.checkout_top.as_ref()?.to_str()?, repo.common.to_str()?))
+        }
+        ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"] => {
+            (0, format!("{}\n{}\n", repo.common.to_str()?, repo.gitdir.to_str()?))
+        }
+        ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--show-toplevel"] => {
+            (0, format!("{}\n{}\n{}\n", repo.common.to_str()?, repo.gitdir.to_str()?, repo.checkout_top.as_ref()?.to_str()?))
+        }
+        ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"] => {
+            (0, format!("{}\n{}\n{}\n", repo.checkout_top.as_ref()?.to_str()?, repo.common.to_str()?, repo.gitdir.to_str()?))
+        }
+        ["rev-parse", "--is-shallow-repository"] => match std::fs::symlink_metadata(repo.common.join("shallow")) {
+            Ok(m) if m.is_file() && m.len() > 0 => (0, "true\n".to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, "false\n".to_owned()),
+            _ => return None,
         },
+        ["symbolic-ref", "-q" | "--quiet", name] if *name == "HEAD" || name.starts_with("refs/") => {
+            repo.symbolic_ref(name)?
+        }
+        ["symbolic-ref", "--short", "-q" | "--quiet", "HEAD"]
+        | ["symbolic-ref", "-q" | "--quiet", "--short", "HEAD"] => repo.symbolic_ref_head_short()?,
         ["show-ref", "--verify", "--quiet", name] if name.starts_with("refs/") => match repo.resolve(name)? {
             Some(sha) if repo.has_object(&sha)? => (0, String::new()),
             Some(_) => return None,
@@ -93,9 +191,40 @@ pub fn answer(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
     Some(Ran { code, out, err: String::new() })
 }
 
+/// Strip leading read-only suppression flags (`GcGit::call`'s quiet prefix) that do not alter
+/// ref/worktree/remote/path queries. Never applied to `config` queries, where `-c` changes output.
+fn strip_quiet_flags<'a>(mut args: &'a [&'a str]) -> (&'a [&'a str], bool) {
+    let mut stripped = false;
+    loop {
+        match args {
+            ["--no-replace-objects", rest @ ..] => {
+                args = rest;
+                stripped = true;
+            }
+            ["-c", kv, rest @ ..]
+                if matches!(
+                    *kv,
+                    "advice.graftFileDeprecated=false"
+                        | "maintenance.auto=false"
+                        | "gc.auto=0"
+                        | "core.preloadIndex=false"
+                ) =>
+            {
+                args = rest;
+                stripped = true;
+            }
+            _ => break,
+        }
+    }
+    (args, stripped)
+}
+
 const LANES_RECORD_PATTERN: &str = r"^branch\.lane/(.+)\.(fabtask|fleettask|fabtaskcorrection|fleettaskcorrection)$";
 const RETIRE_FILTER_ATTR_PATTERN: &str = r"^(filter\.(lfs\.|.*\.(clean|process|required)$)|core\.attributesfile$)$";
 const RETIRE_FILTER_ATTR_PATTERN_LEGACY: &str = r"^(filter\.(lfs\.|.*\.(clean|process|required)$)|core\.attributesfile$)";
+const REMOTE_URL_PATTERN: &str = r"^remote\..*\.url$";
+const LANE_HOLDER_PATTERN: &str = r"^branch\.lane/.*\.fableaseholder$";
+const BRANCH_HOLDER_PATTERN: &str = r"^branch\..*\.fableaseholder$";
 
 fn has_steering_env(how: How) -> bool {
     STEERING_ENV.iter().any(|k| {
@@ -172,6 +301,22 @@ fn answer_config_file(cwd: &Path, file: &str, rest: &[&str], cap: usize) -> Opti
             }
             Some((0, format_config_list(&entries)))
         }
+        ["--get-all", key] => {
+            if has_include_entry(&entries) {
+                return None;
+            }
+            let want = fold_config_key(key)?;
+            let mut out = String::new();
+            let mut matched = false;
+            for (k, v) in entries.iter() {
+                if *k == want {
+                    out.push_str(v.as_deref()?);
+                    out.push('\n');
+                    matched = true;
+                }
+            }
+            Some((if matched { 0 } else { 1 }, out))
+        }
         ["--get-regexp", pattern] if *pattern == LANES_RECORD_PATTERN => {
             if has_include_entry(&entries) {
                 return None;
@@ -217,6 +362,9 @@ fn parse_git_bool(val: Option<&str>) -> Option<&'static str> {
 }
 
 fn answer_local_config(repo: &Repo, args: &[&str], how: How) -> Option<(i32, String)> {
+    if repo.worktree_config.is_some() {
+        return None;
+    }
     match args {
         ["config", "--local", "-z" | "--null", "--list"] => Some((0, format_config_list(&repo.config))),
         ["config", "--local", "--get-all", key] => {
@@ -290,40 +438,227 @@ fn answer_local_config(repo: &Repo, args: &[&str], how: How) -> Option<(i32, Str
     }
 }
 
-/// Answer plain `git config --get KEY` or `git config --get-all KEY` in-process when global/system
-/// config carries neither includes nor an entry for `KEY`, failing closed to real `git` otherwise.
-pub(crate) fn answer_config_get(cwd: &Path, args: &[&str], cap: usize) -> Option<Ran> {
+fn match_known_regexp(pattern: &str, key: &str) -> Option<bool> {
+    match pattern {
+        REMOTE_URL_PATTERN => Some(key.starts_with("remote.") && key.ends_with(".url") && key.len() > "remote..url".len()),
+        LANE_HOLDER_PATTERN => {
+            if key.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("branch.lane/")) && !key.starts_with("branch.lane/") {
+                return None;
+            }
+            Some(key.starts_with("branch.lane/") && key.ends_with(".fableaseholder"))
+        }
+        BRANCH_HOLDER_PATTERN => {
+            Some(key.starts_with("branch.") && key.ends_with(".fableaseholder") && key.len() > "branch..fableaseholder".len())
+        }
+        _ => None,
+    }
+}
+
+/// Answer plain `git config --get KEY`, `--get-all KEY`, or known `[-z] --get-regexp PATTERN` in-process
+/// when global/system/worktree config carries neither includes nor a matching entry, failing closed otherwise.
+pub fn answer_config_get(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
+    if cap == 0 || how.stdin.is_some() || crate::git::has_git_bin_override() || has_steering_env(how) {
+        return None;
+    }
+    let query = parse_config_get_query(args)?;
+    // Validate global/system config (tiny, settled-cached) BEFORE opening `.git/config` so any decline
+    // on global includes/symlinks/overrides costs 0 B of repo config instead of reading 670+ KiB to discard it.
+    globals_clear_for_query(&query, how)?;
+    let repo = Repo::open(cwd, cap)?;
+    answer_config_get_with_repo_checked(&repo, query, how)
+}
+
+enum ConfigGetQuery<'a> {
+    Key { all: bool, want: String },
+    Regexp { nul: bool, pattern: &'a str },
+}
+
+fn parse_config_get_query<'a>(args: &'a [&'a str]) -> Option<ConfigGetQuery<'a>> {
+    match args {
+        ["config", "--get-all", key] => Some(ConfigGetQuery::Key { all: true, want: fold_config_key(key)? }),
+        ["config", "--get", key] => Some(ConfigGetQuery::Key { all: false, want: fold_config_key(key)? }),
+        ["config", "-z" | "--null", "--get-regexp", pattern]
+            if matches!(*pattern, REMOTE_URL_PATTERN | LANE_HOLDER_PATTERN | BRANCH_HOLDER_PATTERN) =>
+        {
+            Some(ConfigGetQuery::Regexp { nul: true, pattern })
+        }
+        ["config", "--get-regexp", pattern]
+            if matches!(*pattern, REMOTE_URL_PATTERN | LANE_HOLDER_PATTERN | BRANCH_HOLDER_PATTERN) =>
+        {
+            Some(ConfigGetQuery::Regexp { nul: false, pattern })
+        }
+        _ => None,
+    }
+}
+
+fn query_hits_key(query: &ConfigGetQuery<'_>, k: &str) -> Option<bool> {
+    match query {
+        ConfigGetQuery::Key { want, .. } => Some(k == want),
+        ConfigGetQuery::Regexp { pattern, .. } => match_known_regexp(pattern, k),
+    }
+}
+
+fn globals_clear_for_query(query: &ConfigGetQuery<'_>, how: How) -> Option<()> {
+    let globals = global_configs(how)?;
+    for entries in &globals {
+        if has_include_entry(entries) {
+            return None;
+        }
+        for (k, _) in entries.iter() {
+            if query_hits_key(query, k)? {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn answer_config_get_with_repo(repo: &Repo, query: ConfigGetQuery<'_>, how: How) -> Option<Ran> {
+    globals_clear_for_query(&query, how)?;
+    answer_config_get_with_repo_checked(repo, query, how)
+}
+
+fn answer_config_get_with_repo_checked(repo: &Repo, query: ConfigGetQuery<'_>, how: How) -> Option<Ran> {
+    if let Some(wt) = &repo.worktree_config {
+        for (k, _) in wt.iter() {
+            if query_hits_key(&query, k)? {
+                return None;
+            }
+        }
+    }
+    match query {
+        ConfigGetQuery::Key { all, want } => {
+            let mut vals = Vec::new();
+            for (k, v) in repo.config.iter() {
+                if *k == want {
+                    vals.push(v.as_deref()?);
+                }
+            }
+            if vals.is_empty() {
+                return Some(Ran { code: 1, out: String::new(), err: String::new() });
+            }
+            let raw = if all {
+                format!("{}\n", vals.join("\n"))
+            } else {
+                format!("{}\n", vals.last()?)
+            };
+            let out = if how.raw { raw } else { raw.trim().to_owned() };
+            Some(Ran { code: 0, out, err: String::new() })
+        }
+        ConfigGetQuery::Regexp { nul, pattern } => {
+            let mut raw = String::new();
+            let mut matched = false;
+            for (k, v) in repo.config.iter() {
+                if match_known_regexp(pattern, k)? {
+                    let val = v.as_deref()?;
+                    raw.push_str(k);
+                    if nul {
+                        raw.push('\n');
+                        raw.push_str(val);
+                        raw.push('\0');
+                    } else {
+                        raw.push(' ');
+                        raw.push_str(val);
+                        raw.push('\n');
+                    }
+                    matched = true;
+                }
+            }
+            let out = if how.raw { raw } else { raw.trim().to_owned() };
+            Some(Ran { code: if matched { 0 } else { 1 }, out, err: String::new() })
+        }
+    }
+}
+
+/// Short-lived per-operation repository view reusing one parsed `.git/config` across multiple read-only queries
+/// inside a single `claim_lane` pre-write check or a single `retire::snapshot` without weakening cross-call settle rules.
+pub(crate) struct Session {
+    repo: Repo,
+}
+
+pub(crate) fn open_session(cwd: &Path, cap: usize) -> Option<Session> {
     if cap == 0 || crate::git::has_git_bin_override() || has_steering_env(How::default()) {
         return None;
     }
-    let (all, key) = match args {
-        ["config", "--get-all", key] => (true, *key),
-        ["config", "--get", key] => (false, *key),
-        _ => return None,
-    };
-    let want = fold_config_key(key)?;
-    let repo = Repo::open(cwd, cap)?;
-    let globals = global_configs(How::default())?;
-    for entries in &globals {
-        if has_include_entry(entries) || entries.iter().any(|(k, _)| *k == want) {
+    Repo::open(cwd, cap).map(|repo| Session { repo })
+}
+
+impl Session {
+    pub(crate) fn answer(&self, args: &[&str], how: How) -> Option<Ran> {
+        if how.stdin.is_some() || has_steering_env(how) {
             return None;
         }
-    }
-    let mut vals = Vec::new();
-    for (k, v) in repo.config.iter() {
-        if *k == want {
-            vals.push(v.as_deref()?);
+        let (args, stripped_quiet) = strip_quiet_flags(args);
+        if let ["check-ref-format", name] = args {
+            return Some(Ran {
+                code: if refname_ok(name.as_bytes()) { 0 } else { 1 },
+                out: String::new(),
+                err: String::new(),
+            });
         }
+        if !supports_answer_args(args, stripped_quiet, how) {
+            return None;
+        }
+        answer_with_repo(&self.repo, args, stripped_quiet, how)
     }
-    if vals.is_empty() {
-        return Some(Ran { code: 1, out: String::new(), err: String::new() });
+
+    pub(crate) fn answer_config_get(&self, args: &[&str], how: How) -> Option<Ran> {
+        if how.stdin.is_some() || has_steering_env(how) {
+            return None;
+        }
+        let query = parse_config_get_query(args)?;
+        answer_config_get_with_repo(&self.repo, query, how)
     }
-    let out = if all {
-        vals.join("\n").trim().to_owned()
-    } else {
-        vals.last()?.trim().to_owned()
-    };
-    Some(Ran { code: 0, out, err: String::new() })
+
+    /// Read multiple `branch.<branch>.<key>` multi-valued keys in a single pass over the already-loaded config,
+    /// matching `git config --get-all` semantics (declining to `None` if globals or worktree config carry includes
+    /// or any matching key).
+    pub(crate) fn read_branch_keys(&self, branch: &str, keys: &[&str], how: How) -> Option<Vec<Option<String>>> {
+        if how.stdin.is_some() || has_steering_env(how) {
+            return None;
+        }
+        let folded: Vec<String> = keys
+            .iter()
+            .map(|k| fold_config_key(&format!("branch.{branch}.{k}")))
+            .collect::<Option<Vec<_>>>()?;
+        let want_set: HashMap<&str, usize> = folded.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+        let globals = global_configs(how)?;
+        for entries in &globals {
+            if has_include_entry(entries) || entries.iter().any(|(k, _)| want_set.contains_key(k.as_str())) {
+                return None;
+            }
+        }
+        if let Some(wt) = &self.repo.worktree_config {
+            if wt.iter().any(|(k, _)| want_set.contains_key(k.as_str())) {
+                return None;
+            }
+        }
+        let mut buckets: Vec<Vec<&str>> = vec![Vec::new(); keys.len()];
+        for (k, v) in self.repo.config.iter() {
+            if let Some(&idx) = want_set.get(k.as_str()) {
+                buckets[idx].push(v.as_deref()?);
+            }
+        }
+        Some(
+            buckets
+                .into_iter()
+                .map(|vals| {
+                    if vals.is_empty() {
+                        None
+                    } else {
+                        let raw = format!("{}\n", vals.join("\n"));
+                        Some(if how.raw { raw } else { raw.trim().to_owned() })
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Same membership and metadata validation as `git worktree list --porcelain -z`, emitting porcelain records
+    /// ONLY for entries whose worktree path equals `target` so single-room checks skip resolving unrelated worktrees.
+    pub(crate) fn single_worktree_porcelain(&self, target: &Path) -> Option<String> {
+        self.repo.worktrees_matching(target)
+    }
 }
 
 /// One file's bytes, read without following a link and only when it is a regular file within `cap`: Ok(None) when it
@@ -356,15 +691,196 @@ fn full_sha(s: &str) -> bool {
 /// One parsed config file: (section, subsection, key) lowercased as git spells them in a listing, and the value (None for
 /// a key written with no `=`), in file order.
 type Entries = Vec<(String, Option<String>)>;
-type PackedMap = HashMap<String, String>;
+
+/// Compact flat sorted table for small or unsorted `packed-refs` fallback: one contiguous byte slab for all refnames
+/// and one sorted row slice of `(offset, len, raw 20-byte OID)` (28 B/entry, 2 allocations total instead of 2 `String`
+/// allocations per ref plus hash-table buckets).
+struct PackedTable {
+    names: Box<[u8]>,
+    rows: Box<[(u32, u32, [u8; 20])]>,
+}
+
+impl PackedTable {
+    fn get(&self, name: &str) -> Option<String> {
+        let want = name.as_bytes();
+        let idx = self
+            .rows
+            .binary_search_by(|&(off, len, _)| {
+                let start = off as usize;
+                self.names[start..start + len as usize].cmp(want)
+            })
+            .ok()?;
+        Some(hex_encode(&self.rows[idx].2))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.names
+            .len()
+            .saturating_add(self.rows.len().saturating_mul(std::mem::size_of::<(u32, u32, [u8; 20])>()))
+            .saturating_add(std::mem::size_of::<Self>())
+    }
+}
+
+enum PackedEntry {
+    /// Complete parsed table for small (`< 64 KiB`) or unsorted `packed-refs`.
+    Full(Arc<PackedTable>),
+    /// Per-ref memoized answers from O(log N) `pread` binary search on large (`>= 64 KiB`) `sorted` `packed-refs`,
+    /// never loading tens of thousands of unqueried refs (such as `refs/rescue/worktree/*`) into RAM.
+    Sparse(HashMap<Box<str>, Option<[u8; 20]>>),
+}
+
+enum PackedHit {
+    Full(Arc<PackedTable>),
+    Sparse(Option<String>),
+}
 
 const NS_PER_SEC: i128 = 1_000_000_000;
 const SETTLE_NS: i128 = 2 * NS_PER_SEC;
 const PATH_KEY_COPIES: usize = 2; // PathBuf key held in both `entries` and `order`
 const PACKED_REFS_CACHE_MAX: usize = 512;
-const PACKED_REFS_CACHE_MAX_BYTES: usize = 32 << 20;
-const CONFIG_CACHE_MAX: usize = 512;
+const PACKED_REFS_CACHE_MAX_BYTES: usize = 8 << 20;
+const PACKED_REFS_SPARSE_CAP: usize = 2048;
+const CONFIG_CACHE_MAX: usize = 2048;
 const CONFIG_CACHE_MAX_BYTES: usize = 16 << 20;
+
+fn hex_encode(oid: &[u8; 20]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(40);
+    for &b in oid {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sparse_packed_bytes(path: &Path, refs: &HashMap<Box<str>, Option<[u8; 20]>>) -> usize {
+    let names_b: usize = refs.keys().map(|k| k.len()).sum();
+    let table_b = refs
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(Box<str>, Option<[u8; 20]>)>() + 8);
+    path.as_os_str()
+        .len()
+        .saturating_mul(PATH_KEY_COPIES)
+        .saturating_add(names_b)
+        .saturating_add(table_b)
+        .saturating_add(128)
+}
+
+#[derive(Default)]
+struct PackedRefsCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<PathBuf, (u64, FileStamp, usize, PackedEntry)>,
+    order: BTreeMap<u64, PathBuf>,
+}
+
+impl PackedRefsCache {
+    fn remove(&mut self, path: &Path) {
+        if let Some((old_tick, _, old_bytes, _)) = self.entries.remove(path) {
+            self.order.remove(&old_tick);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+    }
+
+    fn touch(&mut self, path: &Path, prev: u64) {
+        self.tick = self.tick.wrapping_add(1);
+        let next = self.tick;
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.0 = next;
+        }
+        if let Some(p) = self.order.remove(&prev) {
+            self.order.insert(next, p);
+        }
+    }
+
+    fn get(&mut self, path: &Path, stamp: FileStamp, name: &str) -> Option<PackedHit> {
+        let (prev, hit) = {
+            let (old_tick, cached_stamp, _, val) = self.entries.get(path)?;
+            if *cached_stamp != stamp {
+                return None;
+            }
+            let hit = match val {
+                PackedEntry::Full(arc) => PackedHit::Full(Arc::clone(arc)),
+                PackedEntry::Sparse(refs) => {
+                    let oid = refs.get(name)?;
+                    PackedHit::Sparse(oid.as_ref().map(hex_encode))
+                }
+            };
+            (*old_tick, hit)
+        };
+        self.touch(path, prev);
+        Some(hit)
+    }
+
+    fn evict_to_budget(&mut self, keep: Option<&Path>, max_entries: usize, max_bytes: usize) {
+        while self.entries.len() > max_entries || self.total_bytes > max_bytes {
+            let Some((&oldest_tick, oldest_path)) = self.order.iter().find(|(_, p)| keep.is_none_or(|k| p.as_path() != k)) else {
+                break;
+            };
+            let oldest = oldest_path.clone();
+            self.order.remove(&oldest_tick);
+            if let Some((_, _, old_bytes, _)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+    }
+
+    fn put_full(&mut self, path: PathBuf, stamp: FileStamp, cost: usize, val: Arc<PackedTable>) {
+        self.remove(&path);
+        if PACKED_REFS_CACHE_MAX == 0 || cost > PACKED_REFS_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        self.evict_to_budget(
+            None,
+            PACKED_REFS_CACHE_MAX.saturating_sub(1),
+            PACKED_REFS_CACHE_MAX_BYTES.saturating_sub(cost),
+        );
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.order.insert(tick, path.clone());
+        self.entries.insert(path, (tick, stamp, cost, PackedEntry::Full(val)));
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+    }
+
+    fn put_sparse(&mut self, path: PathBuf, stamp: FileStamp, name: &str, oid: Option<[u8; 20]>) {
+        if let Some((prev, old_bytes, new_bytes)) = self.entries.get_mut(&path).and_then(|(tick, cached_stamp, cost, val)| {
+            if *cached_stamp != stamp {
+                return None;
+            }
+            let PackedEntry::Sparse(refs) = val else { return None };
+            if refs.len() >= PACKED_REFS_SPARSE_CAP && !refs.contains_key(name) {
+                refs.clear();
+            }
+            refs.insert(Box::<str>::from(name), oid);
+            let old_b = *cost;
+            let new_b = sparse_packed_bytes(&path, refs);
+            *cost = new_b;
+            Some((*tick, old_b, new_b))
+        }) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+            self.touch(&path, prev);
+            self.evict_to_budget(Some(&path), PACKED_REFS_CACHE_MAX, PACKED_REFS_CACHE_MAX_BYTES);
+            return;
+        }
+        self.remove(&path);
+        let mut refs = HashMap::new();
+        refs.insert(Box::<str>::from(name), oid);
+        let cost = sparse_packed_bytes(&path, &refs);
+        if PACKED_REFS_CACHE_MAX == 0 || cost > PACKED_REFS_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        self.evict_to_budget(
+            None,
+            PACKED_REFS_CACHE_MAX.saturating_sub(1),
+            PACKED_REFS_CACHE_MAX_BYTES.saturating_sub(cost),
+        );
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.order.insert(tick, path.clone());
+        self.entries.insert(path, (tick, stamp, cost, PackedEntry::Sparse(refs)));
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+    }
+}
 
 fn settled_regular_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
     if !meta.file_type().is_file() {
@@ -434,10 +950,10 @@ impl<V> BoundedCache<V> {
     }
 }
 
-static PACKED_REFS_CACHE: OnceLock<Mutex<BoundedCache<PackedMap>>> = OnceLock::new();
+static PACKED_REFS_CACHE: OnceLock<Mutex<PackedRefsCache>> = OnceLock::new();
 static CONFIG_CACHE: OnceLock<Mutex<BoundedCache<Entries>>> = OnceLock::new();
 
-fn packed_refs_cache() -> &'static Mutex<BoundedCache<PackedMap>> {
+fn packed_refs_cache() -> &'static Mutex<PackedRefsCache> {
     PACKED_REFS_CACHE.get_or_init(Default::default)
 }
 
@@ -476,13 +992,13 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
-fn parse_packed_refs(body: &str) -> Option<PackedMap> {
+fn parse_packed_refs(body: &str) -> Option<PackedTable> {
     let mut lines = body.lines();
     if body.starts_with('#') {
         lines.next()?.strip_prefix("# pack-refs with:")?;
     }
-    let mut map = HashMap::new();
-    for line in lines {
+    let mut parsed: Vec<(&str, usize, [u8; 20])> = Vec::new();
+    for (seq, line) in lines.enumerate() {
         if let Some(peeled) = line.strip_prefix('^') {
             if !full_sha(peeled) {
                 return None;
@@ -493,17 +1009,36 @@ fn parse_packed_refs(body: &str) -> Option<PackedMap> {
         if !full_sha(sha) {
             return None;
         }
-        map.entry(refname.to_owned()).or_insert_with(|| sha.to_owned());
+        let oid = hex(sha)?;
+        parsed.push((refname, seq, oid));
     }
-    Some(map)
+    parsed.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then_with(|| a.1.cmp(&b.1)));
+    let total_name_bytes: usize = parsed.iter().map(|(r, _, _)| r.len()).sum();
+    let mut names = Vec::with_capacity(total_name_bytes);
+    let mut rows = Vec::with_capacity(parsed.len());
+    let mut prev: Option<&str> = None;
+    for (refname, _, oid) in parsed {
+        if prev == Some(refname) {
+            continue;
+        }
+        prev = Some(refname);
+        let off = u32::try_from(names.len()).ok()?;
+        let len = u32::try_from(refname.len()).ok()?;
+        names.extend_from_slice(refname.as_bytes());
+        rows.push((off, len, oid));
+    }
+    Some(PackedTable {
+        names: names.into_boxed_slice(),
+        rows: rows.into_boxed_slice(),
+    })
 }
 
-fn packed_map_bytes(path: &Path, map: &PackedMap) -> usize {
-    let entries_b: usize = map
-        .iter()
-        .map(|(k, v)| k.capacity().saturating_add(v.capacity()).saturating_add(std::mem::size_of::<(String, String)>() + 16))
-        .sum();
-    path.as_os_str().len().saturating_mul(PATH_KEY_COPIES).saturating_add(entries_b).saturating_add(128)
+fn packed_table_bytes(path: &Path, table: &PackedTable) -> usize {
+    path.as_os_str()
+        .len()
+        .saturating_mul(PATH_KEY_COPIES)
+        .saturating_add(table.heap_bytes())
+        .saturating_add(128)
 }
 
 fn config_entries_bytes(path: &Path, entries: &Entries) -> usize {
@@ -518,9 +1053,9 @@ fn config_entries_bytes(path: &Path, entries: &Entries) -> usize {
     path.as_os_str().len().saturating_mul(PATH_KEY_COPIES).saturating_add(items_b).saturating_add(128)
 }
 
-/// Load and parse `<common>/packed-refs` through the bounded settled-stat cache.
-/// Returns `Some(Some(map))` when present and valid, `Some(None)` when absent, and `None` to decline fail-closed.
-fn load_packed_refs(path: &Path, cap: usize) -> Option<Option<Arc<PackedMap>>> {
+/// Load and parse `<common>/packed-refs` whole into a compact [`PackedTable`] for small or unsorted files.
+/// Returns `Some(Some(table))` when present and valid, `Some(None)` when absent, and `None` to decline fail-closed.
+fn load_packed_refs(path: &Path, cap: usize) -> Option<Option<Arc<PackedTable>>> {
     let pre = match std::fs::symlink_metadata(path) {
         Ok(m) => {
             if !m.file_type().is_file() || m.len() > cap as u64 {
@@ -539,35 +1074,28 @@ fn load_packed_refs(path: &Path, cap: usize) -> Option<Option<Arc<PackedMap>>> {
         }
         Err(_) => return None,
     };
-    if let Some(stamp) = pre {
-        if let Ok(mut g) = packed_refs_cache().lock() {
-            if let Some(hit) = g.get(path, stamp) {
-                return Some(Some(hit));
-            }
-        }
-    }
     let Some(body) = text(path, cap).ok()? else {
         if let Ok(mut g) = packed_refs_cache().lock() {
             g.remove(path);
         }
         return Some(None);
     };
-    let Some(map) = parse_packed_refs(&body) else {
+    let Some(table) = parse_packed_refs(&body) else {
         if let Ok(mut g) = packed_refs_cache().lock() {
             g.remove(path);
         }
         return None;
     };
-    let arc = Arc::new(map);
+    let arc = Arc::new(table);
     if let Some(stamp) = pre {
         let still_same = std::fs::symlink_metadata(path)
             .ok()
             .and_then(|m| settled_regular_stamp(&m))
             .is_some_and(|s| s == stamp);
         if still_same {
-            let cost = packed_map_bytes(path, &arc);
+            let cost = packed_table_bytes(path, &arc);
             if let Ok(mut g) = packed_refs_cache().lock() {
-                g.put(path.to_path_buf(), stamp, cost, Arc::clone(&arc), PACKED_REFS_CACHE_MAX, PACKED_REFS_CACHE_MAX_BYTES);
+                g.put_full(path.to_path_buf(), stamp, cost, Arc::clone(&arc));
             }
         }
     } else if let Ok(mut g) = packed_refs_cache().lock() {
@@ -646,32 +1174,50 @@ struct Repo {
     common: PathBuf,
     /// The main worktree's top: the common dir's parent, its `.git` stripped.
     top: PathBuf,
+    /// Canonical worktree root for `cwd`, or `None` when `cwd` is the `.git` common dir itself.
+    checkout_top: Option<PathBuf>,
     config: Arc<Entries>,
+    /// Parsed `<gitdir>/config.worktree` when `extensions.worktreeConfig` is enabled and the file exists.
+    worktree_config: Option<Arc<Entries>>,
     cap: usize,
-    /// Per-call memo over `<common>/packed-refs` so even inside the 2 s racy settle window,
-    /// `worktrees()` over hundreds of packed worktrees or `abbrev()`'s 12 probes read it at most once.
-    packed_refs: OnceCell<Option<Option<Arc<PackedMap>>>>,
-    /// Per-call memo of individual sorted binary-search lookups + miss counter so single/unsettled lookups
-    /// pay ~13 KiB via `binary_search_sorted_packed_ref` instead of reading a multi-MB `packed-refs` whole.
+    /// Per-call memo over `<common>/packed-refs` for small/unsorted fallback tables.
+    packed_refs: OnceCell<Option<Option<Arc<PackedTable>>>>,
+    /// Per-call memo of individual sorted binary-search lookups so repeated lookups within one call stay O(1).
     packed_single: RefCell<HashMap<String, Option<String>>>,
-    packed_bsearch_misses: Cell<u8>,
 }
 
 impl Repo {
-    /// The repository whose checkout `cwd` is the top of, its config read and its shape one this reader holds.
+    /// The repository whose checkout `cwd` is the top of (or whose `.git` common dir `cwd` is),
+    /// its config read and its shape one this reader holds.
     fn open(cwd: &Path, cap: usize) -> Option<Repo> {
-        let (gitdir, common) = crate::vcs::common_of(cwd)?;
-        let real = std::fs::canonicalize(cwd).ok()?;
+        let (gitdir, common, checkout_top) = match crate::vcs::common_of(cwd) {
+            Some((gitdir, common)) => {
+                let real = std::fs::canonicalize(cwd).ok()?;
+                let top = common.parent()?;
+                if gitdir == common && real != top {
+                    return None;
+                }
+                (gitdir, common, Some(real))
+            }
+            None => {
+                let real = std::fs::canonicalize(cwd).ok()?;
+                if real.file_name()? != ".git"
+                    || !real.join("HEAD").is_file()
+                    || !real.join("config").is_file()
+                    || !real.join("objects").is_dir()
+                {
+                    return None;
+                }
+                (real.clone(), real, None)
+            }
+        };
         let owner = std::fs::symlink_metadata(&common).ok()?;
         if !owner.is_dir() || owner.uid() != fleetd_infra::peer::effective_uid() || common.file_name()? != ".git" {
             return None;
         }
         let top = common.parent()?.to_path_buf();
-        if gitdir == common && real != top {
-            return None;
-        }
         let config = load_config(&common.join("config"), cap)?;
-        let mut worktree_config = false;
+        let mut worktree_config_ext = false;
         let mut format_one = false;
         let mut prune_extension = false;
         for (key, value) in config.iter() {
@@ -681,7 +1227,7 @@ impl Repo {
                     "1" => true,
                     _ => return None,
                 },
-                "extensions.worktreeconfig" => worktree_config = true,
+                "extensions.worktreeconfig" => worktree_config_ext = true,
                 "extensions.worktreepruneexpire" => prune_extension = true,
                 "core.worktree" | "core.warnambiguousrefs" => return None,
                 "core.bare" if !matches!(value.as_deref()?.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0") => return None,
@@ -694,13 +1240,36 @@ impl Repo {
         if format_one && prune_extension {
             return None;
         }
-        // Fail closed when per-worktree config is enabled AND `<gitdir>/config.worktree` exists (or cannot be statted).
-        if worktree_config {
-            match std::fs::symlink_metadata(gitdir.join("config.worktree")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // When per-worktree config is enabled and `<gitdir>/config.worktree` exists, load and validate it so
+        // sparse-checkout worktrees (only `core.sparseCheckout*`) stay in-process for non-conflicting reads,
+        // while declining fail-closed on any repo-shape/remote/include override or `--local` config query.
+        let worktree_config = if worktree_config_ext {
+            let wt_path = gitdir.join("config.worktree");
+            match std::fs::symlink_metadata(&wt_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(m) if m.file_type().is_file() => {
+                    let wt = load_config(&wt_path, cap)?;
+                    for (key, value) in wt.iter() {
+                        match key.as_str() {
+                            "core.repositoryformatversion" | "core.worktree" | "core.warnambiguousrefs" => return None,
+                            "core.bare" if !matches!(value.as_deref()?.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0") => return None,
+                            k if k.starts_with("extensions.")
+                                || k.starts_with("include.")
+                                || k.starts_with("includeif.")
+                                || k.starts_with("remote.") =>
+                            {
+                                return None
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(wt)
+                }
                 _ => return None,
             }
-        }
+        } else {
+            None
+        };
         for legacy in ["remotes", "branches"] {
             if std::fs::read_dir(common.join(legacy)).is_ok_and(|mut d| d.next().is_some()) {
                 return None;
@@ -713,12 +1282,76 @@ impl Repo {
             gitdir,
             common,
             top,
+            checkout_top,
             config,
+            worktree_config,
             cap,
             packed_refs: OnceCell::new(),
             packed_single: RefCell::new(HashMap::new()),
-            packed_bsearch_misses: Cell::new(0),
         })
+    }
+
+    /// `git symbolic-ref --short -q|--quiet HEAD`: returns `(0, "<branch>\n")` when `HEAD` points under
+    /// `refs/heads/`, `(1, "")` when detached, or `None` to decline fail-closed to git.
+    fn symbolic_ref_head_short(&self) -> Option<(i32, String)> {
+        let (code, target) = self.symbolic_ref("HEAD")?;
+        if code != 0 {
+            return Some((code, target));
+        }
+        let short = target.strip_suffix('\n')?.strip_prefix("refs/heads/")?;
+        if short.is_empty() {
+            return None;
+        }
+        Some((0, format!("{short}\n")))
+    }
+
+    /// `git symbolic-ref -q|--quiet (HEAD|refs/...)`: returns `(0, "<target>\n")` for a symbolic ref,
+    /// `(1, "")` for a detached/direct/missing ref, or `None` to decline fail-closed to git.
+    fn symbolic_ref(&self, name: &str) -> Option<(i32, String)> {
+        if name == "HEAD" {
+            let body = text(&self.gitdir.join("HEAD"), self.cap).ok()??;
+            let line = body.strip_suffix('\n')?;
+            if let Some(target) = line.strip_prefix("ref: ") {
+                let target = target.trim();
+                if target.starts_with("refs/") && refname_ok(target.as_bytes()) {
+                    return Some((0, format!("{target}\n")));
+                }
+                return None;
+            }
+            if full_sha(line) {
+                return Some((1, String::new()));
+            }
+            return None;
+        }
+        if !name.starts_with("refs/")
+            || ["refs/bisect/", "refs/worktree/", "refs/rewritten/"].iter().any(|p| name.starts_with(p))
+            || !refname_ok(name.as_bytes())
+        {
+            return None;
+        }
+        match text(&self.common.join(name), self.cap) {
+            Ok(Some(body)) => {
+                let line = body.strip_suffix('\n')?;
+                if let Some(target) = line.strip_prefix("ref: ") {
+                    let target = target.trim();
+                    if target.starts_with("refs/") && refname_ok(target.as_bytes()) {
+                        return Some((0, format!("{target}\n")));
+                    }
+                    return None;
+                }
+                if full_sha(line) {
+                    return Some((1, String::new()));
+                }
+                None
+            }
+            Ok(None) => {
+                // Validate packed-refs health fail-closed; packed-refs never holds symbolic refs.
+                let _ = self.packed(name)?;
+                Some((1, String::new()))
+            }
+            Err(()) if self.common.join(name).is_dir() => Some((1, String::new())),
+            Err(()) => None,
+        }
     }
 
     /// A ref's object name, following symbolic refs: Some(None) when it does not exist, None to decline (a broken or
@@ -750,49 +1383,92 @@ impl Repo {
     /// The object `packed-refs` names for `name`; Some(None) when it holds none.
     fn packed(&self, name: &str) -> Option<Option<String>> {
         if let Some(loaded) = self.packed_refs.get() {
-            return loaded.as_ref().map(|opt| opt.as_ref().and_then(|map| map.get(name).cloned()));
+            return loaded.as_ref().map(|opt| opt.as_ref().and_then(|table| table.get(name)));
         }
         if let Some(hit) = self.packed_single.borrow().get(name) {
             return Some(hit.clone());
         }
         let path = self.common.join("packed-refs");
-        // Fast path 1: settled cache hit in PACKED_REFS_CACHE (0 bytes read).
+        // Fast path 1: settled cache hit in PACKED_REFS_CACHE (0 bytes read) — either a compact Full table
+        // (small/unsorted files) or a per-ref Sparse entry (large sorted files).
         let settled = match std::fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_file() && m.len() <= self.cap as u64 => {
                 let s = settled_regular_stamp(&m);
                 if let Some(stamp) = s {
                     if let Ok(mut g) = packed_refs_cache().lock() {
-                        if let Some(hit) = g.get(&path, stamp) {
-                            let ans = hit.get(name).cloned();
-                            let _ = self.packed_refs.set(Some(Some(hit)));
-                            return Some(ans);
+                        match g.get(&path, stamp, name) {
+                            Some(PackedHit::Full(hit)) => {
+                                let ans = hit.get(name);
+                                let _ = self.packed_refs.set(Some(Some(hit)));
+                                return Some(ans);
+                            }
+                            Some(PackedHit::Sparse(ans)) => {
+                                self.packed_single.borrow_mut().insert(name.to_owned(), ans.clone());
+                                return Some(ans);
+                            }
+                            None => {}
                         }
                     }
                 }
-                s.is_some()
+                s
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                if let Ok(mut g) = packed_refs_cache().lock() {
+                    g.remove(&path);
+                }
                 let _ = self.packed_refs.set(Some(None));
                 return Some(None);
             }
-            _ => return None,
+            _ => {
+                if let Ok(mut g) = packed_refs_cache().lock() {
+                    g.remove(&path);
+                }
+                return None;
+            }
         };
-        // Fast path 2: O(log N) binary search over large (>= 64 KiB) sorted `packed-refs` whenever the file is
-        // unsettled (inside 2s racy window) OR on sparse single-ref lookups (< 8 misses on this Repo instance).
-        if !settled || self.packed_bsearch_misses.get() < 8 {
+        // Fast path 2: O(log N) binary search over large (>= 64 KiB) sorted `packed-refs`, memoizing only the
+        // queried refs in the settled Sparse cache instead of materializing tens of thousands of unqueried refs.
+        {
             use fleetd_infra::revlist_cache::{binary_search_sorted_packed_ref, PackedRefStatus};
             if let Some(status) = binary_search_sorted_packed_ref(&path, name, self.cap as u64, false) {
-                self.packed_bsearch_misses.set(self.packed_bsearch_misses.get().saturating_add(1));
+                let cache_if_settled = |oid: Option<[u8; 20]>| {
+                    if let Some(stamp) = settled {
+                        let still_same = std::fs::symlink_metadata(&path)
+                            .ok()
+                            .and_then(|m| settled_regular_stamp(&m))
+                            .is_some_and(|s| s == stamp);
+                        if still_same {
+                            if let Ok(mut g) = packed_refs_cache().lock() {
+                                g.put_sparse(path.clone(), stamp, name, oid);
+                            }
+                        }
+                    }
+                };
                 return match status {
                     PackedRefStatus::Resolved(sha) => {
+                        let oid = hex(&sha)?;
                         self.packed_single.borrow_mut().insert(name.to_owned(), Some(sha.clone()));
+                        cache_if_settled(Some(oid));
                         Some(Some(sha))
                     }
-                    PackedRefStatus::Absent | PackedRefStatus::Missing => {
+                    PackedRefStatus::Absent => {
+                        self.packed_single.borrow_mut().insert(name.to_owned(), None);
+                        cache_if_settled(None);
+                        Some(None)
+                    }
+                    PackedRefStatus::Missing => {
+                        if let Ok(mut g) = packed_refs_cache().lock() {
+                            g.remove(&path);
+                        }
                         self.packed_single.borrow_mut().insert(name.to_owned(), None);
                         Some(None)
                     }
-                    PackedRefStatus::PresentInvalid | PackedRefStatus::Unreadable => None,
+                    PackedRefStatus::PresentInvalid | PackedRefStatus::Unreadable => {
+                        if let Ok(mut g) = packed_refs_cache().lock() {
+                            g.remove(&path);
+                        }
+                        None
+                    }
                 };
             }
         }
@@ -800,7 +1476,7 @@ impl Repo {
             .packed_refs
             .get_or_init(|| load_packed_refs(&path, self.cap))
             .as_ref()?;
-        Some(loaded.as_ref().and_then(|map| map.get(name).cloned()))
+        Some(loaded.as_ref().and_then(|table| table.get(name)))
     }
 
     /// Whether the object store holds `sha`: a loose object, or an entry of a pack's v2 index. None declines.
@@ -894,7 +1570,19 @@ impl Repo {
 
     /// git worktree list --porcelain -z: the main worktree, then each linked one by path.
     fn worktrees(&self) -> Option<String> {
-        let mut out = self.porcelain(&self.top, &self.common, None)?;
+        self.worktrees_filtered(None)
+    }
+
+    fn worktrees_matching(&self, target: &Path) -> Option<String> {
+        self.worktrees_filtered(Some(target))
+    }
+
+    fn worktrees_filtered(&self, target: Option<&Path>) -> Option<String> {
+        let mut out = if target.is_none_or(|t| t == self.top) {
+            self.porcelain(&self.top, &self.common, None, None)?
+        } else {
+            String::new()
+        };
         let mut linked = Vec::new();
         let dir = match std::fs::read_dir(self.common.join("worktrees")) {
             Ok(dir) => Some(dir),
@@ -909,27 +1597,41 @@ impl Repo {
                 }
                 let named = text(&admin.join("gitdir"), self.cap).ok()??;
                 let named = PathBuf::from(named.strip_suffix('\n')?);
-                if !named.is_absolute() || named.file_name()? != ".git" || !std::fs::symlink_metadata(&named).is_ok_and(|m| m.is_file()) {
+                if !named.is_absolute() || named.file_name()? != ".git" {
                     return None;
                 }
                 let path = named.parent()?.to_path_buf();
+                if target.is_some_and(|t| t != path) {
+                    continue;
+                }
                 let locked = match text(&admin.join("locked"), self.cap) {
                     Ok(Some(reason)) => Some(reason.trim_matches(|c: char| c.is_ascii_whitespace()).to_owned()),
                     Ok(None) => None,
                     Err(()) => return None,
                 };
-                linked.push((path, admin, locked));
+                let prunable = match std::fs::symlink_metadata(&named) {
+                    Ok(m) if m.is_file() => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if locked.is_some() {
+                            None
+                        } else {
+                            Some("gitdir file points to non-existent location")
+                        }
+                    }
+                    _ => return None,
+                };
+                linked.push((path, admin, locked, prunable));
             }
         }
         linked.sort_by(|a, b| a.0.as_os_str().as_bytes().cmp(b.0.as_os_str().as_bytes()));
-        for (path, admin, locked) in linked {
-            out.push_str(&self.porcelain(&path, &admin, Some(locked))?);
+        for (path, admin, locked, prunable) in linked {
+            out.push_str(&self.porcelain(&path, &admin, Some(locked), prunable)?);
         }
         Some(out)
     }
 
-    /// One worktree's porcelain record: its path, HEAD, branch or detached, lock.
-    fn porcelain(&self, path: &Path, gitdir: &Path, locked: Option<Option<String>>) -> Option<String> {
+    /// One worktree's porcelain record: its path, HEAD, branch or detached, lock, prunable.
+    fn porcelain(&self, path: &Path, gitdir: &Path, locked: Option<Option<String>>, prunable: Option<&str>) -> Option<String> {
         let head = text(&gitdir.join("HEAD"), self.cap).ok()??;
         let head = head.strip_suffix('\n')?;
         let mut out = format!("worktree {}\0", path.to_str()?);
@@ -947,6 +1649,9 @@ impl Repo {
             Some(Some(reason)) if !reason.is_empty() => out.push_str(&format!("locked {reason}\0")),
             Some(Some(_)) => out.push_str("locked\0"),
             _ => {}
+        }
+        if let Some(reason) = prunable {
+            out.push_str(&format!("prunable {reason}\0"));
         }
         out.push('\0');
         Some(out)
@@ -1238,11 +1943,12 @@ mod hardening_tests {
             gitdir: common.clone(),
             common: common.clone(),
             top: dir.clone(),
+            checkout_top: Some(dir.clone()),
             config: std::sync::Arc::new(Vec::new()),
+            worktree_config: None,
             cap: 65_536,
             packed_refs: std::cell::OnceCell::new(),
             packed_single: std::cell::RefCell::new(std::collections::HashMap::new()),
-            packed_bsearch_misses: std::cell::Cell::new(0),
         };
         assert_eq!(repo.has_object(""), None);
         assert_eq!(repo.has_object("a"), None);
@@ -1394,5 +2100,239 @@ mod hardening_tests {
             d < 512 * 1024,
             "10 unsettled rev-parse lookups on >1.2 MiB sorted packed-refs must binary-search (< 512 KiB, got {d} B)"
         );
+    }
+
+    /// danger: stuck: live fleetd-front spawns ~6 git/s primarily from fleetd-tasks/src/git.rs because
+    /// locked-missing worktrees, sparse config.worktree, cwd=.git, and direct Git::run/Git::call bypass gitfiles.
+    #[test]
+    fn git_run_and_call_answer_metadata_queries_in_process_without_spawning_git() {
+        use crate::git::{thread_git_execs, Git, How};
+        use std::process::Command;
+        use std::time::Duration;
+
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-gitfiles-nospawn-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let top = std::fs::canonicalize(&top).unwrap();
+        let repo = top.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let sh = |cwd: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f.txt"), "v1\n").unwrap();
+        sh(&repo, &["add", "f.txt"]);
+        sh(&repo, &["commit", "-q", "-m", "c1"]);
+        let sha1 = sh(&repo, &["rev-parse", "HEAD"]);
+        sh(&repo, &["remote", "add", "origin", "https://example.invalid/repo.git"]);
+        sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        sh(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        sh(&repo, &["config", "--local", "extensions.worktreeConfig", "true"]);
+        sh(&repo, &["config", "--local", "branch.lane/alpha.fabLeaseHolder", "seat-a"]);
+
+        let sparse_wt = top.join("wt-sparse");
+        sh(&repo, &["worktree", "add", "-q", "-b", "lane/sparse", sparse_wt.to_str().unwrap()]);
+        sh(&sparse_wt, &["config", "--worktree", "core.sparseCheckout", "true"]);
+        sh(&sparse_wt, &["config", "--worktree", "core.sparseCheckoutCone", "false"]);
+
+        let locked_missing = top.join("wt-locked-missing");
+        sh(&repo, &["worktree", "add", "-q", "-b", "lane/locked-gone", locked_missing.to_str().unwrap()]);
+        sh(&repo, &["worktree", "lock", "--reason", "initializing", locked_missing.to_str().unwrap()]);
+        std::fs::remove_dir_all(&locked_missing).unwrap();
+
+        let prunable_missing = top.join("wt-prunable-missing");
+        sh(&repo, &["worktree", "add", "-q", "-b", "lane/prunable-gone", prunable_missing.to_str().unwrap()]);
+        std::fs::remove_dir_all(&prunable_missing).unwrap();
+
+        let common = repo.join(".git");
+        let cfg_str = common.join("config").display().to_string();
+        let git = Git { timeout: Duration::from_secs(30) };
+        let iso = &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")];
+        let how_raw = How { raw: true, read: true, env: iso, ..How::default() };
+        let how_read = How { read: true, env: iso, ..How::default() };
+
+        let before = thread_git_execs();
+        let wt_list = git.call(&repo, &["worktree", "list", "--porcelain", "-z"], how_raw);
+        assert!(wt_list.ok());
+        assert!(wt_list.out.contains("locked initializing\0"));
+        assert!(wt_list.out.contains("prunable gitdir file points to non-existent location\0"));
+
+        let common_rev = git.call(&common, &["rev-parse", "--verify", "-q", "refs/heads/main"], how_read);
+        assert_eq!((common_rev.code, common_rev.out.as_str()), (0, sha1.as_str()));
+
+        let eoo_rev = git.call(&repo, &["rev-parse", "--verify", "-q", "--end-of-options", "refs/heads/main"], how_read);
+        assert_eq!((eoo_rev.code, eoo_rev.out.as_str()), (0, sha1.as_str()));
+
+        let gc_rev = git.call(
+            &repo,
+            &[
+                "--no-replace-objects",
+                "-c", "advice.graftFileDeprecated=false",
+                "-c", "maintenance.auto=false",
+                "-c", "gc.auto=0",
+                "-c", "core.preloadIndex=false",
+                "rev-parse", "--verify", "--quiet", "refs/heads/main",
+            ],
+            how_read,
+        );
+        assert_eq!((gc_rev.code, gc_rev.out.as_str()), (0, sha1.as_str()));
+
+        let top_sparse = git.call(&sparse_wt, &["rev-parse", "--show-toplevel"], how_read);
+        assert_eq!((top_sparse.code, top_sparse.out.as_str()), (0, sparse_wt.to_str().unwrap()));
+
+        let paths = git.call(
+            &sparse_wt,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--show-toplevel"],
+            how_read,
+        );
+        assert!(paths.ok());
+        let lines: Vec<&str> = paths.out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], common.to_str().unwrap());
+        assert_eq!(lines[2], sparse_wt.to_str().unwrap());
+
+        let sym_head = git.call(&sparse_wt, &["symbolic-ref", "-q", "HEAD"], how_read);
+        assert_eq!((sym_head.code, sym_head.out.as_str()), (0, "refs/heads/lane/sparse"));
+
+        let sym_origin = git.call(&repo, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], how_read);
+        assert_eq!((sym_origin.code, sym_origin.out.as_str()), (0, "refs/remotes/origin/main"));
+
+        let remotes = git.call(&sparse_wt, &["remote"], how_read);
+        assert_eq!((remotes.code, remotes.out.as_str()), (0, "origin"));
+
+        let urls = git.call(&repo, &["config", "-z", "--get-regexp", r"^remote\..*\.url$"], how_read);
+        assert_eq!(urls.code, 0);
+        assert_eq!(urls.out, "remote.origin.url\nhttps://example.invalid/repo.git\0");
+
+        let holders = git.call(&repo, &["config", "--get-regexp", r"^branch\.lane/.*\.fableaseholder$"], how_read);
+        assert_eq!(holders.code, 0);
+        assert_eq!(holders.out, "branch.lane/alpha.fableaseholder seat-a");
+
+        let file_all = git.call(&common, &["config", "--file", &cfg_str, "--get-all", "branch.lane/alpha.fabLeaseHolder"], how_read);
+        assert_eq!((file_all.code, file_all.out.as_str()), (0, "seat-a"));
+
+        let execs = thread_git_execs() - before;
+        assert_eq!(execs, 0, "expected 0 git spawns for in-process metadata queries, got {execs}");
+
+        // Freshness after live mutations (commit on main, detach HEAD in sparse_wt, add remote beta).
+        std::fs::write(repo.join("f.txt"), "v2\n").unwrap();
+        sh(&repo, &["commit", "-q", "-am", "c2"]);
+        let sha2 = sh(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(sha1, sha2);
+        sh(&sparse_wt, &["checkout", "-q", "--detach", "HEAD"]);
+        sh(&repo, &["remote", "add", "beta", "https://example.invalid/beta.git"]);
+
+        let before2 = thread_git_execs();
+        let rev2 = git.call(&common, &["rev-parse", "--verify", "-q", "refs/heads/main"], how_read);
+        assert_eq!((rev2.code, rev2.out.as_str()), (0, sha2.as_str()));
+        let detached = git.call(&sparse_wt, &["symbolic-ref", "-q", "HEAD"], how_read);
+        assert_eq!((detached.code, detached.out.as_str()), (1, ""));
+        let remotes2 = git.call(&sparse_wt, &["remote"], how_read);
+        assert_eq!((remotes2.code, remotes2.out.as_str()), (0, "beta\norigin"));
+        assert_eq!(thread_git_execs() - before2, 0, "fresh post-mutation queries must also spawn 0 git processes");
+
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn large_sorted_packed_refs_multi_ref_queries_keep_cache_compact_and_preserve_parity() {
+        use super::{answer, packed_refs_cache, How};
+
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-gitfiles-packedmem-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let init_bare = |dir: &std::path::Path, head: &str| {
+            let g = dir.join(".git");
+            std::fs::create_dir_all(g.join("objects")).unwrap();
+            std::fs::create_dir_all(g.join("refs/heads")).unwrap();
+            std::fs::write(g.join("HEAD"), format!("ref: {head}\n")).unwrap();
+            std::fs::write(g.join("config"), "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n").unwrap();
+            std::fs::canonicalize(&g).unwrap()
+        };
+        let repo = top.join("repo");
+        let git = init_bare(&repo, "refs/heads/lane/active-00");
+
+        let mut lines: Vec<(String, String)> = (0..20usize)
+            .map(|i| (format!("refs/heads/lane/active-{i:02}"), format!("{:040x}", 0x1000_0000u64 + i as u64)))
+            .chain((0..19_980usize).map(|i| (format!("refs/rescue/worktree/old-room-{i:05}-padding-name"), format!("{:040x}", 0x2000_0000u64 + i as u64))))
+            .collect();
+        lines.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for (r, s) in &lines {
+            packed.push_str(&format!("{s} {r}\n"));
+        }
+        let packed_path = git.join("packed-refs");
+        std::fs::write(&packed_path, packed.as_bytes()).unwrap();
+
+        for i in 1..=15usize {
+            let wt = top.join(format!("wt-{i:02}"));
+            std::fs::create_dir_all(&wt).unwrap();
+            let wt_canon = std::fs::canonicalize(&wt).unwrap();
+            let admin = git.join("worktrees").join(format!("wt-{i:02}"));
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("gitdir"), format!("{}\n", wt_canon.join(".git").display())).unwrap();
+            std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/lane/active-{i:02}\n")).unwrap();
+            std::fs::write(wt_canon.join(".git"), format!("gitdir: {}\n", std::fs::canonicalize(&admin).unwrap().display())).unwrap();
+        }
+
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let how = How { raw: true, read: true, ..How::default() };
+        let wt_out = answer(&repo, &["worktree", "list", "--porcelain", "-z"], how, 64 << 20).expect("worktree list");
+        assert_eq!(wt_out.code, 0);
+        for i in 0..=15usize {
+            assert!(wt_out.out.contains(&format!("HEAD {:040x}\0branch refs/heads/lane/active-{i:02}\0", 0x1000_0000u64 + i as u64)));
+        }
+        for i in 16..20usize {
+            let ran = answer(&repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/lane/active-{i:02}")], How::default(), 64 << 20).unwrap();
+            assert_eq!((ran.code, ran.out.as_str()), (0, format!("{:040x}", 0x1000_0000u64 + i as u64).as_str()));
+        }
+        for k in 0..5usize {
+            assert_eq!(answer(&repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/lane/missing-{k:02}")], How::default(), 64 << 20).unwrap().code, 1);
+        }
+
+        let entry_bytes = packed_refs_cache().lock().unwrap().entries.get(&packed_path).map(|e| e.2).unwrap_or(0);
+        eprintln!("[METRIC packed_refs_20k_sorted] entry_bytes={entry_bytes}");
+        assert!(entry_bytes > 0 && entry_bytes < 64 * 1024, "sorted 20k-ref entry must be compact sparse (< 64 KiB), got {entry_bytes} B");
+
+        #[cfg(target_os = "linux")]
+        {
+            let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+            let wt_out2 = answer(&repo, &["worktree", "list", "--porcelain", "-z"], how, 64 << 20).unwrap();
+            let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+            assert_eq!(wt_out2.out, wt_out.out);
+            assert!(warm_rchar < 64 * 1024, "warm worktree list read {warm_rchar} B");
+        }
+
+        // Unsorted fallback uses compact flat PackedTable and preserves first-occurrence-wins.
+        let urepo = top.join("unsorted");
+        let ugit = init_bare(&urepo, "refs/heads/main");
+        let dup1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut upacked = format!("# pack-refs with: peeled fully-peeled \n{dup1} refs/heads/main\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/main\n");
+        for i in (0..10_000usize).rev() {
+            upacked.push_str(&format!("{:040x} refs/heads/u-{i:05}\n", 0x3000_0000u64 + i as u64));
+        }
+        let upacked_path = ugit.join("packed-refs");
+        std::fs::write(&upacked_path, upacked.as_bytes()).unwrap();
+        let _clk2 = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        assert_eq!(answer(&urepo, &["rev-parse", "--verify", "-q", "refs/heads/main"], How::default(), 64 << 20).unwrap().out, dup1);
+        assert_eq!(answer(&urepo, &["rev-parse", "--verify", "-q", "refs/heads/u-05000"], How::default(), 64 << 20).unwrap().out, format!("{:040x}", 0x3000_0000u64 + 5_000));
+        let ubytes = packed_refs_cache().lock().unwrap().entries.get(&upacked_path).map(|e| e.2).unwrap_or(0);
+        eprintln!("[METRIC packed_refs_10k_unsorted] ubytes={ubytes}");
+        assert!(ubytes > 0 && ubytes < 768 * 1024, "10k-ref unsorted PackedTable must be < 768 KiB, got {ubytes} B");
+
+        let _ = std::fs::remove_dir_all(&top);
     }
 }

@@ -10,6 +10,10 @@ use crate::log::{Entry, Event, LandedRef};
 use crate::seams::Red;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// So long the answers of a commit that is not on main are held for its landing. The landed one's come from the
+/// hour before it; those of a commit that never lands stayed for good.
+const EARLY_KEPT_MS: u64 = 24 * 3_600_000;
+
 /// One answer of one test: the log number of the commit it ran on, the commit, and when it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
@@ -53,7 +57,7 @@ pub struct Clock {
     /// The last actual `Answer::Passed` mark (before any `stands()` projection).
     actual_green: Option<Mark>,
     /// The actual green before the current `actual_green` (restored if `actual_green` later proves unsteady).
-    prev_green: Option<(Mark, Option<String>)>,
+    prev_green: Option<Box<(Mark, Option<String>)>>,
     /// Open reds newer than `actual_green`, each with the inputs digest recorded when it failed.
     reds: BTreeMap<u64, (Mark, Option<String>)>,
     /// What the last pass had read.
@@ -62,7 +66,8 @@ pub struct Clock {
     shaky: Option<u64>,
     /// Times the same commit answered both red and green.
     pub unsteady: u32,
-    pub last_red: Option<LastRed>,
+    /// Boxed, as `prev_green`: most of the tens of thousands of clocks have none, and paid its room in the map.
+    pub last_red: Option<Box<LastRed>>,
     /// Since the last pass: each commit on which the test was still red for its old words alone, before it said something else.
     pub cuts: Vec<Mark>,
     /// Minimum `Clocks::listed_epoch` from which this clock stands cleanly on unchanged reads (`u64::MAX` = not standing).
@@ -91,9 +96,11 @@ impl Clock {
         self.cuts.push(until);
     }
 
-    /// Failed answers on the newest head it is still red on: the first may be a flake, the second a red confirmed.
+    /// Failed answers on the newest head it is still red on, or the heads it is red on since its last pass if they are more: the
+    /// first may be a flake, the second a red confirmed. On a newer head such a red is asked only once.
     pub fn red_fails(&self) -> u32 {
-        self.last_red.as_ref().filter(|r| self.reds.contains_key(&r.head)).map_or(0, |r| r.times)
+        let heads = u32::try_from(self.reds.len()).unwrap_or(u32::MAX);
+        self.last_red.as_ref().filter(|r| self.reds.contains_key(&r.head)).map_or(0, |r| r.times.max(heads))
     }
 }
 
@@ -130,6 +137,13 @@ impl Clocks {
     pub fn all(&self) -> impl Iterator<Item = (&TestId, &Clock)> {
         self.tests.iter()
     }
+    /// Tests with at least one open red (`!clock.reds.is_empty()`).
+    pub(crate) fn red_tests(&self) -> &HashSet<TestId> {
+        &self.red_tests
+    }
+    pub(crate) fn flush(&mut self) {
+        self.flush_all();
+    }
     /// The log number of a commit of main.
     pub fn head(&self, commit: &Oid) -> Option<u64> {
         self.heads.get(commit).copied()
@@ -156,6 +170,11 @@ impl Clocks {
         Some(Red { test: test.clone(), last_green: clock.last_green.clone(), old_words: clock.old_words().cloned(), first_red, between })
     }
     pub fn read(&mut self, entries: &[Entry]) {
+        self.read_deferred(entries);
+        self.flush_all();
+    }
+    /// Like [`Self::read`], but leaves lazy `standing_dirty` advances unmaterialized until [`Self::flush`].
+    pub(crate) fn read_deferred(&mut self, entries: &[Entry]) {
         if entries.is_empty() {
             return;
         }
@@ -181,6 +200,7 @@ impl Clocks {
                         self.line.push((e.seq, LandedRef::from_entry(e).expect("Event::Landed")));
                         e.seq
                     };
+                    self.early.retain(|_, there| there.last().is_some_and(|p| p.ended_ms.saturating_add(EARLY_KEPT_MS) > e.at_ms));
                     if let Some(here) = self.early.remove(&l.place.commit) {
                         for p in &here {
                             self.apply_answer(p, head, e.seq);
@@ -224,7 +244,6 @@ impl Clocks {
                 _ => {}
             }
         }
-        self.flush_all();
     }
 
     fn on_listed(&mut self, commit: Oid, reads: &[(TestId, Option<String>)], guards: &[(TestId, bool)], gone: &[TestId]) {
@@ -369,7 +388,7 @@ impl Clocks {
             Answer::Passed => clock.green(mark, p.inputs.clone()),
             Answer::Failed => {
                 match clock.last_red.as_mut().filter(|r| r.head >= head) {
-                    None => clock.last_red = Some(LastRed { head, place: p.place.clone(), times: 1, runners: [p.runner.clone()].into(), seq }),
+                    None => clock.last_red = Some(Box::new(LastRed { head, place: p.place.clone(), times: 1, runners: [p.runner.clone()].into(), seq })),
                     Some(r) if r.head == head => {
                         r.times += 1;
                         r.runners.insert(p.runner.clone());
@@ -472,7 +491,7 @@ impl Clock {
         }
         if self.actual_green.as_ref().is_none_or(|g| g.head <= m.head) {
             if self.actual_green.as_ref().is_some_and(|g| g.head < m.head) {
-                self.prev_green = self.actual_green.clone().map(|g| (g, self.read.clone()));
+                self.prev_green = self.actual_green.clone().map(|g| Box::new((g, self.read.clone())));
             }
             self.reds = self.reds.split_off(&(m.head + 1));
             self.cuts.retain(|c| c.head > m.head);
@@ -498,7 +517,7 @@ impl Clock {
                 // Passed and failed on the same commit: unsteady, neither counts.
                 self.unsteady += 1;
                 self.shaky = Some(m.head);
-                if let Some((prev, prev_read)) = self.prev_green.take() {
+                if let Some((prev, prev_read)) = self.prev_green.take().map(|b| *b) {
                     self.actual_green = Some(prev.clone());
                     self.last_green = Some(prev);
                     self.read = prev_read;

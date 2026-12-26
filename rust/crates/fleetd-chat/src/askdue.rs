@@ -204,6 +204,34 @@ fn wall(z: &Zone, y: i64, mo: i64, d: i64, h: i64, mi: i64) -> Option<i64> {
     Some(z.wall_to_utc(local))
 }
 
+pub fn hour_at(words: &str, now: i64, zone: &Zone) -> Option<i64> {
+    let at = match fleetd_seats::lifecycle::parse_until(words, now as f64) {
+        (Some(t), _) => t as i64,
+        _ => {
+            let mut c = Cur { b: words.as_bytes(), i: 0 };
+            let date = date(&mut c);
+            let save = c.i;
+            let (h, mi) = time(&mut c).or_else(|| {
+                c.i = save;
+                let h = c.num()?;
+                (c.b.get(c.i) == Some(&b':')).then(|| c.i += 1)?;
+                let mi = c.num()?;
+                ((0..24).contains(&h) && (0..60).contains(&mi)).then_some((h, mi))
+            })?;
+            let named = match c.word() {
+                Some(w) => Some(named_zone(zone_named(w)?)),
+                None => None,
+            };
+            c.ws();
+            if c.i != c.b.len() {
+                return None;
+            }
+            resolve(named.as_deref().unwrap_or(zone), date, h, mi, now)?
+        }
+    };
+    (at > now).then_some(at)
+}
+
 /// The due a parsed when reads as, or None when it lies more than 48 h off `ts`. A bare time is the
 /// NEXT occurrence of that wall clock at or after `ts` in the due's zone; a dated one the closest of
 /// the three years around `ts`'s.
@@ -327,6 +355,55 @@ pub fn owed_from_engaged(
         return ts.saturating_add(seen_after_s.max(after_s));
     }
     ts.saturating_add(after_s)
+}
+
+/// Like `now >= owed_from_engaged(...) as f64`, evaluating both `zone()` and `engaged()` lazily:
+/// - `zone()` runs ONLY if `text` contains a parseable due phrase needing a fallback zone or a soft phrase;
+/// - `engaged()` runs ONLY if no due/soft phrase matched AND `now` falls strictly inside
+///   `[ts + after_s, ts + seen_after_s.max(after_s))`.
+pub fn is_owed_at_lazy(
+    text: &str,
+    ts: i64,
+    now: f64,
+    after_s: i64,
+    seen_after_s: i64,
+    mut zone: impl FnMut() -> Arc<Zone>,
+    engaged: impl FnOnce() -> bool,
+) -> bool {
+    let b = text.as_bytes();
+    for i in 0..b.len() {
+        if let Some(klen) = keyword_at(b, i) {
+            if let Some((date, (h, mi), zname)) = when(&b[i + klen..]) {
+                let named = zname.map(|n| named_zone(&n));
+                let fallback = named.is_none().then(&mut zone);
+                let z: &Zone = match (&named, &fallback) {
+                    (Some(a), _) | (None, Some(a)) => a,
+                    (None, None) => unreachable!(),
+                };
+                if let Some(cand) = resolve(z, date, h, mi, ts) {
+                    return now >= cand as f64;
+                }
+            }
+        }
+    }
+    if SOFT_PHRASES.iter().any(|p| has_phrase(b, p)) {
+        let z = zone();
+        let (y, mo, d) = z.date_at(ts);
+        let days = if has_phrase(b, "tomorrow") { 2 } else { 1 };
+        let (y2, m2, d2) = civil_from_days(days_from_civil(y, mo, d) + days);
+        if let Some(e) = wall(&z, y2, m2, d2, 0, 0) {
+            return now >= e as f64;
+        }
+    }
+    let min_from = ts.saturating_add(after_s) as f64;
+    if now < min_from {
+        return false;
+    }
+    let max_from = ts.saturating_add(seen_after_s.max(after_s)) as f64;
+    if now >= max_from {
+        return true;
+    }
+    !engaged()
 }
 
 #[cfg(test)]

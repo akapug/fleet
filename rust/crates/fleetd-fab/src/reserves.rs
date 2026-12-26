@@ -104,7 +104,8 @@ impl Kind {
 ///
 ///   {"owner": "land"|"booking"|"game"|"interactive"|"threads"|"project", "lend_share": 0..1, "yield_s": n,
 ///    "preempt_age_cap_s": n | null, "short_loan_s": n, "project": P, "host": H, "cores": n}, and on the game record
-///    "max_jobs": n (0: no limit) and "mem_share": 0..1
+///    "max_jobs": n (0: no limit) and "mem_share": 0..1; on the land and the project record "stop_after_s": n, on the land
+///    record "loan_max_s": n and "call_back_gain": 0..1
 pub const TABLE_KEY: &str = "placement.reserves";
 
 /// One record of the table (`project` set: a project floor).
@@ -120,6 +121,10 @@ pub struct Record {
     pub lend_to_gates: Option<bool>,
     /// The project record's `short_loan_s` (`Policy::short_loan_s`).
     pub short_loan_s: Option<u64>,
+    /// `Policy::stop_after_s` and `Policy::loan_max_s`.
+    pub stop_after_s: Option<u64>, pub loan_max_s: Option<u64>,
+    /// `Policy::call_back_gain`.
+    pub call_back_gain: Option<f64>,
     /// The game record's bounds on fab's jobs beside a game (`Policy::game_over`).
     pub max_jobs: Option<u32>, pub mem_share: Option<f64>,
 }
@@ -134,8 +139,8 @@ pub struct Record {
 pub fn shipped_table() -> Value {
     json!([
         { "owner": "threads", "lend_share": 1.0 },
-        { "owner": "land", "lend_share": 1.0, "yield_s": 60 },
-        { "owner": "project", "lend_share": 1.0, "yield_s": 60, "preempt_age_cap_s": null, "short_loan_s": 600 },
+        { "owner": "land", "lend_share": 1.0, "yield_s": 60, "stop_after_s": 15, "loan_max_s": 180, "call_back_gain": 0.25 },
+        { "owner": "project", "lend_share": 1.0, "yield_s": 60, "preempt_age_cap_s": null, "short_loan_s": 600, "stop_after_s": 15 },
         { "owner": "booking", "lend_share": 0.5, "yield_s": 30, "preempt_age_cap_s": null },
         { "owner": "game", "lend_share": 0.5, "yield_s": 10, "preempt_age_cap_s": null, "lend_to_gates": true, "max_jobs": 5, "mem_share": 0.7 },
         { "owner": "interactive", "lend_share": 0.5, "yield_s": 10, "preempt_age_cap_s": null },
@@ -149,7 +154,7 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
     let mut out: Vec<Record> = Vec::new();
     for r in rows {
         let o = r.as_object().ok_or_else(|| bad("rows must be objects".into()))?;
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "owner" | "lend_share" | "yield_s" | "preempt_age_cap_s" | "project" | "host" | "cores" | "reason_prefixes" | "lend_to_gates" | "short_loan_s" | "max_jobs" | "mem_share")) {
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "owner" | "lend_share" | "yield_s" | "preempt_age_cap_s" | "project" | "host" | "cores" | "reason_prefixes" | "lend_to_gates" | "short_loan_s" | "stop_after_s" | "loan_max_s" | "call_back_gain" | "max_jobs" | "mem_share")) {
             return Err(bad(format!("names no field {k}")));
         }
         let owner = o.get("owner").and_then(Value::as_str).and_then(Kind::from_word).ok_or_else(|| bad("needs an owner (land, booking, game, interactive, threads or project)".into()))?;
@@ -172,6 +177,17 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
             None => None,
             Some(_) if owner != Kind::Project || o.contains_key("project") => return Err(bad("only the project owner record, without a project name, names short_loan_s".into())),
             Some(v) => Some(v.as_u64().ok_or_else(|| bad("short_loan_s must be whole seconds".into()))?),
+        };
+        let seconds = |field: &str, of: &[Kind]| match o.get(field) {
+            None => Ok(None),
+            Some(_) if !of.contains(&owner) || o.contains_key("project") => Err(bad(format!("the {} record names no {field}", owner.word()))),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| bad(format!("{field} must be whole seconds"))),
+        };
+        let (stop_after_s, loan_max_s) = (seconds("stop_after_s", &[Kind::Land, Kind::Project])?, seconds("loan_max_s", &[Kind::Land])?);
+        let call_back_gain = match o.get("call_back_gain") {
+            None => None,
+            Some(_) if owner != Kind::Land => return Err(bad("only the land record names call_back_gain".into())),
+            Some(v) => Some(v.as_f64().filter(|f| (0.0..=1.0).contains(f)).ok_or_else(|| bad("call_back_gain must be a share from 0 to 1".into()))?),
         };
         if ["max_jobs", "mem_share"].iter().any(|k| o.contains_key(*k)) && (owner != Kind::Game || o.contains_key("project")) {
             return Err(bad("only the game record names max_jobs and mem_share".into()));
@@ -198,7 +214,7 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
                 Some(ProjectReserve { project, host, cores, lend_share })
             }
         };
-        out.push(Record { owner, lend_share, yield_s, age_cap_s, floor, reason_prefixes, lend_to_gates, short_loan_s, max_jobs, mem_share });
+        out.push(Record { owner, lend_share, yield_s, age_cap_s, floor, reason_prefixes, lend_to_gates, short_loan_s, stop_after_s, loan_max_s, call_back_gain, max_jobs, mem_share });
     }
     Ok(out)
 }
@@ -216,6 +232,12 @@ pub struct Policy {
     game_lends_gates: bool,
     /// How soon a job nothing may stop must be over for a project floor to lend it its least (0: never).
     pub short_loan_s: u64,
+    /// Within what time nine in ten runs of a kind end that is lent its least (0: no bound).
+    pub loan_max_s: u64,
+    /// How much sooner, as a share of its finish on the node it could start on now, the land reserve's owner must end on
+    /// one where the reserve's loans come back first, to wait for them (1: never).
+    pub call_back_gain: f64,
+    stop_after_s: [u64; 6],
     game_max_jobs: u32, game_mem_share: f64,
     pub land_floor_milli: u32,
     pub land_patience_s: u64,
@@ -242,7 +264,7 @@ impl Policy {
             lend: get(LEND_KEY).and_then(Value::as_bool).unwrap_or(true),
             share: [1.0; 6], yield_s: [60; 6], age_cap_s: [None; 6], floors: Vec::new(), game_prefixes: Vec::new(), game_lends_gates: false,
             game_max_jobs: 0, game_mem_share: 1.0,
-            short_loan_s: 0,
+            short_loan_s: 0, loan_max_s: 0, call_back_gain: 1.0, stop_after_s: [0; 6],
             land_floor_milli: get(LAND_FLOOR_KEY).and_then(Value::as_f64).map_or(DEFAULT_LAND_FLOOR_MILLI, |f| (f * 1000.0).round() as u32),
             land_patience_s: get(LAND_PATIENCE_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_PATIENCE_S),
             land_finish_aware: get(LAND_FINISH_AWARE_KEY).and_then(Value::as_bool).unwrap_or(true),
@@ -262,6 +284,9 @@ impl Policy {
                 if let Some(px) = &r.reason_prefixes { p.game_prefixes = px.clone(); }
                 if let Some(g) = r.lend_to_gates { p.game_lends_gates = g; }
                 if let Some(s) = r.short_loan_s { p.short_loan_s = s; }
+                if let Some(s) = r.stop_after_s { p.stop_after_s[idx(k)] = s; }
+                if let Some(s) = r.loan_max_s { p.loan_max_s = s; }
+                if let Some(g) = r.call_back_gain { p.call_back_gain = g; }
                 if let Some(n) = r.max_jobs { p.game_max_jobs = n; }
                 if let Some(s) = r.mem_share { p.game_mem_share = s; }
             }
@@ -270,6 +295,13 @@ impl Policy {
         p
     }
 
+    /// How long a waiting job must have waited before a `k` reserve stops a borrower this old for it: a twentieth of
+    /// the borrower's time past `yield_s`, at most `yield_s`, and never less than `stop_after_s`. Meanwhile the waiter
+    /// often starts elsewhere or is called off.
+    pub fn spared_ms(&self, k: Kind, age_ms: u64) -> u64 {
+        let yield_s = self.yield_s(k);
+        ((age_ms / 1000).saturating_sub(yield_s) / 20).min(yield_s).max(self.stop_after_s[idx(k)]) * 1000
+    }
     /// The share of a `k` reserve lent (0 with the kill switch off).
     pub fn share(&self, k: Kind) -> f64 { if self.lend { self.share[idx(k)] } else { 0.0 } }
     pub fn yield_s(&self, k: Kind) -> u64 { self.yield_s[idx(k)] }
@@ -351,6 +383,22 @@ pub fn is_game_hold(hold: &NodeHold, prefixes: &[String]) -> bool {
         Some(m) => m.drain.is_none() && game(&m.reason),
         None => !hold.reason.starts_with(crate::node_lifecycle::MAINT_HOLD_PREFIX) && game(&hold.reason),
     }
+}
+
+/// Which of `loans` (cores held, age in ms) to stop so that `need` cores come free with the least work lost: cores times
+/// age, and a core-minute for each new start (its checkout). The youngest that cover it together, less any they can do
+/// without, or the one that covers it alone. Empty when all fall short.
+pub fn least_lost(loans: &[(u32, u64)], need: u32) -> Vec<usize> {
+    let lost = |i: usize| u64::from(loans[i].0).saturating_mul(loans[i].1).saturating_add(60_000);
+    let mut by_age: Vec<usize> = (0..loans.len()).collect();
+    by_age.sort_by_key(|&i| (loans[i].1, lost(i)));
+    let (mut picked, mut got) = (Vec::new(), 0u32);
+    for i in by_age { if got < need { picked.push(i); got = got.saturating_add(loans[i].0); } }
+    if got < need { return Vec::new(); }
+    picked.sort_by_key(|&i| std::cmp::Reverse(lost(i)));
+    picked.retain(|&i| { let spare = got - loans[i].0 >= need; if spare { got -= loans[i].0; } !spare });
+    let one = (0..loans.len()).filter(|&i| loans[i].0 >= need).min_by_key(|&i| lost(i));
+    match one { Some(i) if lost(i) < picked.iter().map(|&p| lost(p)).sum() => vec![i], _ => picked }
 }
 
 /// Split `cores` lent to one borrower over the reserves that lent them, in `Kind::ALL` order.

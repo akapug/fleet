@@ -28,7 +28,6 @@
 //! THE BOARD (`expired_word`): a seat whose own word, family word or family budget ended reads `cap_expired`
 //! ("word expired <day> (<word>)") beside the cap it fell to.
 
-use crate::burnreset::Doors;
 use crate::capacity::{Cap, Inputs, Limit};
 use crate::settingends::{ends, Ends};
 use crate::words::State;
@@ -36,6 +35,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// The tell and the owner push a pass delivers through (bound on duty 5's clock; an on-demand pass has neither, and
+/// whatever it owes waits in the state file for the next pass).
+#[derive(Clone, Default)]
+pub(crate) struct Doors {
+    pub tell: Option<fleetd_bones::bnw::Tell>,
+    pub push: Option<crate::Push>,
+    /// The escalation lead: who a cap word's expiry notice goes to when no seat owns the word.
+    pub lead: Option<crate::agentcost::Lead>,
+    /// The fab home, whose settings' timed values end too (settingends.rs); None reads the fleet's alone.
+    pub fab: Option<std::path::PathBuf>,
+}
+
+/// A seat's running helpers from its fresh free-slots memo (`stopguard.slots_memo_s`).
+fn running(root: &Path, s: &crate::settings::Settings, seat: &str, now: f64) -> Option<u64> {
+    let path = crate::seatlive::memo_path(&s.path(root, "planner.slots_dir"), seat);
+    let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
+    // fail-open-allow: a seat whose memo does not read has no running count (None), which the notice's line says as
+    // "running unread"; nothing is admitted or capped on it
+    let memo = crate::reading::memo_at(&path, max).ok()??;
+    let fresh = (0.0..s.number("stopguard.slots_memo_s").unwrap_or_default()).contains(&(now - memo.at));
+    fresh.then(|| memo.running.and_then(|n| u64::try_from(n).ok())).flatten()
+}
 
 pub const LEAD_KEY: &str = "capacity.expiry_notice_lead_s";
 pub const STATE_KEY: &str = "capacity.expiry_notice_state_file";
@@ -286,7 +308,7 @@ fn hits(root: &Path, inputs: &Inputs, d: &Due) -> Vec<Hit> {
         .filter_map(|(n, _)| {
             let cap = |i: &Inputs| i.limit(n).unwrap_or_else(|why| Cap { limit: Limit::Unknown, source: why.text });
             let (from, to) = (cap(&before).limit, cap(&after));
-            (from != to.limit).then(|| Hit { seat: n.clone(), from, to, running: crate::burnreset::running(root, s, n, inputs.clock.now) })
+            (from != to.limit).then(|| Hit { seat: n.clone(), from, to, running: running(root, s, n, inputs.clock.now) })
         })
         .collect();
     out.sort_by_key(|h| (std::cmp::Reverse(h.over()), std::cmp::Reverse(h.running), h.seat.clone()));
@@ -514,11 +536,44 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
     let mut rec = json!({"told": [], "owed": [], "errors": []});
     let heard = told.heard.clone();
     let (owed, mut standing) = due(inputs, lead_s);
-    let mut pending: Vec<Notice> = owed.iter().filter(|d| !told.told.contains_key(&d.key())).map(|d| cap_notice(root, inputs, d, doors)).collect();
     let fab = doors.fab.as_ref().map(|f| f.join("_global"));
+    // Pre-prime the incremental settings-ledger cache with every key this pass will read per home
+    // so even a cold pass scans each `settings-changes.jsonl` at most once instead of once per key.
+    let tell_keys = |name: &str| -> Vec<String> {
+        use fleetd_store::settings::{catalog::Catalog, val::Value as Held};
+        let catalog = if name == "fab" { Catalog::shipped_merged_arcs().1 } else { Catalog::shipped_fleet_arc() };
+        catalog
+            .all_key_names()
+            .into_iter()
+            .filter(|k| catalog.entry(k).and_then(|e| e.get(TELL)).and_then(Held::as_str) == Some(TELL_LEAD))
+            .collect()
+    };
+    let mut fleet_prime: Vec<String> = tell_keys("fleet");
+    for d in owed.iter().filter(|d| !told.told.contains_key(&d.key())) {
+        fleet_prime.push(match d.kind {
+            Kind::Word => crate::capacity::WORDS_KEY.to_owned(),
+            Kind::Budget => crate::capacity::LANES_KEY.to_owned(),
+        });
+    }
+    let mut timed_docs = Vec::new();
     for (name, home) in [("fleet", Some(root)), ("fab", fab.as_deref())] {
         let Some(home) = home else { continue };
-        match crate::settings::read_doc_raw(home) {
+        let doc = crate::settings::read_doc_raw(home);
+        let mut keys = if name == "fleet" { std::mem::take(&mut fleet_prime) } else { tell_keys(name) };
+        if let Ok(ref d) = doc {
+            for e in ends(name, d, &inputs.clock) {
+                if e.at - now <= lead_s && !told.told.contains_key(&e.key()) {
+                    keys.push(e.setting);
+                }
+            }
+        }
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let _ = crate::settings::ledger_rows_many(home, &refs);
+        timed_docs.push((name, home, doc));
+    }
+    let mut pending: Vec<Notice> = owed.iter().filter(|d| !told.told.contains_key(&d.key())).map(|d| cap_notice(root, inputs, d, doors)).collect();
+    for (name, home, doc) in timed_docs {
+        match doc {
             Ok(doc) => {
                 for e in ends(name, &doc, &inputs.clock) {
                     standing.push(e.standing());

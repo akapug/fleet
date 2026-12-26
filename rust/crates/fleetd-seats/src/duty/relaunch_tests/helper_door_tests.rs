@@ -531,7 +531,7 @@ fn a_now_past_an_unknown_count_is_the_owners_or_the_leads_and_is_on_record() {
     }
     assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
     let lead = json!({"name": "operator", "capabilities": ["seats.manage"]});
-    let (rc, text) = env.words_as(&lead, &["seat", "relaunch", "me", "--now", "it must move"], None, Duration::from_secs(60));
+    let (rc, text) = env.words_as(&lead, &["seat", "relaunch", "me", "--now", "it must move", "--force"], None, Duration::from_secs(60));
     assert_eq!(rc, 0, "{text} {:?}", env.events());
     let log = fs::read_to_string(env.root.join("_global/fleetd-front/seats/me.relaunch.log")).unwrap();
     assert!(log.contains("--now by operator goes past a count of its helpers that did not read"), "{log}");
@@ -548,7 +548,7 @@ fn a_now_relaunch_names_every_helper_it_cut() {
     env.host.closes = true;
     let built = env.host.clone();
     env.duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()) as Box<dyn PaneHost>)));
-    let (rc, text) = env.relaunch(&["--no-drain"]);
+    let (rc, text) = env.relaunch(&["--no-drain", "--force"]);
     assert_eq!(rc, 0, "{text} {:?}", env.events());
     let line = first_turn(&env);
     for id in [DONE, EDITS, WAITS] { assert!(line.contains(id), "{id}: {line}"); }
@@ -685,7 +685,7 @@ fn the_first_turn_carries_the_list_as_the_stop_left_it() {
     }));
     let built = env.host.clone();
     env.duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()) as Box<dyn PaneHost>)));
-    let (rc, text) = env.relaunch(&["--no-drain"]);
+    let (rc, text) = env.relaunch(&["--no-drain", "--force"]);
     assert_eq!(rc, 0, "{text} {:?}", env.events());
     let line = first_turn(&env);
     let calls: Vec<bool> = [BEGUN, EDITS, WAITS, DONE].iter().map(|id| line.contains(&format!("\"to\":\"{id}\""))).collect();
@@ -806,6 +806,15 @@ fn asks_its_rule_again(name: &str, key: &str, why: &str) {
     env.tick();
     assert!(env.queued(), "a person's ask stands");
 
+    // A rule takes its own ask back by when it was made, once its reason is gone.
+    let env = ask("rule-calls-off");
+    let queue = crate::relaunchqueue::read(&env.root.join("_global/fleetd-front/seats"), "me").unwrap();
+    let call_off = |at: &str| env.duty.relaunch_by_kernel("me", &["--call-off".to_owned(), "no reason left".to_owned(), "--asked-at".to_owned(), at.to_owned()]);
+    let (rc, text) = call_off("2026-01-01T00:00:00Z");
+    assert!(rc != Some(0) && env.queued(), "a later ask is not taken back: {text}");
+    let (rc, text) = call_off(queue["at"].as_str().unwrap());
+    assert!(rc == Some(0) && !env.queued() && env.old_alive(), "{text}");
+
     let env = ask("rule-on");
     set(&env, json!(true));
     env.tick();
@@ -833,7 +842,7 @@ fn a_now_restart_says_what_became_of_each_helper_that_ran_at_the_ask() {
     env.host.seen.lock().unwrap().at_end = Some(Box::new(move || {
         for id in [DONE, EDITS, WAITS] { fs::write(dir.join(format!("agent-{id}.meta.json")), json!({"description": "it ended", "finished": true}).to_string()).unwrap(); }
     }));
-    let (rc, text) = env.relaunch(&["--no-drain"]);
+    let (rc, text) = env.relaunch(&["--no-drain", "--force"]);
     assert_eq!(rc, 0, "{text} {:?}", env.events());
     let line = first_turn(&env);
     for id in [DONE, EDITS, WAITS] { assert!(line.contains("Finished by themselves before it") && line.contains(id) && !line.contains(&format!("\"to\":\"{id}\"")), "{id}: {line}"); }
@@ -847,27 +856,40 @@ fn a_now_restart_says_what_became_of_each_helper_that_ran_at_the_ask() {
     assert!(line.contains(DONE) && line.contains("Who else ran when it ended is not known"), "{line}");
 }
 
-// danger: lost-data: helpers are cut by a stop whose asker never heard that they ran
+// danger: lost-data: helpers are cut by a stop, close, or relaunch (--now / --no-drain) whose asker never heard that they ran
 #[test]
 fn a_stop_or_close_over_running_helpers_is_refused_once_with_the_command_that_goes_on() {
-    for (verb, words, on) in [
-        ("stop", &["seat", "stop", "me"][..], "fleet seat stop me --force"),
-        ("close", &["seat", "close", "me", "--because", "set down"][..], "fleet seat close me --because 'set down' --force"),
+    for (verb, words, on, wall_passes) in [
+        ("stop", &["seat", "stop", "me"][..], "fleet seat stop me --force", false),
+        ("close", &["seat", "close", "me", "--because", "set down"][..], "fleet seat close me --because 'set down' --force", false),
+        ("relaunch-now", &["seat", "relaunch", "me", "--now", "move it"][..], "fleet seat relaunch me --now 'move it' --force", true),
+        ("relaunch-no-drain", &["seat", "relaunch", "me", "--no-drain"][..], "fleet seat relaunch me --no-drain --force", true),
     ] {
         let built = |tag: &str| { let mut env = lead(&format!("{verb}-{tag}"), 900.0, 120.0); closing(&mut env); env };
         let env = built("held");
         let (rc, text) = env.words(words);
-        assert!(rc == 1 && [DONE, EDITS, WAITS].iter().all(|id| text.contains(id)) && text.contains(on), "{text}");
-        assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
+        assert!(rc == 1 && [DONE, EDITS, WAITS].iter().all(|id| text.contains(id)) && text.contains(on), "{verb}: {text}");
+        assert!(env.events().is_empty() && env.old_alive(), "{verb}: {:?}", env.events());
         let (rc, text) = env.words(&[words, &["--force"]].concat());
-        assert!(rc == 0 && !env.old_alive(), "{text} {:?}", env.events());
+        assert!(rc == 0 && !env.old_alive(), "{verb}: {text} {:?}", env.events());
         let (_, at) = env.seat(&["where", "me"]);
-        assert!(at.contains("stopped with 3 helper(s)"), "{at}");
+        if wall_passes {
+            assert!(at.contains("3 helper(s) before"), "{verb}: {at}");
+        } else {
+            assert!(at.contains("stopped with 3 helper(s)"), "{verb}: {at}");
+        }
 
         let env = built("owner");
         let owner = json!({"name": "owner", "capabilities": ["seats.manage"]});
         let (rc, text) = env.words_as(&owner, words, None, Duration::from_secs(60));
-        assert!(rc == 0 && !env.old_alive() && text.contains(EDITS), "{text} {:?}", env.events());
+        assert!(rc == 0 && !env.old_alive() && text.contains(EDITS), "{verb} owner: {text} {:?}", env.events());
+
+        if wall_passes {
+            let env = built("wall");
+            let wall = json!({"name": crate::helperdoor::WALL_SWITCH, "capabilities": ["seats.manage"]});
+            let (rc, text) = env.words_as(&wall, words, None, Duration::from_secs(60));
+            assert!(rc == 0 && !env.old_alive() && text.contains(EDITS), "{verb} wall: {text} {:?}", env.events());
+        }
     }
 }
 
@@ -1009,7 +1031,7 @@ fn a_wall_park_that_stops_the_pane_leaves_the_list_the_wake_carries() {
 fn a_nodes_own_relaunch_names_each_helper_and_never_says_none_over_what_does_not_read() {
     let wire = |env: &Env| {
         let cwd = env.root.join("repo").to_string_lossy().into_owned();
-        env.words(&["seat", "relaunch", "me", "--node-local", "--node", "n1", "--node-session", SID, "--node-cwd", &cwd, "--no-drain"])
+        env.words(&["seat", "relaunch", "me", "--node-local", "--node", "n1", "--node-session", SID, "--node-cwd", &cwd, "--no-drain", "--force"])
     };
     let node = |tag: &str| {
         let mut env = lead(tag, 900.0, 120.0);
@@ -1029,6 +1051,114 @@ fn a_nodes_own_relaunch_names_each_helper_and_never_says_none_over_what_does_not
     torn(&env, EDITS);
     let (rc, text) = wire(&env);
     assert!(rc == 1 && text.contains(EDITS) && text.contains("did not read") && env.old_alive(), "{text} {:?}", env.events());
+}
+
+// danger: stuck: an ordinary node-local relaunch injects --no-drain and refuses running helpers with no wait
+#[test]
+fn an_ordinary_node_relaunch_waits_for_helpers_through_the_helper_door() {
+    let wire = |env: &Env, who: &str, extra: &[&str]| {
+        let cwd = env.root.join("repo").to_string_lossy().into_owned();
+        let mut words = vec!["seat", "relaunch", "me", "--node-local", "--node", "n1", "--node-session", SID, "--node-cwd", &cwd];
+        words.extend_from_slice(extra);
+        let caller = json!({"name": who, "capabilities": ["seats.manage"]});
+        env.words_as(&caller, &words, None, Duration::from_secs(60))
+    };
+    let node = |tag: &str, wait_s: f64, cut_s: f64| {
+        let mut env = lead(tag, wait_s, cut_s);
+        let path = env.root.join("_global/settings.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        settings["seats.node_drain_poll_s"] = json!(0.05);
+        settings["seats.relaunch_drain_s"] = json!(0.5);
+        fs::write(&path, settings.to_string()).unwrap();
+        closing(&mut env);
+        env.transcript(&quiet_session());
+        bound(&env);
+        turn_ended(&env);
+        env
+    };
+    let watch = |seats_dir: PathBuf, check: Box<dyn Fn(&std::path::Path) -> bool + Send>| {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (done_bg, saw_bg) = (Arc::clone(&done), Arc::clone(&saw));
+        let handle = std::thread::spawn(move || {
+            let mut waiter = fleetd_infra::wait::Waiter::new(4096).expect("waiter");
+            waiter.watch_dir(&seats_dir).expect("watch seats dir");
+            let until = Instant::now() + Duration::from_secs(15);
+            while !done_bg.load(Ordering::Relaxed) {
+                if check(&seats_dir) {
+                    saw_bg.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() { return; }
+                let _ = waiter.wait(Some(left));
+            }
+        });
+        (done, saw, handle)
+    };
+
+    // 1. Explicit --now or --no-drain without --force still refuses immediately with no wait and no door opened.
+    for extra in [&["--no-drain"][..], &["--now", "move it"]] {
+        let env = node("door-node-explicit-refuse", 900.0, 120.0);
+        let (rc, text) = wire(&env, "lead", extra);
+        assert!(rc == 1 && [DONE, EDITS, WAITS].iter().all(|id| text.contains(id)) && text.contains("--force"), "{extra:?}: {text}");
+        assert!(env.old_alive() && !door_open(&env, "me"), "{extra:?}: {:?}", env.events());
+    }
+
+    // 2. Ordinary restart opens the door, refuses new spawns, and proceeds cleanly as soon as helpers finish.
+    let env = node("door-node-wait-finish", 900.0, 120.0);
+    let dir = helpers(&env);
+    let (done, saw, bg) = watch(env.root.join("_global/fleetd-front/seats"), Box::new(move |seats_dir| {
+        let knobs = crate::helperdoor::Knobs { wait_s: 900.0, cut_s: 120.0, back_s: 1800.0 };
+        if crate::helperdoor::refusal(seats_dir, "me", "Agent", now(), knobs).is_none() { return false; }
+        for id in [DONE, EDITS, WAITS] {
+            let _ = fs::write(dir.join(format!("agent-{id}.meta.json")), json!({"description": "ended", "finished": true}).to_string());
+        }
+        true
+    }));
+    let (_, text) = wire(&env, "lead", &[]);
+    done.store(true, Ordering::Relaxed);
+    let _ = fs::write(env.root.join("_global/fleetd-front/seats/.wake"), b"");
+    let _ = bg.join();
+    assert!(saw.load(Ordering::Relaxed) && !env.old_alive(), "{text} {:?}", env.events());
+    let line = first_turn(&env);
+    for id in [DONE, EDITS, WAITS] {
+        assert!(line.contains("Finished by themselves before it") && line.contains(id) && !line.contains(&format!("\"to\":\"{id}\"")), "{id}: {line}");
+    }
+
+    // 3. Helpers outliving wait_s + cut_s are told to commit in Phase::Cut, then cut (cut_due) and named on restart.
+    let env = node("door-node-wait-cut", 0.1, 0.2);
+    let quiet = std::time::SystemTime::now() - Duration::from_secs(600);
+    for entry in fs::read_dir(helpers(&env)).unwrap() {
+        fs::File::options().write(true).open(entry.unwrap().path()).unwrap().set_modified(quiet).unwrap();
+    }
+    let (done, saw, bg) = watch(env.root.join("_global/fleetd-front/seats"), Box::new(|seats_dir| {
+        crate::helperdoor::tell(seats_dir, "me", EDITS, now()).as_deref().is_some_and(|n| n.contains("Commit"))
+    }));
+    let dir = helpers(&env);
+    env.host.seen.lock().unwrap().at_end = Some(Box::new(move || finishes(&dir)));
+    let (_, text) = wire(&env, "lead", &[]);
+    done.store(true, Ordering::Relaxed);
+    let _ = fs::write(env.root.join("_global/fleetd-front/seats/.wake"), b"");
+    let _ = bg.join();
+    assert!(saw.load(Ordering::Relaxed) && !env.old_alive(), "{text} {:?}", env.events());
+    names_each(&env);
+
+    // 4. Unreadable helper count past the door's bound still refuses and leaves no door open.
+    let env = node("door-node-wait-unread", 0.05, 0.0);
+    torn(&env, EDITS);
+    let (rc, text) = wire(&env, "lead", &[]);
+    assert!(rc == 1 && text.contains(EDITS) && text.contains("did not read") && env.old_alive() && !door_open(&env, "me"), "{text} {:?}", env.events());
+
+    // 5. Owner, --force, and WALL_SWITCH skip the 900s helper wait and proceed at once.
+    for (tag, who, extra) in [("owner", "owner", &[][..]), ("force", "lead", &["--force"][..]), ("wall", crate::helperdoor::WALL_SWITCH, &[][..])] {
+        let env = node(&format!("door-node-skip-{tag}"), 900.0, 120.0);
+        let dir = helpers(&env);
+        env.host.seen.lock().unwrap().at_end = Some(Box::new(move || finishes(&dir)));
+        let (_, text) = wire(&env, who, extra);
+        assert!(!env.old_alive(), "{tag}: {text} {:?}", env.events());
+        names_each(&env);
+    }
 }
 
 // danger: stuck: a lead whose own turn ended while helpers run is reported "its turn has not ended" instead of waiting for N helpers
@@ -1147,4 +1277,235 @@ fn a_restart_without_helpers_goes_at_the_first_turn_end() {
     let said = env.tick();
     assert!(said.iter().any(|s| s.contains("fired at its turn end")), "{said:?} {:?}", env.events());
     assert!(!env.queued());
+}
+
+// danger: reached-people: a mid-turn version-only relaunch says "asked for its version alone..., so its turn has not ended" and prints the version clause twice
+#[test]
+fn version_only_mid_turn_hold_does_not_blame_version_or_duplicate_until() {
+    let env = Env::claude("version-mid-turn", &(quiet_session() + &agent_running()));
+    one_helper(&env);
+    version_days(&env, 0.0);
+    let (rc, text) = env.relaunch(&["--why", &version_ask()]);
+    assert_eq!(rc, 0, "{text}");
+    // Age past seats.relaunch_drain_s (600s) while its own turn is open.
+    redo(&env, "me.relaunch.queued", |q| q["queued_at"] = json!(now() - 700.0));
+    let said = env.tick();
+    let line = said.iter().find(|s| s.contains("its queued relaunch waits")).unwrap_or_else(|| panic!("{said:?}"));
+    let reason = line.split_once("its queued relaunch waits: ").map(|(_, r)| r).unwrap_or(line);
+    assert!(reason.starts_with("its turn has not ended"), "version-only mid-turn hold must open with turn phrase: {reason}");
+    assert!(!reason.contains(", so its turn has not ended"), "must not blame version ask for open turn: {reason}");
+    assert_eq!(reason.matches("asked for its version alone").count(), 1, "must not duplicate version clause: {reason}");
+}
+
+// danger: stuck: promise_step takes the word back at cut_end + 5s before queued_turn_end can type /exit, aborting the restart and releasing held chat rows
+#[test]
+fn promise_counts_from_later_of_quiet_turn_and_helper_door_end() {
+    use crate::relaunchqueue as q;
+    let env = lead("promise-after-cut", 900.0, 120.0);
+    let records = env.root.join("_global/fleetd-front/seats");
+    let (rc, text) = env.relaunch(&[]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(env.queued() && !typed(&env), "{text}");
+
+    // Move the helper door to Phase::Cut whose cut wait ended 5s ago (T = now - 5), with quiet_at 16 min ago (960s > 600s).
+    let t_cut_end = now() - 5.0;
+    redo(&env, "me.relaunch.queued", |doc| {
+        doc[q::QUIET_AT] = json!(t_cut_end - 960.0);
+        doc[q::QUEUED_AT] = json!(t_cut_end - 1020.0);
+    });
+    redo(&env, "me.helpers.json", |door| {
+        door["phase"] = json!("cut");
+        door["until"] = json!(t_cut_end);
+    });
+
+    // At T + 5s: the word MUST still stand (not taken back) and queued_turn_end MUST type /exit immediately!
+    let said = env.tick();
+    assert!(
+        !said.iter().any(|s| s.contains("took back its word")),
+        "at T+5s past cut end, promise must count from max(quiet_at, door_end), not take back: {said:?}"
+    );
+    assert!(q::promised(&records, "me"), "word must still stand while /exit waits for dialog/exit");
+    assert!(typed(&env), "queued_turn_end must type /exit at T+5s instead of promise_step aborting it: {said:?} {:?}", env.events());
+
+    // While /exit waits for the exit dialog (still < 600s after T), the word STILL stands so ordinary chat stays held.
+    let said2 = env.tick();
+    assert!(!said2.iter().any(|s| s.contains("took back its word")), "word stays standing after /exit typed: {said2:?}");
+    assert!(q::promised(&records, "me"), "promised stays true while exit dialog / turn end finishes");
+
+    // Only if stuck past seats.restart_promise_s (600s) AFTER door_end does promise_step finally take back the word.
+    redo(&env, "me.helpers.json", |door| {
+        door["until"] = json!(now() - 605.0);
+    });
+    let said3 = env.tick();
+    assert!(said3.iter().any(|s| s.contains("took back its word")), "overdue past door_end + bound takes back: {said3:?}");
+    assert!(!q::promised(&records, "me"));
+}
+
+fn devin_fixture(tag: &str, initial: i64, settings: Value) -> (Env, rusqlite::Connection, Arc<std::sync::atomic::AtomicI64>) {
+    let mut env = Env::new(tag, "", true, false, settings);
+    let data = env.root.join("data");
+    fs::create_dir_all(data.join("devin/cli/session_locks")).unwrap();
+    fs::write(data.join("devin/cli/session_locks").join(format!("{SID}.lock")), OLD_PID.to_string()).unwrap();
+    let con = rusqlite::Connection::open(data.join(crate::devinstore::STORE)).unwrap();
+    con.execute_batch(
+        "create table sessions (id text, main_chain_id integer, working_directory text);
+         create table message_nodes (session_id text, node_id integer, parent_node_id integer, chat_message text, created_at integer);",
+    )
+    .unwrap();
+    con.execute("insert into sessions values (?1, 1, '')", [SID]).unwrap();
+    let at = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() as i64 - 60;
+    con.execute(
+        "insert into message_nodes values (?1, 1, null, ?2, ?3)",
+        rusqlite::params![SID, json!({"role": "assistant", "content": "x"}).to_string(), at],
+    )
+    .unwrap();
+    let rec_path = env.root.join("_global/fleetd-front/seats/me.json");
+    let mut rec: Value = serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
+    rec["agent_cmd"] = json!(format!("env XDG_DATA_HOME={} devin", data.display()));
+    fs::write(&rec_path, rec.to_string()).unwrap();
+    let helpers = Arc::new(std::sync::atomic::AtomicI64::new(initial));
+    let count = Arc::clone(&helpers);
+    env.duty.devin_subagents = Some(Arc::new(move |_: &std::path::Path, _: &str, _: Option<f64>| {
+        u64::try_from(count.load(Ordering::SeqCst)).map_err(|_| "sessions.db did not read".to_owned())
+    }));
+    (env, con, helpers)
+}
+
+// danger: stuck: a busy Devin or agy seat's queued restart never opens the helper door, lets new helpers spawn, and waits without bound
+#[test]
+fn a_busy_devin_seat_restarts_through_the_helper_door_and_counts_helpers() {
+    let (mut env, _con, helpers) = devin_fixture(
+        "devin-door",
+        3,
+        json!({"seats.restart_helpers_wait_s": 900.0, "seats.restart_helpers_cut_s": 120.0, "seats.integrator_seat": "lead-a"}),
+    );
+    let seat_told = told(&mut env);
+    let seats = env.root.join("_global/fleetd-front/seats");
+    let knobs = crate::helperdoor::Knobs { wait_s: 900.0, cut_s: 120.0, back_s: 1800.0 };
+
+    let (rc, text) = env.relaunch(&["--why", "memory bound: 23194 message nodes over 20000 (seat.devin_resume_max_nodes)"]);
+    assert!(rc == 0 && env.queued() && env.old_alive() && door_open(&env, "me"), "{rc} {text}");
+    assert!(crate::helperdoor::refusal(&seats, "me", crate::seathooks::DEVIN_SPAWN, now(), knobs).is_some());
+
+    helpers.store(2, Ordering::SeqCst);
+    env.tick();
+    assert!(env.old_alive() && env.queued());
+
+    time_is_up(&env);
+    env.tick();
+    assert!(env.old_alive() && env.queued());
+    assert!(crate::helperdoor::tell(&seats, "me", "devin-sub-1", now()).as_deref().is_some_and(|n| n.contains("Commit")));
+    assert!(crate::helperdoor::tell(&seats, "me", "devin-sub-1", now()).is_none());
+    assert!(seat_told.lock().unwrap().iter().any(|(to, msg)| to == "me" && msg.contains("commit")));
+
+    time_is_up(&env);
+    let said_fire = env.tick();
+    assert!(said_fire.iter().any(|s| s.contains("fired at its turn end")) && !env.queued() && !env.old_alive(), "{said_fire:?}");
+    let line = first_turn(&env);
+    assert!(line.contains("2 of your 3 helper(s)") && line.contains("1 finished") && !line.contains("SendMessage("), "{line}");
+
+    helpers.store(0, Ordering::SeqCst);
+    let new_pid = OLD_PID + 1;
+    let new_proc = env.root.join("proc").join(new_pid.to_string());
+    fs::create_dir_all(&new_proc).unwrap();
+    let mut stat = vec!["S".to_owned(), "1".to_owned()];
+    stat.extend((0..17).map(|_| "0".to_owned()));
+    stat.extend(["60".to_owned(), "0".to_owned(), "0".to_owned()]);
+    fs::write(new_proc.join("stat"), format!("{new_pid} (devin) {}", stat.join(" "))).unwrap();
+    fs::write(env.root.join("data/devin/cli/session_locks").join(format!("{SID}.lock")), new_pid.to_string()).unwrap();
+    {
+        let mut c = env.census.lock().unwrap();
+        c.rows.clear();
+        c.by_seat.clear();
+        c.by_seat.insert("me".into(), vec![new_pid]);
+    }
+    let said_count = env.tick();
+    assert!(
+        said_count.iter().any(|s| s.contains("3 helper(s) before") && s.contains("1 finished") && s.contains("2 cut") && s.contains("0 running after")),
+        "{said_count:?}"
+    );
+    assert!(env.tick().is_empty());
+}
+
+// danger: stuck: a busy agy seat's queued restart never opens the helper door or refuses new invoke_subagent spawns
+#[test]
+fn a_busy_agy_seat_opens_the_helper_door_and_refuses_new_helpers() {
+    use std::sync::atomic::AtomicI64;
+    let mut env = Env::new("agy-door", "", true, true, json!({"seats.restart_helpers_wait_s": 900.0, "seats.restart_helpers_cut_s": 120.0}));
+    let agy_home = env.root.join("agy-home/.gemini/antigravity-cli");
+    fs::create_dir_all(agy_home.join("presence")).unwrap();
+    let transcript = agy_home.join("brain").join(SID).join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, "{}\n").unwrap();
+    let lock_file = agy_home.join("presence").join(format!("{SID}.lock"));
+    fs::write(&lock_file, "").unwrap();
+    let fd_dir = env.root.join("proc").join(OLD_PID.to_string()).join("fd");
+    fs::create_dir_all(&fd_dir).unwrap();
+    std::os::unix::fs::symlink(&lock_file, fd_dir.join("3")).unwrap();
+    let rec_path = env.root.join("_global/fleetd-front/seats/me.json");
+    let mut rec: Value = serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
+    rec["cli"] = json!("agy");
+    rec["agent_cmd"] = json!("agy");
+    rec["config_home"] = json!(agy_home.to_string_lossy());
+    fs::write(&rec_path, rec.to_string()).unwrap();
+    turn_ended(&env);
+
+    let helpers = Arc::new(AtomicI64::new(2));
+    let (count_hc, count_live) = (Arc::clone(&helpers), Arc::clone(&helpers));
+    env.duty.helper_census = Some(crate::atrest::HelperCensus {
+        claude_rows: Arc::new(|_| Ok(Vec::new())),
+        devin_sessions: Arc::new(|_, _, _| Ok(Default::default())),
+        seat_helpers: Arc::new(move |_, _, _| usize::try_from(count_hc.load(Ordering::SeqCst)).map_err(|_| "unread".to_owned())),
+    });
+    env.duty.live_subagents = Some(Arc::new(move |_, _, _| u64::try_from(count_live.load(Ordering::SeqCst)).map_err(|_| "unread".to_owned())));
+    let seats = env.root.join("_global/fleetd-front/seats");
+    let knobs = crate::helperdoor::Knobs { wait_s: 900.0, cut_s: 120.0, back_s: 1800.0 };
+
+    let (rc, text) = env.relaunch(&["--why", "memory bound: 12000 MB over 10000 MB (seats.memory_ceiling_mb)"]);
+    assert!(rc == 0 && env.queued() && env.old_alive() && door_open(&env, "me"), "{rc} {text}");
+    assert!(crate::helperdoor::refusal(&seats, "me", "Agent", now(), knobs).is_some());
+
+    time_is_up(&env);
+    env.tick();
+    assert!(env.old_alive() && env.queued());
+    assert!(crate::helperdoor::tell(&seats, "me", "agy-child-conv-1", now()).as_deref().is_some_and(|n| n.contains("Commit")));
+    assert!(crate::helperdoor::tell(&seats, "me", "agy-child-conv-1", now()).is_none());
+
+    time_is_up(&env);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("fired at its turn end")) && !env.queued() && !env.old_alive(), "{said:?}");
+}
+
+// danger: lost-data: a version-only ask on a vendor seat cuts helpers, or an unreadable helper count is treated as 0
+#[test]
+fn a_vendor_version_only_ask_cuts_no_helper_and_unread_is_never_none() {
+    let (env, _c1, helpers) = devin_fixture("devin-ver-only", 2, json!({"seats.version_restart_days": 0.0}));
+    let (rc, text) = env.relaunch(&["--why", &version_ask()]);
+    assert!(rc == 0 && env.queued() && !door_open(&env, "me") && env.old_alive(), "{rc} {text}");
+    for _ in 0..3 { env.tick(); }
+    assert!(env.queued() && !door_open(&env, "me") && env.old_alive());
+    helpers.store(0, Ordering::SeqCst);
+    assert!(env.tick().iter().any(|s| s.contains("fired at its turn end")));
+
+    let (mut env, _c2, _) = devin_fixture("devin-unread", -1, json!({"seats.restart_helpers_wait_s": 900.0, "seats.restart_helpers_cut_s": 120.0}));
+    let lead_told = told(&mut env);
+    let (rc, text) = env.relaunch(&["--why", "memory bound: 23194 message nodes over 20000 (seat.devin_resume_max_nodes)"]);
+    assert!(rc == 0 && env.queued() && door_open(&env, "me") && env.old_alive(), "{rc} {text}");
+    for _ in 0..3 {
+        time_is_up(&env);
+        env.tick();
+    }
+    assert!(env.queued() && env.old_alive());
+    assert_eq!(lead_told.lock().unwrap().iter().filter(|(to, t)| to == "operator" && t.contains("waits past its bounds")).count(), 1);
+
+    let (env, _c3, _) = devin_fixture("devin-prequeued", 2, json!({"seats.restart_helpers_wait_s": 900.0, "seats.restart_helpers_cut_s": 120.0}));
+    assert_eq!(env.relaunch(&["--why", "memory bound: 23194 message nodes over 20000 (seat.devin_resume_max_nodes)"]).0, 0);
+    fs::remove_file(env.root.join("_global/fleetd-front/seats/me.helpers.json")).unwrap();
+    env.tick();
+    assert!(door_open(&env, "me") && env.old_alive());
+    for _ in 0..2 {
+        time_is_up(&env);
+        env.tick();
+    }
+    assert!(!env.queued() && !env.old_alive());
 }

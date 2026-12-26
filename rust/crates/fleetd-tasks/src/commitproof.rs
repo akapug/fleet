@@ -119,17 +119,11 @@ fn path_stamp(path: &Path) -> FileStamp {
     Some((sec, nsec, len, ino))
 }
 
-const TRUNK_CONFIG_MAX_BYTES: u64 = 64 * 1024;
-
 fn trunk_ref_stamp(git_dir: &Path, common: &Path) -> Option<TrunkRefStamp> {
     let cfg_path = common.join("config");
-    let meta = std::fs::symlink_metadata(&cfg_path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > TRUNK_CONFIG_MAX_BYTES {
-        return None;
-    }
-    // fail-open-allow: unreadable git config declines trunk_ref cache and falls through to git
-    let raw = std::fs::read(&cfg_path).ok()?;
-    if raw.windows(8).any(|w| w.eq_ignore_ascii_case(b"[include")) {
+    // Reuse paused's settled .git/config cache (up to 1 MiB) so warm closes pay zero rchar and
+    // large repos like fleet (~741 KB config) still cache trunk_ref fail-closed against [include.
+    if crate::paused::config_has_include(common) != Some(false) {
         return None;
     }
     Some([
@@ -177,6 +171,55 @@ pub fn path_ref(text: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
 }
 
+const CITE_FIELDS: [&str; 5] = ["title", "next", "criteria", "refs", "touched"];
+/// How deep a cited field's arrays and objects are walked for their strings.
+const CITE_DEPTH: usize = 4;
+
+/// The repo paths a row cites, in field order, each once, at most `max`: each token of its title, next, criteria, refs and
+/// touched (split at whitespace, quotes, brackets and list punctuation) that is a repo path once trailing sentence
+/// punctuation, a `:line` or `:a-b` and a leading `./` are dropped — the ledger's own path rule
+/// ([`path_ref`]: a slash, no scheme, no leading `/` or `~`, a final segment with an
+/// extension), no `.` or `..` step, and ending in one of `suffixes`.
+pub fn cited_paths(row: &Value, suffixes: &[String], max: usize) -> Vec<String> {
+    let mut texts: Vec<&str> = Vec::new();
+    for field in CITE_FIELDS {
+        strings_of(&row[field], &mut texts, 0);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for token in texts.iter().flat_map(|t| t.split(|c: char| c.is_whitespace() || "`'\"()[]{}<>,;|*".contains(c))) {
+        if out.len() >= max {
+            break;
+        }
+        if let Some(path) = cited_path(token, suffixes).filter(|p| !out.contains(p)) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+pub fn strings_of<'a>(v: &'a Value, out: &mut Vec<&'a str>, depth: usize) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(items) if depth < CITE_DEPTH => items.iter().for_each(|x| strings_of(x, out, depth + 1)),
+        Value::Object(m) if depth < CITE_DEPTH => m.values().for_each(|x| strings_of(x, out, depth + 1)),
+        _ => {}
+    }
+}
+
+fn cited_path(token: &str, suffixes: &[String]) -> Option<String> {
+    let mut t = token.trim_end_matches(['.', ':', '!', '?']);
+    if let Some((path, at)) = t.rsplit_once(':') {
+        if !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',') {
+            t = path;
+        }
+    }
+    let t = t.strip_prefix("./").unwrap_or(t);
+    (path_ref(t)
+        && !t.split('/').any(|seg| seg == "." || seg == "..")
+        && suffixes.iter().any(|s| !s.is_empty() && t.ends_with(s.as_str())))
+        .then(|| t.to_owned())
+}
+
 /// The repo-relative path a row's ref names for the commit door, or None when it names none.
 pub(crate) fn named_path(text: &str) -> Option<String> {
     let mut t = text;
@@ -200,6 +243,35 @@ pub(crate) fn named_paths(row: &Row) -> Vec<String> {
         if let Some(path) = named_path(&t) {
             if !out.iter().any(|p| p == &path) {
                 out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// A directory ref specific enough to scope one crate/subdir (`>= 3` clean non-empty segments, no leading `/` or `~`,
+/// no `://`, no `.` or `..`, not a `lane/*` or `key:val` ref, and not already a file path via [`path_ref`]). Delegates
+/// segment checks to [`crate::handoff::names_dir`].
+pub(crate) fn dir_ref(text: &str) -> Option<String> {
+    let raw = text.trim();
+    if raw.is_empty() || raw.starts_with('/') || raw.starts_with('~') || raw.contains("://") || raw.contains(':') {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() || (!raw.ends_with('/') && path_ref(trimmed)) || !crate::handoff::names_dir(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// The repo-relative directory prefixes a row names in its `refs`, in order, each once.
+pub(crate) fn named_dir_prefixes(row: &Row) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in row.get("refs").and_then(Value::as_array).into_iter().flatten() {
+        let Some(t) = r.as_str() else { continue };
+        if let Some(dir) = dir_ref(t) {
+            if !out.iter().any(|d| d == &dir) {
+                out.push(dir);
             }
         }
     }
@@ -387,9 +459,9 @@ fn bound_lane_names(repos: &[Where], row_id: Option<&str>) -> Vec<String> {
     let Some(row_id) = row_id else { return out };
     for at in repos {
         let Some((_, common)) = vcs::common_of(&at.path) else { continue };
-        for (lane, task) in crate::paused::lane_bindings(&common) {
-            if task == row_id && !out.iter().any(|x| x == &lane) {
-                out.push(lane);
+        for (lane, task) in crate::paused::lane_bindings(&common).iter() {
+            if task == row_id && !out.iter().any(|x| x == lane) {
+                out.push(lane.clone());
             }
         }
     }
@@ -409,7 +481,7 @@ fn close_scope(row: &Row) -> (Vec<String>, Vec<String>) {
 /// Declaration only. Whether the repository can actually prove a citation is `commit_proof`'s job.
 pub(crate) fn has_close_scope(row: &Row) -> bool {
     let (paths, lanes) = close_scope(row);
-    !paths.is_empty() || !lanes.is_empty()
+    !paths.is_empty() || !named_dir_prefixes(row).is_empty() || !lanes.is_empty()
 }
 
 /// danger: false-green — a reader takes a close on the project lead's word for a machine proof of the change. What
@@ -448,8 +520,9 @@ fn claim_repos_and_lanes(
             .entry(common.clone())
             .or_insert_with(|| {
                 crate::paused::lane_bindings(&common)
-                    .into_iter()
-                    .filter_map(|(lane, task)| (task == id).then_some(lane))
+                    .iter()
+                    .filter(|(_, task)| task == id)
+                    .map(|(lane, _)| lane.clone())
                     .collect()
             })
             .clone()
@@ -493,8 +566,9 @@ fn claim_repos_and_lanes(
                 .entry(common.clone())
                 .or_insert_with(|| {
                     crate::paused::lane_bindings(&common)
-                        .into_iter()
-                        .filter_map(|(lane, task)| (task == id).then_some(lane))
+                        .iter()
+                        .filter(|(_, task)| task == id)
+                        .map(|(lane, _)| lane.clone())
                         .collect()
                 })
                 .clone();
@@ -788,15 +862,15 @@ pub(crate) fn proved(sha: String, shas: Vec<String>, trunk: String, trunk_sha: S
 /// What can substitute for a path hit? A close never gets the observation's message exception.
 enum Fit<'a> {
     Observation(Option<&'a str>),
-    Close(Vec<String>, Option<&'a str>),
-    UnscopedClose(Vec<String>),
+    Close { lanes: Vec<String>, closer: Option<&'a str>, row_id: Option<&'a str>, observed_shas: Vec<String> },
+    UnscopedClose { lanes: Vec<String>, row_id: Option<&'a str>, observed_shas: Vec<String> },
     // Only for an unscoped proposal or its matching lead confirmation. Still prove trunk ancestry.
     LeadReview,
 }
 
 impl Fit<'_> {
     fn said_by(&self, root: &Path, project: Option<&str>) -> Option<&str> {
-        let Fit::Close(_, Some(closer)) = self else { return None };
+        let Fit::Close { closer: Some(closer), .. } = self else { return None };
         let lead = project.and_then(|key| {
             let policy = fleetd_seats::team::home_policy(root).ok()?;
             fleetd_seats::team::team_of(root, key, &policy).ok().flatten()
@@ -807,16 +881,16 @@ impl Fit<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prove(root: &Path, project: Option<&str>, tokens: &[String], repos: &[Where], paths: &[String], fit: Fit<'_>, git: &Git, file_bytes: usize) -> Result<Option<Value>, String> {
+fn prove(root: &Path, project: Option<&str>, tokens: &[String], repos: &[Where], paths: &[String], dirs: &[String], fit: Fit<'_>, git: &Git, file_bytes: usize) -> Result<Option<Value>, String> {
     let accepted = match &fit {
         Fit::Observation(_) => ACCEPTED,
         Fit::LeadReview => "Each cited commit must be on the trunk; a row without scope needs project lead confirmation.",
-        Fit::Close(..) => "Each cited commit must be on the trunk and touch a path named by the row or be authored on its recorded lane.",
-        Fit::UnscopedClose(_) => "Each cited commit must be on the trunk and touch a path named by the row, be authored on a lane the door's sensors bind to this row, or be a land merge whose second parent was authored on such a lane.",
+        Fit::Close { .. } => "Each cited commit must be on the trunk and touch a path named by the row or be authored on its recorded lane.",
+        Fit::UnscopedClose { .. } => "Each cited commit must be on the trunk and touch a path named by the row, be authored on a lane the door's sensors bind to this row, or be a land merge whose second parent was authored on such a lane.",
     };
     let mut looked: Vec<String> = Vec::new();
     for at in repos {
-        match prove_in(&at.path, root, project, tokens, paths, at.branch.as_deref(), &fit, git, file_bytes) {
+        match prove_in(&at.path, root, project, tokens, paths, dirs, at.branch.as_deref(), &fit, git, file_bytes) {
             Verdict::Ok(record) => return Ok(Some(record)),
             Verdict::Refused(why) => return Err(format!("commit-citation proof: {why}. {accepted}")),
             Verdict::NoObject(why) => looked.push(format!("{} ({why})", at.path.display())),
@@ -849,8 +923,24 @@ enum Verdict {
     NoObject(String),
 }
 
+fn is_ancestor_commit(repo: &Path, sha: &str, tip: &str, git: &Git) -> Result<bool, String> {
+    let ask = || {
+        let anc = git.call(repo, &["merge-base", "--is-ancestor", sha, tip], How { unset: &SELECTION_ENV, ..How::default() });
+        match anc.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(said(&anc)),
+        }
+    };
+    if has_git_bin_override() {
+        ask()
+    } else {
+        fleetd_infra::revlist_cache::is_ancestor(repo, sha, tip, ask)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], paths: &[String], branch: Option<&str>, fit: &Fit<'_>, git: &Git, file_bytes: usize) -> Verdict {
+fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], paths: &[String], dirs: &[String], branch: Option<&str>, fit: &Fit<'_>, git: &Git, file_bytes: usize) -> Verdict {
     let mut shas: Vec<(String, String)> = Vec::new();
     for token in tokens {
         match resolve(repo, token, git) {
@@ -870,24 +960,7 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
     };
     let mut touched: Vec<String> = Vec::new();
     for (token, sha) in &shas {
-        let is_anc = if has_git_bin_override() {
-            let anc = git.call(repo, &["merge-base", "--is-ancestor", sha, &trunk_sha], How { unset: &SELECTION_ENV, ..How::default() });
-            match anc.code {
-                0 => Ok(true),
-                1 => Ok(false),
-                _ => Err(said(&anc)),
-            }
-        } else {
-            fleetd_infra::revlist_cache::is_ancestor(repo, sha, &trunk_sha, || {
-                let anc = git.call(repo, &["merge-base", "--is-ancestor", sha, &trunk_sha], How { unset: &SELECTION_ENV, ..How::default() });
-                match anc.code {
-                    0 => Ok(true),
-                    1 => Ok(false),
-                    _ => Err(said(&anc)),
-                }
-            })
-        };
-        match is_anc {
+        match is_ancestor_commit(repo, sha, &trunk_sha, git) {
             Ok(true) => {}
             Ok(false) => {
                 return Verdict::Refused(format!(
@@ -902,13 +975,15 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
         }
     }
     let mut lane_hits = None;
+    let mut observed_hits: Vec<String> = Vec::new();
     let mut who: Option<String> = None;
     let mut saids: Vec<String> = Vec::new();
-    let strict = matches!(fit, Fit::Close(..));
-    let prove_paths = strict || !paths.is_empty() || matches!(fit, Fit::UnscopedClose(_));
+    let strict = matches!(fit, Fit::Close { .. });
+    let has_path_scope = !paths.is_empty() || !dirs.is_empty();
+    let prove_paths = strict || has_path_scope || matches!(fit, Fit::UnscopedClose { .. });
     if prove_paths {
         for (token, sha) in &shas {
-            let files = if paths.is_empty() {
+            let files = if !has_path_scope {
                 Vec::new()
             } else {
                 match touched_files(repo, sha, strict, git) {
@@ -916,7 +991,14 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                     Err(why) => return Verdict::Refused(why),
                 }
             };
-            let mut hit: Vec<String> = files.iter().filter(|f| paths.iter().any(|p| p == *f)).cloned().collect();
+            let mut hit: Vec<String> = files
+                .iter()
+                .filter(|f| {
+                    paths.iter().any(|p| p == *f)
+                        || dirs.iter().any(|d| f.strip_prefix(d.as_str()).is_some_and(|rest| rest.starts_with('/')))
+                })
+                .cloned()
+                .collect();
             hit.sort();
             hit.dedup();
             if hit.is_empty() {
@@ -933,24 +1015,38 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
             if hit.is_empty() {
                 match fit {
                     Fit::Observation(Some(id)) if message_cites(repo, sha, id, git) => continue,
-                    Fit::Close(ref lanes, _) if !lanes.is_empty() => {
-                        if lane_proof(repo, sha, lanes, &shas, git, &mut lane_hits).is_some() {
+                    Fit::Close { lanes, row_id, observed_shas, .. } => {
+                        if !lanes.is_empty()
+                            && lane_proof(repo, sha, &trunk_sha, lanes, &shas, git, &mut lane_hits).is_some()
+                        {
                             continue;
                         }
-                        return Verdict::Refused(format!(
-                            "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane",
-                            text::repr(token)
-                        ));
-                    }
-                    Fit::UnscopedClose(lanes) if lanes.is_empty() => {
-                        return Verdict::Refused(format!(
-                            "{} cannot prove a close: this row names no usable path or lane",
-                            text::repr(token)
-                        ));
-                    }
-                    Fit::UnscopedClose(lanes) => {
-                        if lane_proof(repo, sha, lanes, &shas, git, &mut lane_hits).is_some() {
+                        if row_id.is_some_and(|id| observed_commit_proof(repo, sha, id, observed_shas, git)) {
+                            observed_hits.push(sha.clone());
                             continue;
+                        }
+                        if !lanes.is_empty() {
+                            return Verdict::Refused(format!(
+                                "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane",
+                                text::repr(token)
+                            ));
+                        }
+                    }
+                    Fit::UnscopedClose { lanes, row_id, observed_shas } => {
+                        if !lanes.is_empty()
+                            && lane_proof(repo, sha, &trunk_sha, lanes, &shas, git, &mut lane_hits).is_some()
+                        {
+                            continue;
+                        }
+                        if row_id.is_some_and(|id| observed_commit_proof(repo, sha, id, observed_shas, git)) {
+                            observed_hits.push(sha.clone());
+                            continue;
+                        }
+                        if lanes.is_empty() {
+                            return Verdict::Refused(format!(
+                                "{} cannot prove a close: this row names no usable path or lane",
+                                text::repr(token)
+                            ));
                         }
                         return Verdict::Refused(format!(
                             "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane",
@@ -959,10 +1055,11 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                     }
                     _ => {}
                 }
+                let scope_names: Vec<&str> = paths.iter().chain(dirs.iter()).map(String::as_str).collect();
                 return Verdict::Refused(format!(
                     "{} touches none of the paths this row names ({}); it changed {}",
                     text::repr(token),
-                    paths.join(", "),
+                    scope_names.join(", "),
                     {
                         let mut f = files.clone();
                         f.sort();
@@ -979,6 +1076,9 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
     let mut record = proved(shas_out[0].clone(), shas_out, trunk_ref, trunk_sha, repo.to_path_buf(), touched);
     if let Some(hits) = lane_hits {
         record["lanes"] = Value::Object(hits);
+    }
+    if !observed_hits.is_empty() {
+        record["observed_shas"] = Value::Array(observed_hits.into_iter().map(Value::from).collect());
     }
     if let Some(who) = who {
         record["said_by"] = Value::from(who);
@@ -1003,9 +1103,89 @@ fn merge_of_lane(repo: &Path, commit: &str, lanes: &[String], git: &Git) -> Opti
     lane_authorship(repo, lanes, &[(tip.clone(), tip.clone())], git).remove(&tip)
 }
 
+/// Matches a landed lane name (`lane/<name>` or `lane/<name>~<digits>`) against this row's bound lane names (`lanes`).
+fn land_lane_matches<'a>(landed: &str, lanes: &'a [String]) -> Option<&'a str> {
+    let bare = bare_lane(landed, true)?;
+    let base = match bare.rsplit_once('~') {
+        Some((prefix, digits)) if !prefix.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => prefix,
+        Some(_) => return None,
+        None => bare.as_str(),
+    };
+    lanes.iter().find(|l| l.as_str() == base).map(String::as_str)
+}
+
+/// Extracts the landed lane name (`lane/<name>[~<digits>]`) from a non-revert land merge commit message.
+fn land_merge_lane_from_message(body: &str) -> Option<String> {
+    if let Some(raw) = body.lines().rev().find_map(|l| l.strip_prefix("Land-Record: ")) {
+        if let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(raw.as_bytes()) {
+            if rec.get("undoes").is_some_and(|v| !v.is_null()) {
+                return None;
+            }
+            return rec
+                .get("change")
+                .and_then(Value::as_str)
+                .filter(|c| bare_lane(c, true).is_some())
+                .map(str::to_owned);
+        }
+    }
+    if is_revert_message(body) {
+        return None;
+    }
+    let subject = body.lines().next().unwrap_or_default().trim();
+    let rest = subject.strip_prefix("land ")?;
+    let tok = rest.split_whitespace().next()?.trim_end_matches(':');
+    bare_lane(tok, true).map(|_| tok.to_owned())
+}
+
+/// Proves `sha` via a land merge commit on trunk whose landed lane matches `lanes` (including `<bound_lane>~<digits>`):
+/// either `sha` itself is that land merge, or `sha` was merged onto trunk as parent #2 / branch commit of that land merge.
+fn land_merge_proof(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], git: &Git) -> Option<String> {
+    if second_parent(repo, sha, git).is_some() {
+        if let Some(msg) = commit_message(repo, sha, git) {
+            if let Some(landed) = land_merge_lane_from_message(&msg) {
+                if let Some(matched) = land_lane_matches(&landed, lanes) {
+                    return Some(format!("lane/{matched}"));
+                }
+            }
+        }
+    }
+    if sha == trunk_sha || lanes.is_empty() {
+        return None;
+    }
+    let range = format!("{sha}..{trunk_sha}");
+    let greps: Vec<String> = lanes.iter().map(|l| format!("--grep=lane/{l}")).collect();
+    let mut args: Vec<&str> = vec!["log", "--first-parent", "--merges", "--ancestry-path", "--fixed-strings"];
+    args.extend(greps.iter().map(String::as_str));
+    args.extend(["--format=%H%x00%P%x00%B%x1e", &range]);
+    let ran = git.call(repo, &args, How { unset: &SELECTION_ENV, raw: true, ..How::default() });
+    if !ran.ok() {
+        return None;
+    }
+    for rec in ran.out.split('\x1e') {
+        let rec = rec.trim_start_matches('\n');
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.splitn(3, '\0');
+        let (_merge_sha, Some(parents), Some(body)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let mut ps = parents.split_whitespace();
+        let (Some(p1), Some(p2)) = (ps.next(), ps.next()) else { continue };
+        let Some(landed) = land_merge_lane_from_message(body) else { continue };
+        let Some(matched) = land_lane_matches(&landed, lanes) else { continue };
+        let merged_here = p2 == sha
+            || (is_ancestor_commit(repo, sha, p2, git) == Ok(true)
+                && is_ancestor_commit(repo, sha, p1, git) == Ok(false));
+        if merged_here {
+            return Some(format!("lane/{matched}"));
+        }
+    }
+    None
+}
+
 fn lane_proof(
     repo: &Path,
     sha: &str,
+    trunk_sha: &str,
     lanes: &[String],
     shas: &[(String, String)],
     git: &Git,
@@ -1015,10 +1195,14 @@ fn lane_proof(
     if let Some(lane) = hits.get(sha).and_then(Value::as_str) {
         return Some(lane.to_owned());
     }
-    let lane = merge_of_lane(repo, sha, lanes, git)?;
-    let name = lane.as_str().unwrap_or_default().to_owned();
-    hits.insert(sha.to_owned(), lane);
-    Some(name)
+    if let Some(lane) = merge_of_lane(repo, sha, lanes, git) {
+        let name = lane.as_str().unwrap_or_default().to_owned();
+        hits.insert(sha.to_owned(), lane);
+        return Some(name);
+    }
+    let matched = land_merge_proof(repo, sha, trunk_sha, lanes, git)?;
+    hits.insert(sha.to_owned(), Value::from(matched.clone()));
+    Some(matched)
 }
 
 /// As in Repo::reflog_biography, use the branch's own authorship events, not its ancestry. A branch created at a
@@ -1046,7 +1230,7 @@ fn lane_authorship(repo: &Path, lanes: &[String], shas: &[(String, String)], git
     hits
 }
 
-fn resolve(repo: &Path, token: &str, git: &Git) -> Result<String, String> {
+pub(crate) fn resolve(repo: &Path, token: &str, git: &Git) -> Result<String, String> {
     let spec = format!("{token}^{{commit}}");
     let ran = git.call(repo, &["rev-parse", "--verify", "-q", &spec], How { unset: &SELECTION_ENV, ..How::default() });
     let sha = ran.out.trim();
@@ -1250,6 +1434,194 @@ fn message_cites(repo: &Path, sha: &str, row_id: &str, git: &Git) -> bool {
     })
 }
 
+fn is_tok_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '/' | '_' | '-')
+}
+
+fn is_task_token(tok: &str) -> bool {
+    tok.strip_prefix("task/").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn after_last(s: &str, pred: impl Fn(char) -> bool) -> usize {
+    s.rfind(pred).map_or(0, |i| i + s[i..].chars().next().map_or(0, char::len_utf8))
+}
+
+fn is_revert_message(message: &str) -> bool {
+    let subject = message.lines().next().unwrap_or_default().trim();
+    if subject.starts_with("Reapply ") || subject.starts_with("Revert \"Revert ") {
+        return false;
+    }
+    if let Some(raw) = message.lines().rev().find_map(|l| l.strip_prefix("Land-Record: ")) {
+        if let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(raw.as_bytes()) {
+            return rec.get("undoes").is_some_and(|v| !v.is_null());
+        }
+    }
+    let revert_subject = subject.starts_with("Revert ") || subject.starts_with("take out ") || subject.starts_with("take out:");
+    revert_subject && message.lines().any(|l| l.starts_with("This reverts commit "))
+}
+
+fn paren_attributes_row(inner: &str, row_id: &str) -> bool {
+    if inner.strip_prefix(row_id).is_some_and(|rest| rest.chars().next().is_none_or(|c| !is_tok_char(c))) {
+        return true;
+    }
+    for tok in inner.split(|c: char| matches!(c, ',' | '+' | '&') || c.is_whitespace()).filter(|t| !t.is_empty()) {
+        if tok == row_id {
+            return true;
+        }
+        if !is_task_token(tok) && !tok.eq_ignore_ascii_case("and") {
+            return false;
+        }
+    }
+    false
+}
+
+fn line_keyword_attributes(before: &str) -> bool {
+    let mut s = before.trim_end();
+    loop {
+        let trimmed_sep = s.trim_end_matches(|c: char| matches!(c, ',' | '+' | '&') || c.is_whitespace());
+        let cand = trimmed_sep
+            .strip_suffix("and")
+            .filter(|r| r.chars().next_back().is_none_or(|c| !c.is_alphanumeric()))
+            .unwrap_or(trimmed_sep)
+            .trim_end();
+        let word_start = after_last(cand, |c| !is_tok_char(c));
+        let last = &cand[word_start..];
+        if cand != s && is_task_token(last) {
+            s = cand[..word_start].trim_end();
+            continue;
+        }
+        break;
+    }
+    let had_colon = s.ends_with(':');
+    let kw_end = s.trim_end_matches(':').trim_end();
+    let kw_start = after_last(kw_end, |c| !c.is_ascii_alphabetic());
+    let kw = kw_end[kw_start..].to_ascii_lowercase();
+    let pre_kw = kw_end[..kw_start].trim_end();
+    let boundary = pre_kw.is_empty() || pre_kw.ends_with([':', ';', ',', '.', '(', '[', '-', '—', '/']);
+    if !boundary {
+        return false;
+    }
+    match kw.as_str() {
+        "fix" | "fixes" | "fixed" | "close" | "closes" | "closed" | "resolve" | "resolves" | "resolved"
+        | "cure" | "cures" | "cured" | "complete" | "completes" | "completed" | "address" | "addresses"
+        | "addressed" | "implement" | "implements" | "implemented" | "finish" | "finishes" | "finished" => true,
+        "task" => had_colon,
+        _ => false,
+    }
+}
+
+/// Whether `text` genuinely attributes the commit to `row_id` (`(task/N)`, `task/N:`, `Fixes/Closes task/N`, etc.)
+/// rather than mentioning `row_id` only in passing (`see task/N`, `cf. task/N`, `per task/N`, `like task/N`, `after task/N`).
+pub(crate) fn message_attributes(text: &str, row_id: &str) -> bool {
+    if row_id.is_empty() || is_revert_message(text) {
+        return false;
+    }
+    let mut first_nonempty = true;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_subject = first_nonempty;
+        first_nonempty = false;
+        if is_subject {
+            if trimmed
+                .strip_prefix(row_id)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with(" -") || rest.starts_with(" —"))
+            {
+                return true;
+            }
+            if trimmed
+                .strip_prefix('[')
+                .and_then(|r| r.strip_prefix(row_id))
+                .is_some_and(|r| r.starts_with(']'))
+            {
+                return true;
+            }
+            let mut rest = trimmed;
+            while let Some(open) = rest.find('(') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find(')') else { break };
+                if paren_attributes_row(after[..close].trim(), row_id) {
+                    return true;
+                }
+                rest = &after[close + 1..];
+            }
+        }
+        for (start, _) in line.match_indices(row_id) {
+            let end = start + row_id.len();
+            let left_ok = line[..start].chars().next_back().is_none_or(|c| !is_tok_char(c));
+            let right_ok = line[end..].chars().next().is_none_or(|c| !is_tok_char(c));
+            if left_ok && right_ok && line_keyword_attributes(&line[..start]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Recorded commit SHAs from `row.observed` when `rank == "measured"` and not a revert observation.
+fn observed_measured_shas(row: &Row) -> Vec<String> {
+    let Some(obs) = row.get("observed").and_then(Value::as_object) else { return Vec::new() };
+    if obs.get("rank").and_then(Value::as_str) != Some("measured") {
+        return Vec::new();
+    }
+    let evidence = obs.get("evidence").and_then(Value::as_str).unwrap_or("");
+    if crate::verbs::close::reverted("measured", evidence) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let t = raw.trim();
+        if full_sha(t) && !out.iter().any(|s: &String| s == t) {
+            out.push(t.to_owned());
+        }
+    };
+    match obs.get("commit") {
+        Some(Value::String(s)) => push(s),
+        Some(Value::Object(commit)) => {
+            if let Some(s) = commit.get("sha").and_then(Value::as_str) {
+                push(s);
+            }
+            if let Some(s) = commit.get("trunk_sha").and_then(Value::as_str) {
+                push(s);
+            }
+            if let Some(arr) = commit.get("shas").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        push(s);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Accepts `sha` (already verified on trunk) when `observed_shas` recorded `sha` (or its merged tip) AND `sha`
+/// (or the tip commit it merged) genuinely attributes to `row_id`.
+fn observed_commit_proof(repo: &Path, sha: &str, row_id: &str, observed_shas: &[String], git: &Git) -> bool {
+    if observed_shas.is_empty() {
+        return false;
+    }
+    let tip = second_parent(repo, sha, git);
+    let recorded = observed_shas.iter().any(|s| s == sha)
+        || tip.as_deref().is_some_and(|p2| observed_shas.iter().any(|s| s == p2));
+    if !recorded {
+        return false;
+    }
+    let Some(msg) = commit_message(repo, sha, git) else { return false };
+    if is_revert_message(&msg) {
+        return false;
+    }
+    if message_attributes(&msg, row_id) {
+        return true;
+    }
+    tip.and_then(|p2| commit_message(repo, &p2, git))
+        .is_some_and(|tip_msg| message_attributes(&tip_msg, row_id))
+}
+
 fn message_cites_file_line(repo: &Path, sha: &str, git: &Git) -> Option<String> {
     let text = commit_message(repo, sha, git)?;
     text.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-' || c == '.' || c == ':'))
@@ -1314,6 +1686,8 @@ pub(crate) fn commit_proof(
     let project = tagged_project(row);
     let fab_home = fab_home_for(root, &st.union_fab_home);
     let (row_paths, row_lanes) = close_scope(row);
+    let row_dirs = named_dir_prefixes(row);
+    let row_id = row.get("id").and_then(Value::as_str);
     let (repos, registry_unread) = project_repos(
         root,
         &fab_home,
@@ -1324,23 +1698,25 @@ pub(crate) fn commit_proof(
         &st.claims_file,
         &st.commit_proof_lane_repos,
     );
-    let (paths, fit) = match purpose {
-        Purpose::Observation => (row_paths, Fit::Observation(row.get("id").and_then(Value::as_str))),
+    let (paths, dirs, fit) = match purpose {
+        Purpose::Observation => (row_paths, row_dirs, Fit::Observation(row_id)),
         Purpose::Close | Purpose::LeadReview => {
             let mut lanes = row_lanes;
-            for name in bound_lane_names(&repos, row.get("id").and_then(Value::as_str)) {
+            for name in bound_lane_names(&repos, row_id) {
                 if !lanes.iter().any(|x| x == &name) {
                     lanes.push(name);
                 }
             }
             lanes.retain(|l| crate::gitfiles::refname_ok(format!("refs/heads/lane/{l}").as_bytes()));
+            let observed_shas = observed_measured_shas(row);
+            let no_path_scope = row_paths.is_empty() && row_dirs.is_empty();
             let fit = match purpose {
-                Purpose::LeadReview if row_paths.is_empty() && lanes.is_empty() => Fit::LeadReview,
-                // A close on a row that names no path of its own: the bound lanes carry the proof.
-                Purpose::Close if row_paths.is_empty() => Fit::UnscopedClose(lanes),
-                _ => Fit::Close(lanes, by),
+                Purpose::LeadReview if no_path_scope && lanes.is_empty() => Fit::LeadReview,
+                // A close on a row that names no path of its own: the bound lanes (or trusted observed.commit) carry the proof.
+                Purpose::Close if no_path_scope => Fit::UnscopedClose { lanes, row_id, observed_shas },
+                _ => Fit::Close { lanes, closer: by, row_id, observed_shas },
             };
-            (row_paths, fit)
+            (row_paths, row_dirs, fit)
         }
     };
     if let Some(dir) = override_repo
@@ -1348,11 +1724,11 @@ pub(crate) fn commit_proof(
         .filter(|d| !d.is_empty())
         .and_then(|d| normalize_checkout(PathBuf::from(d)))
     {
-        if let Verdict::Ok(record) = prove_in(&dir, root, project.as_deref(), &tokens, &paths, None, &fit, git, st.board.git_file_bytes) {
+        if let Verdict::Ok(record) = prove_in(&dir, root, project.as_deref(), &tokens, &paths, &dirs, None, &fit, git, st.board.git_file_bytes) {
             return Ok(Some(record));
         }
     }
-    match prove(root, project.as_deref(), &tokens, &repos, &paths, fit, git, st.board.git_file_bytes) {
+    match prove(root, project.as_deref(), &tokens, &repos, &paths, &dirs, fit, git, st.board.git_file_bytes) {
         Ok(proof) => Ok(proof),
         Err(why) => {
             let mut why = why;
@@ -1712,7 +2088,7 @@ mod close_tests {
         assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
         assert!(repo.check(&miss, &other, true).unwrap().is_some());
         // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`).
-        assert!(named_paths(&row(&["claimed:fleet-demobc"])).is_empty());
+        assert!(named_paths(&row(&["claimed:fleet-demodc"])).is_empty());
         assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
         assert_eq!(named_paths(&row(&["src/a.rs:88"])), vec!["src/a.rs".to_owned()]);
     }
@@ -1837,6 +2213,85 @@ mod close_tests {
         repo.git(&["merge", "-q", "--no-ff", "-m", "land lane/fix", "lane/fix"]);
         let land = repo.git(&["rev-parse", "HEAD"]);
         assert!(repo.check(&lanes_only(&["lane/first"]), &land, true).unwrap_err().contains("no named path hit"));
+    }
+
+    /// danger: refusal: without these 3 true + 3 planted false checks, honest closes on observed.commit, crate dir
+    /// prefixes, or ~N re-entered lanes either refuse wrongly or open false-green holes on passing mentions / wide dirs / other lanes.
+    #[test]
+    fn honest_closes_prove_observed_dir_prefix_and_reentered_lane_and_refuse_planted_false_cases() {
+        let repo = Checkout::new("honestclose");
+        repo.change("src/base.rs", "base");
+
+        // 1. Trusted `observed.commit` on trunk with genuine attribution vs passing mentions.
+        let obs_attr = repo.change("src/other.rs", "fix(hooks): handle record");
+        repo.git(&["checkout", "-qb", "tmp-obs"]);
+        let obs_tip = repo.change("src/obs_tip.rs", "fix(hooks): close edge\n\nCloses task/24220");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "land lane/obs-tip", "tmp-obs"]);
+        let obs_merge = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["branch", "-D", "tmp-obs"]);
+        let obs_row = |rank: &str, sha: &str, trunk_sha: &str| {
+            Row::from_iter([
+                ("id".to_owned(), json!("task/24220")),
+                ("refs".to_owned(), json!(["src/unrelated.rs"])),
+                ("observed".to_owned(), json!({
+                    "rank": rank, "by": "trunk-meter",
+                    "evidence": format!("trunk: commit {sha} reached origin/main and its message names task/24220"),
+                    "commit": {"sha": sha, "shas": [sha], "trunk_sha": trunk_sha}
+                })),
+            ])
+        };
+        assert!(repo.check(&obs_row("measured", &obs_attr, &obs_merge), &obs_attr, true).unwrap().is_some());
+        assert!(repo.check(&obs_row("measured", &obs_tip, &obs_merge), &obs_merge, true).unwrap().is_some());
+        assert!(repo.check(&obs_row("told", &obs_attr, &obs_merge), &obs_attr, true).is_err());
+        for passing in [
+            "refactor foo (see task/24220)",
+            "unrelated change; see task/24220",
+            "cf. task/24220",
+            "per task/24220",
+            "like task/24220",
+            "after task/24220",
+        ] {
+            let pass_sha = repo.change("src/other.rs", passing);
+            assert!(repo.check(&obs_row("measured", &pass_sha, &pass_sha), &pass_sha, true).is_err(), "{passing}");
+        }
+
+        // 2. Directory `refs` prefix matching (>=3 segments) vs overly-wide folder refs.
+        fs::create_dir_all(repo.0.join("rust/crates/fleetd-planner/src")).unwrap();
+        let dir_hit = repo.change("rust/crates/fleetd-planner/src/board.rs", "fix planner board");
+        let scoped_dir = Row::from_iter([
+            ("id".to_owned(), json!("task/25161")),
+            ("refs".to_owned(), json!(["rust/crates/fleetd-planner/src"])),
+        ]);
+        assert!(has_close_scope(&scoped_dir));
+        let rec = repo.check(&scoped_dir, &dir_hit, true).unwrap().unwrap();
+        assert_eq!(rec["paths"], json!(["rust/crates/fleetd-planner/src/board.rs"]));
+        for wide in ["rust/crates", "rust", "go", "src"] {
+            let r = Row::from_iter([("id".to_owned(), json!("task/25161")), ("refs".to_owned(), json!([wide]))]);
+            assert!(!has_close_scope(&r), "{wide}");
+            assert!(repo.check(&r, &dir_hit, true).is_err(), "{wide}");
+            let r2 = Row::from_iter([("id".to_owned(), json!("task/25161")), ("refs".to_owned(), json!([wide, "src/unrelated.rs"]))]);
+            assert!(repo.check(&r2, &dir_hit, true).is_err(), "{wide} + untouched file");
+        }
+
+        // 3. Re-entry `~N` suffix on bound lanes (merge + merged tip) vs someone else's `~3` lane.
+        let land_as = |tmp: &str, file: &str, change: &str| -> (String, String) {
+            repo.git(&["checkout", "-qb", tmp]);
+            let tip = repo.change(file, change);
+            repo.git(&["checkout", "-q", "main"]);
+            let msg = format!("land {change}\n\nLand-Record: {}", json!({"change": change, "author": "seat", "undoes": null}));
+            repo.git(&["merge", "-q", "--no-ff", "-m", &msg, tmp]);
+            let merge = repo.git(&["rev-parse", "HEAD"]);
+            repo.git(&["branch", "-D", tmp]);
+            (merge, tip)
+        };
+        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demodc-task-15033~3");
+        let (other_merge, other_tip) = land_as("tmp-other", "src/other2.rs", "lane/other-seat-work~3");
+        let lane_row = lanes_only(&["lane/helper-fleet-demodc-task-15033"]);
+        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demodc-task-15033");
+        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demodc-task-15033");
+        assert!(repo.check(&lane_row, &other_merge, true).is_err());
+        assert!(repo.check(&lane_row, &other_tip, true).is_err());
     }
 }
 

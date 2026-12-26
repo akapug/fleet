@@ -25,17 +25,26 @@ impl OwnCores {
         Self { max: read("job.own_cores_max", DEFAULT_OWN_CORES_MAX), wait_s: read("job.own_cores_wait_s", DEFAULT_OWN_CORES_WAIT_S) }
     }
 
-    /// The run script's words, from the hub's (INTERNAL_OWN_CORES_ENV): `_OWN_N` (empty for a job that has no door), `_OWN_MAX`,
+    /// The run script's words, from the hub's (INTERNAL_OWN_CORES_ENV, hub_word): `_OWN_N` (empty for a job that has no door), `_OWN_BOOK`, `_OWN_MAX`,
     /// `_OWN_WAIT` and `_OWN_LOOK`: how long a word waits at a door nobody reads, as long as a test waits for its cores (0: the default).
     pub(crate) fn run_words(&self, hub: Option<&String>) -> String {
-        let cores = hub.and_then(|n| n.parse::<u32>().ok()).map_or(String::new(), |n| n.to_string());
+        let (cores, book) = hub.map_or(("", ""), |w| w.split_once(':').unwrap_or((w, "")));
+        let cores = cores.parse::<u32>().map_or(String::new(), |n| n.to_string());
+        let book = if book.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') { book } else { "" };
         let look = if self.wait_s == 0 { DEFAULT_OWN_CORES_WAIT_S } else { self.wait_s };
-        format!("_OWN_N={cores}\n_OWN_MAX={}\n_OWN_WAIT={}\n_OWN_LOOK={look}\n", self.max, self.wait_s)
+        format!("_OWN_N={cores}\n_OWN_BOOK={book}\n_OWN_MAX={}\n_OWN_WAIT={}\n_OWN_LOOK={look}\n", self.max, self.wait_s)
     }
 }
 
+/// The hub's word to the run script: the cores its timing tests may take alone, and after a colon the booking it names.
+pub(crate) fn hub_word(cores: Option<u32>, booking: Option<&str>) -> Option<String> {
+    let n = cores.map_or(String::new(), |n| n.to_string());
+    booking.map(|b| format!("{n}:{b}")).or(cores.is_some().then_some(n))
+}
+
 /// After GATE_HOLD_SH and DOOR_SH, whose `_gh_dir`, `_gh_cpus` and `_fab_room_dir` it uses. A hold is the file
-/// `$_LOG/own/<attempt>:<id>`, "<CPU list> <start in microseconds>"; every reader and writer has gate-hold.lock.
+/// `$_LOG/own/<attempt>:<id>`, "<CPU list> <start in microseconds>", a booking's then its last second and its CPUs' busy time as it began; every reader and writer has gate-hold.lock.
+/// A job that names a booking (`$_LOG/<attempt>.booked`) runs on that booking's fixed CPUs alone while they are held.
 /// `_own_apply` derives every unit's CPUs from the holds alone and looks at every unit each time, so whatever a lost or
 /// refused give left is gone after the next one.
 pub(crate) const OWN_CORES_SH: &str = r#"
@@ -55,17 +64,19 @@ _own_holds() { # $1 a finishing gate's att: drops the holds of ended gates; _OH[
   local sd f a l; sd=$(_gh_dir "$SLICE"); _OH=()
   for f in "$_LOG"/own/*; do
     [ -e "$f" ] || continue; a=${f##*/}; a=${a%:*}
-    if [ "$a" = "$1" ] || [ -e "$_LOG/$a.exit" ] || [ -e "$_LOG/$a.orphaned" ] || [ ! -d "$sd/fab-$a.scope" ]; then rm -f -- "$f"; continue; fi
+    if [[ "$a" = book-* ]]; then read -r _ _ l _ < "$f"; [ "${l:-0}" -gt "$EPOCHSECONDS" ] || { rm -f -- "$f"; continue; }
+    elif [ "$a" = "$1" ] || [ -e "$_LOG/$a.exit" ] || [ -e "$_LOG/$a.orphaned" ] || [ ! -d "$sd/fab-$a.scope" ]; then rm -f -- "$f"; continue; fi
     read -r l _ < "$f"; _own_expand "$l"; for l in "${_OE[@]}"; do _OH[$l]=$a; done
   done
 }
 _own_apply() { # $1 a finishing gate's att. Under gate-hold.lock: each unit here runs on every CPU no other gate's test holds
   [ -d "$_LOG/own" ] || return 0
-  local sd d u a c want now n full rc=0; local -A _OH; local -a all keep
+  local sd d u a b c want now n full rc=0; local -A _OH; local -a all keep
   sd=$(_gh_dir "$SLICE"); _own_holds "$1"; _own_expand "$(_gh_cpus)"; all=("${_OE[@]}"); _own_fold "${all[@]}"; full=$_OF
   for d in "$sd/${SLICE%.slice}-ordinary.slice" "$sd"/fab-*.scope; do
     u=${d##*/}; a=; case "$u" in *.scope) [ -d "$d" ] || continue; a=${u#fab-}; a=${a%.scope};; *) [ -n "$ISO" ] || [ -d "$d" ] || continue;; esac
-    keep=(); n=0; for c in "${all[@]}"; do if [ -n "${_OH[$c]:-}" ] && [ "${_OH[$c]}" != "$a" ]; then n=1; else keep+=("$c"); fi; done
+    b=; { [ -z "$a" ] || read -r b < "$_LOG/$a.booked"; } 2>/dev/null; [ -n "$b" ] && [ -e "$_LOG/own/book-$b:0" ] || b=
+    keep=(); n=0; for c in "${all[@]}"; do if [ "${b:+book-$b}" != "${_OH[$c]:-}" ] && { [ -n "$b" ] || [ "${_OH[$c]}" != "$a" ]; }; then n=1; else keep+=("$c"); fi; done
     want=; [ "$n" = 0 ] || { _own_fold "${keep[@]}"; want=$_OF; }
     now=; [ ! -r "$d/cpuset.cpus" ] || read -r now < "$d/cpuset.cpus"
     [ "$n" = 1 ] || [ -z "$now" ] || want=$full  # by name: told an empty list, systemd 257 leaves the old one in a running cgroup
@@ -80,6 +91,12 @@ _own_apply() { # $1 a finishing gate's att. Under gate-hold.lock: each unit here
   done
   return "$rc"
 }
+_own_booked() { # a job that names a booking: _OF the fixed CPUs it runs on, or nothing while the booking holds none
+  _OF=; [ -n "${_OWN_BOOK:-}" ] || return 0
+  printf '%s\n' "$_OWN_BOOK" > "$_LOG/$ATT.booked"
+  _own_lock; _own_holds ""; { read -r _OF _ < "$_LOG/own/book-$_OWN_BOOK:0"; } 2>/dev/null; exec 9>&-
+  if [ -n "$_OF" ]; then echo "fabd-node: this job runs on CPUs $_OF alone, the fixed cores of its booking $_OWN_BOOK"; fi
+}
 _own_theirs() { # _OT[cpu]=1 for each CPU of `all` another slice is bound to; one that may run on all of them keeps none
   local f v c; local -A has; _OT=()
   for f in "${FAB_CGROUP_ROOT:-/sys/fs/cgroup}"/{,user.slice/user-*.slice/user@*.service/}*.slice/cpuset.cpus; do
@@ -88,29 +105,38 @@ _own_theirs() { # _OT[cpu]=1 for each CPU of `all` another slice is bound to; on
     for c in "${all[@]}"; do [ -n "${has[$c]:-}" ] || { for c in "${_OE[@]}"; do _OT[$c]=1; done; break; }; done
   done
 }
-_own_busy() { # $1 why not now: _OS, and the place in line of a test that will ask again (_own_take's own id, my_ts, now, prio)
-  if [ "$again" = 1 ]; then printf '%s %s %s\n' "$prio" "$my_ts" "$now" > "$mine"; else rm -f -- "$mine"; fi
-  _OS="busy $1"
+_own_can() { # the manager's own list: a slice's names cpuset only while some unit in it asks for one
+  case " $(cat "${1%%.service/*}.service/cgroup.controllers" 2>/dev/null) " in *' cpuset '*) ;; *) return 1;; esac
 }
-_own_take() { # $1 id, $2 want_wait (1 if caller will retry on busy): _OS "cpus LIST", "busy WHY", or "none WHY"
-  local sd c s held=0 tot=0 n=0 now prio=1 my_ts w f a wp wf wl ahead=0 theirs=0 again=${2:-0} mine="$_LOG/own-wait/$ATT:$1"; local -A _OH _OT have; local -a all pick
-  [ "$_OWN_N" -gt 0 ] || { _OS="none its kind holds none (job.kinds timed-test own_cores 0)"; return; }
-  sd=$(_gh_dir "$SLICE")
-  # The manager's own list: a slice's names cpuset only while some unit in it asks for one.
-  case " $(cat "${sd%%.service/*}.service/cgroup.controllers" 2>/dev/null) " in *' cpuset '*) ;; *) _OS="none this node hands fab's login no cpuset controller"; return;; esac
-  mkdir -p "$_LOG/own" "$_LOG/own-wait" 2>/dev/null; _own_holds ""
-  if [ -r "$_LOG/own/$ATT:$1" ]; then read -r s _ < "$_LOG/own/$ATT:$1"; rm -f -- "$mine"; _OS="cpus $s"; return; fi
-  _own_expand "$(_gh_cpus)"; all=("${_OE[@]}"); _own_theirs
+_own_pick() { # $1 whole cores wanted, or with $2=cpus as many as cover $1 CPUs, the highest first: pick their CPUs, n how many
+  # cores; tot the cores here that no booking holds, held those timing tests hold, theirs those another slice is bound to.
+  # all, _OH and _OT are read already
+  local c s got=0; local -A have
   for c in "${all[@]}"; do have[$c]=1; done
   for ((c = ${#all[@]} - 1; c >= 0; c--)); do
     s=; read -r s < "${FABD_SYS_CPU:-/sys/devices/system/cpu}/cpu${all[c]}/topology/thread_siblings_list"; _own_expand "${s:-${all[c]}}"
     [ "${_OE[0]}" = "${all[c]}" ] || continue  # one look per physical core, at its first thread
     for s in "${_OE[@]}"; do [ -n "${have[$s]:-}" ] || continue 2; done
+    [[ "${_OH[${all[c]}]:-}" != book-* ]] || continue
     tot=$((tot + 1))
     if [ -n "${_OH[${all[c]}]:-}" ]; then held=$((held + 1)); continue; fi
     for s in "${_OE[@]}"; do [ -z "${_OT[$s]:-}" ] || { theirs=$((theirs + 1)); continue 2; }; done
-    [ "$n" -ge "$_OWN_N" ] || { n=$((n + 1)); pick+=("${_OE[@]}"); }
+    [ "$got" -ge "$1" ] || { n=$((n + 1)); pick+=("${_OE[@]}"); [ "${2:-}" = cpus ] && got=${#pick[@]} || got=$n; }
   done
+}
+_own_busy() { # $1 why not now: _OS, and the place in line of a test that will ask again (_own_take's own id, my_ts, now, prio)
+  if [ "$again" = 1 ]; then printf '%s %s %s\n' "$prio" "$my_ts" "$now" > "$mine"; else rm -f -- "$mine"; fi
+  _OS="busy $1"
+}
+_own_take() { # $1 id, $2 want_wait (1 if caller will retry on busy): _OS "cpus LIST", "busy WHY", or "none WHY"
+  local sd s held=0 tot=0 n=0 now prio=1 my_ts w f a wp wf wl ahead=0 theirs=0 again=${2:-0} mine="$_LOG/own-wait/$ATT:$1"; local -A _OH _OT; local -a all pick
+  [ "$_OWN_N" -gt 0 ] || { _OS="none its kind holds none (job.kinds timed-test own_cores 0)"; return; }
+  [ -z "${_OWN_BOOK:-}" ] || [ ! -e "$_LOG/own/book-$_OWN_BOOK:0" ] || { _OS="none this job runs on its booking's fixed cores"; return; }
+  sd=$(_gh_dir "$SLICE")
+  _own_can "$sd" || { _OS="none this node hands fab's login no cpuset controller"; return; }
+  mkdir -p "$_LOG/own" "$_LOG/own-wait" 2>/dev/null; _own_holds ""
+  if [ -r "$_LOG/own/$ATT:$1" ]; then read -r s _ < "$_LOG/own/$ATT:$1"; rm -f -- "$mine"; _OS="cpus $s"; return; fi
+  _own_expand "$(_gh_cpus)"; all=("${_OE[@]}"); _own_theirs; _own_pick "$_OWN_N"
   if [ "$_OWN_N" -ge "$tot" ]; then rm -f -- "$mine"; _OS="none taking $_OWN_N core(s) would leave none of $tot for the node"; return; fi
   now=${EPOCHREALTIME/[.,]/}; [ -z "$GATE" ] || prio=0; my_ts=$now
   if [ -r "$mine" ]; then read -r _ my_ts _ < "$mine"; [ -n "$my_ts" ] || my_ts=$now; fi
@@ -132,7 +158,7 @@ _own_take() { # $1 id, $2 want_wait (1 if caller will retry on busy): _OS "cpus 
   if _own_apply ""; then _OS="cpus $s"; else rm -f -- "$_LOG/own/$ATT:$1"; _own_apply ""; _OS="none systemd did not put the other jobs' AllowedCPUs in force (does the user manager need a daemon-reexec?)"; fi
 }
 _own_give() { # $1 id, $2 the milliseconds of CPU it used, $3 of wall (what a step that got no cores is told by)
-  local l t; read -r l t < "$_LOG/own/$ATT:$1" 2>/dev/null || { [ "$3" -le 0 ] || _own_did timed-test "$3" 0 "$2"; return 0; }
+  local l t; { read -r l t < "$_LOG/own/$ATT:$1"; } 2>/dev/null || { [ "$3" -le 0 ] || _own_did timed-test "$3" 0 "$2"; return 0; }
   rm -f -- "$_LOG/own/$ATT:$1"
   _own_apply "" || echo "fabd-node: NOTE: own cores: not every job here is back on CPUs $l yet; the jobs here look again within $_OWN_LOOK s"
   t=$(( (${EPOCHREALTIME/[.,]/} - t) / 1000 )); _own_expand "$l"
@@ -232,6 +258,45 @@ _own_end() { # the payload is over: no door, and none of its holds
     END { for (i = 1; i <= k; i++) printf "%s%s:%d:%.0f:%.0f:%.0f", (i > 1 ? "," : ""), o[i], n[o[i]], w[o[i]], h[o[i]], u[o[i]] }' "$_LOG/$ATT.kinds")
   printf '%s\n' "$s" > "$_LOG/$ATT.kinds"
 }
+"#;
+
+/// The hub's side of a booking's fixed cores, after GATE_HOLD_SH and OWN_CORES_SH: `take KEY CORES UNTIL ISO SLICE` answers
+/// "BOOKED LIST" (asked again, the same list) or "NOT BOOKED WHY" and changes nothing; `give KEY 0 0 ISO SLICE` answers
+/// "GAVE LIST HELD_MS USED_MS", what they cost and how much of it anybody used, or "GAVE" where it finds none.
+pub(crate) const BOOK_CORES_SH: &str = r#"
+ACT="$1"; ATT="book-$2"; N="$3"; UNTIL="$4"; ISO="$5"; SLICE="$6"; _LOG="$HOME/fab/logs"; _OWN_LOOK=60; umask 077
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
+case "$2" in ''|*[!A-Za-z0-9_-]*) exit 2;; esac; case "$N$UNTIL" in ''|*[!0-9]*) exit 2;; esac
+_book_busy() { # $1 a CPU list: the milliseconds its CPUs were busy since the boot
+  _own_expand "$1"; awk -v l=" ${_OE[*]} " -v hz="$(getconf CLK_TCK)" '/^cpu[0-9]/ && index(l, " " substr($1, 4) " ") { b += $2 + $3 + $4 + $7 + $8 + $9 } END { printf "%.0f", b * 1000 / hz }' "${FABD_PROC_ROOT:-/proc}/stat"
+}
+_book_size() { # "SIZE CPUS CORES": the whole cores that cover N CPUs here, whoever holds them now
+  local s held=0 tot=0 n=0 theirs=0 cpus; local -A _OH _OT; local -a all pick
+  _own_can "$(_gh_dir "$SLICE")" || { echo "NOT BOOKED this node hands fab's login no cpuset controller"; return; }
+  _own_expand "$(_gh_cpus)"; all=("${_OE[@]}"); _own_pick "$N" cpus
+  if [ "${#pick[@]}" -ge "$N" ] && [ "$n" -lt "$tot" ]; then echo "SIZE ${#pick[@]} $n"; return; fi
+  cpus=${#all[@]}
+  echo "NOT BOOKED it has $cpus CPUs on $tot whole cores and fab keeps one core: at most $((cpus - cpus / tot)) CPUs"
+}
+_book_take() {
+  local sd s held=0 tot=0 n=0 theirs=0; local -A _OH _OT; local -a all pick
+  sd=$(_gh_dir "$SLICE"); _own_can "$sd" || { echo "NOT BOOKED this node hands fab's login no cpuset controller"; return; }
+  mkdir -p "$_LOG/own"; _own_holds ""
+  if [ -r "$h" ]; then read -r s _ < "$h"; echo "BOOKED $s"; return; fi
+  _own_expand "$(_gh_cpus)"; all=("${_OE[@]}"); _own_theirs; _own_pick "$N"
+  [ "$n" -eq "$N" ] && [ $((held + N)) -lt "$tot" ] || { echo "NOT BOOKED $n whole core(s) are free of $N: this node has $tot that no booking holds, timing tests hold $held, another slice is bound to $theirs, and fab keeps one"; return; }
+  _own_fold $(printf '%s\n' "${pick[@]}" | sort -n); s=$_OF
+  printf '%s %s %s %s\n' "$s" "${EPOCHREALTIME/[.,]/}" "$UNTIL" "$(_book_busy "$s")" > "$h"
+  if _own_apply ""; then echo "BOOKED $s"; else rm -f -- "$h"; _own_apply ""; echo "NOT BOOKED systemd did not put the jobs' AllowedCPUs in force (does the user manager need a daemon-reexec?)"; fi
+}
+_book_give() {
+  local l t b used; { read -r l t _ b < "$h"; } 2>/dev/null || { echo GAVE; return; }
+  used=$(( $(_book_busy "$l") - b )); rm -f -- "$h"
+  _own_apply "" || echo "NOTE not every job here is back on CPUs $l yet; the jobs here look again within a minute"
+  echo "GAVE $l $(( (${EPOCHREALTIME/[.,]/} - t) / 1000 )) $used"
+}
+h="$_LOG/own/$ATT:0"; _own_lock
+case "$ACT" in take) _book_take;; give) _book_give;; size) _book_size;; *) exit 2;; esac
 "#;
 
 #[cfg(test)]

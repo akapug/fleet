@@ -383,7 +383,7 @@ pub struct Sample {
     /// Its RAM tmp's use (the lookup's `tmp-v1`); None for a run whose tmp was on disk.
     pub tmp: Option<TmpUse>,
     pub host: String,
-    /// Its job was land work (JobEngine::land_work_under), not merely one at a reserve priority: a run `land_need` reads.
+    /// Its job was land work or a landing's own test (JobEngine::sizes_land_disk), not merely one at a reserve priority: a run `land_need` reads.
     pub land: bool,
     /// Whether cargo used the build folder it was given (the lookup's `cargo-v1`). None: unread, or a failed run that did not
     /// reach it, which says nothing of the next.
@@ -418,10 +418,16 @@ impl Sample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmNeed { pub need: u64, pub slot: u64, pub held: u64 }
 
+/// In `WarmNeed::slot`: one of the repo's warm slots on the node, none of them sure (engine slot_pick likely_warm).
+pub const ANY_SLOT: u64 = u64::MAX;
+
+impl WarmNeed { pub fn sure(&self) -> bool { self.slot != ANY_SLOT } }
+
 /// A repo's unleased warm slots on one node as its probe read them beside the free space (`probe::SlotNow::idle`): each
 /// slot's bytes by index as its last exit left them, and when that probe read them (`ScratchBook::scratch_need_on`).
+/// `leased`: the slot the same reading names for each attempt that leases one (`probe::SlotNow::held`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IdleSlots { pub at_ms: u64, pub bytes: BTreeMap<u64, u64> }
+pub struct IdleSlots { pub at_ms: u64, pub bytes: BTreeMap<u64, u64>, pub leased: BTreeMap<String, u64> }
 
 /// A kind's warm-slot figures on one node (`ScratchBook::slot_terms`): its room's end occupancy (the largest of its
 /// leased runs anywhere), its slot growth there (the most one run grew its slot over the bytes as leased) and its own
@@ -972,7 +978,7 @@ pub struct DiskClaimPolicy {
     pub min_free_gb: u64, pub expected_disk_gb: u64, pub admission_reserve_bytes: u64,
 }
 
-pub const DEFAULT_NODE_EXPECTED_DISK_GB: u64 = 32;
+pub const DEFAULT_NODE_EXPECTED_DISK_GB: u64 = 16;
 
 pub const DEFAULT_ADMISSION_RESERVE_BYTES: u64 = 1 << 30;
 

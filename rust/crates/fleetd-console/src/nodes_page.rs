@@ -7,7 +7,7 @@
 
 use crate::backing::PageData;
 use crate::look::{self, nice, Band, Ink, Layer, Track};
-use crate::node_history::{History, Hold, Job, Window};
+use crate::node_history::{History, Hold, Job, Window, STALE_S as HISTORY_STALE_S};
 use crate::pages_b2::{arr_field, fopt, qenc, qv, sopt, sv, uopt};
 use crate::render::esc;
 use crate::settings::ConsoleSettings;
@@ -36,8 +36,6 @@ const MEM_HEADROOM: f64 = 1.25;
 /// And at least this share of the box, so a quiet box does not draw a small job as a full one.
 const MEM_TOP_FLOOR: f64 = 0.1;
 const SPARK_BUCKETS: usize = 96;
-/// A history written longer ago than this says so; its collector runs every couple of minutes.
-const HISTORY_STALE_S: f64 = 900.0;
 const RANGE_MIN_S: f64 = 120.0;
 /// Rows a table of the past draws before it says how many more there are.
 const ROWS_MAX: usize = 15;
@@ -197,21 +195,13 @@ struct Colouring<'h> { names: Vec<String>, colors: Vec<&'static str>, of: Box<dy
 fn colouring<'h>(view: &View, h: &'h History, w: &Window) -> Colouring<'h> {
     match GROUPS[view.by] {
         "project" => {
-            // The console's one project rule (crate::activity_lanes), on this page's own measure: claimed core-time in
-            // the range. Every project in the range is its own band under the Activity page's name for it, so a project
-            // keeps its colour on both pages; "big" is the same share of the whole.
-            let mut weight: BTreeMap<String, f64> = BTreeMap::new();
-            for j in h.jobs.values().flatten() {
-                let s = w.overlap(j.start, j.end);
-                if s <= 0.0 { continue; }
-                let name = crate::activity_lanes::project_name(h.projects.get(usize::from(j.project)).map_or("", String::as_str));
-                *weight.entry(name).or_default() += j.claimed * s;
-            }
-            let mut names: Vec<String> = weight.keys().cloned().collect();
+            // The console's one project rule (crate::activity_lanes): every project in the range is its own band under the
+            // Activity page's name for it and in the colour it wears there.
+            let ran = h.jobs.values().flatten().filter(|j| w.overlap(j.start, j.end) > 0.0);
+            let mut names: Vec<String> = ran.map(|j| crate::activity_lanes::project_name(h.projects.get(usize::from(j.project)).map_or("", String::as_str)))
+                .collect::<BTreeSet<_>>().into_iter().collect();
             if names.is_empty() { names.push("no project".into()); }
-            let total: f64 = weight.values().sum();
-            let big: BTreeSet<String> = weight.iter().filter(|(_, v)| total > 0.0 && **v / total >= crate::activity_lanes::BIG_SHARE).map(|(n, _)| n.clone()).collect();
-            let colors = crate::activity_lanes::project_colours(&names, &big);
+            let colors = crate::activity_lanes::project_colours(&names);
             let at: BTreeMap<String, usize> = names.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
             // Every job the colouring sees overlaps the range, so its project is named; 0 only if that ever stops holding.
             Colouring { names, colors, of: Box::new(move |j| {
@@ -228,7 +218,7 @@ fn colouring<'h>(view: &View, h: &'h History, w: &Window) -> Colouring<'h> {
 }
 
 /// One group's layer per colour, leaving out a group that has nothing in the range.
-fn fills(h: &History, w: &Window, jobs: &[&Job], c: &Colouring, value: impl Fn(&Job) -> f64) -> Vec<Layer> {
+fn fills(h: &History, w: &Window, jobs: &[&Job], c: &Colouring, value: impl Fn(&Job) -> f32) -> Vec<Layer> {
     let mut out: Vec<Layer> = h.stack(w, jobs, c.names.len(), value, &c.of).into_iter().enumerate()
         .map(|(i, values)| Layer { label: c.names[i].clone(), said: String::new(), color: c.colors[i.min(c.colors.len() - 1)], ink: Ink::Fill, values }).collect();
     out.retain(|l| l.values.iter().any(|v| v.is_some_and(|v| v > 0.0)));
@@ -319,7 +309,7 @@ fn opened(n: &Node, name: &str, guessed: bool, h: &History, w: &Window, c: &Colo
 
     // Used of claimed, both sides over the same metered jobs.
     let (mut used_s, mut claimed_s, mut metered) = (0.0, 0.0, 0);
-    for j in &jobs { if let Some(used) = j.used_cores { let s = w.overlap(j.start, j.end); used_s += used * s; claimed_s += j.claimed * s; metered += 1; } }
+    for j in &jobs { if let Some(used) = j.used_cores { let s = w.overlap(j.start, j.end); used_s += f64::from(used) * s; claimed_s += f64::from(j.claimed) * s; metered += 1; } }
     let idle: f64 = h.held_idle.iter().filter(|x| x.node == name).map(|x| w.overlap(x.start, x.end)).sum();
     let mut facts = format!("<b>{}</b> jobs · claimed <b>{}</b> cores on average, <b>{}</b> at most", jobs.len(), nice(mean), nice(peak));
     if claimed_s > 0.0 { let _ = write!(facts, " · used <b>{:.0}%</b> of what it claimed ({metered} metered jobs, {} of {} core-hours)", used_s / claimed_s * 100.0, nice(used_s / 3600.0), nice(claimed_s / 3600.0)); }
@@ -339,9 +329,9 @@ fn figures(nodes: &[Node], doc: &Value, view: &View) -> String {
         let left = up.len() - read.len();
         format!("{}{}", nice(read.iter().sum()), if left > 0 { format!(" <small>({left} not read)</small>") } else { String::new() })
     };
-    let mut out = format!("<p class=\"figs\"><span><b>{} of {}</b> machines up</span><span><b>{}</b> cores free of {}</span>", up.len(), nodes.len(), sum(&|n| n.free()), sum(&|n| n.budget().or(Some(0.0))));
+    let mut out = format!("<p class=\"figs\"><span><b>{} of {}</b> machines up</span><span><b>{}</b> cores free of the {} the build runner hands out</span>", up.len(), nodes.len(), sum(&|n| n.free()), sum(&|n| n.budget().or(Some(0.0))));
     let _ = write!(out, "<span><b>{}</b> busy</span>", sum(&|n| n.running("busy_cores")));
-    let _ = write!(out, "<span><a href=\"{}\">{}</a>{}</span>", view.with(|v| v.tab = "queue"), esc(&crate::pages_b2::queue_count_words(&doc["queue"])), uopt(&doc["queue"], "oldest_wait_s").filter(|_| doc["queue"]["queued"] != 0).map(|s| format!(", oldest {}", age_hm(s as f64))).unwrap_or_default());
+    let _ = write!(out, "<span><a href=\"{}\">{}</a>{}</span>", view.with(|v| v.tab = "queue"), esc(&crate::pages_b2::queue_count_words(&doc["queue"])), uopt(&doc["queue"], "oldest_wait_s").filter(|_| doc["queue"]["queued"] != 0).map(|s| format!(", oldest waiting for room {}", age_hm(s as f64))).unwrap_or_default());
     if let Some((n, pct)) = up.iter().filter_map(|n| Some((n, n.load_pct()?))).max_by(|a, b| a.1.total_cmp(&b.1)) {
         let _ = write!(out, "<span>busiest {} <b{}>{pct:.0}%</b></span>", esc(n.name), if pct > 100.0 { " class=\"hot\"" } else { "" });
     }
@@ -351,9 +341,8 @@ fn figures(nodes: &[Node], doc: &Value, view: &View) -> String {
 }
 
 fn controls(view: &View, w: Option<&Window>, names: &[&str]) -> String {
-    let choice = |on: bool, href: String, word: &str| if on { format!("<b aria-current=\"true\">{}</b>", esc(word)) } else { format!("<a href=\"{href}\">{}</a>", esc(word)) };
     let mut out = String::from("<div class=\"ctl\"><span>Range");
-    for (i, (word, _)) in RANGES.iter().enumerate() { out.push_str(&choice(view.fixed.is_none() && view.range == i, view.with(|v| { v.range = i; v.fixed = None; }), word)); }
+    for (i, (word, _)) in RANGES.iter().enumerate() { out.push_str(&look::choice(view.fixed.is_none() && view.range == i, &view.with(|v| { v.range = i; v.fixed = None; }), word)); }
     // The charts' axis speaks the host's wall clock; the range names its zone designation, as the activity chart's does.
     if let Some(abbr) = w.map(|w| Zone::local().abbr_at(w.to as i64)).filter(|a| !a.is_empty()) {
         let _ = write!(out, " <small>({})</small>", esc(&abbr));
@@ -370,7 +359,7 @@ fn controls(view: &View, w: Option<&Window>, names: &[&str]) -> String {
         let _ = write!(out, "<label>from <input type=\"datetime-local\" name=\"from\" value=\"{}\"></label><label>to <input type=\"datetime-local\" name=\"to\" value=\"{}\"></label><button>Show</button></form></details>", field(w.from), field(w.to));
     }
     out.push_str("<span>Colour by");
-    for (i, word) in GROUPS.iter().enumerate() { out.push_str(&choice(view.by == i, view.with(|v| v.by = i), word)); }
+    for (i, word) in GROUPS.iter().enumerate() { out.push_str(&look::choice(view.by == i, &view.with(|v| v.by = i), word)); }
     out.push_str("</span><span>");
     if !view.open.is_empty() {
         out.push_str("Charts");
@@ -434,7 +423,7 @@ fn row(n: &Node, view: &View, chart: &str, press: bool) -> String {
     let ram = match (fopt(ram, "free_gb"), fopt(ram, "total_gb")) { (None, None) => unread(), (free, total) => format!("{} <small>of {} GB</small>", said(free), said(total)) };
     let cards = arr_field(n.row, "gpu_cards");
     let gpu = if cards.is_empty() { "<em>none read</em>".into() } else {
-        cards.iter().map(|c| format!("<span title=\"{}\">{}% <small>{} of {} GB</small></span>", esc(sv(c, "name")), said(fopt(c, "busy_pct")), said(fopt(c, "mem_used_mb").map(|m| m / 1024.0)), said(fopt(c, "mem_total_mb").map(|m| m / 1024.0)))).collect::<Vec<_>>().join("<br>")
+        cards.iter().map(|c| format!("<span title=\"{}\">{}% busy <small>{} of {} GB memory</small></span>", esc(sv(c, "name")), said(fopt(c, "busy_pct")), said(fopt(c, "mem_used_mb").map(|m| m / 1024.0)), said(fopt(c, "mem_total_mb").map(|m| m / 1024.0)))).collect::<Vec<_>>().join("<br>")
     };
     let mut note: Vec<String> = n.holds().iter().map(|x| format!("<span class=\"one\" title=\"{0}\">{0}</span><small>{1}</small>", esc(said_here(view, x)), until(x))).collect();
     if let Some(e) = sopt(n.row, "probe_error") { note.insert(0, format!("<span class=\"one hot\" title=\"{0}\">{0}</span>", esc(e))); }
@@ -495,6 +484,7 @@ fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
         }
     }
     out.push_str("</tbody></table>");
+    out.push_str(r#"<p class="sub">Cores are what the build runner hands out on a box, fewer than its threads, which Load counts. Claimed can pass them: it lends again what a job claims and does not use.</p>"#);
     if let (Some(c), Ok(h)) = (&colours, history) {
         let seen: Vec<bool> = { let mut seen = vec![false; c.names.len()]; for j in h.jobs.values().flatten().filter(|j| wide.overlap(j.start, j.end) > 0.0) { seen[(c.of)(j)] = true; } seen };
         out.push_str("<p class=\"legend\">Cores claimed by ");
@@ -519,10 +509,13 @@ fn queue(doc: &Value, view: &View) -> String {
     if q["state"] != "ok" { let _ = write!(out, "<p class=\"notice warn\">UNKNOWN: {}</p>", esc(sopt(q, "why").unwrap_or("fab's queue was not read"))); }
     if q.get("unplaced").is_some() {
         let n = |k: &str| uopt(q, k).map_or_else(|| "not read".into(), |v| v.to_string());
-        let _ = write!(out, "<p>{} wait for room, {} for the box they ask for, {} are pinned to one box by their caller. Oldest wait {}.</p>", n("unplaced"), n("pin_waiting"), n("hard_pinned"), uopt(q, "oldest_wait_s").map_or_else(|| "not read".into(), |s| age_hm(s as f64)));
+        // fab's oldest wait counts only the jobs that wait for room.
+        let oldest = if q["unplaced"] == 0 { String::new() } else { format!(" (oldest {})", uopt(q, "oldest_wait_s").map_or_else(|| "not read".into(), |s| age_hm(s as f64))) };
+        let _ = write!(out, "<p>{} wait for room{oldest}, {} for the box they ask for, {} are pinned to one box by their caller.</p>", n("unplaced"), n("pin_waiting"), n("hard_pinned"));
     }
     if let (Some(min), Some(h)) = (uopt(q, "beside_room_min"), uopt(q, "beside_room_h")) {
-        let _ = write!(out, "<p>Jobs waited {min} minutes in the last {h} hours while a box had the cores and memory for them.</p>");
+        let span = if h <= 1 { "hour".to_owned() } else { format!("{h} hours") };
+        let _ = write!(out, "<p>Jobs waited {min} minutes in the last {span} while a box had the cores and memory for them.</p>");
     }
     match doc.get("queued").and_then(Value::as_array) {
         None => out.push_str("<p class=\"sub\">fab sent no list of the waiting jobs.</p>"),
@@ -579,7 +572,7 @@ fn holds(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
 fn controls_range(view: &View) -> String {
     let mut out = String::from("<div class=\"ctl\"><span>Range");
     for (i, (word, _)) in RANGES.iter().enumerate() {
-        out.push_str(&if view.fixed.is_none() && view.range == i { format!("<b aria-current=\"true\">{word}</b>") } else { format!("<a href=\"{}\">{word}</a>", view.with(|v| { v.range = i; v.fixed = None; })) });
+        out.push_str(&look::choice(view.fixed.is_none() && view.range == i, &view.with(|v| { v.range = i; v.fixed = None; }), word));
     }
     if let Some((from, to)) = view.fixed { let _ = write!(out, "<b aria-current=\"true\">{} to {}</b>", esc(&look::moment(from)), esc(&look::moment(to))); }
     out + "</span></div>"

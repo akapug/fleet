@@ -3,10 +3,7 @@
 .figs b{font-size:var(--t-lg);color:var(--fg);line-height:1.2}
 .hot,.figs b.hot{color:var(--bad)}
 .sheet em{color:var(--mut)}
-.ctl{display:flex;flex-wrap:wrap;align-items:center;gap:4px 24px;margin:0 0 8px;font-size:var(--t-sm);color:var(--mut)}
-.ctl span,.ctl form{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}
-.ctl .stretch{margin:0}.ctl .stretch summary{font-weight:400;font-size:var(--t-sm)}
-.ctl b{color:var(--fg);border-bottom:2px solid var(--accent)}
+.ctl .stretch{margin:0}.ctl .stretch:not([open]) form{display:none}.ctl .stretch summary{font-weight:400;font-size:var(--t-sm)}
 .ctl a.on{color:var(--fg)}.ctl a.off{color:var(--mut);text-decoration:line-through}
 .ctl :is(input,button){font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line2);border-radius:4px;padding:1px 6px;color-scheme:light dark}
 .ctl button{cursor:pointer}
@@ -49,3 +46,24 @@ table.boxes td{display:block;width:auto;border:0;padding:1px 0;min-width:0;max-w
 .boxes .in>td{padding:0}
 }
 @media (max-width:760px){table.boxes tbody tr{grid-template-columns:repeat(2,minmax(0,1fr))}.boxes .box{grid-column:1/-1}}
+@media (max-width:760px){.ctl a{display:inline-flex;align-items:center;min-height:32px;padding:0 4px}}
+/* The tracks: short charts that share one axis, each with its words beside it; a phone puts them above. */
+.track{display:grid;grid-template-columns:15rem minmax(0,1fr);gap:0 14px;margin:0 0 8px}
+.track .says{display:flex;flex-direction:column;font-size:var(--t-xs);color:var(--mut);line-height:1.45}
+.track h4{margin:0;font-size:var(--t-sm);color:var(--fg)}
+.says i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}
+.says b{color:var(--fg)}
+.plot{position:relative;height:84px;border-bottom:1px solid var(--line2)}
+.plot.spark{height:34px}
+.plot svg{display:block;position:relative;width:100%;height:100%;overflow:visible}
+.plot .fill{shape-rendering:crispEdges}
+.plot .line{fill:none;stroke-width:1.4;vector-effect:non-scaling-stroke}
+.plot .dash{stroke-dasharray:3 3}
+.plot .top{position:absolute;left:0;top:0;font-size:12px;line-height:1;font-weight:400;color:var(--mut);white-space:nowrap}
+.held{background:var(--line2);opacity:.35}
+.held.idle{background:repeating-linear-gradient(135deg,var(--bad) 0 1px,transparent 1px 5px);opacity:.8}
+.plot .held{position:absolute;top:0;bottom:0}
+.axis .hours{position:relative;left:0;right:0;bottom:0;border:0}
+.now-line{position:absolute;top:0;bottom:0;width:1px;background:var(--mut);pointer-events:none}
+.drag{position:absolute;top:0;bottom:0;background:var(--soft);pointer-events:none}
+@media (max-width:760px){.track{grid-template-columns:minmax(0,1fr)}.track .says{flex-direction:row;flex-wrap:wrap;gap:0 12px}.plot{height:66px}}

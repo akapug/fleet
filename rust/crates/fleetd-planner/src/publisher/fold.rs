@@ -257,6 +257,7 @@ pub(super) fn account(a: &Account, now: f64, cfg: &FoldCfg, base_key: Option<&st
         return row;
     }
     row["taken"] = json!(taken(&pts, now, cfg.week_s, cfg.tol_s, cfg.drop_pct));
+    row["trail"] = crate::looptest::trail(&pts, now);
     let Some(&(at, used, reset)) = pts.last() else {
         if !super::truthy(&row["why"]) { row["why"] = json!("never read"); }
         return row;

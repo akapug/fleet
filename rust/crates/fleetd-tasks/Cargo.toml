@@ -32,3 +32,5 @@ fleetd-tasks = { path = ".", features = ["test-support"] }
 # Duty 10's census, which the lane census takes its running verdicts from (lane_census::seat_rows' `running`), as the front
 # binds it: the unit and black-box teeth read through the same census the lane-end tick does.
 fleetd-planner = { path = "../fleetd-planner" }
+# A test writes a Devin session store in the CLI's own shape; the features are fleetd-seats', so the build is shared.
+rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }

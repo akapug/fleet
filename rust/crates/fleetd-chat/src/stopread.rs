@@ -80,6 +80,52 @@ const SEEN_MEMO_MAX: usize = 2048;
 
 type SeenKey = (PathBuf, PathBuf, String, String, String);
 
+/// Effective settings consulted by `stopread::pending` (`boundary::pending_rows`, `delivery`, `needs_act`, `wake`).
+/// Keying `SeenStamp` on these values instead of raw `settings.json` mtime keeps `seen_memo` warm across unrelated
+/// setting writes while invalidating immediately when any Stop-relevant setting changes.
+#[derive(Clone, PartialEq, Eq)]
+struct StopSettingsKey {
+    scan_cap_bytes: usize,
+    ack_view_max: i64,
+    join_mark_margin_s_bits: u64,
+    pair_room_addressed: bool,
+    broadcast_lead_only: bool,
+    broadcast_any_room: bool,
+    broadcast_act_crosses_projects: bool,
+    owner_names: Vec<String>,
+    lean: bool,
+    urgent_words: Vec<String>,
+    urgent_over_fyi_words: Vec<String>,
+    dm_ask_words: Vec<String>,
+}
+
+impl StopSettingsKey {
+    fn of(s: &crate::settings::Settings) -> Self {
+        Self {
+            scan_cap_bytes: s.usize("chat.scan_cap_bytes"),
+            ack_view_max: s.int("chat.ack_view_max"),
+            join_mark_margin_s_bits: s.number("chat.join_mark_margin_s").to_bits(),
+            pair_room_addressed: s.flag("chat.pair_room_addressed"),
+            broadcast_lead_only: s.flag("wake.broadcast_lead_only"),
+            broadcast_any_room: s.flag("wake.broadcast_any_room"),
+            broadcast_act_crosses_projects: s.flag("wake.broadcast_act_crosses_projects"),
+            owner_names: needs_act::owner_names(s),
+            lean: s.flag("chat.lean"),
+            urgent_words: s.words("needs_act.urgent_words"),
+            urgent_over_fyi_words: s.words("needs_act.urgent_over_fyi_words"),
+            dm_ask_words: s.words("chat.dm_ask_words"),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use fleetd_infra::heap::HeapSize;
+        self.owner_names.heap_bytes()
+            + self.urgent_words.heap_bytes()
+            + self.urgent_over_fyi_words.heap_bytes()
+            + self.dm_ask_words.heap_bytes()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct SeenStamp {
     room: Option<Stamp>,
@@ -88,7 +134,7 @@ struct SeenStamp {
     seat_deliv_cur: Option<Stamp>,
     seat_wake_cur: Option<Stamp>,
     ack: Option<Stamp>,
-    settings: Option<Stamp>,
+    settings_key: StopSettingsKey,
     roster: Option<Stamp>,
     names: Vec<String>,
 }
@@ -126,6 +172,7 @@ impl SeenMemo {
                     .map(|r| fleetd_infra::heap::json_object_bytes_unsampled(r) as usize)
                     .sum::<usize>()
                     + e.stamp.names.heap_bytes()
+                    + e.stamp.settings_key.heap_bytes()
                     + std::mem::size_of::<SeenEntry>()
             })
             .sum::<usize>()
@@ -174,11 +221,10 @@ fn room_seen_stamp(
     room: &str,
     seat: &str,
     session: &str,
-    settings_stamp: Option<Option<Stamp>>,
+    settings_key: &StopSettingsKey,
     roster_stamp: Option<Option<Stamp>>,
     names: &[String],
 ) -> Option<SeenStamp> {
-    let settings = settings_stamp?;
     let roster = roster_stamp?;
     let room_s = statkey::settled_opt(&store.room_path(room))?;
     let deliv_cur = statkey::settled_opt(&cursor::cursor_path(store, room, seat, Some(session), false))?;
@@ -199,7 +245,7 @@ fn room_seen_stamp(
         seat_deliv_cur,
         seat_wake_cur,
         ack,
-        settings,
+        settings_key: settings_key.clone(),
         roster,
         names: names.to_vec(),
     })
@@ -291,7 +337,7 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
     let Some(session) = session.filter(|s| !s.is_empty()) else {
         return Pending::default();
     };
-    let settings = store.settings();
+    let settings = store.settings().snapshot();
     let law = needs_act::Law::of(&settings);
     let now = crate::readop::now_epoch();
     let (roster, failed) = crate::roster::roster_checked_shared(store);
@@ -337,14 +383,14 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         }
     }
     let settings_root = fleetd_infra::fs::effective_settings_root(store.settings_root());
-    let settings_stamp = statkey::settled_opt(&settings_root.join("settings.json"));
+    let settings_key = StopSettingsKey::of(&settings);
     let roster_stamp = statkey::settled_opt(&store.chat_dir.join(".roster.json"));
     let mut out = Vec::new();
     for room in order(&rooms, seat, primary, sc.home.as_deref()) {
         let RoomPlan::Scan { start, keep } = plan_room(store, &room, seat, session, &mut unread) else {
             continue;
         };
-        let stamp = room_seen_stamp(store, &room, seat, session, settings_stamp, roster_stamp, &names);
+        let stamp = room_seen_stamp(store, &room, seat, session, &settings_key, roster_stamp, &names);
         let key: Option<SeenKey> = stamp.as_ref().map(|_| {
             (store.chat_dir.clone(), settings_root.to_path_buf(), room.clone(), seat.to_string(), session.to_string())
         });
@@ -378,7 +424,8 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         };
         // Only a whole read is remembered: a room that would not read is read again at the next Stop.
         if let (true, Some(k), Some(st)) = (whole, key, stamp) {
-            if room_seen_stamp(store, &room, seat, session, settings_stamp, roster_stamp, &names).as_ref() == Some(&st) {
+            let post_key = StopSettingsKey::of(&store.settings().snapshot());
+            if room_seen_stamp(store, &room, seat, session, &post_key, roster_stamp, &names).as_ref() == Some(&st) {
                 if let Ok(mut memo) = seen_memo().lock() {
                     memo.insert(k, st, held.clone());
                 }
@@ -878,5 +925,53 @@ mod incremental_parity_tests {
             delta < 256_000,
             "5 Stop rounds with 1-row appends across 4 rooms ({total_room_bytes}B total) read {delta} bytes (expected < 256 KB; uncached > 6.4 MB)"
         );
+    }
+
+    /// danger: stuck: unrelated settings.json writes bust stopread seen_memo for every room on Stop hooks, re-reading every room log
+    #[test]
+    fn seen_memo_survives_unrelated_settings_write_and_invalidates_on_relevant() {
+        let scratch = Scratch::new("settings-key-memo");
+        let store = scratch.store();
+        let settings_path = scratch.0.join("global").join("settings.json");
+        fs::write(&settings_path, serde_json::to_vec(&json!({"beacons.undrained_s": 600})).unwrap()).unwrap();
+        fs::write(scratch.0.join("chat").join(".roster.json"), serde_json::to_vec(&json!({"alice": {"home_room": "main"}, "carol": {}})).unwrap()).unwrap();
+
+        let room_path = store.room_path("main");
+        append_noise(&room_path, "main", 1, 16, 0x8000);
+        write_eof_cursor(&store, "main", "alice", "sess-sk");
+        append_noise(&room_path, "main", 200, 1_500, 0x9000);
+        append_line(
+            &room_path,
+            &json!({"id": "ff0000000001", "ts": "2026-12-18T10:15:00Z", "from": "carol", "origin": "approved-window", "text": "please answer this"}),
+        );
+        let room_size = fs::metadata(&room_path).unwrap().size();
+        assert!(room_size > 200_000, "fixture room must be > 200 KB, got {room_size}");
+
+        let _s1 = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let warm = pending(&store, "alice", Some("sess-sk"), "main");
+        assert!(warm.rows.is_empty(), "carol is not owner yet: {warm:?}");
+
+        // Unrelated setting write (both racy and settled) must hit seen_memo without re-reading the room log.
+        delivery::evict_room_tail(&room_path);
+        fs::write(&settings_path, serde_json::to_vec(&json!({"beacons.undrained_s": 999})).unwrap()).unwrap();
+        let b0 = rchar();
+        let racy = pending(&store, "alice", Some("sess-sk"), "main");
+        let d_racy = rchar() - b0;
+        assert!(racy.rows.is_empty());
+        assert!(d_racy < 32_768, "unrelated settings write (racy) must hit seen_memo, read {d_racy} B");
+
+        delivery::evict_room_tail(&room_path);
+        let _s2 = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let b1 = rchar();
+        let settled = pending(&store, "alice", Some("sess-sk"), "main");
+        let d_settled = rchar() - b1;
+        assert!(settled.rows.is_empty());
+        assert!(d_settled < 32_768, "unrelated settings write (settled) must hit seen_memo, read {d_settled} B");
+
+        // Relevant setting change (chat.owner_names adds carol) must invalidate seen_memo immediately.
+        fs::write(&settings_path, serde_json::to_vec(&json!({"beacons.undrained_s": 999, "chat.owner_names": ["carol"]})).unwrap()).unwrap();
+        let after = pending(&store, "alice", Some("sess-sk"), "main");
+        let ids: Vec<&str> = after.rows.iter().filter_map(|(_, r)| r.get("id").and_then(Value::as_str)).collect();
+        assert_eq!(ids, vec!["ff0000000001"], "relevant chat.owner_names change must invalidate seen_memo");
     }
 }

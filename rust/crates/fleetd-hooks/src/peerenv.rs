@@ -54,6 +54,8 @@ pub(crate) const HELD_BACK: &[(&str, &str)] = &[
     ("MELD_HOME", "as FLEET_HOME"),
     ("FAB_NODES", "the front's own node list, which no caller chooses"),
     ("FABD_STATE_DIR", "the front's own fabd, which no caller chooses"),
+    ("FABD_SOCKET", "the front's own fabd, which no caller chooses; read from the front's process"),
+    ("FABD_TOKEN_FILE", "names a fabd credential file; read from the front's process, never a caller"),
     ("FLEETD_STATE_ROOT", "the front's own state, read from its process"),
     ("FLEET_RELEASE_ROOT", "the front's own release, read from its process"),
     ("FLEET_ADOPTED_DIR", "read from the front's process"),

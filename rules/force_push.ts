@@ -6,7 +6,7 @@
 //
 // A setting or a fact that is not the shape the Python rung reads throws: the host answers cannot_decide, and the
 // judge lets the call go on with its unsettled note and row, as it does for every rung that cannot settle.
-import type { Effect, Facts, GitCall, GitHead, Host, Json, RungDescriptor, ShellWord, Verdict } from "../host.d.ts";
+import type { Effect, Facts, GitCall, GitHead, Host, Json, RungDescriptor, ShellCommand, ShellRead, ShellReadWord, ShellWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "force-push",
@@ -43,6 +43,8 @@ const FORCE: readonly (readonly [string, number])[] = [
   ["--force", 5], ["--force-with-lease", 9], ["--force-if-includes", 9], ["--mirror", 3], ["--delete", 5], ["--prune", 5],
 ];
 const HEADS = "refs/heads/";
+//: The git verbs that sign in to a remote.
+const NETWORK_VERBS: readonly string[] = ["fetch", "push", "ls-remote"];
 const ABSTAIN: Verdict = { kind: "abstain" };
 
 /** Python's `\b` at a place: exactly one of the characters either side is a word character. */
@@ -142,16 +144,64 @@ function couldForce(command: string | null, forge: readonly Json[]): boolean {
     forge.some((c) => typeof c === "string" && c !== "" && new RegExp("(?<![\\w-])" + escaped(c) + "(?![\\w-])", "u").test(command));
 }
 
+function hiddenSignIn(facts: Facts, host: Host): Verdict | null {
+  if (!(facts.command ?? "").includes("GIT_CONFIG_GLOBAL=/dev/null")) return null;
+  for (const c of host.fact("shell.parse").commands) {
+    if (c.origin === "remote" || c.program !== "git" || c.assigns["GIT_CONFIG_GLOBAL"]?.text !== "/dev/null") continue;
+    const verb = c.args.map((w) => w.text).find((w) => NETWORK_VERBS.includes(w));
+    if (verb === undefined) continue;
+    return { kind: "note", text: "[fleet git] NOTE: GIT_CONFIG_GLOBAL=/dev/null hides the stored sign-in, so git " + verb +
+      " to an https remote cannot log in. Run the same words without GIT_CONFIG_GLOBAL=/dev/null in front of git." };
+  }
+  return null;
+}
+
+function isTextOnlySink(c: ShellCommand): boolean {
+  if (c.args.length === 0 || c.args[0].dynamic) return false;
+  if (c.program === "fab") return c.args[0].text === "task";
+  if (c.program === "fleet") return c.args[0].text === "chat" || c.args[0].text === "dm";
+  return false;
+}
+
+function isNonPushingHeredocText(shell: ShellRead): boolean {
+  if (shell.unread !== "heredoc" || shell.scripts.length > 0 || shell.commands.length === 0) return false;
+  let hasSink = false;
+  let hasBody = false;
+  const isCatToSink = (c: ShellCommand, idx: number): boolean =>
+    c.program === "cat" &&
+    c.redirects.every(([op, to]: readonly [string, ShellReadWord]) => op === "<" || (!to.dynamic && to.text === "/dev/null")) &&
+    shell.commands.some((dst: ShellCommand) => dst.piped_from === idx && isTextOnlySink(dst));
+  for (let i = 0; i < shell.commands.length; i += 1) {
+    const c = shell.commands[i];
+    if (c.origin !== "top" || c.program === "" || c.words.length === 0 || c.words[0].dynamic) return false;
+    const sink = isTextOnlySink(c);
+    const catToSink = !sink && isCatToSink(c, i);
+    const benignPipe = c.stdin_body === null && (c.program === "cd" || c.program === "head" || c.program === "tail");
+    if (!sink && !catToSink && !benignPipe) return false;
+    if (sink) hasSink = true;
+    if (c.stdin_body !== null) {
+      if (!sink && !catToSink) return false;
+      const [body, literal] = c.stdin_body;
+      if (!literal && (body.includes("$(") || body.includes("`"))) return false;
+      hasBody = true;
+    }
+  }
+  return hasSink && hasBody;
+}
+
+function unreadDetail(shell: ShellRead): string {
+  const why = shell.unread ?? "";
+  return typeof shell.unread_line === "number" ? why + ", line " + shell.unread_line : why;
+}
+
 export function judge(facts: Facts, host: Host): Verdict {
   const trunk = words(host.fact("setting", "judge.trunk_branches"), "judge.trunk_branches");
   const forge = host.fact("setting", "judge.forge_clis");
   if (!Array.isArray(forge)) throw new TypeError("judge.forge_clis is not a list");
-  let shellUnread: string | null = null, shellRead = false;
+  let parsed: ShellRead | null = null;
   if (forge.length > 0) {
     const onTrunk = new RegExp("refs/heads/(?:" + trunk.map(escaped).join("|") + ")" + BOUNDARY, "u");
-    const parsed = host.fact("shell.parse");
-    shellRead = true;
-    shellUnread = parsed.unread;
+    parsed = host.fact("shell.parse");
     for (const c of parsed.commands) {
       if (c.origin === "remote" || !forge.includes(c.program)) continue;
       const args = c.args.map((w) => w.text);
@@ -191,7 +241,9 @@ export function judge(facts: Facts, host: Host): Verdict {
     for (const dst of aimed) if (trunk.includes(dst)) return says(dst);
   }
   if (unsettled.length > 0) return unsettledVerdict(host, unsettled);
-  if (!shellRead && couldForce(facts.command, forge)) shellUnread = host.fact("shell.parse").unread;
-  if (shellUnread !== null && couldForce(facts.command, forge)) return { kind: "cannot_decide", why: "force_push: shell unread (" + shellUnread + ")" };
-  return ABSTAIN;
+  if (parsed === null && couldForce(facts.command, forge)) parsed = host.fact("shell.parse");
+  if (parsed !== null && parsed.unread !== null && !isNonPushingHeredocText(parsed) && couldForce(facts.command, forge)) {
+    return { kind: "cannot_decide", why: "force_push: shell unread (" + unreadDetail(parsed) + ")" };
+  }
+  return hiddenSignIn(facts, host) ?? ABSTAIN;
 }

@@ -53,11 +53,14 @@ pub fn named(name: &str, rows: &[String]) -> Result<Project, Fault> {
 /// Required disjoint parts when `tests_parts` partitions `scripts/land-tests` via `--all <part>`.
 const LAND_TESTS_PARTS: [&str; 3] = ["cargo", "go", "release"];
 
+/// The part `cargo` as two jobs: both of them stand for it, one of them or one beside it is refused.
+const CARGO_HALVES: [&str; 2] = ["cargo-low", "cargo-rest"];
+
 /// Optional fast additive parts allowed alongside the complete disjoint set in `tests_parts`.
 const OPTIONAL_LAND_TESTS_PARTS: [&str; 1] = ["source"];
 
 /// Validates `Project::tests_parts`: refuses empty commands, and when any part invokes `scripts/land-tests` with `--all <part>`,
-/// requires the complete disjoint set (`cargo`, `go`, `release`) with no missing or duplicate part (allowing optional additive
+/// requires the complete disjoint set (`cargo` or both of its halves, `go`, `release`) with no missing or duplicate part (allowing optional additive
 /// fast parts such as `source` alongside the complete set), so a partial configuration never silently drops `release`
 /// (or `go` / `cargo`) and reports green.
 pub fn check_tests_parts(parts: &[Vec<String>]) -> Result<(), Fault> {
@@ -78,26 +81,42 @@ pub fn check_tests_parts(parts: &[Vec<String>]) -> Result<(), Fault> {
         if runs("scripts/land-tests") {
             named.extend(words.get(pos + 1));
         } else if runs("scripts/land-tests-cargo") {
-            cargo_alone.push("cargo");
+            cargo_alone.push(match words.iter().position(|w| *w == "--half").and_then(|at| words.get(at + 1)) {
+                None => "cargo",
+                Some(&"low") => CARGO_HALVES[0],
+                Some(&"rest") => CARGO_HALVES[1],
+                Some(_) => "cargo with an unknown half",
+            });
         }
     }
     // The Cargo lister alone is a whole project that has only Rust; beside a part of land-tests it is the Cargo part.
-    if named.is_empty() {
+    if named.is_empty() && cargo_alone.iter().all(|p| *p == "cargo") {
         return Ok(());
     }
     named.append(&mut cargo_alone);
     let mut seen = std::collections::BTreeSet::new();
     for &p in &named {
-        if !LAND_TESTS_PARTS.contains(&p) && !OPTIONAL_LAND_TESTS_PARTS.contains(&p) {
+        if !LAND_TESTS_PARTS.contains(&p) && !CARGO_HALVES.contains(&p) && !OPTIONAL_LAND_TESTS_PARTS.contains(&p) {
             return Err(Fault(format!(
-                "tests_parts names unknown land-tests part {p:?}; expected all of {} (optional: {})",
+                "tests_parts names unknown land-tests part {p:?}; expected all of {} (cargo may be {}; optional: {})",
                 LAND_TESTS_PARTS.join(", "),
+                CARGO_HALVES.join(" and "),
                 OPTIONAL_LAND_TESTS_PARTS.join(", ")
             )));
         }
         if !seen.insert(p) {
             return Err(Fault(format!("tests_parts names land-tests part {p:?} more than once")));
         }
+    }
+    let halves: Vec<&str> = CARGO_HALVES.iter().copied().filter(|h| seen.contains(h)).collect();
+    if !halves.is_empty() {
+        if seen.contains("cargo") {
+            return Err(Fault(format!("tests_parts names `cargo` and {}: those Rust tests would run twice", halves.join(", "))));
+        }
+        if let Some(other) = CARGO_HALVES.iter().find(|h| !seen.contains(*h)) {
+            return Err(Fault(format!("tests_parts is incomplete: missing land-tests part(s) {other} (got {}); refusing to run green without them", named.join(", "))));
+        }
+        seen.insert("cargo");
     }
     let missing: Vec<&str> = LAND_TESTS_PARTS.iter().copied().filter(|p| !seen.contains(p)).collect();
     if !missing.is_empty() {
@@ -132,7 +151,20 @@ pub fn off(name: &str, on: &[String], history: impl FnOnce() -> Vec<String>) -> 
         return None;
     }
     let quoted = format!("'{name}'");
-    let took_out = |row: &&String| row.split_once(" -> ").is_some_and(|(before, after)| before.contains(&quoted) && !after.split(" by ").next().unwrap_or_default().contains(&quoted));
+    // One history row is written by the store's own line, and that line changed shape: a list write used to be
+    // rendered `old -> new` and now says only the words it added and dropped (`+in -out`). Read both, so a row
+    // written before the change still answers and a row written after it does too.
+    let took_out = |row: &&String| {
+        if let Some((before, after)) = row.split_once(" -> ") {
+            return before.contains(&quoted)
+                && !after.split(" by ").next().unwrap_or_default().contains(&quoted);
+        }
+        // The words a write dropped are the ones it took out; the ones it added are not.
+        row.split(" by ")
+            .next()
+            .map(|head| head.split(' ').any(|w| w.starts_with('-') && w.contains(&quoted)))
+            .unwrap_or(false)
+    };
     let by = history().iter().rev().find(took_out).map_or_else(|| "nobody has turned it on yet".to_owned(), |row| format!("the write that turned it off: {row}"));
     Some(format!("the landing engine is off for {name}: {ON} does not name it ({by}). Next: its owner turns it on with: fleet settings set {ON} --add {name} --because TEXT"))
 }
@@ -263,7 +295,7 @@ pub fn listed_rows(by: &str, printed: &str) -> Result<Vec<Row>, Fault> {
     let Some((before, expected, _)) = whole_listed_split(printed) else {
         return Err(Fault(format!("{by} ended before its whole listing")));
     };
-    let listed: Vec<Row> = if expected == 0 { Vec::new() } else { rows::<Row>(by, before)?.into_iter().filter(|r| !r.is_answer()).collect() };
+    let listed: Vec<Row> = rows::<Row>(by, before)?.into_iter().filter(|r| !r.is_answer()).collect();
     if listed.len() != expected {
         return Err(Fault(format!("{by} listed {} tests before its whole-line, expected {expected}", listed.len())));
     }
@@ -338,10 +370,13 @@ pub struct OutNumbers {
 }
 
 impl Kept {
+    pub fn parse(settings: &Path, text: &[u8]) -> Result<Self, Fault> {
+        serde_json::from_slice(text).map_err(|e| Fault(format!("{}: {e}", settings.display())))
+    }
+
     pub fn read(settings: &Path) -> Result<Self, Fault> {
-        let said = |e: String| Fault(format!("{}: {e}", settings.display()));
-        let text = std::fs::read(settings).map_err(|e| said(e.to_string()))?; // fail-open-allow: the error goes out with its path
-        serde_json::from_slice(&text).map_err(|e| said(e.to_string()))
+        let text = std::fs::read(settings).map_err(|e| Fault(format!("{}: {e}", settings.display())))?; // fail-open-allow: the error goes out with its path
+        Self::parse(settings, &text)
     }
 }
 
@@ -410,6 +445,18 @@ mod tests {
         assert!(err.0.contains("missing land-tests part(s) release"), "{}", err.0);
         assert!(named("fleet", &row_with_parts(serde_json::json!([direct, cmd("go"), cmd("release")]))).is_ok());
         assert!(named("fleet", &row_with_parts(serde_json::json!([direct]))).is_ok());
+        // The two halves of `cargo` stand for it: both, never one, never beside it.
+        let half = |h: &str| serde_json::json!(["python3", "scripts/land-tests-cargo", "rust", "--all", "--half", h]);
+        for (low, rest) in [(cmd("cargo-low"), cmd("cargo-rest")), (half("low"), half("rest"))] {
+            assert!(named("fleet", &row_with_parts(serde_json::json!([low, rest, cmd("go"), cmd("release")]))).is_ok());
+            for one in [&low, &rest] {
+                let err = named("fleet", &row_with_parts(serde_json::json!([one, cmd("go"), cmd("release")]))).unwrap_err();
+                assert!(err.0.contains("missing land-tests part(s) cargo-"), "one half is refused: {}", err.0);
+                assert!(named("fleet", &row_with_parts(serde_json::json!([one]))).is_err(), "one half alone is refused");
+            }
+            let err = named("fleet", &row_with_parts(serde_json::json!([cmd("cargo"), low, rest, cmd("go"), cmd("release")]))).unwrap_err();
+            assert!(err.0.contains("run twice"), "{}", err.0);
+        }
         // Empty tests_parts (other projects): accepted!
         assert!(named("fleet", &row_with_parts(serde_json::json!([]))).is_ok());
     }

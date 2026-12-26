@@ -89,13 +89,15 @@ article{padding:7px 2px;border-bottom:1px solid var(--line)}.foreign-badge{font-
 .faces{display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:8px}
 .face{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--line2);border-radius:9px;min-width:0}
 .face>div{min-width:0}.face b{overflow-wrap:anywhere}.face .sub{display:block;overflow-wrap:anywhere}.face p.sub{margin:4px 0 0}
-.face .glyph{font-size:var(--t-2xl);line-height:1}.face.l5,.face.l4{border-left-color:var(--ok)}.face.l3{border-left-color:var(--warn)}.face.l2,.face.l1{border-left-color:var(--bad)}
+.face .glyph{font-size:var(--t-2xl);line-height:1}
 .face.stale{opacity:.55}.face.none .glyph{filter:grayscale(1);opacity:.45}
 span.face{display:inline;padding:0;background:none;border:0;border-radius:0}
 .cards{display:grid;gap:10px}.card .ctx{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.card ul{margin:6px 0;padding-left:18px}.card li .sub{margin:0 0 6px}.card label input{max-width:100%}
 .said{margin:6px 0 0;font-size:var(--t-sm);color:var(--mut)}.said.bad{color:var(--bad)}
 /* Who reads the page: the one card before sign-in, the one line after it. A hub window has one line and its button. */
 .signin.window,.signin.compact{max-width:none;padding:6px 14px;border-color:var(--line2);font-size:var(--t-sm)}.signin.compact{margin:0 0 10px;border-radius:8px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.compact p{margin:0;max-width:none}.signin.compact details{margin:0}.signin.compact summary{font-weight:400;color:var(--mut)}.signin.compact details[open]{flex-basis:100%}.window .windows,#approved-window{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.window p,#approved-window :is(p,button,details){margin:0}:is(.window,#approved-window) summary{font-weight:400;color:var(--mut)}:is(.window,#approved-window) details[open]{flex-basis:100%}#approved-window{max-width:none}#approved-window button{padding:4px 12px}.signin.window button{margin:0;padding:6px 12px}
+@media (max-width:760px){.signin.window{font-size:var(--t-xs)}}
+main div.sheet.again h1{font-size:0}.sheet.again h1>*{font-size:var(--t-sm)}
 .signin,.me{max-width:46rem}.signin{padding:18px 20px;margin:0 0 20px;background:var(--card);border:1px solid var(--accent);border-radius:12px}body>.signin{margin:16px clamp(14px,2.2vw,40px) 0}
 .signin a{color:var(--accent);overflow-wrap:anywhere}.signin h2{margin:0 0 12px}.signin p{margin:0 0 12px}.signin>p:last-child,.signin details{margin:0}
 #device-windows{margin:0 0 16px;max-width:46rem}#device-windows summary{cursor:pointer;color:var(--accent)}.windows{overflow-wrap:anywhere}.windows button,#copy-door{margin:4px 8px 4px 0;padding:8px 12px;font:inherit;color:var(--accent);background:var(--card);border:1px solid;border-radius:8px;cursor:pointer}.windows button:disabled{opacity:.6}.windows p:empty{margin:0}
@@ -107,8 +109,7 @@ main .me{margin:0 0 16px;font-size:var(--t-sm);color:var(--mut)}.me b{color:var(
 .spark{display:block;overflow:visible}.spark polyline{fill:none;stroke:var(--accent);stroke-width:1.5}.spark circle{fill:var(--accent)}.spark .cap{stroke:var(--line2);stroke-dasharray:2 3}
 .burndown{display:block;width:100%;height:160px;overflow:visible}.burndown .count{fill:none;stroke:var(--accent);stroke-width:2}.burndown .mark{stroke:var(--warn,var(--line2));stroke-width:1;stroke-dasharray:4 3}.burndown .axis{stroke:var(--line2);fill:var(--mut);font-size:var(--t-xs)}.burndown rect.opened{fill:var(--accent);opacity:.55}.burndown rect.closed{fill:var(--ok,var(--accent));opacity:.35}
 .trend{display:block;max-width:100%;height:auto;overflow:visible}.trend .grid{stroke:var(--line);stroke-width:1}.trend .axis{stroke:var(--line2);fill:var(--mut);font-size:var(--t-xs)}.trend rect.sat,.trend circle.sat{fill:var(--ok)}.trend rect.mix{fill:var(--warn)}.trend rect.fru,.trend circle.fru{fill:var(--bad)}.trend rect.unk{fill:var(--mut);opacity:.5}.trend .sat-line{fill:none;stroke:var(--ok);stroke-width:2}.trend .fru-line{fill:none;stroke:var(--bad);stroke-width:2}.tkey{margin:4px 0 6px;font-size:var(--t-sm);color:var(--mut)}.tkey i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 10px;vertical-align:-1px}.tkey i:first-child{margin-left:0}.tkey i.sat{background:var(--ok)}.tkey i.mix{background:var(--warn)}.tkey i.fru{background:var(--bad)}.tkey i.unk{background:var(--mut);opacity:.5}
-.seatcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(19rem,1fr));gap:10px}.seatcard{padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:9px;min-width:0}.seatcard ul{margin:6px 0 0;padding-left:18px}.seatcard li{overflow-wrap:anywhere}.seatcard details{margin:8px 0 0}
-@media (max-width:640px){.seatcards{grid-template-columns:minmax(0,1fr)}}
+.seatcard{padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:9px;min-width:0}.seatcard ul{margin:6px 0 0;padding-left:18px}.seatcard li{overflow-wrap:anywhere}.seatcard details{margin:8px 0 0}
 body.basic .cli{display:none}
 /* The one rule for hidden: a display rule on the same element would otherwise win over it. */
 [hidden]{display:none!important}
@@ -126,9 +127,6 @@ table.cols :is(th,td).nowrap,table.cols :is(th,td).num{white-space:nowrap;overfl
 table.cols :is(th,td).num{font-variant-numeric:tabular-nums}
 table.cols-quota th{white-space:nowrap;overflow-wrap:normal;word-break:normal}
 table.cols-quota td:first-child{white-space:normal;overflow-wrap:normal;word-break:normal}
-table.cols-plan :is(th,td):nth-child(1),table.cols-plan :is(th,td):nth-child(2),table.cols-plan :is(th,td):nth-child(4),table.cols-plan :is(th,td):nth-child(5){white-space:nowrap;overflow-wrap:normal;word-break:normal}
-table.cols-plan td:nth-child(3){white-space:normal;overflow-wrap:break-word;word-break:normal}
-table.cols-plan td:nth-child(6) b,table.cols-plan td:nth-child(7) b{white-space:nowrap}
 table.cols :is(th,td).id,table.cols :is(th,td).seat,table.cols :is(th,td).project{white-space:nowrap;width:1%;overflow:hidden;text-overflow:ellipsis}
 table.cols :is(th,td).id code,table.cols :is(th,td).seat code,table.cols :is(th,td).project code{overflow-wrap:normal;word-break:normal;white-space:nowrap}
 table.cols :is(th,td).id{max-width:var(--col-id,18ch)}
@@ -137,8 +135,7 @@ table.cols td.id:has(>.sub>a){max-width:none}
 table.cols :is(th,td).seat{max-width:var(--col-seat,16ch)}
 table.cols :is(th,td).project{max-width:var(--col-project,20ch)}
 table.cols :is(th,td).prose{white-space:normal;overflow-wrap:break-word;width:auto;max-width:none}
-table.chain td.prose .id,table.chain td.prose .sub{display:block;white-space:normal;overflow-wrap:anywhere;max-width:30rem}
-.traits{margin:4px 0 0;white-space:normal;display:flex;flex-wrap:wrap;gap:3px}
+table.chain td.prose .id,table.chain td.prose .sub{display:block;white-space:normal;overflow-wrap:anywhere;max-width:30rem}.traits{margin:4px 0 0;white-space:normal;display:flex;flex-wrap:wrap;gap:3px}
 .traits i{font-style:normal;display:inline-block;font-size:var(--t-xs);font-weight:500;padding:0 6px;border:1px solid var(--line2);border-radius:99px;color:var(--mut);white-space:nowrap}
 .traits i[data-color=green]{color:var(--ok);border-color:var(--ok)}
 .traits i[data-color=yellow]{color:var(--warn);border-color:var(--warn)}
@@ -172,3 +169,8 @@ table.cols.keys td:first-child{width:46%}
 /* A field no page styled takes the console's colours, not the browser's. */
 :where(main) :where(input:not([type=checkbox]),select,textarea,button){max-width:100%;box-sizing:border-box;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px;padding:6px 8px}
 @media (max-width:760px){.scroll>table.cols tr:has(>th):not(:has(>td)){display:none}}
+/* On a phone what is meant to be pressed is 32 px high or more, the whole heading of a fold among it. */
+@media (max-width:760px){
+ .brand,.ag-act>*{display:inline-flex;align-items:center;min-height:32px}
+ main :is(select,summary,.ts,.ag-find>*,h2:has(>.tf),h3:has(>.tf),:is(a,button).pill:not([hidden])){min-height:32px;align-content:center}
+}

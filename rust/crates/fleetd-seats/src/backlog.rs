@@ -84,6 +84,9 @@ pub struct Owed {
     pub from: Value,
     /// The row's text, so the census can ask the one classifier (`needs_act`) whether it asks an act.
     pub text: Option<String>,
+    /// The row's origin and foreign mark, so the census can distinguish owner direct orders (`owner_message`).
+    pub origin: Option<String>,
+    pub foreign: bool,
     pub dm: bool,
     pub meld: bool,
     /// Room routes are durable on this very row, in the addressees' `routed_from` caps.
@@ -99,6 +102,8 @@ impl Owed {
         let caps = row.get("addressees").and_then(Value::as_array).into_iter().flatten()
             .filter_map(|c| c.get("routed_from").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned));
         Owed { id: get("id"), ts: get("ts"), from: get("from"), text: row.get("text").and_then(Value::as_str).map(str::to_owned),
+               origin: row.get("origin").and_then(Value::as_str).map(str::to_owned),
+               foreign: row.get("foreign").is_some_and(|v| !v.is_null()),
                dm: row.get("dm").is_some_and(truthy), meld: py_str(row.get("text")).contains("[MELD "),
                routed: caps.collect(), routed_to }
     }
@@ -352,6 +357,12 @@ impl<R: Rooms> Backlog<R> {
             let (id, from, ts) = (id_str(&c.row.id), or_q(&c.row.from), or_q(&c.row.ts));
             ev.owed_at.push(at);
             let mut owed = json!({"room": room, "id": id, "from": from, "ts": ts, "text": c.row.text, "routed": c.row.routed_for(seat)});
+            if let Some(origin) = &c.row.origin {
+                owed["origin"] = json!(origin);
+            }
+            if c.row.foreign {
+                owed["foreign"] = json!(true);
+            }
             if let Some(to) = &c.row.routed_to {
                 owed["routed_to"] = json!(to);
             }

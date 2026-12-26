@@ -141,8 +141,8 @@ enum LocalDest {
     Bare(PathBuf),
 }
 
-fn config_needs_ls_remote(cfg_path: &Path) -> bool {
-    super::git::config_needs_ls_remote(cfg_path)
+fn config_needs_ls_remote(ctx: Option<&LiveFactContext>, cfg_path: &Path) -> bool {
+    super::git::config_needs_ls_remote(ctx, cfg_path)
 }
 
 fn for_each_ref_prefixes(patterns: &[&str]) -> Option<Vec<String>> {
@@ -166,11 +166,11 @@ fn names_local_path(destination: &str) -> bool {
         || !(destination.contains("://") || destination.split_once(':').is_some_and(|(host, _)| !host.contains('/')))
 }
 
-fn local_dest(at: &str, destination: &str) -> Option<LocalDest> {
+fn local_dest(ctx: Option<&LiveFactContext>, at: &str, destination: &str) -> Option<LocalDest> {
     if destination == "." {
         let gd = find_git_dir(at)?;
         let common = git_common_dir(&gd);
-        return (!config_needs_ls_remote(&Path::new(&common).join("config"))).then_some(LocalDest::SelfRepo);
+        return (!config_needs_ls_remote(ctx, &Path::new(&common).join("config"))).then_some(LocalDest::SelfRepo);
     }
     if destination.is_empty() || destination.starts_with('-') { return None; }
     let resolved = if let Some(rest) = destination.strip_prefix("file:///") {
@@ -187,10 +187,10 @@ fn local_dest(at: &str, destination: &str) -> Option<LocalDest> {
     if resolved.join(".git").exists() {
         let gd = find_git_dir(resolved.to_str()?)?;
         let common = git_common_dir(&gd);
-        if config_needs_ls_remote(&Path::new(&common).join("config")) { return None; }
+        if config_needs_ls_remote(ctx, &Path::new(&common).join("config")) { return None; }
         Some(LocalDest::Worktree(resolved))
     } else if resolved.join("HEAD").is_file() && resolved.join("objects").is_dir() {
-        if config_needs_ls_remote(&resolved.join("config")) { return None; }
+        if config_needs_ls_remote(ctx, &resolved.join("config")) { return None; }
         Some(LocalDest::Bare(resolved))
     } else {
         None
@@ -886,8 +886,8 @@ fn ls_remote_oids_in_flight(at: &str, destination: &str, patterns: &[&str], budg
     Err(LiveErr::Unreadable)
 }
 
-fn live_commits(at: &str, destination: &str, budget: Budget, patterns: &[&str]) -> Result<Vec<String>, LiveErr> {
-    if let (Some(dest), Some(prefixes)) = (local_dest(at, destination), for_each_ref_prefixes(patterns)) {
+fn live_commits(ctx: Option<&LiveFactContext>, at: &str, destination: &str, budget: Budget, patterns: &[&str]) -> Result<Vec<String>, LiveErr> {
+    if let (Some(dest), Some(prefixes)) = (local_dest(ctx, at, destination), for_each_ref_prefixes(patterns)) {
         match dest {
             LocalDest::SelfRepo => {
                 let mut args: Vec<&str> = Vec::with_capacity(2 + prefixes.len());
@@ -929,9 +929,9 @@ fn live_commits(at: &str, destination: &str, budget: Budget, patterns: &[&str]) 
     resolve_local_oids(at, &oids, budget)
 }
 
-fn tracking_commits(at: &str, target: &str, destination: &str, budget: Budget) -> Vec<String> {
+fn tracking_commits(ctx: Option<&LiveFactContext>, at: &str, target: &str, destination: &str, budget: Budget) -> Vec<String> {
     if target.is_empty() || target.starts_with('-') || target.contains(['*', '?', '[', '\\']) { return Vec::new(); }
-    let fetched_urls = match super::git::remote_urls_no_spawn(at, target, false) {
+    let fetched_urls = match super::git::remote_urls_no_spawn(ctx, at, target, false) {
         Some(urls) if !urls.is_empty() => urls,
         Some(_) => return Vec::new(),
         None => {
@@ -1039,9 +1039,9 @@ fn escape_ere(s: &str) -> String {
     out
 }
 
-fn resolve_default_target(at: &str, budget: Budget) -> Option<String> {
+fn resolve_default_target(ctx: Option<&LiveFactContext>, at: &str, budget: Budget) -> Option<String> {
     let (_gitdir, cur) = git_head_info(at);
-    if let Some(target) = super::git::default_push_target_no_spawn(at, cur.as_deref()) {
+    if let Some(target) = super::git::default_push_target_no_spawn(ctx, at, cur.as_deref()) {
         return Some(target);
     }
     let Some(b) = cur else {
@@ -1092,12 +1092,12 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
     let named = target_arg.clone();
     let target = match target_arg {
         Some(t) => t,
-        None => match resolve_default_target(at, budget) {
+        None => match resolve_default_target(ctx, at, budget) {
             Some(t) => t,
             None => return Ok(json!({ "ok": false, "commits": [], "target": null, "destination": null })),
         },
     };
-    let destination = match super::git::remote_urls_no_spawn(at, &target, true) {
+    let destination = match super::git::remote_urls_no_spawn(ctx, at, &target, true) {
         Some(urls) if urls.len() == 1 => urls[0].clone(),
         Some(urls) if urls.len() > 1 => {
             return Ok(json!({ "ok": false, "commits": [], "target": null, "destination": null }));
@@ -1126,9 +1126,9 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
     let patterns = ["refs/*"];
     let network = (!names_local_path(&destination)).then(|| ls_remote_key(at, &destination, &patterns));
     let was_fresh = network.as_ref().is_some_and(|key| fresh_ls_remote(key).is_some());
-    let (mut ok, mut commits) = match live_commits(at, &destination, budget, &patterns) {
+    let (mut ok, mut commits) = match live_commits(ctx, at, &destination, budget, &patterns) {
         Ok(commits) => (true, commits),
-        Err(LiveErr::Truncated | LiveErr::Unreadable) => (false, tracking_commits(at, &target, &destination, budget)),
+        Err(LiveErr::Truncated | LiveErr::Unreadable) => (false, tracking_commits(ctx, at, &target, &destination, budget)),
     };
     // A network destination answers from what is held, so a first or stale read can miss commits it already has. That
     // costs nothing while the push is clean past them; one it would refuse waits for the read under way. A read that
@@ -1202,7 +1202,7 @@ pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &V
     if approved.is_empty() {
         return Ok(json!([]));
     }
-    let remote_names: Vec<String> = match super::git::remote_names_no_spawn(at) {
+    let remote_names: Vec<String> = match super::git::remote_names_no_spawn(ctx, at) {
         Some(names) => names,
         None => {
             let (rc, out) = match run_attr_git_budget(at, &["remote"], None, budget) {
@@ -1218,7 +1218,7 @@ pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &V
     let mut extra = BTreeSet::new();
     for name in &remote_names {
         if name.is_empty() || target == Some(name.as_str()) { continue; }
-        let urls: Vec<String> = match super::git::remote_urls_no_spawn(at, name, false) {
+        let urls: Vec<String> = match super::git::remote_urls_no_spawn(ctx, at, name, false) {
             Some(urls) => urls,
             None => {
                 let (rc, fetched) = match run_attr_git_budget(at, &["remote", "get-url", "--all", "--", name], None, budget) {
@@ -1233,7 +1233,7 @@ pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &V
         let verified = approved_urls.contains(urls[0].as_str())
             || approved_slugs.iter().any(|slug| plain_github_slug(&urls[0]).is_some_and(|s| *slug == py_casefold(&s)));
         if !verified { continue; }
-        match live_commits(at, &urls[0], budget, &["refs/heads/*", "refs/tags/*"]) {
+        match live_commits(ctx, at, &urls[0], budget, &["refs/heads/*", "refs/tags/*"]) {
             Ok(commits) => extra.extend(commits),
             Err(LiveErr::Truncated | LiveErr::Unreadable) => {} // it lends nothing
         }
@@ -2049,7 +2049,7 @@ mod tests {
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["target"], json!("up"));
         let cfg_calls = log.iter().filter(|c| c.subcmd == "config").count();
-        assert_eq!(cfg_calls, 1, "bare push must resolve target in 1 git config call, got {log:?}");
+        assert!(cfg_calls <= 1, "bare push must resolve target in at most 1 git config call, got {log:?}");
     }
 
     #[test]

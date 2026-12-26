@@ -57,6 +57,8 @@ pub(crate) fn rules(doc: Option<&Value>) -> Result<Rules, FabError> {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct CargoTest {
+    /// The folder a `cd` before this run put cargo in; the line of it carries the cd, so a rerun fits its job's own form.
+    dir: String,
     manifest: String,
     packages: Vec<String>,
     /// `--lib`, `--test NAME`, ...; none: every target.
@@ -115,7 +117,8 @@ impl CargoTest {
             && (self.targets.is_empty() || red.targets.iter().all(target))
     }
 
-    /// The run as a shell line; every word of it is plain (plain_word).
+    /// The run as a shell line; every word of it is plain (plain_word). A `cd` before it in its job comes along, so the line
+    /// keeps the form of the job it came from.
     fn line(&self) -> String {
         let mut words = vec!["cargo test".to_owned()];
         if !self.manifest.is_empty() { words.push(format!("--manifest-path {}", self.manifest)); }
@@ -125,48 +128,99 @@ impl CargoTest {
         words.push("-- --exact".to_owned());
         if self.ignored { words.push("--include-ignored".to_owned()); }
         words.extend(self.names.iter().cloned());
-        words.join(" ")
+        let line = words.join(" ");
+        if self.dir.is_empty() { line } else { format!("cd {} && {line}", self.dir) }
     }
 }
 
 /// The cargo test runs of a command that does nothing else to the tree, and whether it cuts what they print; None for any
 /// other command, and where a part of it cannot be read.
 fn read(argv: &[String]) -> Option<(Vec<CargoTest>, bool)> {
-    let commands = match argv {
+    walk(&commands_of(argv)?)
+}
+
+/// The commands of a script as word lists. A `bash -c` script is split into them; any other argv is one command.
+fn commands_of(argv: &[String]) -> Option<Vec<Vec<String>>> {
+    match argv {
         [shell, flags, script] if matches!(shell.rsplit('/').next(), Some("sh" | "bash")) && flags.starts_with('-') && flags.ends_with('c') => {
             let script = PLAIN_REDIRECTS.iter().fold(script.clone(), |s, r| s.replace(r, " "));
             if script.contains(['<', '>', '`']) { return None; }
-            split_shell_commands(&script)?
+            split_shell_commands(&script)
         }
-        _ => vec![argv.to_vec()],
-    };
-    let (mut runs, mut cut) = (Vec::new(), false);
+        _ => Some(vec![argv.to_vec()]),
+    }
+}
+
+/// The cargo test runs of a command that does nothing else to the tree, and whether it cuts what they print; None for any
+/// other command, and where a part of it cannot be read. A `cd` stands over every run after it, so their lines carry it.
+fn walk(commands: &[Vec<String>]) -> Option<(Vec<CargoTest>, bool)> {
+    let (mut runs, mut cut, mut dir) = (Vec::new(), false, String::new());
     for command in commands {
         let command = match command.as_slice() { [timeout, _, rest @ ..] if timeout == "timeout" => rest, all => all };
         match command {
             [] => {}
-            [cargo, test, rest @ ..] if cargo == "cargo" && test == "test" => runs.push(CargoTest::read(rest)?),
+            [cargo, test, rest @ ..] if cargo == "cargo" && test == "test" => {
+                let mut run = CargoTest::read(rest)?;
+                run.dir = dir.clone();
+                runs.push(run);
+            }
             [one] if crate::kind_identity::is_assign(one) && !one.contains("$(") => {}
-            [name, ..] if BESIDE.split(' ').any(|b| b == name) => cut |= CUTS.split(' ').any(|c| c == name),
+            [name, rest @ ..] if BESIDE.split(' ').any(|b| b == name) => {
+                if name == "cd" { dir = rest.first().cloned().unwrap_or_default(); }
+                cut |= CUTS.split(' ').any(|c| c == name);
+            }
             _ => return None,
         }
     }
     (!runs.is_empty()).then_some((runs, cut))
 }
 
-/// What a cargo test job tests, as the pool its runs are learned in: its family, its crates in order, and whether
-/// every run of it names tests.
+/// What a job builds and tests with cargo, as the pool its runs are learned in: its family, its crates in order,
+/// whether every test run of it names tests, and its targets. None where a crate stands in a variable.
 pub(crate) fn tests_of(family: Option<&str>, argv: &[String]) -> Option<String> {
-    let family = family.filter(|f| *f == "cargo test")?;
-    let (runs, _) = read(argv)?;
-    let crates: std::collections::BTreeSet<&str> = runs.iter().flat_map(CargoTest::packages).collect();
-    if crates.is_empty() || !crates.iter().all(|c| plain_word(c)) { return None; }
-    let named = if runs.iter().all(|r| !r.names.is_empty()) { ", by name" } else { "" };
-    Some(format!("{family}{TESTS_MARK}{}{named}", crates.into_iter().collect::<Vec<_>>().join(TESTS_MARK)))
+    use std::collections::BTreeSet;
+    let family = family?;
+    let (mut crates, mut targets, mut any, mut tests, mut named) = (BTreeSet::new(), BTreeSet::new(), false, false, true);
+    for call in crate::programs::Programs::of(argv).cargo {
+        let (verb, rest) = call.split_first()?;
+        if !["test", "nextest", "bench", "build", "check", "clippy", "run", "doc"].contains(&verb.as_str()) { continue; }
+        let testing = matches!(verb.as_str(), "test" | "nextest" | "bench");
+        let (mut own, mut dir, mut names, mut ours) = (Vec::new(), None, false, true);
+        let mut words = rest.iter();
+        while let Some(word) = words.next() {
+            let (flag, held) = word.split_once('=').filter(|_| word.starts_with("--")).map_or((word.as_str(), None), |(f, v)| (f, Some(v)));
+            let mut value = || held.or_else(|| words.next().map(String::as_str)).unwrap_or_default().to_owned();
+            match flag {
+                "--" => ours = false,
+                "-p" | "--package" if ours => own.push(value()),
+                "--workspace" | "--all" if ours => own.push("(all)".to_owned()),
+                "--manifest-path" if ours => dir = value().strip_suffix("/Cargo.toml").and_then(|d| d.rsplit('/').next()).map(str::to_owned),
+                "--test" | "--bin" | "--bench" | "--example" if ours => { targets.insert(format!("{flag} {}", value())); }
+                "--lib" | "--bins" | "--tests" | "--doc" | "--examples" | "--benches" | "--all-targets" if ours => { targets.insert(flag.to_owned()); }
+                "--features" | "-F" | "--profile" | "--target" | "--target-dir" | "--config" | "--color" | "-j" | "--jobs" | "--exclude" | "--message-format" | "-Z" if ours => { value(); }
+                "--test-threads" | "--skip" | "--format" | "--color" if !ours => { value(); }
+                _ => names |= testing && !word.starts_with('-'),
+            }
+        }
+        if own.is_empty() { own.push(dir.unwrap_or_else(|| "(here)".to_owned())); }
+        if own.iter().any(|c| c != "(all)" && c != "(here)" && !plain_word(c)) { return None; }
+        crates.extend(own);
+        any = true; tests |= testing; named &= !testing || names;
+    }
+    // An interpreter says nothing of the work: its script's own runs do.
+    if !any && crate::programs::is_interpreter(family) {
+        return crate::programs::Programs::of(argv).whole().filter(|script| !script.contains(TESTS_MARK)).map(|script| format!("{family}{TESTS_MARK}{script}"));
+    }
+    let part = |words: BTreeSet<String>, mark: &str| crate::programs::cut_name(&words.into_iter().collect::<Vec<_>>().join(mark));
+    any.then(|| {
+        let of = format!("{family}{TESTS_MARK}{}{}", part(crates, TESTS_MARK), if tests && named { ", by name" } else { "" });
+        if targets.is_empty() { of } else { format!("{of}{TARGETS_MARK}{}", part(targets, " ")) }
+    })
 }
 
-/// What stands between a family and the crates of `tests_of`.
+/// What stands between a family and the crates of `tests_of`, and between those and its targets.
 pub(crate) const TESTS_MARK: &str = " -p ";
+pub(crate) const TARGETS_MARK: &str = " : ";
 
 fn plain_word(word: &str) -> bool {
     !word.is_empty() && !word.starts_with('-') && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:./,-".contains(&b))
@@ -180,11 +234,16 @@ pub(crate) fn only_red(tail: &[u8]) -> Option<String> {
     reds(command).map(|_| command.to_owned())
 }
 
-/// The runs in a command that failure_debug.sh wrote: each names whole tests of one target.
+/// The runs in a command that failure_debug.sh wrote: each names whole tests of one target. A `cd` in it stands over the
+/// runs after it, and their lines carry it, so a rerun fits the form of the job it came from.
 fn reds(command: &str) -> Option<Vec<CargoTest>> {
-    let argv = split_shell_commands(command)?.pop()?;
-    let (runs, _) = read(&argv)?;
+    let mut commands = Vec::new();
+    for part in split_shell_commands(command)? {
+        commands.extend(commands_of(&part)?);
+    }
+    let (runs, _) = walk(&commands)?;
     let words = |r: &CargoTest| r.names.iter().chain(&r.packages).all(|w| plain_word(w)) && (r.manifest.is_empty() || plain_word(&r.manifest))
+        && (r.dir.is_empty() || plain_word(&r.dir))
         && r.build.iter().chain(&r.targets).all(|w| w.split(' ').all(|w| plain_word(w.trim_start_matches("--"))));
     runs.iter().all(|r| r.exact && !r.names.is_empty() && r.targets.len() == 1 && words(r)).then_some(runs)
 }
@@ -275,6 +334,10 @@ mod tests {
         let red = |id: &str| job(id, whole, "FAILED", "t1", json!({ "only_red": RED }));
         let got = told(whole, json!({}), &[red("j1")]);
         assert_eq!((got.reds.as_str(), got.from.as_str(), got.names.as_str()), (RED, "j1", ""));
+        // A job that began with `cd rust` gets its rerun line in that form: the cd comes along, the manifest fits the folder.
+        let cd_red = "cd rust && cargo test --manifest-path Cargo.toml -p app --test suite -- --exact a::b c";
+        let cd_job = job("j3", "cd rust && cargo test -p app --test suite -- --exact a::b c", "FAILED", "t3", json!({ "only_red": cd_red }));
+        assert_eq!(told("cargo test -p app --test suite", json!({}), &[cd_job]).reds, cd_red);
         // A narrow red and a build error after it say no more; a green run settles it.
         let narrow = job("j2", RED, "FAILED", "t2", json!({}));
         assert_eq!(told(whole, json!({}), &[red("j1"), narrow]).from, "j1");
@@ -304,6 +367,10 @@ mod tests {
         let two = format!("sh -c '{RED} && {RED}'");
         assert_eq!((said(RED).as_deref(), said(&two).as_deref()), (Some(RED), Some(two.as_str())));
         assert_eq!(reds(&two).unwrap().len(), 2);
+        // A cd in the line stands over the runs after it: their dir is the folder, and their line carries it.
+        let cd = format!("cd rust && {RED}");
+        assert_eq!(said(&cd).as_deref(), Some(cd.as_str()));
+        assert_eq!(reds(&cd).unwrap()[0].dir, "rust");
         for bad in ["sh -c 'cargo test -p app --lib -- --exact a; rm -r x'", "cargo test -p app --lib", "cargo test -p app --lib -- --exact 'a;b'", "cargo test -p app --lib -- --exact '$(id)'"] {
             assert_eq!(said(bad), None, "{bad}");
         }

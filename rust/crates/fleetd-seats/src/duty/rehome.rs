@@ -251,7 +251,7 @@ switchrule.excluded_homes account), so it lives on the fleet home {fleet_said}. 
     }
     if carry {
         match record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            Some(sid) => note.push_str(&carry_session(&record, before.as_deref(), &target_path, sid).unwrap_or_else(|why| why)),
+            Some(sid) => note.push_str(&carry_session_in(Some(&duty.global_dir), &record, before.as_deref(), &target_path, sid).unwrap_or_else(|why| why)),
             None => note.push_str("; no session was carried (the record names none)"),
         }
     }
@@ -276,6 +276,80 @@ fn trust_unread(err: &crate::Error) -> String {
 }
 
 pub(super) fn carry_session(record: &Map<String, Value>, old_home: Option<&str>, new_home: &Path, sid: &str) -> Result<String, String> {
+    carry(None, record, old_home, new_home, sid, true)
+}
+
+/// [`carry_session`] with `global` bound so a fallback copy in another folder is checked against the session's hook turns.
+pub(super) fn carry_session_in(global: Option<&Path>, record: &Map<String, Value>, old_home: Option<&str>, new_home: &Path, sid: &str) -> Result<String, String> {
+    carry(global, record, old_home, new_home, sid, true)
+}
+
+/// [`carry_session`] asked with nothing written: the refusal it would give, before a restart ends the old process.
+/// When `global` is `Some`, a fallback copy in another folder is checked against the session's hook turns.
+pub(super) fn carry_would_in(global: Option<&Path>, record: &Map<String, Value>, old_home: Option<&str>, new_home: &Path, sid: &str) -> Result<(), String> {
+    carry(global, record, old_home, new_home, sid, false).map(drop)
+}
+
+/// Every distinct regular transcript (plain `.jsonl` or packed `.jsonl.zst`, preferring plain per folder) of `sid` under
+/// `home/projects/*` (skipping dot-folders), deduplicated by `(dev, ino)` and sorted by path.
+fn project_transcripts(home: &Path, sid: &str) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(home.join("projects")) else { return Vec::new() };
+    let mut found = BTreeMap::new();
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if let Some((path, meta)) = fleetd_infra::transcript::in_folder(&entry.path(), sid) {
+            found.entry((meta.dev(), meta.ino())).or_insert(path);
+        }
+    }
+    let mut out: Vec<PathBuf> = found.into_values().collect();
+    out.sort();
+    out
+}
+
+/// Where `sid`'s conversation lies under `home`: the record's own folder when it holds it (plain or packed), else
+/// the one real file of that name in any folder (`fallback = true`). A record can name another folder than the one
+/// the conversation was born in. Two different files (plain or packed) are not chosen between.
+fn conversation_in(home: &str, wt: &str, sid: &str) -> Result<Option<(PathBuf, bool)>, String> {
+    let here_dir = PathBuf::from(crate::census::claude_project(home, wt));
+    if let Some((here, _)) = fleetd_infra::transcript::in_folder(&here_dir, sid) {
+        return Ok(Some((here, false)));
+    }
+    let mut found = project_transcripts(Path::new(home), sid);
+    match found.as_slice() {
+        [a, b, ..] => Err(format!("; no session was carried ({} and {} are two different files of it, so neither is taken for it)", a.display(), b.display())),
+        _ => Ok(found.pop().map(|p| (p, true))),
+    }
+}
+
+/// Clock/flush slack allowed between a session's last hook turn edge and a fallback transcript file's mtime before treating
+/// an other-folder copy as stale.
+const STALE_FALLBACK_SLACK_S: f64 = 60.0;
+
+fn file_mtime_epoch(path: &Path) -> Option<f64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64())
+}
+
+/// Whether `other`'s bytes are a prefix of `src`'s plain bytes (opening either plain or packed transcripts read-only).
+fn other_is_prefix_of_src(other: &Path, src: &Path) -> std::io::Result<bool> {
+    let a = fleetd_infra::transcript::open_own(other)?;
+    let b = fleetd_infra::transcript::open_own(src)?;
+    if a.metadata()?.len() > b.metadata()?.len() {
+        return Ok(false);
+    }
+    prefix_files(a, b)
+}
+
+fn carry(global: Option<&Path>, record: &Map<String, Value>, old_home: Option<&str>, new_home: &Path, sid: &str, write: bool) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
     let wt = ["worktree", "repo"].iter().find_map(|k| record.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()));
     let (Some(old), Some(wt)) = (old_home.filter(|s| !s.is_empty()), wt) else {
         return Err("; no session was carried (the record names no old home or worktree)".into());
@@ -283,25 +357,114 @@ pub(super) fn carry_session(record: &Map<String, Value>, old_home: Option<&str>,
     if sid.contains('/') || sid.contains("..") || sid.trim().is_empty() {
         return Err(format!("; no session was carried ({sid:?} is not a session id)"));
     }
-    let slug = wt.replace(['/', '.'], "-");
-    let (src_dir, dst_dir) = (Path::new(old).join("projects").join(&slug), new_home.join("projects").join(&slug));
-    let (src, dst) = (src_dir.join(format!("{sid}.jsonl")), dst_dir.join(format!("{sid}.jsonl")));
+    // Check uniqueness and identity across BOTH plain and packed transcripts before restoring anything, so two packed
+    // transcripts or a stale fallback are never silently collapsed by `restore`.
+    let Some((mut src, fallback)) = conversation_in(old, wt, sid)? else {
+        let here = Path::new(&crate::census::claude_project(old, wt)).join(format!("{sid}.jsonl"));
+        return Err(format!("; no session was carried ({} is not on disk, so the new home's copy cannot be proved final)", here.display()));
+    };
+    // When we fell back to another project folder than the record's worktree, verify against the session's hook edges
+    // (`counters.json` call-at / turn-ended-at) so a stale copy left behind in one other folder is never mistaken for final.
+    if fallback {
+        if let Some(global) = global {
+            let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+            if let Some((call, _, ended)) = crate::gather::hook_edges(global, sid, now) {
+                if let (Some(last_turn), Some(mtime)) = ([call, ended].into_iter().flatten().reduce(f64::max), file_mtime_epoch(&src)) {
+                    if mtime + STALE_FALLBACK_SLACK_S < last_turn {
+                        let lag = (last_turn - mtime) as i64;
+                        return Err(format!(
+                            "; no session was carried ({} is in another project folder and looks stale: its mtime predates the session's last hook turn by {lag}s)",
+                            src.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
     // A session a cold-file cleaner packed is carried as the plain file the resume needs.
-    fleetd_infra::transcript::restore(old, sid).map_err(|why| format!("; no session was carried (its packed transcript could not be put back: {why})"))?;
-    // THE CARRY IS PROVED BY ITS RESULT: the new home holds the old one's final transcript, or a history it extends. With no
-    // final source there is no proof (a copy already on the new home may be older than the last turn), so it is refused;
-    // a relaunch that carried consumes `rehomed_from` (`seat_relaunch`), so a later one never asks for a source again.
-    if !src.is_file() {
-        return Err(format!("; no session was carried ({} is not on disk, so the new home's copy cannot be proved final)", src.display()));
+    if write && fleetd_infra::transcript::is_packed(&src) {
+        fleetd_infra::transcript::restore(old, sid).map_err(|why| format!("; no session was carried (its packed transcript could not be put back: {why})"))?;
+        let plain = fleetd_infra::transcript::plain_name(&src);
+        if plain.is_file() {
+            src = plain;
+        }
+    }
+    // Under the folder name it has: Claude Code 2.1.358 `--resume` finds it there from any cwd.
+    let (Some(src_dir), Some(folder)) = (src.parent(), src.parent().and_then(Path::file_name)) else {
+        return Err(format!("; no session was carried ({} has no project folder)", src.display()));
+    };
+    let dst_dir = new_home.join("projects").join(folder);
+    let dst = dst_dir.join(format!("{sid}.jsonl"));
+    // Two homes that share their projects folder reach one file: it lies where the resume reads it.
+    if std::fs::canonicalize(&src).ok().is_some_and(|real| std::fs::canonicalize(&dst).ok() == Some(real)) {
+        return Ok(format!("; session {sid} lies in {}, which the new home reads too, so nothing was carried", dst_dir.display()));
+    }
+    // If `new_home` already holds a newer or diverging copy of `sid` under a DIFFERENT project folder, refuse rather than
+    // copying a stale other-folder transcript beside it.
+    if let Ok(src_meta) = std::fs::metadata(&src) {
+        for other in project_transcripts(new_home, sid) {
+            if other.parent().and_then(Path::file_name) == Some(folder) {
+                continue;
+            }
+            if let Ok(om) = std::fs::metadata(&other) {
+                if om.dev() == src_meta.dev() && om.ino() == src_meta.ino() {
+                    continue;
+                }
+            }
+            if !other_is_prefix_of_src(&other, &src).unwrap_or(false) {
+                return Err(format!(
+                    "; no session was carried ({} already holds a newer or diverging copy of {sid} in another folder than {}, so neither replaces the other)",
+                    other.display(),
+                    src.display()
+                ));
+            }
+        }
+    }
+    // Dry run against a packed source: compare its decoded bytes against an existing `dst` without touching `old_home`.
+    if !write && fleetd_infra::transcript::is_packed(&src) {
+        let a = fleetd_infra::transcript::open_own(&src)
+            .map_err(|err| format!("; WARNING session {sid} was not fully carried ({err}), so a --resume on the new home may not find it"))?;
+        match std::fs::symlink_metadata(&dst) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                check_dst_ancestors(&dst)
+                    .map_err(|err| format!("; WARNING session {sid} was not fully carried ({err}), so a --resume on the new home may not find it"))?;
+            }
+            Err(err) => {
+                return Err(format!("; WARNING session {sid} was not fully carried ({err}), so a --resume on the new home may not find it"));
+            }
+            Ok(_) => {
+                // fail-open-allow: open error is returned to the carry, which refuses the start.
+                let b = std::fs::File::open(&dst)
+                    .map_err(|err| format!("; WARNING session {sid} was not fully carried ({err}), so a --resume on the new home may not find it"))?;
+                let (sa, sb) = (
+                    a.metadata().map_err(|err| format!("; WARNING session {sid} was not fully carried ({err}), so a --resume on the new home may not find it"))?.len(),
+                    b.metadata().map_err(|err| format!("; WARNING session {sid} was not fully carried ({err}), so a --resume on the new home may not find it"))?.len(),
+                );
+                let (short, long) = if sb < sa { (b, a) } else { (a, b) };
+                if !prefix_files(short, long)
+                    .map_err(|err| format!("; WARNING session {sid} was not fully carried ({err}), so a --resume on the new home may not find it"))?
+                {
+                    return Err(format!(
+                        "; WARNING session {sid} was not fully carried ({} and {} hold diverging histories, so neither replaces the other), so a --resume on the new home may not find it",
+                        src.display(),
+                        dst.display()
+                    ));
+                }
+            }
+        }
+        return Ok(String::new());
     }
     let mut copied = 0usize;
     let res = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(&dst_dir)?;
-        if copy_if_longer(&src, &dst)? { copied += 1; }
+        if write { std::fs::create_dir_all(&dst_dir)?; }
+        if copy_if_longer(&src, &dst, write)? { copied += 1; }
         let sub = src_dir.join(sid);
-        if sub.is_dir() { copied += copy_tree_longer(&sub, &dst_dir.join(sid))?; }
+        if sub.is_dir() { copied += copy_tree_longer(&sub, &dst_dir.join(sid), write)?; }
         Ok(())
     })();
+    if !write {
+        return res.map(|()| String::new()).map_err(|err| format!("; WARNING session {sid} was not fully carried ({err}), so a --resume on the new home may not find it"));
+    }
     let held = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
     match (res, held(&src), held(&dst)) {
         (Ok(()), Some(s), Some(d)) if d >= s => Ok(format!("; session {sid} carried to {} ({copied} file(s) copied; the old home keeps its copy)", dst_dir.display())),
@@ -310,18 +473,40 @@ pub(super) fn carry_session(record: &Map<String, Value>, old_home: Option<&str>,
     }
 }
 
+fn check_dst_ancestors(dst: &Path) -> std::io::Result<()> {
+    for anc in dst.ancestors().skip(1) {
+        match std::fs::metadata(anc) {
+            Ok(md) if md.is_dir() => return Ok(()),
+            Ok(_) => return Err(std::io::Error::other(format!("{} is not a directory", anc.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Carry `src` to `dst` when `dst` is missing or shorter (an append-only transcript only grows). A missing `dst` is
 /// a HARD LINK first; a link that cannot be made (another filesystem) falls back to a copy. A `dst` that is the
 /// same inode is already carried. `Ok(true)` = linked or copied. TWO HISTORIES THAT DIVERGE (neither file a prefix
 /// of the other: the conversation went on in both homes) are refused, both copies kept: replacing the shorter one
 /// on length alone would drop the turns only it holds.
 // writes: <the agent's new claude home>/projects; asked fleet seat rehome
-fn copy_if_longer(src: &Path, dst: &Path) -> std::io::Result<bool> {
+fn copy_if_longer(src: &Path, dst: &Path, write: bool) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let s = std::fs::metadata(src)?;
-    let d = match std::fs::metadata(dst) {
-        Ok(d) => d,
-        Err(_) => { if std::fs::hard_link(src, dst).is_err() { std::fs::copy(src, dst)?; } return Ok(true); }
+    let d = match std::fs::symlink_metadata(dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if write {
+                if std::fs::hard_link(src, dst).is_err() { std::fs::copy(src, dst)?; }
+            } else {
+                // fail-open-allow: open error is returned to the carry, which refuses the start.
+                let _ = std::fs::File::open(src)?;
+                check_dst_ancestors(dst)?;
+            }
+            return Ok(true);
+        }
+        Err(e) => return Err(e),
+        Ok(_) => std::fs::metadata(dst)?,
     };
     if d.ino() == s.ino() && d.dev() == s.dev() { return Ok(false); }
     // A HELPER'S META IS A STATE, NOT A HISTORY: Claude Code replaces it whole when the helper ends or goes on, so a
@@ -329,7 +514,7 @@ fn copy_if_longer(src: &Path, dst: &Path) -> std::io::Result<bool> {
     // written last stands.
     if src.to_str().is_some_and(|p| p.ends_with(".meta.json")) {
         if s.modified()? <= d.modified()? { return Ok(false); }
-        std::fs::copy(src, dst)?;
+        if write { std::fs::copy(src, dst)?; }
         return Ok(true);
     }
     let (short, long) = if d.len() < s.len() { (dst, src) } else { (src, dst) };
@@ -337,15 +522,18 @@ fn copy_if_longer(src: &Path, dst: &Path) -> std::io::Result<bool> {
         return Err(std::io::Error::other(format!("{} and {} hold diverging histories, so neither replaces the other", src.display(), dst.display())));
     }
     if d.len() >= s.len() { return Ok(false); }
-    std::fs::copy(src, dst)?;
+    if write { std::fs::copy(src, dst)?; }
     Ok(true)
 }
 
 /// Whether `short`'s bytes are the first bytes of `long`, read in bounded chunks (a transcript can be gigabytes).
 fn prefix_of(short: &Path, long: &Path) -> std::io::Result<bool> {
-    use std::io::Read;
     // fail-open-allow: each open's error is returned to the carry, which then refuses the start.
-    let (mut a, mut b) = (std::fs::File::open(short)?, std::fs::File::open(long)?);
+    prefix_files(std::fs::File::open(short)?, std::fs::File::open(long)?)
+}
+
+fn prefix_files(mut a: std::fs::File, mut b: std::fs::File) -> std::io::Result<bool> {
+    use std::io::Read;
     let (mut x, mut y) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
     loop {
         let n = a.read(&mut x)?;
@@ -355,13 +543,13 @@ fn prefix_of(short: &Path, long: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn copy_tree_longer(src: &Path, dst: &Path) -> std::io::Result<usize> {
-    std::fs::create_dir_all(dst)?;
+pub(super) fn copy_tree_longer(src: &Path, dst: &Path, write: bool) -> std::io::Result<usize> {
+    if write { std::fs::create_dir_all(dst)?; }
     let mut n = 0;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let (from, to, ft) = (entry.path(), dst.join(entry.file_name()), entry.file_type()?);
-        if ft.is_dir() { n += copy_tree_longer(&from, &to)?; } else if ft.is_file() && copy_if_longer(&from, &to)? { n += 1; }
+        if ft.is_dir() { n += copy_tree_longer(&from, &to, write)?; } else if ft.is_file() && copy_if_longer(&from, &to, write)? { n += 1; }
     }
     Ok(n)
 }

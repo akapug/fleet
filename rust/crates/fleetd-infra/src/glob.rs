@@ -17,7 +17,8 @@ pub fn glob_matches(path: &str, pattern: &str) -> bool {
             if pats[j] == "**" {
                 dp[i][j] = dp[i][j + 1] || dp[i + 1][j];
             } else {
-                dp[i][j] = fnmatch_case(parts[i], pats[j]) && dp[i + 1][j + 1];
+                // The rest first: it is mostly false, and then this part need not be compared.
+                dp[i][j] = dp[i + 1][j + 1] && fnmatch_case(parts[i], pats[j]);
             }
         }
     }
@@ -27,6 +28,9 @@ pub fn glob_matches(path: &str, pattern: &str) -> bool {
 /// Python `fnmatch.fnmatchcase(name, pat)`: `*`, `?`, `[...]` and `[!...]`, case-sensitive; `*` and `?` match any character, `/` too, and a `[`
 /// with no closing `]` is itself. It goes back only to the last star, so many stars never blow up.
 pub fn fnmatch_case(name: &str, pat: &str) -> bool {
+    if !pat.contains(['*', '?', '[']) {
+        return name == pat;
+    }
     let (s, p): (Vec<char>, Vec<char>) = (name.chars().collect(), pat.chars().collect());
     let (mut i, mut j, mut star) = (0, 0, None);
     while i < s.len() {

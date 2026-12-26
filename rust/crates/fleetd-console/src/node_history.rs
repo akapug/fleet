@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -62,24 +63,25 @@ pub(crate) fn serve(path: &str, query: &Map<String, Value>, settings: &ConsoleSe
     None
 }
 
-/// One job on one box. A None is a column the collector left null, and stays unread.
+/// One job on one box. A None is a column the collector left null, and stays unread. A window holds some hundred thousand of
+/// them: its cores and gigabytes are kept as f32.
 pub(crate) struct Job {
     pub start: f64,
     pub end: f64,
     /// What admission held for it (the grant where the meter never read it).
-    pub claimed: f64,
-    pub mem_gb: f64,
+    pub claimed: f32,
+    pub mem_gb: f32,
     /// Indexes into `History::kinds` and `History::projects`.
     pub kind: u16,
     pub project: u16,
-    pub used_cores: Option<f64>,
-    pub used_mem_gb: Option<f64>,
-    pub capacity: Option<f64>,
-    pub limit: Option<f64>,
+    pub used_cores: Option<f32>,
+    pub used_mem_gb: Option<f32>,
+    pub capacity: Option<f32>,
+    pub limit: Option<f32>,
 }
 
 /// One vitals pass over one box.
-pub(crate) struct Sample { pub t: f64, pub ram_gb: Option<f64>, pub gpu_pct: Option<f64>, pub load_pct: Option<f64>, pub used_cores: Option<f64> }
+pub(crate) struct Sample { pub t: f64, pub ram_gb: Option<f32>, pub gpu_pct: Option<f32>, pub load_pct: Option<f32>, pub used_cores: Option<f32> }
 
 pub(crate) struct Hold { pub node: String, pub start: f64, pub end: f64, pub holder: String, pub reason: String, pub kind: String }
 
@@ -123,12 +125,12 @@ impl<'de: 'a, 'a> Deserialize<'de> for JobRow<'a> {
                 let node: Text = cell(&mut r)?.ok_or_else(|| A::Error::custom("a job names no node"))?;
                 let start: f64 = cell(&mut r)?.ok_or_else(|| A::Error::custom("a job has no start"))?;
                 let end: f64 = cell(&mut r)?.ok_or_else(|| A::Error::custom("a job has no end"))?;
-                let granted: f64 = cell(&mut r)?.unwrap_or(0.0);
-                let mem_gb: f64 = cell(&mut r)?.unwrap_or(0.0);
+                let granted: f32 = cell(&mut r)?.unwrap_or(0.0);
+                let mem_gb: f32 = cell(&mut r)?.unwrap_or(0.0);
                 let kind: Text = cell(&mut r)?.unwrap_or_default();
                 let project: Text = cell(&mut r)?.unwrap_or_default();
                 for _ in 0..2 { r.next_element::<IgnoredAny>()?; } // exit and running, which no page reads
-                let (used_cores, used_mem_gb, held): (Option<f64>, Option<f64>, Option<f64>) = (cell(&mut r)?, cell(&mut r)?, cell(&mut r)?);
+                let (used_cores, used_mem_gb, held): (Option<f32>, Option<f32>, Option<f32>) = (cell(&mut r)?, cell(&mut r)?, cell(&mut r)?);
                 r.next_element::<IgnoredAny>()?; // the claim class, which no page reads
                 let (capacity, limit) = (cell(&mut r)?, cell(&mut r)?);
                 while r.next_element::<IgnoredAny>()?.is_some() {}
@@ -157,7 +159,8 @@ impl<'de> Deserialize<'de> for SampleRow {
                 let mut c = [None::<f64>; 7];
                 for v in &mut c { *v = cell(&mut r)?; }
                 while r.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(SampleRow(c[0].map(|t| Sample { t, ram_gb: c[2], gpu_pct: c[3], load_pct: c[5], used_cores: c[6] })))
+                let kept = |i: usize| c[i].map(|v| v as f32);
+                Ok(SampleRow(c[0].map(|t| Sample { t, ram_gb: kept(2), gpu_pct: kept(3), load_pct: kept(5), used_cores: kept(6) })))
             }
         }
         d.deserialize_seq(Row)
@@ -211,10 +214,14 @@ fn parse(bytes: &[u8]) -> Result<History, String> {
         job.project = index(&mut projects, &row.project.0);
         match jobs.get_mut(row.node.0.as_ref()) { Some(list) => list.push(job), None => { jobs.insert(row.node.0.into_owned(), vec![job]); } }
     }
-    for list in jobs.values_mut() { list.sort_by(|a, b| a.start.total_cmp(&b.start)); }
+    for list in jobs.values_mut() {
+        list.sort_by(|a, b| a.start.total_cmp(&b.start));
+        list.shrink_to_fit();
+    }
     let samples = doc.samples.into_iter().map(|(node, rows)| {
         let mut rows: Vec<Sample> = rows.into_iter().filter_map(|r| r.0).collect();
         rows.sort_by(|a, b| a.t.total_cmp(&b.t));
+        rows.shrink_to_fit();
         (node, rows)
     }).collect();
     Ok(History {
@@ -229,7 +236,17 @@ type Held = (PathBuf, SystemTime, u64, Result<Arc<History>, String>);
 /// The one parsed document, with the file it was read from as it then was.
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
 
-/// The history document, parsed once per written file, or why there is none.
+/// A history written longer ago than this says so; its collector runs every couple of minutes.
+pub(crate) const STALE_S: f64 = 900.0;
+/// A newer file is being read beside: one at a time.
+static RENEWING: AtomicBool = AtomicBool::new(false);
+
+fn read_doc(path: &Path, cap: u64) -> Result<Arc<History>, String> {
+    read(path, cap).and_then(|bytes| parse(&bytes).map_err(|why| format!("{}: {why}", path.display()))).map(Arc::new)
+}
+
+/// The history document, parsed once per written file, or why there is none. While a newer file is parsed beside, a draw
+/// takes the one held, unless that one is old enough to be called stale.
 pub(crate) fn load(settings: &ConsoleSettings) -> Result<Arc<History>, String> {
     let path = data_path(settings);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -237,10 +254,23 @@ pub(crate) fn load(settings: &ConsoleSettings) -> Result<Arc<History>, String> {
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((p, t, n, doc)) = held.as_ref() {
         if *p == path && *t == at && *n == len { return doc.clone(); }
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(f64::MAX, |d| d.as_secs_f64());
+        if let Some(last) = doc.as_ref().ok().filter(|h| *p == path && now - h.generated < STALE_S) {
+            let last = Arc::clone(last);
+            if !RENEWING.swap(true, Ordering::SeqCst) {
+                let cap = settings.node_history_max_bytes as u64;
+                let spawned = std::thread::Builder::new().name("fleetd-console-fill".into()).spawn(move || {
+                    let doc = std::panic::catch_unwind(|| read_doc(&path, cap));
+                    if let Ok(doc) = doc { *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, at, len, doc)); }
+                    RENEWING.store(false, Ordering::SeqCst);
+                });
+                if spawned.is_err() { RENEWING.store(false, Ordering::SeqCst); }
+            }
+            return Ok(last);
+        }
     }
     *held = None;
-    let doc = read(&path, settings.node_history_max_bytes as u64)
-        .and_then(|bytes| parse(&bytes).map_err(|why| format!("{}: {why}", path.display()))).map(Arc::new);
+    let doc = read_doc(&path, settings.node_history_max_bytes as u64);
     *held = Some((path, at, len, doc.clone()));
     doc
 }
@@ -274,31 +304,31 @@ impl History {
 
     /// The time-weighted sum of `value` over the jobs of each group, per bucket. fab books every job, so a covered bucket
     /// without one is a 0 that was read.
-    pub fn stack(&self, w: &Window, jobs: &[&Job], groups: usize, value: impl Fn(&Job) -> f64, group: impl Fn(&Job) -> usize) -> Vec<Vec<Option<f64>>> {
+    pub fn stack(&self, w: &Window, jobs: &[&Job], groups: usize, value: impl Fn(&Job) -> f32, group: impl Fn(&Job) -> usize) -> Vec<Vec<Option<f64>>> {
         let mut out: Vec<Vec<Option<f64>>> = (0..groups.max(1)).map(|_| (0..w.buckets).map(|i| self.covered(w, i).then_some(0.0)).collect()).collect();
         for j in jobs {
-            let (v, row) = (value(j), &mut out[group(j).min(groups.saturating_sub(1))]);
+            let (v, row) = (f64::from(value(j)), &mut out[group(j).min(groups.saturating_sub(1))]);
             w.spread(j.start, j.end, |i, s| { if let Some(at) = row[i].as_mut() { *at += v * s / w.width(); } });
         }
         out
     }
 
     /// The same sum over only the jobs whose value was metered: a bucket no metered job touched is unread, not 0.
-    pub fn metered(&self, w: &Window, jobs: &[&Job], value: impl Fn(&Job) -> Option<f64>) -> Vec<Option<f64>> {
+    pub fn metered(&self, w: &Window, jobs: &[&Job], value: impl Fn(&Job) -> Option<f32>) -> Vec<Option<f64>> {
         let mut out = vec![None::<f64>; w.buckets];
         for j in jobs {
-            let Some(v) = value(j) else { continue };
+            let Some(v) = value(j).map(f64::from) else { continue };
             w.spread(j.start, j.end, |i, s| *out[i].get_or_insert(0.0) += v * s / w.width());
         }
         out
     }
 
     /// One column of a box's samples, per bucket: the time-weighted mean of the passes that reach into it.
-    pub fn sampled(&self, w: &Window, node: &str, value: impl Fn(&Sample) -> Option<f64>) -> Vec<Option<f64>> {
+    pub fn sampled(&self, w: &Window, node: &str, value: impl Fn(&Sample) -> Option<f32>) -> Vec<Option<f64>> {
         let mut sum = vec![(0.0, 0.0); w.buckets];
         let mut before = None::<f64>;
         for s in self.samples.get(node).into_iter().flatten() {
-            let Some(v) = value(s) else { continue };
+            let Some(v) = value(s).map(f64::from) else { continue };
             let from = before.map_or(s.t - 120.0, |b| b.max(s.t - SAMPLE_REACH_S));
             w.spread(from, s.t, |i, covered| { sum[i].0 += v * covered; sum[i].1 += covered; });
             before = Some(s.t);
@@ -310,12 +340,12 @@ impl History {
     /// limit a placement in it read, never under the capacity.
     pub fn capacity(&self, w: &Window, node: &str) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
         let mut placed = self.jobs_of(node).iter().filter(|j| j.capacity.is_some()).peekable();
-        let mut now = placed.peek().and_then(|j| j.capacity).or_else(|| self.nodes.get(node).and_then(|n| n.cap_cores));
+        let mut now = placed.peek().and_then(|j| j.capacity).map(f64::from).or_else(|| self.nodes.get(node).and_then(|n| n.cap_cores));
         (0..w.buckets).map(|i| {
             let mut limit = None::<f64>;
             while let Some(j) = placed.next_if(|j| j.start < w.start(i + 1)) {
-                now = j.capacity;
-                if j.start >= w.start(i) { limit = match (limit, j.limit) { (Some(a), Some(b)) => Some(a.max(b)), (a, b) => b.or(a) }; }
+                now = j.capacity.map(f64::from);
+                if j.start >= w.start(i) { limit = match (limit, j.limit.map(f64::from)) { (Some(a), Some(b)) => Some(a.max(b)), (a, b) => b.or(a) }; }
             }
             if !self.covered(w, i) { return (None, None); }
             (now, now.map(|c| limit.map_or(c, |l| l.max(c))))

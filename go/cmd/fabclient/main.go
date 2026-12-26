@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/akapug/fleet/go/fabclient"
@@ -23,7 +24,7 @@ import (
 const (
 	topUsage    = "usage: fab <test|run|build|job|nodes|capacity|whoami|tail|logs|status|book|maint|kill|gc|artifacts|agreement|mirror> [args...]"
 	nodesUsage  = "usage: fab nodes [--json] [--client-root DIR]"
-	whoamiUsage = "usage: fab whoami [--json] [--client-root DIR]"
+	whoamiUsage = "usage: fab whoami [--json] [--own-connection] [--project P] [--client-root DIR]"
 	testUsage   = "usage: fab test|run|build [OPTIONS] -- CMD [ARGS...]\n" +
 		"  --repo DIR, --ref REF, --tree SHA, --project P, --fabd-repo R, --kind KIND\n" +
 		"  --patch FILE|- (run REF, else HEAD, with a -p1 diff applied, as one commit made here)\n" +
@@ -33,20 +34,27 @@ const (
 		"  --suite NAME, --exact WHY, --slots N, --independent-of-key\n" +
 		"  --isolated-home, --open-home, --isolated-network N\n" +
 		"  --docker                      the node's docker socket for this job; needs the grant job.docker\n" +
+		"      a browser (Chromium) started in an ordinary job ends at once: its own sandbox needs user namespaces, which a job does not get;\n" +
+		"      run it from a docker image under --docker\n" +
 		"  --snapshot, --no-snapshot, --detach, --json, --quiet, --cancel-on-exit, --client-root DIR\n" +
+		"      the job's output prints whole when it ends, not as it runs: fab job log JOB --offset 0 --follow streams it\n" +
 		"      --json prints one JSON object as stdout's last line: the finished job, or with --detach the submit's receipt\n" +
 		"      a detached background job still in line after 60 min (dispatch.overtaken_after_min) is cancelled once its\n" +
 		"      commit lands on main or its lane's newer head holds it; --no-supersede keeps it\n" +
 		"  --no-supersede                keep this branch's older queued runs, and this one when its lane or main moves on\n" +
+		"  --no-answer-reuse             job.fabtest_trial's answer reuse never stands in for this run\n" +
 		"  --again JOB, --job-id ID\n" +
+		"  --booking B                 the booking this job draws from (FAB_BOOKING when absent); only its holder may name it\n" +
 		"  not served, and refused by name: --steps, --state, --control, --cache-results, --rerun-since, --focus, --plan,\n" +
 		"  --volume, --role, --isolated-toolchain"
-	jobUsage = "usage: fab job <get|show|state|list|log|cancel|wait|tail|top|artifacts|resize|priority> [OPTIONS] [JOB_ID]\n" +
+	jobUsage = "usage: fab job <get|show|state|list|log|cancel|kill|wait|tail|top|artifacts|resize|priority> [OPTIONS] [JOB_ID]\n" +
 		"  fab job get JOB             the job's whole record as JSON\n" +
 		"  fab job show JOB            the same record get prints (a synonym for get)\n" +
 		"  fab job state JOB           the job's one word: its state (RUNNING, SUCCEEDED, ...)\n" +
+		"  fab job wait JOB [--timeout SECONDS]   follow it to the end; exits with its result, or 124 when SECONDS end first\n" +
 		"  fab job log JOB [--offset N] --follow   its log from byte N on as it grows, to the job's end; exits with its result\n" +
 		"  fab job list --waiting        this project's waiting jobs, one line each with why it waits\n" +
+		"  fab job list --failed [--json]   failed jobs with id, lane, seat, and ready log_cmd\n" +
 		"  fab job priority JOB CLASS    put your own waiting job in another class: p0, normal or background"
 	resizeUsage = "usage: fab job resize JOB [--cores N] [--wall-min M]  (cores between 1 and the cores the job asked; " +
 		"the wall in minutes from its start, raised only)"
@@ -213,19 +221,43 @@ func cmdNodes(args []string) int {
 
 func cmdWhoami(args []string) int {
 	clientRoot := ""
+	project := ""
+	ownConnection := false
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
+		a := args[i]
+		flagName, eqVal, hasEq := a, "", false
+		if strings.HasPrefix(a, "--") {
+			flagName, eqVal, hasEq = strings.Cut(a, "=")
+		}
+		switch flagName {
 		case "-h", "--help":
 			fmt.Println(whoamiUsage)
 			return 0
 		case "--json":
+		case "--own-connection":
+			ownConnection = true
 		case "--client-root":
-			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "fab: --client-root needs a value")
-				return 1
+			if hasEq {
+				clientRoot = eqVal
+			} else {
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "fab: --client-root needs a value")
+					return 1
+				}
+				i++
+				clientRoot = args[i]
 			}
-			i++
-			clientRoot = args[i]
+		case "--project":
+			if hasEq {
+				project = eqVal
+			} else {
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "fab: --project needs a value")
+					return 1
+				}
+				i++
+				project = args[i]
+			}
 		default:
 			fmt.Fprintf(os.Stderr, "fab: unknown argument %q\n", args[i])
 			return 1
@@ -235,6 +267,14 @@ func cmdWhoami(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
+	}
+	if project != "" {
+		b.Project = project
+	}
+	if ownConnection && b.Gateway != nil {
+		door := *b.Gateway
+		door.NoMux = true
+		b.Gateway = &door
 	}
 	reply, err := fabclient.Whoami(b)
 	if err != nil {
@@ -276,6 +316,8 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		artifacts      []string
 		hubPortsRaw    []string
 		requires       []string
+		booking        string
+		bookingNamed   bool
 		servesRaw      []string
 		host           string
 		role           string
@@ -296,6 +338,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		workKind       string
 		cancelOnExit   bool
 		noSupersede    bool
+		noAnswerReuse  bool // --no-answer-reuse: job.fabtest_trial's arm (b) may not answer this run
 		suite          string
 		coresExact     string
 		exactNamed     bool
@@ -315,6 +358,10 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		patchNamed     bool
 		fabSource      bool
 		fabSourceParts = map[string]string{}
+		pushQualRaw    string
+		pushQualNamed  bool
+		secretNames    []string
+		unservedFlag   string
 		command        []string
 		cargoWords     []string
 		lane           laneC    // --again, --steps, --only, --job-id, --control, --cache-results, --rerun-since, --state
@@ -478,6 +525,12 @@ func cmdTestRouted(args []string, onboard func() string) int {
 				return 1
 			}
 			hubPortsRaw = append(hubPortsRaw, v)
+		case "--booking":
+			v, ok := needVal(flagName)
+			if !ok {
+				return 1
+			}
+			booking, bookingNamed = v, true
 		case "--require":
 			v, ok := needVal(flagName)
 			if !ok {
@@ -615,6 +668,11 @@ func cmdTestRouted(args []string, onboard func() string) int {
 				return 1
 			}
 			noSupersede = true
+		case "--no-answer-reuse":
+			if !needBool() {
+				return 1
+			}
+			noAnswerReuse = true
 		case "--independent-of-key":
 			if !needBool() {
 				return 1
@@ -690,6 +748,27 @@ func cmdTestRouted(args []string, onboard func() string) int {
 				return 1
 			}
 			fabSourceParts[flagName] = v
+		case "--push-qualification-json":
+			v, ok := needVal(flagName)
+			if !ok {
+				return 1
+			}
+			pushQualRaw, pushQualNamed = v, true
+		case "--secret":
+			v, ok := needVal(flagName)
+			if !ok {
+				return 1
+			}
+			secretNames = append(secretNames, v)
+		case "--isolated-limits", "--isolated-sockets",
+			"--gate-authority", "--gate-class", "--gate-execution-s", "--gate-expected-tree",
+			"--gate-identity-json", "--gate-label", "--gate-queue-s", "--gate-request-key":
+			if _, ok := needVal(flagName); !ok {
+				return 1
+			}
+			if unservedFlag == "" {
+				unservedFlag = flagName
+			}
 		default:
 			if kind == "CARGO_BUILD" && (strings.HasPrefix(a, "-") || len(cargoWords) > 0) {
 				cargoWords = append(cargoWords, a)
@@ -713,6 +792,17 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		fmt.Fprintln(os.Stderr, msg)
 		return 1
 	}
+	if unservedFlag != "" {
+		fmt.Fprintf(os.Stderr, "fab: %s is not served on this fab. Nothing was submitted\n", unservedFlag)
+		return 1
+	}
+	var pushQualification map[string]any
+	if pushQualNamed {
+		if err := json.Unmarshal([]byte(pushQualRaw), &pushQualification); err != nil || pushQualification == nil {
+			fmt.Fprintln(os.Stderr, "fab: --push-qualification-json needs a JSON scope object")
+			return 1
+		}
+	}
 	if kind == "CARGO_BUILD" {
 		if len(command) == 0 && !lane.againNamed {
 			command = append([]string{"cargo", "build"}, cargoWords...)
@@ -735,6 +825,9 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		fmt.Fprintln(os.Stderr, "fab: --fab-source: fabd lays out no independent source (separate source-room layout is"+
 			" not supported), so the job would run without it; nothing was sent")
 		return 1
+	}
+	if !bookingNamed {
+		booking = os.Getenv("FAB_BOOKING")
 	}
 	excluded := excludeHosts(os.Getenv("FAB_EXCLUDE_HOSTS") + "," + strings.Join(excludeAsked, ","))
 	named := 0
@@ -1139,6 +1232,9 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	if compilerUse != "" {
 		fields["compiler_use"] = compilerUse
 	}
+	if noAnswerReuse {
+		fields["no_answer_reuse"] = true
+	}
 	if !cancelOnExit && fabclient.KeepOnLoss(b) {
 		fields["keep_on_loss"] = true
 	}
@@ -1207,6 +1303,15 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	if len(artifacts) > 0 {
 		fields["artifacts"] = artifacts
 	}
+	if pushQualification != nil {
+		fields["push_qualification"] = pushQualification
+	}
+	if len(secretNames) > 0 {
+		fields["secrets"] = secretNames
+	}
+	if booking != "" {
+		fields["booking"] = booking
+	}
 
 	if carrier != nil {
 		// The preview picks the node, the carrier forwards to that one node, so the submit's pin is hard.
@@ -1248,6 +1353,10 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	}
 	if note := fabclient.Str(reply["compiler_note"]); note != "" && !quiet {
 		fmt.Fprintf(os.Stderr, "fab: %s\n", note)
+	}
+	// job.fabtest_trial arm (b): fabd answered with an earlier green job's, nothing ran — say so even when quiet.
+	if reply["fabtest_reuse"] != nil {
+		fmt.Fprintln(os.Stderr, fabtestReuseSaid)
 	}
 	_ = fabclient.RecordJobRoot(jobID, clientRoot, projectID, repoID)
 	if detach {
@@ -1299,6 +1408,9 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		}
 		fmt.Fprintf(os.Stderr, "fab: job %s %s (receipt %s, commit %d)%s\n", jobID, fabclient.Str(receipt["outcome"]),
 			fabclient.Str(receipt["receipt_id"]), commit, suffix)
+		if reply["fabtest_reuse"] == nil {
+			fmt.Fprintf(os.Stderr, "fab: job %s: its output prints here whole when it ends; watch it now: fab job log %s --offset 0 --follow\n", jobID, jobID)
+		}
 	}
 	held := fabclient.HoldJob(b, projectID, jobID, key, os.Stdout, cancelOnExit)
 	final, err := fabclient.Follow(b, projectID, jobID, quiet)
@@ -1313,6 +1425,30 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	}
 	code := fabclient.ExitFor(final)
 	delivered := len(artifacts) == 0 || !fabclient.Truthy(final["terminal"]) || fabclient.FetchArtifacts(b, projectID, jobID, say)
+	cleanGreen := code == 0 && fabclient.Str(final["reason"]) == "" && !zeroTestsRan(final)
+	hinted := false
+	if cleanGreen && reply["fabtest_reuse"] == nil && trialStamped(final) {
+		if logged.Open {
+			fmt.Println()
+		}
+		fmt.Println(fabtestHint)
+		logged.Open = false
+		hinted = true
+	}
+	if cleanGreen && reply["fabtest_reuse"] == nil && !hinted && fabclient.LandingProject(project) {
+		if logged.Open {
+			fmt.Println()
+		}
+		fmt.Println(landingGreen(final))
+		logged.Open = false
+	}
+	if line := testSummaryLine(final); line != "" {
+		if logged.Open {
+			fmt.Println()
+		}
+		fmt.Println(line)
+		logged.Open = false
+	}
 	if footer := fabclient.ExitFooter(final); footer != "" {
 		if logged.Open {
 			footer = "\n" + footer
@@ -1367,7 +1503,7 @@ func cmdJob(args []string) int {
 	}
 	rest := args[1:]
 	switch verb {
-	case "get", "show", "state", "list", "log", "cancel", "wait", "top", "artifacts", "resize", "priority":
+	case "get", "show", "state", "list", "log", "cancel", "kill", "wait", "top", "artifacts", "resize", "priority":
 	case "reconcile":
 		const detail = "fab job reconcile is unavailable: fabd's job.reconcile runs a queue-wide placement pass and ignores the job and decision, so no per-job reconcile is served yet"
 		if len(rest) == 1 && isHelpWord(rest[0]) {
@@ -1384,13 +1520,15 @@ func cmdJob(args []string) int {
 	var clientRoot, project, key, reason, submittedBy, generation string
 	var cores, wallMin string
 	var hasCores, hasWallMin bool
-	var running, waiting, sizeOnly, follow, asJSON, hasGeneration bool
+	var running, waiting, failed, sizeOnly, follow, asJSON, hasGeneration, pushQualOnly bool
 	var limit int
 	var before *int64
 	var offset int64
 	var hasOffset bool
 	var hasBytes bool
 	var bytesLimit int64 = -1
+	var deadline time.Time
+	var timeout string
 	var positional []string
 
 	for i := 0; i < len(rest); i++ {
@@ -1468,12 +1606,27 @@ func cmdJob(args []string) int {
 				return 1
 			}
 			submittedBy = v
+		case "--timeout":
+			v, ok := needVal(flagName)
+			if !ok {
+				return 1
+			}
+			secs, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if verb != "wait" || err != nil || !(secs > 0 && secs <= 1e9) {
+				fmt.Fprintln(os.Stderr, "fab: --timeout is a number of seconds above 0, and fab job wait's")
+				return 1
+			}
+			timeout, deadline = v, time.Now().Add(time.Duration(secs*float64(time.Second)))
 		case "--running":
 			running = true
 		case "--waiting":
 			waiting = true
+		case "--failed":
+			failed = true
 		case "--json":
 			asJSON = true
+		case "--push-qualification-only":
+			pushQualOnly = true
 		case "--size":
 			sizeOnly = true
 		case "--limit":
@@ -1558,13 +1711,20 @@ func cmdJob(args []string) int {
 		}
 		resize = fields
 	}
-	if waiting && (verb != "list" || running || limit > 0 || before != nil || submittedBy != "") {
+	if waiting && (verb != "list" || running || failed || limit > 0 || before != nil || submittedBy != "") {
 		fmt.Fprintln(os.Stderr, "fab job list --waiting names every waiting job of the project; it takes --project and --json only")
+		return 1
+	}
+	if failed && (verb != "list" || running) {
+		fmt.Fprintln(os.Stderr, "fab job list --failed takes no --running or --waiting, and is fab job list's")
 		return 1
 	}
 	if verb == "priority" && len(positional) != 2 {
 		fmt.Fprintf(os.Stderr, "fab job priority: name a job and its class (%s)\n", jobUsage)
 		return 1
+	}
+	if verb == "kill" {
+		verb = "cancel"
 	}
 	var targetJobID string
 	if (len(positional) == 1 || verb == "priority") && verb != "list" {
@@ -1575,6 +1735,7 @@ func cmdJob(args []string) int {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
+	explicitProject := project
 	if project == "" {
 		project = b.Project
 	}
@@ -1592,9 +1753,18 @@ func cmdJob(args []string) int {
 		if waiting {
 			return printWaiting(b, project, asJSON)
 		}
-		reply, err := fabclient.JobList(b, project, running, limit, before, submittedBy)
+		stateFilter := ""
+		if failed {
+			stateFilter = "FAILED"
+		}
+		reply, err := fabclient.JobListWithState(b, project, running, stateFilter, limit, before, submittedBy)
 		if err != nil {
 			return exitForErr(err)
+		}
+		if failed {
+			enrichFailedJobs(reply["jobs"], explicitProject)
+		} else {
+			stampJobListIDs(reply["jobs"])
 		}
 		if asJSON {
 			doc := map[string]any{"jobs": reply["jobs"], "next_before": reply["next_before"]}
@@ -1608,8 +1778,13 @@ func cmdJob(args []string) int {
 		out, _ := json.Marshal(reply["jobs"])
 		fmt.Println(string(out))
 		jobs, _ := reply["jobs"].([]any)
-		if row, more := fabclient.NumIntOK(reply["next_before"]); more && (limit <= 0 || len(jobs) < limit) {
-			fmt.Fprintf(os.Stderr, "fab job list: cut at %d jobs, the most one answer holds (read.page_rows); older ones: --before %d\n", len(jobs), row)
+		if row, more := fabclient.NumIntOK(reply["next_before"]); more {
+			// Said of the asked --limit too: 200 rows with nothing said read as all there are.
+			why := "the most one answer holds (read.page_rows)"
+			if limit > 0 && len(jobs) >= limit {
+				why = "the --limit asked"
+			}
+			fmt.Fprintf(os.Stderr, "fab job list: cut at %d jobs, %s; older ones: --before %d\n", len(jobs), why, row)
 		} else if held, cut := fabclient.NumIntOK(reply["held_since"]); cut && !more {
 			fmt.Fprintf(os.Stderr, "fab job list: fabd lists finished jobs submitted since %s; an older one reads by its id (fab job get JOB)\n", dayClockZ(held+1))
 		}
@@ -1619,10 +1794,28 @@ func cmdJob(args []string) int {
 			fmt.Fprintln(os.Stderr, "fab job "+verb+": name a job")
 			return 1
 		}
-		doc, err := fabclient.JobGet(b, project, positional[0])
-		if err != nil {
-			return exitForErr(err)
+		var doc map[string]any
+		var err error
+		if pushQualOnly {
+			reply, rerr := fabclient.CallRetrying(b, fabclient.Request{
+				Op:     "job.get",
+				Fields: map[string]any{"project": project, "job": positional[0], "push_qualification_only": true},
+			}, "")
+			if rerr != nil {
+				return exitForErr(rerr)
+			}
+			doc, _ = reply["job"].(map[string]any)
+			if doc == nil {
+				fmt.Fprintln(os.Stderr, "fab: job.get reply carried no job")
+				return 1
+			}
+		} else {
+			doc, err = fabclient.JobGet(b, project, positional[0])
+			if err != nil {
+				return exitForErr(err)
+			}
 		}
+		stampJobID(doc)
 		out, _ := json.Marshal(doc)
 		fmt.Println(string(out))
 		return 0
@@ -1642,10 +1835,15 @@ func cmdJob(args []string) int {
 			fmt.Fprintln(os.Stderr, "fab job wait: name a job")
 			return 1
 		}
-		final, err := fabclient.Follow(b, project, positional[0], false)
+		final, err := fabclient.FollowUntil(b, project, positional[0], false, deadline)
+		if errors.Is(err, fabclient.ErrWaitDeadline) {
+			fmt.Fprintf(os.Stderr, "fab: job %s still runs: the wait ended on its --timeout %s; `fab job wait %s` goes on from there\n", positional[0], timeout, positional[0])
+			return 124
+		}
 		if err != nil {
 			return exitForErr(err)
 		}
+		stampJobID(final)
 		out, _ := json.Marshal(final)
 		fmt.Println(string(out))
 		return fabclient.ExitFor(final)
@@ -1805,6 +2003,47 @@ func cmdJob(args []string) int {
 	}
 }
 
+func stampJobID(doc any) {
+	m, _ := doc.(map[string]any)
+	if m == nil {
+		return
+	}
+	if id := fabclient.Str(m["job_id"]); id != "" && fabclient.Str(m["id"]) == "" {
+		m["id"] = id
+	}
+}
+
+func stampJobListIDs(rows any) {
+	items, _ := rows.([]any)
+	for _, item := range items {
+		stampJobID(item)
+	}
+}
+
+// enrichFailedJobs ensures every `fab job list --failed` row carries top-level id, job_id, lane, seat (from serves,
+// never submitted_by), and the ready log command (`fab job log ID [--project P]`).
+func enrichFailedJobs(rows any, explicitProject string) {
+	items, _ := rows.([]any)
+	for _, item := range items {
+		m, _ := item.(map[string]any)
+		if m == nil {
+			continue
+		}
+		stampJobID(m)
+		id := fabclient.Str(m["id"])
+		serves, _ := m["serves"].(map[string]any)
+		m["seat"] = strings.TrimSpace(fabclient.Str(serves["seat"]))
+		m["lane"] = strings.TrimSpace(fabclient.Str(serves["lane"]))
+		if id != "" {
+			cmd := "fab job log " + id
+			if explicitProject != "" {
+				cmd += " --project " + explicitProject
+			}
+			m["log_cmd"] = cmd
+		}
+	}
+}
+
 // printWaiting is `fab job list --waiting`: the waiting jobs `fab status` lists under QUEUED, alone, each with its reason.
 func printWaiting(b *fabclient.Binding, project string, asJSON bool) int {
 	reply, err := fabclient.StatusRead(b, fabclient.StatusOptions{Project: project, Live: true})
@@ -1817,6 +2056,7 @@ func printWaiting(b *fabclient.Binding, project string, asJSON bool) int {
 		return 1
 	}
 	if asJSON {
+		stampJobListIDs(queued)
 		out, _ := json.Marshal(queued)
 		fmt.Println(string(out))
 		return 0

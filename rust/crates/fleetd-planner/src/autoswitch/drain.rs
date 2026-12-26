@@ -91,12 +91,12 @@ pub fn judge(p: &mut Pass, word: &str, seat: &str, cause: Option<Cause>) -> Vec<
     }
     p.set_entry(KEY, seat, serde_json::Value::Object(entry));
     let door = if p.s.flag(REFUSE_KEY) {
-        format!("the spawn door refuses {seat} new helpers until {} or until the pass reads room again (autoswitch.prewall_drain_refuse)", rule::short(Some(until)))
+        format!("Start no new helpers: the spawn door refuses {seat} new ones until {} or until the pass reads room again (autoswitch.prewall_drain_refuse)", rule::short(Some(until)))
     } else {
-        "the spawn door still admits (autoswitch.prewall_drain_refuse off)".to_owned()
+        "Go on starting helpers until the refusal: what is left would expire unused (autoswitch.prewall_drain_refuse off)".to_owned()
     };
-    let text = format!("fleet-autoswitch: [fleet state] pre-wall drain for {seat}: {}, inside autoswitch.prewall_drain_min {}. Start no new helpers; have every \
-running helper commit and push what it holds now, before the cut stops this process and them; {door}.", cause.why, rule::g(window_s / 60.0));
+    let text = format!("fleet-autoswitch: [fleet state] pre-wall drain for {seat}: {}, inside autoswitch.prewall_drain_min {}. Have every \
+running helper commit and push what it holds now, before the cut stops this process and them. {door}.", cause.why, rule::g(window_s / 60.0));
     let told = p.notify(word, seat, &text, "drain");
     vec![format!("{word} {seat} drain: {}: draining until {} ({told})", cause.why, rule::short(Some(until)))]
 }

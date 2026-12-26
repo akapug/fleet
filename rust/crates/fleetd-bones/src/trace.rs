@@ -1307,6 +1307,9 @@ fn scan_shapes_range(
                 break;
             }
         }
+        if is_ignored_record_type(&raw) {
+            continue;
+        }
         match stamp_of(&raw) {
             Some(at) if at > hi => break,
             Some(at) if at < keep_from => {
@@ -1318,14 +1321,18 @@ fn scan_shapes_range(
             }
             _ => {}
         }
-        first_kept_offset.get_or_insert(line_start);
-        if is_ignored_record_type(&raw) {
-            continue;
-        }
         let Ok(rec) = serde_json::from_slice::<Value>(&raw) else { continue };
-        if builder.push_record(&rec, keep_from) == Some(false) {
-            skipped_earlier = true;
-            out_of_order_skip = true;
+        match builder.push_record(&rec, keep_from) {
+            Some(true) => {
+                first_kept_offset.get_or_insert(line_start);
+            }
+            Some(false) => {
+                skipped_earlier = true;
+                if first_kept_offset.is_some() {
+                    out_of_order_skip = true;
+                }
+            }
+            None => {}
         }
     }
     ScanResult {
@@ -2161,12 +2168,14 @@ fn trace_chat_tail_cache_census() -> fleetd_infra::heap::Reading {
 fn chat_meta_stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, i128, i128, bool) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        // The stamp is fleetd_infra::filecache's: dev, ino, len and both times, and its settled flag against
+        // this reader's own window (CHAT_TAIL_RACY_NS).
+        let stamp = fleetd_infra::filecache::FileStamp::from_meta(meta);
+        let mtime_ns = stamp.mtime_ns();
+        let ctime_ns = stamp.ctime_ns();
         let now_ns = fleetd_infra::time::unix_now_ns();
         let settled = now_ns.is_some_and(|now| now - mtime_ns.max(ctime_ns) > CHAT_TAIL_RACY_NS);
-        (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, settled)
+        (stamp.dev, stamp.ino, stamp.len, mtime_ns, ctime_ns, settled)
     }
     #[cfg(not(unix))]
     {
@@ -4519,6 +4528,73 @@ mod tests {
         assert!(
             warm_rchar < 64 * 1024,
             "warm 24h refresh under 1 MiB budget read {warm_rchar} B (expected < 64 KiB)"
+        );
+    }
+
+    /// danger: stuck: unstamped telemetry lines in seek overshoot clear prefix_end and force full cold rescans when widening /trace windows
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unstamped_telemetry_in_seek_overshoot_preserves_prefix_end_for_window_widening() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("unstamped-prefix-end");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let path = scratch.path().join("agent-sub.jsonl");
+        let limits = TraceCacheLimits::default();
+        *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+
+        // Older prefix (~1.0 MiB) spanning [now - 6h, now - 2h05m] with unstamped api-request-blob,
+        // data-flow-records, and summary lines interleaved right inside the 64 KiB seek overshoot.
+        let mut body = String::with_capacity(3_400_000);
+        let blob_line = format!("{}\n", json!({"type": "api-request-blob", "blob": "b".repeat(2_000)}));
+        let flow_line = format!("{}\n", json!({"type": "data-flow-records", "records": ["r".repeat(2_000)]}));
+        let summary_line = format!("{}\n", json!({"type": "summary", "summary": "checkpoint"}));
+        for i in 0..20usize {
+            let at = now_ts - 6.0 * HOUR + (i as f64) * 650.0;
+            body.push_str(&padded_assistant_line(at, &format!("msg_old_{i:03}"), "claude-opus-5-6", 45_000));
+        }
+        // Place unstamped telemetry right before a small pre-window record at the boundary so the
+        // 64 KiB seek overshoot is guaranteed to visit unstamped lines before an earlier timestamp.
+        body.push_str(&blob_line);
+        body.push_str(&flow_line);
+        body.push_str(&summary_line);
+        body.push_str(&padded_assistant_line(now_ts - 2.05 * HOUR, "msg_old_edge", "claude-opus-5-6", 200));
+        // Recent suffix (~2.0 MiB) spanning [now - 1h50m, now - 5m].
+        for i in 0..40usize {
+            let at = now_ts - 1.8 * HOUR + (i as f64) * 150.0;
+            body.push_str(&padded_assistant_line(at, &format!("msg_new_{i:03}"), "claude-opus-5-6", 50_000));
+        }
+        std::fs::write(&path, &body).unwrap();
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(10));
+
+        let mut failures = Vec::new();
+        let narrow = shapes(&path, now_ts - HOUR, now_ts, limits, &mut failures);
+        assert!(failures.is_empty());
+        assert_eq!(narrow.len(), 40);
+
+        let pe = trace_shape_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .get(&path)
+            .and_then(|e| e.prefix_end);
+        assert!(
+            pe.is_some_and(|p| p > 0),
+            "prefix_end must stay Some(>0) despite unstamped lines in seek overshoot, got {pe:?}"
+        );
+
+        let (wide, read_wide) = read_by(|| shapes(&path, now_ts - 6.0 * HOUR, now_ts, limits, &mut failures));
+        assert!(failures.is_empty());
+        let oracle = shapes(
+            &path,
+            now_ts - 6.0 * HOUR,
+            now_ts,
+            TraceCacheLimits { max_files: 0, max_bytes: 0 },
+            &mut failures,
+        );
+        assert_eq!(wide.len(), oracle.len(), "extended prefix must match cold oracle count");
+        assert!(
+            read_wide < 1_800_000,
+            "widening 1h -> 6h must extend prefix only (< 1.8 MB, not full 3 MB cold rescan), got {read_wide} B"
         );
     }
 }

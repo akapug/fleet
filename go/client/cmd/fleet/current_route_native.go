@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-// serveFabLand: fabd's land forms are the fab client's; every other one is fleet land's.
+// serveFabLand: fabd's old land forms (`--tip`, `--ref`, `status`, `resume`, `log`) are gone; every other one is fleet land's.
 func serveFabLand(args []string, call routeCall) routeOutcome {
 	if landFabd(args, os.Getenv) {
-		execFabc(call.release, args, []string{"land"})
-		return routeOutcome{served: true, exit: 2}
+		fmt.Fprintln(os.Stderr, "gone: use fleet land enter")
+		return routeOutcome{served: true, exit: landUsageRC}
 	}
 	return serveLandService(args, call)
 }

@@ -7,7 +7,8 @@
 //!
 //! Each sentence is a fact with its commit or its age. A red is never called somebody else's: of a test main holds and no
 //! record judged, the line says that it is not known. A project whose main nobody judges gets no line.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use fleetd_infra::shell;
 use fleetd_infra::time::ago_words;
 use serde_json::{Map, Value};
 
-use super::heard;
+use super::{heard, red};
 use crate::facts::git::{run_git_bounded_ex, GitRun};
 
 /// The trunk the landing pushes, as a checkout last fetched it (facts/owed_by.rs MAIN_REF).
@@ -33,10 +34,56 @@ const JOB_BUDGET: Duration = Duration::from_secs(1);
 const JOB_RECORD_CAP: usize = 4 << 20;
 const ORDERED: &str = "12000";
 const MAX_SHELL_DEPTH: usize = 4;
+// Main's red job log may be a 15 MiB batched land run; read whole under 512 KiB, else stream only the matching test window.
+const SMALL_MAIN_LOG_BYTES: u64 = 512 * 1024;
+const MAIN_LOG_SCAN_CAP: u64 = 64 << 20;
+const MAIN_LOG_EXCERPT_CAP: usize = 128 * 1024;
+const MAIN_LOG_BUDGET: Duration = Duration::from_millis(250);
+const MAIN_LOG_BEFORE_LINES: usize = 24;
+const MAIN_LOG_AFTER_LINES: usize = 80;
 
-/// The line for `tests`, or None when no record speaks of any of them. `job` is the fab job that failed them; None with
+/// What the records say, and whether they say that main holds the cure of the one test the note tells of.
+pub(super) struct Whose {
+    pub(super) line: String,
+    pub(super) cured: bool,
+}
+
+/// The job of a log a command only read, told to be the caller's.
+pub(super) struct Own {
+    /// The caller's seat submitted it.
+    pub(super) seat: bool,
+    pub(super) tip: Option<String>,
+}
+
+/// Whose a job is that a command only read: fab's record of it serves the caller's seat, or ran a commit that the checkout the
+/// command stands in holds. None for another's, and when it cannot be told.
+pub(super) fn owner(config: &crate::chains::ChainConfig, caller: &BTreeMap<String, String>, payload: &Map<String, Value>, job: &str, until: Instant) -> Option<Own> {
+    let command = payload.get("tool_input")?.get("command")?.as_str()?;
+    let wrapped = crate::hubcost::trap_payload(&config.state_root, command);
+    let cwd = payload.get("cwd").and_then(Value::as_str);
+    let read = shell::read(wrapped.as_deref().unwrap_or(command), cwd, caller, MAX_SHELL_DEPTH);
+    let at = read.commands.iter().rev().find_map(|c| c.cwd.as_deref()).or(cwd).unwrap_or("/");
+    let record = job_record(config, Path::new(at), job, until)?;
+    let tip = tip_of(&record);
+    let seat = record["serves"]["seat"].as_str().is_some_and(|s| caller.get("FLEET_CHAT_NAME").is_some_and(|c| c == s));
+    let here = || tip.as_ref().is_some_and(|t| Git { at: at.to_owned(), until }.commit(t).as_ref() == Some(t));
+    (seat || here()).then_some(Own { seat, tip })
+}
+
+/// The line for `tests`, or None when no record speaks of any of them. `told` is the test whose failure the note shows. `job` is the fab job that failed them; None with
 /// `no_job` unset when the call names several and none is known to be the one.
-pub(super) fn line(config: &crate::chains::ChainConfig, caller: &BTreeMap<String, String>, payload: &Map<String, Value>, tests: &[String], no_job: bool, job: Option<&str>) -> Option<String> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn line(
+    config: &crate::chains::ChainConfig,
+    caller: &BTreeMap<String, String>,
+    payload: &Map<String, Value>,
+    tests: &[String],
+    told: &str,
+    local_failures: &HashMap<String, String>,
+    no_job: bool,
+    job: Option<&str>,
+    tip: Option<&str>,
+) -> Option<Whose> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
     let records = Records::place(config)?;
     let known: Vec<&str> = tests.iter().map(String::as_str).filter(|t| is_test_name(t)).take(MAX_TESTS).collect();
@@ -44,9 +91,10 @@ pub(super) fn line(config: &crate::chains::ChainConfig, caller: &BTreeMap<String
         return None;
     }
     let git = Git { at: String::new(), until: Instant::now() + BUDGET };
-    let tree = Tree::of_call(config, caller, payload, &records, git, no_job, job)?;
-    let facts = read(&records, &tree, &known, now);
-    render(&facts, tests.len())
+    let tree = Tree::of_call(config, caller, payload, &records, git, no_job, job, tip)?;
+    let facts = read(&records, &tree, &known, local_failures, now);
+    let cured = facts.iter().any(|(fact, names)| matches!(fact, Fact::CuredOnMain(_)) && names.iter().any(|n| n == leaf(told)));
+    Some(Whose { line: render(&facts, tests.len())?, cured })
 }
 
 fn is_test_name(name: &str) -> bool {
@@ -57,6 +105,12 @@ fn is_test_name(name: &str) -> bool {
 /// The package of a Go test, which its runner prints as `github.com/owner/project/dir::TestName/subtest` (red.rs).
 fn go_package(test: &str) -> Option<&str> {
     test.split_once("::").filter(|(package, name)| package.contains('/') && name.starts_with("Test")).map(|(package, _)| package)
+}
+
+/// Whether a landing-engine `part` (a crate name, top-level folder like `go`/`checks`/`go/replay`, or `kept-client` for `go/client`) owns `file`.
+fn part_matches_file(part: &str, file: &str, is_go: bool) -> bool {
+    let has = |p: &str| file.starts_with(&format!("{p}/")) || file.contains(&format!("/{p}/"));
+    has(part) || (is_go && part == "kept-client" && (has("go/client") || has("go/kept-client")))
 }
 
 /// The function: a Rust test's last segment, a Go test's name without its subtest.
@@ -88,6 +142,8 @@ struct Records {
     repo: PathBuf,
     /// The engine's logs of this project.
     engine: Vec<PathBuf>,
+    /// Where fabd keeps attempt logs on this host (`<fabd_node.root>/state/results`).
+    results: PathBuf,
 }
 
 /// What the landing engine heard of one test on one commit of main, and when. None: red and green there.
@@ -95,6 +151,7 @@ struct Heard {
     sha: String,
     at: f64,
     green: Option<bool>,
+    job: Option<String>,
 }
 
 impl Records {
@@ -111,23 +168,117 @@ impl Records {
         let projects = config.settings.get(fleetd_land::project::PROJECTS).or_else(|| crate::facts::catalog_default(fleetd_land::project::PROJECTS));
         let projects: Vec<String> = projects.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         let engine = fleetd_land::desk::logs_at(home, &projects, &repo);
-        (!engine.is_empty()).then_some(Self { repo, engine })
+        let results = crate::settle::expand_dir(&config.global_dir, &config.settings, config.environ.get("HOME").map(String::as_str), "fabd_node.root", None).join("state/results");
+        (!engine.is_empty()).then_some(Self { repo, engine, results })
     }
 
     /// `file` (the test's source, when found) tells two crates' tests of one name apart.
     fn heard(&self, test: &str, file: Option<&String>) -> Vec<Heard> {
         let mut heard: Vec<Heard> = Vec::new();
+        let go_pkg = go_package(test);
+        let bare = go_pkg.map(|package| &test[package.len() + 2..]);
         for log in &self.engine {
             heard::with(log, |index| {
-                for (_, sha, at, green) in index.of(test).filter(|(part, ..)| file.is_none_or(|f| f.contains(&format!("/{part}/")))) {
-                    match heard.iter_mut().find(|h| h.sha == sha) {
-                        Some(h) => (h.at, h.green) = (at, h.green.filter(|g| Some(*g) == green)),
-                        None => heard.push(Heard { sha: sha.to_owned(), at, green }),
+                for key in std::iter::once(test).chain(bare) {
+                    for (_, sha, at, green, job) in index
+                        .of_with_job(key)
+                        .filter(|(part, ..)| file.is_none_or(|f| part_matches_file(part, f, go_pkg.is_some())))
+                    {
+                        match heard.iter_mut().find(|h| h.sha == sha) {
+                            Some(h) => {
+                                (h.at, h.green) = (at, h.green.filter(|g| Some(*g) == green));
+                                if let Some(j) = job {
+                                    h.job = Some(j.to_owned());
+                                }
+                            }
+                            None => heard.push(Heard { sha: sha.to_owned(), at, green, job: job.map(str::to_owned) }),
+                        }
                     }
                 }
             });
         }
         heard
+    }
+
+    /// Main's recorded first failure words for `test` from `job`'s attempt log on this host, if kept and readable.
+    fn main_failure_line(&self, job: &str, test: &str, until: Instant) -> Option<String> {
+        let by = until.min(Instant::now() + MAIN_LOG_BUDGET);
+        if Instant::now() >= by {
+            return None;
+        }
+        let dir = self.results.join(job);
+        // fail-open-allow: advice; an absent or unreadable main job log falls back to "its words are not known: look"
+        let logs = std::fs::read_dir(&dir).ok()?.filter_map(|e| {
+            let e = e.ok()?;
+            let name = e.file_name();
+            let named = name.to_str().is_some_and(|n| n.starts_with("att_") && n.ends_with(".log"));
+            let meta = e.metadata().ok().filter(|m| named && m.is_file())?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        });
+        let (_, len, path) = logs.max()?;
+        fn strip_prefix(l: &str) -> &str {
+            l.strip_prefix("| ").unwrap_or(l)
+        }
+        let excerpt = if len <= SMALL_MAIN_LOG_BYTES {
+            let raw = std::fs::read(&path).ok()?; // fail-open-allow: advice; unreadable main log falls back to unknown words
+            let clean = red::plain(&String::from_utf8_lossy(&raw));
+            clean.lines().map(strip_prefix).collect::<Vec<_>>().join("\n")
+        } else {
+            let file = std::fs::File::open(&path).ok()?; // fail-open-allow: advice; unreadable main log falls back to unknown words
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let needle = leaf(test);
+            let mut before: VecDeque<String> = VecDeque::with_capacity(MAIN_LOG_BEFORE_LINES);
+            let mut out = String::new();
+            let mut capture_left = 0usize;
+            let mut scanned = 0u64;
+            let mut lines_seen = 0usize;
+            let mut buf = Vec::new();
+            loop {
+                lines_seen += 1;
+                if lines_seen.is_multiple_of(4096) && Instant::now() >= by {
+                    break;
+                }
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                scanned = scanned.saturating_add(n as u64);
+                if scanned > MAIN_LOG_SCAN_CAP {
+                    break;
+                }
+                let raw_line = String::from_utf8_lossy(&buf);
+                let trimmed = raw_line.trim_end_matches(['\r', '\n']);
+                if trimmed.starts_with("{\"test\":") {
+                    continue;
+                }
+                let clean = red::plain(trimmed);
+                let line = strip_prefix(&clean);
+                if line.contains(needle) {
+                    for prev in before.drain(..) {
+                        out.push_str(&prev);
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                    capture_left = MAIN_LOG_AFTER_LINES;
+                } else if capture_left > 0 {
+                    out.push_str(line);
+                    out.push('\n');
+                    capture_left -= 1;
+                } else {
+                    if before.len() == MAIN_LOG_BEFORE_LINES {
+                        before.pop_front();
+                    }
+                    before.push_back(line.to_owned());
+                }
+                if out.len() >= MAIN_LOG_EXCERPT_CAP {
+                    break;
+                }
+            }
+            out
+        };
+        red::read(&excerpt).failure_line(test)
     }
 
     /// The commits of main the engine asked in `job`.
@@ -199,7 +350,8 @@ impl Tree {
     /// The tree the call tested: `fab test`'s own --repo and --ref, else the checkout it ran in; for a job's log, the commits the
     /// engine asked in that job, else the one fab recorded. `caller` is the seat's environment: a `~` it wrote is its own HOME. None for
     /// another project than the one at `release.follow.repo`.
-    fn of_call(config: &crate::chains::ChainConfig, caller: &BTreeMap<String, String>, payload: &Map<String, Value>, records: &Records, mut git: Git, no_job: bool, job: Option<&str>) -> Option<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn of_call(config: &crate::chains::ChainConfig, caller: &BTreeMap<String, String>, payload: &Map<String, Value>, records: &Records, mut git: Git, no_job: bool, job: Option<&str>, tip: Option<&str>) -> Option<Self> {
         let command = payload.get("tool_input")?.get("command")?.as_str()?;
         let wrapped = crate::hubcost::trap_payload(&config.state_root, command);
         let command = wrapped.as_deref().unwrap_or(command);
@@ -214,7 +366,7 @@ impl Tree {
                 (Path::new(cwd).join(repo.unwrap_or(".")), option(options, "--ref")?.unwrap_or("HEAD"))
             }
             None => match no_job {
-                false => return Self::of_job(config, records, job, git),
+                false => return Self::of_job(config, records, job, tip, git),
                 true => (PathBuf::from(read.commands.iter().rev().find_map(|c| c.cwd.as_deref()).or(cwd)?), "HEAD"),
             },
         };
@@ -229,12 +381,13 @@ impl Tree {
         Some(Self { git, holds: vec![head], base })
     }
 
-    fn of_job(config: &crate::chains::ChainConfig, records: &Records, job: Option<&str>, mut git: Git) -> Option<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn of_job(config: &crate::chains::ChainConfig, records: &Records, job: Option<&str>, tip: Option<&str>, mut git: Git) -> Option<Self> {
         git.at = records.repo.to_str()?.to_owned();
         let Some(job) = job else { return Some(Self { git, holds: Vec::new(), base: None }) };
         let mut holds = records.asked_in(job);
         if holds.is_empty() {
-            holds.extend(job_tip(config, &records.repo, job, git.until));
+            holds.extend(tip.map(str::to_owned).or_else(|| tip_of(&job_record(config, &records.repo, job, git.until)?)));
         }
         // A tip this checkout never fetched leaves the tree unknown, and then nothing is said of what it lacks.
         if holds.iter().any(|h| git.commit(h).as_ref() != Some(h)) {
@@ -264,15 +417,20 @@ fn environ(config: &crate::chains::ChainConfig, key: &str) -> Option<String> {
     config.environ.get(key).cloned().or_else(|| fleetd_infra::fabhome::process_env(key))
 }
 
-/// The commit fab's record of `job` names. Asked from `repo`, so it is a job of that project or no answer; a fab that is slow,
-/// away or refuses is no answer either.
-fn job_tip(config: &crate::chains::ChainConfig, repo: &Path, job: &str, until: Instant) -> Option<String> {
+/// fab's record of `job`, asked from `dir`. A fab that is slow, away or refuses is no answer. It answers for a job of any
+/// project.
+fn job_record(config: &crate::chains::ChainConfig, dir: &Path, job: &str, until: Instant) -> Option<Value> {
     let left = until.saturating_duration_since(Instant::now()).min(JOB_BUDGET);
     let mut fab = Command::new("fab");
-    fab.args(["job", "get", job]).current_dir(repo).envs(["PATH", "HOME"].into_iter().filter_map(|k| Some((k, environ(config, k)?))));
-    // fail-open-allow: advice; without fab's answer the tree is unknown and nothing is said of it
+    // A directory the command names may not be on this host.
+    fab.args(["job", "get", job]).current_dir(if dir.is_dir() { dir } else { Path::new("/") }).envs(["PATH", "HOME"].into_iter().filter_map(|k| Some((k, environ(config, k)?))));
+    // fail-open-allow: advice; without fab's answer the job is unknown and nothing is said of it
     let got = fleetd_infra::child::capped(&mut fab, None, left, JOB_RECORD_CAP).ok().filter(|g| g.ok())?;
-    let record: Value = serde_json::from_slice(&got.out).ok()?;
+    serde_json::from_slice(&got.out).ok()
+}
+
+/// The commit the record names.
+fn tip_of(record: &Value) -> Option<String> {
     let tip = record.get("tip")?.as_str()?;
     (tip.len() == 40 && tip.bytes().all(|b| b.is_ascii_hexdigit())).then(|| tip.to_owned())
 }
@@ -307,6 +465,8 @@ impl Commit {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Fact {
     RedOnMain(String),
+    /// Main was red on a commit this tree holds, and green on a later one it lacks. A commit that only names the test is no proof.
+    CuredOnMain(String),
     NamedOnMain(String),
     Flaky(String),
     New(String),
@@ -315,7 +475,7 @@ enum Fact {
     NotKnown(String),
 }
 
-fn read(records: &Records, tree: &Tree, tests: &[&str], now: f64) -> BTreeMap<Fact, Vec<String>> {
+fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap<String, String>, now: f64) -> BTreeMap<Fact, Vec<String>> {
     let git = &tree.git;
     let base = tree.base.as_deref();
     // A smaller place is a newer commit. What the tree has of main is what its base holds.
@@ -341,14 +501,31 @@ fn read(records: &Records, tree: &Tree, tests: &[&str], now: f64) -> BTreeMap<Fa
         let said = |green: bool| heard.iter().filter(move |h| h.green == Some(green)).map(|h| (h.sha.clone(), h.at));
         let red_on_main = || {
             // Only a red the tree holds, and only while no later run of main was green.
-            let (at, sha, when) = said(false)
-                .filter(|(sha, _)| held.contains_key(sha))
-                .filter_map(|(sha, when)| Some((*mainline.get(&sha)?, sha, when)))
+            let (at, sha, when, main_job) = heard
+                .iter()
+                .filter(|h| h.green == Some(false) && held.contains_key(&h.sha))
+                .filter_map(|h| Some((*mainline.get(&h.sha)?, h.sha.clone(), h.at, h.job.clone())))
                 .max_by(|a, b| a.2.total_cmp(&b.2))?;
             let Some((green, _)) = said(true).find(|(sha, _)| mainline.get(sha).is_some_and(|p| *p <= at)) else {
-                return Some(Fact::RedOnMain(format!("red on main too: at {} ({})", short(&sha), ago(when))));
+                let local = local_failures
+                    .get(*test)
+                    .map(|l| fleetd_land::blank_failure_line(l))
+                    .filter(|l| !l.is_empty());
+                let main = main_job
+                    .as_deref()
+                    .and_then(|j| records.main_failure_line(j, test, git.until))
+                    .map(|l| fleetd_land::blank_failure_line(&l))
+                    .filter(|l| !l.is_empty());
+                let line = match (local, main) {
+                    (Some(local), Some(main)) if local == main => {
+                        format!("red on main too: not yours (at {}, {})", short(&sha), ago(when))
+                    }
+                    (Some(_), Some(_)) => "red on main too, but it says something else there: look".to_owned(),
+                    _ => "red on main too, its words are not known: look".to_owned(),
+                };
+                return Some(Fact::RedOnMain(line));
             };
-            (!held.contains_key(&green)).then(|| Fact::RedOnMain(format!("red on main too where you left it: at {} ({}), and green since at {}, which you lack", short(&sha), ago(when), short(&green))))
+            (!held.contains_key(&green)).then(|| Fact::CuredOnMain(format!("red on main too where you left it: at {} ({}), and green since at {}, which you lack", short(&sha), ago(when), short(&green))))
         };
         let on_main = |one: &str, many: &str, found: Vec<&Commit>| {
             let newest = found.first()?;
@@ -367,7 +544,8 @@ fn read(records: &Records, tree: &Tree, tests: &[&str], now: f64) -> BTreeMap<Fa
             let cure = git.run(&["log", "-1", "--format=%H", &since, "--all-match", "-F", "--grep=Fix-Class:", &name, judged]);
             cure.is_none_or(|c| c.trim().is_empty()).then(|| {
                 let times = if at.len() == 1 { "once".to_owned() } else { format!("{} times", at.len()) };
-                Fact::Flaky(format!("known flaky: red and green on one commit of main {times} in 7 days, last {}; run it alone first", ago(newest)))
+                // "known flaky" was read as the verdict on this red, which was the lane's own.
+                Fact::Flaky(format!("may be chance: main gave red and green on one commit {times} in 7 days, last {}; run it alone: red again is yours", ago(newest)))
             })
         };
         let in_file = || {
@@ -415,7 +593,7 @@ fn render(facts: &BTreeMap<Fact, Vec<String>>, tests: usize) -> Option<String> {
     let said: Vec<String> = facts
         .iter()
         .map(|(fact, names)| {
-            let (Fact::RedOnMain(s) | Fact::NamedOnMain(s) | Fact::Flaky(s) | Fact::New(s) | Fact::Changed(s) | Fact::GreenOnMain(s) | Fact::NotKnown(s)) = fact;
+            let (Fact::RedOnMain(s) | Fact::CuredOnMain(s) | Fact::NamedOnMain(s) | Fact::Flaky(s) | Fact::New(s) | Fact::Changed(s) | Fact::GreenOnMain(s) | Fact::NotKnown(s)) = fact;
             if tests == 1 {
                 return s.clone();
             }

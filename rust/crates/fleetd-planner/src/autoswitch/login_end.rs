@@ -67,11 +67,11 @@ impl Pass<'_> {
         if !self.get(TOLD).is_null() { self.set(TOLD, Value::Null); }
     }
 
-    /// No account has both a live login and room: the lead and the owner's headroom page are told once for this login.
+    /// No account has both a live login and room: the keeper of the accounts (else the lead) and the owner's headroom page are told once for this login.
     pub(super) fn nowhere_to_go(&mut self, account: &str, leaving: &Leaving, rows: &[Row], lines: &mut Vec<String>) {
         lines.push(format!("no account has both a live login and room: nothing switched; looked for again every pass until one has or {account} is signed in again"));
         if self.dry {
-            lines.push("WOULD tell the lead and the owner once (nothing sent)".into());
+            lines.push("WOULD tell the accounts' keeper and the owner once (nothing sent)".into());
             return;
         }
         if !self.state_readable {
@@ -86,8 +86,8 @@ impl Pass<'_> {
             let body = format!("fleet-autoswitch RED: the fleet home's account {account} is at its {}. No pool account has both a live login and room ({}), so nothing was \
 switched; fleet looks again every pass and moves as soon as one has. Sign {account} in again in Orca, or every seat on the fleet home stops when its login ends.",
                 leaving.why, if spares.is_empty() { "the pane host lists no other".into() } else { spares.join("; ") });
-            let lead = Some(self.s.text("seats.integrator_seat")).filter(|l| !l.trim().is_empty());
-            let told = self.page_to(Ok(lead), &body, &format!("autoswitch/login-end/{}/{}", rule::measured_key(account), rule::g(leaving.until.floor())));
+            let keeper = fleetd_seats::realms::keeper_of(&self.root, None, &["autoswitch", fleetd_seats::here!()]);
+            let told = self.page_to(Ok(keeper.or_else(|| Some(self.s.text("seats.integrator_seat")).filter(|l| !l.trim().is_empty()))), &body, &format!("autoswitch/login-end/{}/{}", rule::measured_key(account), rule::g(leaving.until.floor())));
             if told.starts_with("page: ") || told.ends_with("posted") { self.set(TOLD, json!(account)); }
             lines.push(told);
         }

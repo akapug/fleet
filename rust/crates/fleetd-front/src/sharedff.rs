@@ -286,9 +286,40 @@ fn fetched_tip(root: &str, remote: &str, branch: &str, timeout_s: u64) -> Result
     Ok(target)
 }
 
+fn resolve_ref_sha(root: &str, spec: &str) -> (i32, String) {
+    match fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(Path::new(root), spec) {
+        Some(sha) => (0, sha),
+        None => git(root, &["rev-parse", spec], None),
+    }
+}
+
+fn is_ancestor_cached(root: &str, anc: &str, tip: &str) -> bool {
+    fleetd_infra::revlist_cache::is_ancestor(Path::new(root), anc, tip, || {
+        match git(root, &["merge-base", "--is-ancestor", anc, tip], None).0 {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(()),
+        }
+    })
+    .unwrap_or(false)
+}
+
+fn config_local_get(root: &str, key: &str) -> (i32, String) {
+    let how = fleetd_tasks::git::How {
+        read: true,
+        unset: SCRUB,
+        env: &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")],
+        ..Default::default()
+    };
+    if let Some(ran) = fleetd_tasks::gitfiles::answer(Path::new(root), &["config", "--local", "--get", key], how, 64 << 20) {
+        return (ran.code, ran.out);
+    }
+    git(root, &["config", "--local", "--get", key], None)
+}
+
 /// Prove custody from the selected remote's advertised branch tips, never a stale tracking ref alone.
 fn on_remote(root: &str, remote: &str, at: &str, target: &str, timeout_s: u64) -> bool {
-    if git(root, &["merge-base", "--is-ancestor", at, target], None).0 == 0 { return true; }
+    if is_ancestor_cached(root, at, target) { return true; }
     let Ok(res) = run_git_raw(root, &["ls-remote", "--heads", "--", remote], timeout_s) else { return false };
     if res.rc != 0 || res.timed_out || res.truncated { return false; }
     let heads = String::from_utf8_lossy(&res.stdout);
@@ -315,7 +346,7 @@ fn still_stray(root: &str, gitdir: &str, stray: &str, at: &str) -> Option<String
     if rc != 0 || cur.trim() != stray {
         return Some(format!("HEAD moved to {}", if cur.trim().is_empty() { "a detached HEAD" } else { cur.trim() }));
     }
-    let (rc, now) = git(root, &["rev-parse", "HEAD"], None);
+    let (rc, now) = resolve_ref_sha(root, "HEAD");
     if rc != 0 || now.trim() != at {
         return Some(format!("{stray} moved from {} to {}", short_sha(at), if now.trim().is_empty() { "UNKNOWN" } else { short_sha(now.trim()) }));
     }
@@ -351,15 +382,28 @@ fn return_stray_branch(root: &str, remote: &str, branch: &str, stray: &str, time
         Ok(t) => t,
         Err(why) => return (Verdict::Refused, format!("left on {stray}: {why}")),
     };
-    let (rc, at) = git(root, &["rev-parse", "HEAD"], None);
+    let (rc, at) = resolve_ref_sha(root, "HEAD");
     let at = at.trim().to_owned();
     if rc != 0 || !on_remote(root, remote, &at, &target, timeout_s) {
         return (Verdict::Refused, format!("left on {stray}: its {} is neither an ancestor of {remote}/{branch} {} nor on any branch of {remote}, so it holds work the trunk lacks", short_sha(&at), short_sha(&target)));
     }
     let full_ref = format!("refs/heads/{branch}");
-    let (rc, old_raw) = git(root, &["rev-parse", "--verify", "-q", &full_ref], None);
+    let (rc, old_raw) = match fleetd_tasks::gitfiles::answer(
+        Path::new(root),
+        &["rev-parse", "--verify", "-q", &full_ref],
+        fleetd_tasks::git::How {
+            read: true,
+            unset: SCRUB,
+            env: &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")],
+            ..Default::default()
+        },
+        64 << 20,
+    ) {
+        Some(ran) => (ran.code, ran.out),
+        None => git(root, &["rev-parse", "--verify", "-q", &full_ref], None),
+    };
     let old = if rc == 0 { old_raw.trim().to_owned() } else { String::new() };
-    if !old.is_empty() && git(root, &["merge-base", "--is-ancestor", &old, &target], None).0 != 0 {
+    if !old.is_empty() && !is_ancestor_cached(root, &old, &target) {
         return (Verdict::Refused, format!("left on {stray}: local {branch} {} is not an ancestor of {remote}/{branch} {}, so moving it would drop its commits", short_sha(&old), short_sha(&target)));
     }
     if !apply {
@@ -410,13 +454,13 @@ fn fast_forward(root: &str, branch: &str, head: &str, gitdir: &str, follow_detac
         }
         over = paths.len();
     }
-    let (rc, at) = git(root, &["rev-parse", "HEAD"], None);
+    let (rc, at) = resolve_ref_sha(root, "HEAD");
     let at = at.trim().to_owned();
     if rc != 0 || !is_git_oid(&at) {
         return (Verdict::Refused, format!("left: {root} HEAD is unreadable: {}", first_line(&at)));
     }
     if at == head { return (Verdict::Current, format!("already at {}", short_sha(head))); }
-    if git(root, &["merge-base", "--is-ancestor", &at, head], None).0 != 0 {
+    if !is_ancestor_cached(root, &at, head) {
         return (Verdict::Refused, format!("left: {root}'s {} is not an ancestor of {}", short_sha(&at), short_sha(head)));
     }
     if over > 0 {
@@ -617,8 +661,8 @@ fn drop_left_over_markers(root: &str, gitdir: &str, grant: &dyn Fn() -> Option<S
 }
 
 fn declared(root: &str, remote: String, branch: String) -> (String, String) {
-    let (rc_r, dr) = git(root, &["config", "--local", "--get", "fab.trunkRemote"], None);
-    let (rc_b, db) = git(root, &["config", "--local", "--get", "fab.trunkRef"], None);
+    let (rc_r, dr) = config_local_get(root, "fab.trunkRemote");
+    let (rc_b, db) = config_local_get(root, "fab.trunkRef");
     if rc_r == 0 && rc_b == 0 {
         let (r, b) = (dr.trim(), db.trim().strip_prefix("refs/heads/").unwrap_or(db.trim()));
         if !r.is_empty() && !b.is_empty() { return (r.to_owned(), b.to_owned()); }
@@ -691,7 +735,7 @@ fn shared_root(global: &Path, repo: &str, rail_profile: &str) -> Result<String, 
     let path = trusted_checkout(global, repo, None)?;
     let gitdir = identity(&path).map_err(|why| format!("{path} is not a shared checkout: {why}"))?;
     let has_lane = fs::read_dir(Path::new(&gitdir).join("worktrees")).map(|mut rd| rd.next().is_some()).unwrap_or(false);
-    let (rc, profile) = git(&path, &["config", "--local", "--get", "fab.guard.profile"], None);
+    let (rc, profile) = config_local_get(&path, "fab.guard.profile");
     let allowed: HashSet<&str> = rail_profile.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if has_lane && rc == 0 && allowed.contains(profile.trim()) {
         Ok(path)

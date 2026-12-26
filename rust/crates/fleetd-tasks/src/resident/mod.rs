@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod after;
 pub mod asks;
 pub mod autoqueue;
 pub mod follows;
@@ -14,9 +15,11 @@ pub mod lanecap;
 pub mod laneend;
 pub mod lanefill;
 pub mod lanespawn;
+pub mod liveseen;
 pub mod offer;
 pub mod placebook;
 pub mod pushretry;
+pub mod notwhole;
 pub mod ownerwait;
 pub mod rowclock;
 pub mod saiddone;
@@ -24,6 +27,7 @@ pub mod standdownwatch;
 
 /// One keyed DM to a seat (seat, text, key): duty 9's machine post, as the front binds it.
 pub type Tell = fleetd_bones::bnw::Tell;
+pub type Lead = Arc<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
 pub type PushRetry = Box<dyn Fn(&str, &str, &str, &str, Option<&str>) -> bool + Send + Sync>;
 pub type Rows = fleetd_bones::bnw::Rows;
 

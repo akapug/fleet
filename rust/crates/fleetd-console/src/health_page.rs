@@ -228,6 +228,9 @@ impl<'a> Ops<'a> {
 
 fn uopt_of(v: &Value) -> Option<u64> { v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)) }
 fn arr_field_of(v: &Value) -> &[Value] { v.as_array().map_or(&[], Vec::as_slice) }
+fn part_name(p: &Value) -> String {
+    match sv(p, "role") { "gui" => "the hub's window".to_owned(), "daemon" => "a program that holds agents' windows open".to_owned(), "client" => format!("the window on {}", sopt(p, "host").unwrap_or("another computer")), r => r.to_owned() }
+}
 fn orca_tone(color: &str) -> (&'static str, &'static str) {
     match color { "green" => ("ok", "CURRENT"), "red" => ("bad", "BEHIND"), _ => ("warn", "CHECK") }
 }
@@ -276,12 +279,12 @@ fn findings(data: &PageData, ops: &Ops<'_>) -> (Vec<String>, Vec<String>) {
     for line in &notary.altered { wrong.push(format!("{} {}", pill("bad", "ALTERED"), esc(&clip(line, 220)))); }
     if status != "UNKNOWN" {
         for r in strings(&data.facts, "reasons") {
-            wrong.push(if r.is_empty() { SIGN_IN.to_owned() } else if Some(r) == sopt(old, "line") { old_daemons_line(old) } else { reason_line(r) });
+            wrong.push(if r.is_empty() { format!("the live service: {SIGN_IN}") } else if Some(r) == sopt(old, "line") { old_daemons_line(old) } else { reason_line(r) });
         }
     } else if let Some(why) = front_why {
         dark.push(format!("speed and calls: {}", esc(why)));
     } else {
-        dark.extend(strings(&data.facts, "reasons").iter().filter(|r| !never_sampled(r, data)).map(|r| if r.is_empty() { SIGN_IN.to_owned() } else { esc(r.trim_start_matches("UNKNOWN: ")) }));
+        dark.extend(strings(&data.facts, "reasons").iter().filter(|r| !never_sampled(r, data)).map(|r| if r.is_empty() { format!("the live service: {SIGN_IN}") } else { esc(r.trim_start_matches("UNKNOWN: ")) }));
     }
     if sopt(old, "status") == Some("unread") {
         dark.push(old_daemons_line(old));
@@ -303,7 +306,7 @@ fn findings(data: &PageData, ops: &Ops<'_>) -> (Vec<String>, Vec<String>) {
     if let Some(why) = claims_why.filter(|_| ready.is_some()) { dark.push(format!("the claims book did not read: {}", esc(why))); }
     if ask.is_none() {
         for c in arr_field(ops.get("orca"), "parts").iter().filter(|p| sv(p, "role") == "client" && sv(p, "color") == "red") {
-            wrong.push(format!("Orca on {} runs {}, another release than the hub's window: panes typed there may not reach the hub", esc(sopt(c, "host").unwrap_or("a client")), esc(sopt(c, "version").unwrap_or("an unread release"))));
+            wrong.push(format!("Orca on {} runs {}, which cannot type into the hub's window: bring both to one release", esc(sopt(c, "host").unwrap_or("a client")), esc(sopt(c, "version").unwrap_or("an unread release"))));
         }
     }
 
@@ -328,8 +331,22 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
         None if ready.is_none() => "not known until the agents' records read.".to_owned(),
         None => "nothing.".to_owned(),
     });
-    if !wrong.is_empty() { let _ = write!(out, "<h2>Wrong</h2><ul class=\"lines\">{}</ul>", items(&wrong)); }
-    if !dark.is_empty() { let _ = write!(out, "<h2>Not known</h2><ul class=\"lines\">{}</ul>", items(&dark)); }
+    // A line each, also where the words are off: the count above is the count of these.
+    for (head, lines) in [("Wrong", &wrong), ("Not known", &dark)] {
+        if !lines.is_empty() { let _ = write!(out, "<h2>{head}</h2><ul class=\"lines\">{}</ul>", items(lines)); }
+        if head == "Wrong" {
+            let tab_fails: Vec<String> = [
+                ("host_readings", "speed", "Speed"),
+                ("release_readings", "release", "Release"),
+            ].into_iter().filter_map(|(key, tab, label)| {
+                let n = data.facts.get(key).and_then(Value::as_array)?.iter().filter(|r| r.get("ok").and_then(Value::as_bool) == Some(false)).count();
+                (n > 0).then(|| format!("<a href=\"{PATH}?tab={tab}\">{n} on {label}</a>"))
+            }).collect();
+            if !tab_fails.is_empty() {
+                let _ = write!(out, "<p class=\"notice warn\">Other tabs also report FAIL (not counted in the live-service figure above): {}.</p>", tab_fails.join(", "));
+            }
+        }
+    }
 
     let g = data.facts.get("gauges").unwrap_or(&Value::Null);
     let bars = data.facts.get("bars").unwrap_or(&Value::Null);
@@ -356,6 +373,7 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
         tone: if claims_why.is_some() { "warn" } else { "" },
     }));
     let bar = sopt(ops.get("orca"), "bar").map_or_else(|| "the newest release is not known".to_owned(), |b| format!("the newest is {b}"));
+    let bar = arr_field(ops.get("orca"), "parts").iter().find(|p| sv(p, "color") == "red").map_or_else(|| bar.clone(), |p| format!("{}: {}", part_name(p), sopt(p, "version").unwrap_or("release not read")));
     if ops.get("orca_used").as_bool() != Some(false) { tiles.push_str(&tile(&match ops.orca() {
         Some((tone, word)) => Tile { id: "orca", href: &orca_tab, lab: "Orca", big: word.to_lowercase(), sub: bar, tone: if tone == "ok" { "" } else { "warn" } },
         None => Tile { id: "orca", href: &orca_tab, lab: "Orca", big: if ops.facts.is_some() { "no reading".into() } else { "not read".into() }, sub: clip(if ops.facts.is_some() { NO_ORCA } else { ops.why }, 90), tone: if ops.facts.is_some() { "" } else { "warn" } },
@@ -576,10 +594,12 @@ fn agents(ops: &Ops<'_>, query: &Map<String, Value>) -> String {
         None => out.push_str(&format!("<h2 id=\"readiness\">Readiness</h2>{}", unread("Readiness", ops.why))),
         Some(r) => {
             let tone = match r.verdict.as_str() { "READY" => "ok", "NOT READY" => "bad", _ => "warn" };
-            let _ = write!(out, "<h2 id=\"readiness\">Readiness {} <small><a href=\"/seats\">every agent</a></small></h2><table>", pill(tone, &r.verdict));
+            let said = Column::of("What each reads", r.signals.iter().map(|s| Some(s.2.as_str())));
+            let _ = write!(out, "<h2 id=\"readiness\">Readiness {} <small><a href=\"/seats\">every agent</a></small></h2>{}<table>", pill(tone, &r.verdict), said.line());
             for s in &r.signals {
                 let tone = match s.1.as_str() { "GREEN" => "ok", "RED" => "bad", _ => "warn" };
-                let _ = write!(out, "<tr><td class=\"key\">{} <b>{}</b></td><td>{}</td></tr>", pill(tone, &s.1), esc(signal_name(&s.0)), esc(&clip(&signal_words(s), 600)));
+                let cells = vec![format!("<td class=\"key\">{} <b>{}</b></td>", pill(tone, &s.1), esc(signal_name(&s.0))), format!("<td>{}</td>", esc(&clip(&signal_words(s), 600)))];
+                let _ = write!(out, "<tr>{}</tr>", said.row(cells, 1).concat());
             }
             out.push_str("</table>");
             if !r.down.is_empty() {
@@ -647,7 +667,7 @@ fn orca(data: &PageData, ops: &Ops<'_>) -> String {
                 let (tone, word) = orca_tone(sv(p, "color"));
                 // Neither the newest nor marked behind: older, where both releases read.
                 let word = match (word, sopt(p, "version"), sopt(o, "bar")) { ("CHECK", Some(runs), Some(bar)) if runs != bar => "OLDER", ("CHECK", ..) => "NOT KNOWN", _ => word };
-                let what = match sv(p, "role") { "gui" => "the hub's window".to_owned(), "daemon" => "a program that holds agents' windows open".to_owned(), "client" => format!("the window on {}", sopt(p, "host").unwrap_or("a client")), r => r.to_owned() };
+                let what = part_name(p);
                 let cells = vec![
                     format!("<td class=\"key\" data-l=\"What\">{} {}</td>", pill(tone, word), esc(&what)),
                     format!("<td data-l=\"Runs\">{}</td>", esc(signed::said(ops.hidden, p, &["version"]).unwrap_or("not read"))),
@@ -674,11 +694,32 @@ fn orca(data: &PageData, ops: &Ops<'_>) -> String {
         let _ = write!(rows, "<li>{}: <span title=\"{}\">daemon {}</span>, since {}{age}{late}</li>", esc(sopt(r, "seat").unwrap_or("not named")), esc(exe), esc(sopt(r, "daemon_version").unwrap_or("release not read")), esc(sopt(r, "since_iso").unwrap_or("a time not read")));
     }
     for d in arr_field(old, "drifted_daemons") {
-        let _ = write!(rows, "<li>Orca {} (process {}): its start time is off by {} ms (limit {} ms), so it is STUCK and cannot hand over its windows</li>", esc(sopt(d, "version").unwrap_or("release not read")), num(d, "pid"), num(d, "drift_ms"), num(d, "limit_ms"));
+        let why = if d.get("mismatch").and_then(Value::as_bool) == Some(true) { "its start ticks or boot id do not match".to_owned() } else { format!("its start time is off by {} ms (limit {} ms)", num(d, "drift_ms"), num(d, "limit_ms")) };
+        let _ = write!(rows, "<li>Orca {} (process {}): {why}, so it is STUCK and cannot hand over its windows</li>", esc(sopt(d, "version").unwrap_or("release not read")), num(d, "pid"));
     }
     let line = sopt(old, "line").filter(|l| *l != "0 seats on an old Orca daemon");
-    let body = if rows.is_empty() { format!("<p class=\"sub\">{}</p>", esc(line.unwrap_or(if ops.hidden && word != "CLEAN" { SIGN_IN } else { "No agent's window is on an old Orca" }))) } else { format!("<ul class=\"lines\">{rows}</ul>") };
-    let _ = write!(out, "<section data-sensor=\"old-orca-daemons\"><h2>Agents' windows held by an old Orca {}</h2>{body}</section>", pill(tone, word));
+    let body = if rows.is_empty() { format!("<p class=\"sub\">{}</p>", esc(&line.map_or_else(|| if ops.hidden && word != "CLEAN" { SIGN_IN.to_owned() } else { hosts_line(old) }, str::to_owned))) } else { format!("<ul class=\"lines\">{rows}</ul>") };
+    let _ = write!(out, "<section data-sensor=\"old-orca-daemons\"><h2>Agents' windows held by an old Orca {} <small>checks for windows stuck on a leftover daemon process after an upgrade, not whether a newer release exists</small></h2>{body}</section>", pill(tone, word));
+    out
+}
+
+/// Which terminal host the agents run in, and the installed Orca: what was compared, and nothing more.
+fn hosts_line(old: &Value) -> String {
+    let hosts = arr_field(old, "terminal_hosts");
+    if hosts.is_empty() { return "No agent's window is on an old Orca daemon process".to_owned(); }
+    let installed = sopt(old, "installed_version");
+    let mut out = installed.map_or_else(|| "The installed Orca's release is not read.".to_owned(), |v| format!("Orca {v} is installed."));
+    let zone = fleetd_infra::time::Zone::local();
+    for h in hosts {
+        let n = uopt(h, "seats").unwrap_or(0);
+        let who = if n == 1 { "1 agent's process runs".to_owned() } else { format!("{n} agents' processes run") };
+        let from = fopt(h, "started").map_or_else(|| "a time not read".to_owned(), |at| { let (_, month, day) = zone.date_at(at as i64); format!("{month:02}-{day:02}") });
+        let _ = write!(out, " {who} in {} terminal host from {from} ({}).", if hosts.len() == 1 { "its" } else { "a" }, sopt(h, "version").unwrap_or("release not read"));
+    }
+    if installed.is_some_and(|v| hosts.iter().any(|h| sopt(h, "version").is_some_and(|host| host != v))) {
+        let kept = if hosts.len() == 1 { "this host until its" } else { "a host until its" };
+        let _ = write!(out, " That is normal: an update restarts no agent, and Orca keeps {kept} protocol number changes.");
+    }
     out
 }
 

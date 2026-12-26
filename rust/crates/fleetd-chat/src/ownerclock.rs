@@ -49,6 +49,11 @@ impl OwnerClock {
         }
     }
 
+    pub fn day(&self, t: i64) -> String {
+        let (year, month, day) = self.zone.date_at(t);
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+
     pub fn clock(&self, ts: &str) -> Option<String> {
         let t = parse_ts_epoch(ts)?.floor() as i64;
         Some(format!("{} {}", self.zone.clock_12h(t), self.word(t)))

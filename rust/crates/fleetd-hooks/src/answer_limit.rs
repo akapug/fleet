@@ -55,6 +55,67 @@ fn takes_held(event: Event) -> bool {
     matches!(event, Event::UserPromptSubmit | Event::PostToolUse | Event::PostToolUseFailure)
 }
 
+/// Beside a helper's held notes: when an answer took its brief after a compaction, and how often it was told again
+/// ([`brief_owed`]).
+const BRIEF_SUFFIX: &str = ".brief.json";
+/// A brief is told again this often after one compaction, each time only because the last telling is not in the chat.
+const AGAIN_MAX: u64 = 2;
+
+fn brief_mark(held: &Path) -> PathBuf {
+    let name = held.file_name().map(|n| n.to_string_lossy().trim_end_matches(HELD_SUFFIX).to_owned()).unwrap_or_default();
+    held.with_file_name(name + BRIEF_SUFFIX)
+}
+
+fn epoch() -> f64 {
+    fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64())
+}
+
+/// SINCE: the helper's start after its compaction. AT: when an answer last took its brief, none while it waits.
+fn write_mark(mark: &Path, since: f64, at: Option<f64>, again: u64) {
+    let text = json!({"since": since, "at": at, "again": again}).to_string();
+    // fail-open-allow: with no mark the brief is told once, as before
+    let _ = fleetd_infra::fs::replace_atomic(mark, text.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+}
+
+pub(crate) fn brief_owed(state_root: Option<&Path>, event: Event, payload: &Object, arrived: impl Fn(f64, f64) -> Option<bool>) -> bool {
+    let Some(held) = state_root.filter(|_| takes_held(event)).and_then(|root| held_path(root, payload)) else { return false };
+    let mark = brief_mark(&held);
+    if !mark.exists() { return false; }
+    // Two calls ending at once: the second reads the mark the first wrote.
+    let _holding = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
+    let row = marked(&mark);
+    // It still waits, or an answer that never left gave it back.
+    if read(&held).is_ok_and(|waiting| waiting.iter().any(|n| n.starts_with(crate::history::BRIEF_HEAD))) || row["at"].is_null() && row["since"].is_f64() {
+        return false;
+    }
+    let (since, at, again) = (row["since"].as_f64().unwrap_or(0.0), row["at"].as_f64(), row["again"].as_u64().unwrap_or(0));
+    match at.map(|at| arrived(since, at)) {
+        Some(None) => false,
+        Some(Some(false)) if again < AGAIN_MAX => {
+            write_mark(&mark, since, Some(epoch()), again + 1);
+            true
+        }
+        _ => {
+            let _ = fs::remove_file(&mark);
+            false
+        }
+    }
+}
+
+fn marked(mark: &Path) -> Value {
+    // fail-open-allow: no mark, or none that reads: no telling is open
+    fleetd_infra::fs::read_no_follow(mark, 4096, false).ok().and_then(|(b, _)| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+}
+
+/// An answer that holds a helper's brief opens a telling; the count of tellings stands until the next compaction.
+fn told_brief(held: &Path, payload: &Object, said: &[String]) {
+    if payload.contains_key("agent_id") && said.iter().any(|n| n.starts_with(crate::history::BRIEF_HEAD)) {
+        let mark = brief_mark(held);
+        let row = marked(&mark);
+        write_mark(&mark, row["since"].as_f64().unwrap_or(0.0), Some(epoch()), row["again"].as_u64().unwrap_or(0));
+    }
+}
+
 /// The file a session's held notes wait in: its main chain's, or one subagent's own.
 fn held_path(state_root: &Path, payload: &Object) -> Option<PathBuf> {
     let text = |k: &str| payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -119,9 +180,12 @@ fn pieces(note: String, limit: usize) -> Vec<String> {
 }
 
 /// Hold `judgment`'s notes to `limit`, keeping back what does not fit and adding what an earlier answer kept back.
-/// Returns the characters the notes ran past the bound, 0 when they did not. Without a bound front state root, or when the
-/// held file will not read or write, the notes stay as they were and the answer is still counted.
-pub(crate) fn fit(state_root: Option<&Path>, event: Event, payload: &Object, judgment: &mut Judgment, limit: usize) -> (usize, Option<ValidatedEffect>) {
+/// `staged` carries planned multi-answer notes (e.g. a compacting helper's lead updates, rules, and verbatim brief):
+/// each fits into whatever room `judgment.notes` leaves inside `limit`, and any remainder waits in the same carry file
+/// WITHOUT counting as an unexpected `over-limit` friction row.
+/// Returns the characters `judgment.notes` alone ran past the bound, 0 when they did not. Without a bound front state
+/// root, or when the held file will not read or write, the notes stay as they were and the answer is still counted.
+pub(crate) fn fit(state_root: Option<&Path>, event: Event, payload: &Object, judgment: &mut Judgment, staged: Vec<String>, limit: usize) -> (usize, Option<ValidatedEffect>) {
     if !matches!(judgment.verdict, Verdict::Allow { .. }) {
         return (0, None);
     }
@@ -133,15 +197,35 @@ pub(crate) fn fit(state_root: Option<&Path>, event: Event, payload: &Object, jud
         let total: usize = judgment.notes.iter().map(|n| len(n) + gap).sum();
         total.saturating_sub(gap).saturating_sub(limit)
     };
-    let Some(path) = state_root.and_then(|root| held_path(root, payload)) else { return (past, None) };
+    let all_fit = if staged.is_empty() {
+        past == 0
+    } else {
+        let total: usize = judgment.notes.iter().chain(staged.iter()).map(|n| len(n) + gap).sum();
+        total.saturating_sub(gap) <= limit
+    };
+    let Some(path) = state_root.and_then(|root| held_path(root, payload)) else {
+        judgment.notes.extend(staged);
+        return (past, None);
+    };
     let (takes, renders) = (takes_held(event), event.renders_notes());
+    if event == Event::SessionStart && staged.iter().any(|n| n.starts_with(crate::history::BRIEF_HEAD)) {
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        write_mark(&brief_mark(&path), epoch(), None, 0);
+    }
     // Nothing to cap and nothing to hand over: an event with nothing to hold writes nothing and touches no lock. A
     // note that fits is already what its answer renders; what waits is handed over only by an event that takes it.
-    if past == 0 && (renders || judgment.notes.is_empty()) && !(takes && path.exists()) {
+    if past == 0 && all_fit && (renders || (judgment.notes.is_empty() && staged.is_empty())) && !(takes && path.exists()) {
+        judgment.notes.extend(staged);
+        told_brief(&path, payload, &judgment.notes);
         return (0, None);
     }
     let _holding = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(waiting) = read(&path) else { return (past, None) };
+    let Ok(waiting) = read(&path) else {
+        judgment.notes.extend(staged);
+        return (past, None);
+    };
     // A bound lowered since a note was held would leave it longer than any answer, and everything behind it unsaid.
     let waiting: Vec<String> = waiting.into_iter().flat_map(|note| pieces(note, limit)).collect();
     let (mut said, mut held, mut used) = (Vec::new(), Vec::new(), 0usize);
@@ -155,7 +239,7 @@ pub(crate) fn fit(state_root: Option<&Path>, event: Event, payload: &Object, jud
         said.push(note);
         Ok(())
     };
-    for note in &judgment.notes {
+    for note in judgment.notes.iter().chain(staged.iter()) {
         // A piece waits behind the pieces before it, never ahead of them. An answer that renders no context (a turn's end)
         // spends nothing of `said`: EVERY piece of its note waits, so no piece is consumed and lost beside its own
         // remainder.
@@ -175,11 +259,13 @@ pub(crate) fn fit(state_root: Option<&Path>, event: Event, payload: &Object, jud
     held.retain(|note| !still.contains(note));
     still.extend(held);
     if write(&path, &still).is_err() {
+        judgment.notes.extend(staged);
         return (past, None);
     }
     // An answer that renders no context leaves its notes on itself: stderr is where its harness reads them.
     if renders {
         judgment.notes = said;
+        told_brief(&path, payload, &judgment.notes);
     }
     let effect = (!taken.is_empty())
         .then(|| ValidatedEffect::from_value(&json!({"op": HELD, "args": {"file": path.to_string_lossy(), "said": taken}})).ok())
@@ -251,25 +337,46 @@ mod tests {
         let d = root("wait");
         let (a, b, c) = ("a".repeat(60), "b".repeat(60), "c".repeat(20));
         let mut j = judged(&[&a, &b, &c]);
-        let (past, effect) = fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut j, 100);
+        let (past, effect) = fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut j, Vec::new(), 100);
         assert_eq!((past, j.notes, effect.is_none()), (44, vec![a, c], true));
         let mut start = judged(&["start"]);
-        fit(Some(&d), Event::SessionStart, &payload("s-1"), &mut start, 100);
+        fit(Some(&d), Event::SessionStart, &payload("s-1"), &mut start, Vec::new(), 100);
         assert_eq!(start.notes, ["start"], "a start takes nothing that waits");
         let mut other = judged(&["x"]);
-        fit(Some(&d), Event::UserPromptSubmit, &payload("s-2"), &mut other, 100);
+        fit(Some(&d), Event::UserPromptSubmit, &payload("s-2"), &mut other, Vec::new(), 100);
         assert_eq!(other.notes, ["x"], "another session's notes stay its own");
         let mut next = judged(&["y"]);
-        let (past, effect) = fit(Some(&d), Event::PostToolUse, &payload("s-1"), &mut next, 100);
+        let (past, effect) = fit(Some(&d), Event::PostToolUse, &payload("s-1"), &mut next, Vec::new(), 100);
         assert_eq!((past, next.notes), (0, vec!["y".to_owned(), b.clone()]));
         // The answer never left: its held note waits again.
         settle(&d, &effect.expect("it took a held note"));
         let mut again = judged(&[]);
-        fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut again, 100);
+        fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut again, Vec::new(), 100);
         assert_eq!(again.notes, [b]);
         let mut last = judged(&[]);
-        fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut last, 100);
+        fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut last, Vec::new(), 100);
         assert!(last.notes.is_empty(), "said once");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // danger: lost-data: planned multi-answer staging must hold overflow without false over-limit friction while keeping real overflows counted
+    #[test]
+    fn staged_notes_fill_room_and_wait_without_counting_past_while_unstaged_overflow_still_counts() {
+        let d = root("staged");
+        let mut start = judged(&["chat"]);
+        let staged = vec!["L".repeat(40), "R".repeat(40), "B".repeat(50)];
+        let (past, effect) = fit(Some(&d), Event::SessionStart, &payload("s-staged"), &mut start, staged.clone(), 100);
+        assert_eq!(past, 0, "staged overflow must not count as over-limit");
+        assert!(effect.is_none());
+        assert_eq!(start.notes, vec!["chat".to_owned(), staged[0].clone(), staged[1].clone()]);
+        let mut tool = judged(&[]);
+        let (past2, _) = fit(Some(&d), Event::PostToolUse, &payload("s-staged"), &mut tool, Vec::new(), 100);
+        assert_eq!((past2, tool.notes), (0, vec![staged[2].clone()]));
+
+        // Real unstaged overflow on SessionStart still returns past > 0.
+        let mut unexpected = judged(&[&"U".repeat(120)]);
+        let (past_real, _) = fit(Some(&d), Event::SessionStart, &payload("s-real"), &mut unexpected, Vec::new(), 100);
+        assert_eq!(past_real, 20, "unexpected unstaged overflow must still be counted");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -279,12 +386,12 @@ mod tests {
         let d = root("edges");
         let (first, long) = ("a".repeat(90), format!("{}\n{}", "b".repeat(40), "c".repeat(40)));
         for _ in 0..2 {
-            fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut judged(&[&first, &long]), 100);
+            fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut judged(&[&first, &long]), Vec::new(), 100);
         }
         let mut heard = Vec::new();
         for _ in 0..4 {
             let mut j = judged(&[]);
-            fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut j, 50);
+            fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut j, Vec::new(), 50);
             heard.extend(j.notes);
         }
         assert_eq!(heard.join("\n"), long);
@@ -297,11 +404,11 @@ mod tests {
         let d = root("pieces");
         let note = (0..12).map(|i| format!("line {i} \u{1F600} end")).collect::<Vec<_>>().join("\n");
         let mut j = judged(&[&note]);
-        assert!(fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut j, 50).0 > 0);
+        assert!(fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut j, Vec::new(), 50).0 > 0);
         let mut heard = j.notes;
         for _ in 0..12 {
             let mut j = judged(&[]);
-            fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut j, 50);
+            fit(Some(&d), Event::UserPromptSubmit, &payload("s-1"), &mut j, Vec::new(), 50);
             assert!(len(&j.notes.join("\n\n")) <= 50);
             heard.extend(j.notes);
         }

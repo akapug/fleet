@@ -211,14 +211,28 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
     }
     let cwd = record.remove("cwd").and_then(|v| v.as_str().map(str::to_owned));
     let named = cwd.or_else(|| record.get("worktree").and_then(Value::as_str).map(str::to_owned));
-    let (room, no_room) = match named.is_none().then(|| own_room(duty, seat, &record, call.request.get("cwd").and_then(Value::as_str))) {
-        Some(Ok(room)) => (room, None),
-        Some(Err(why)) => (None, Some(why)),
-        None => (None, None),
+    let asked_from = call.request.get("cwd").and_then(Value::as_str);
+    let (room, no_room) = match &named {
+        Some(dir) if crate::healthtick::remote_node_map(&record).is_none() && matches!(Path::new(asked_from.unwrap_or("/")).join(dir).try_exists(), Ok(false)) => {
+            if !Path::new(dir).is_absolute() || crate::seattree::repo_of_new_room(dir).is_none() {
+                let form = match own_room(duty, seat, &record, None) {
+                    Ok(Some(room)) => format!("name a folder that is there, or --cwd {room}, which the add makes"),
+                    Ok(None) => format!("name a folder that is there, or --cwd REPO-wt/seats/{seat} beside its repository REPO, which the add makes"),
+                    Err(why) => why,
+                };
+                return CliAnswer::refuse(1, format!("fleet seat add: the folder {dir} is not there, and it lies in no repository's rooms, so it is not made: {form}. Nothing was recorded"));
+            }
+            (Some(dir.clone()), None)
+        }
+        Some(_) => (None, None),
+        None => match own_room(duty, seat, &record, asked_from) {
+            Ok(room) => (room, None),
+            Err(why) => (None, Some(why)),
+        },
     };
     let worktree = named
         .or_else(|| room.clone())
-        .or_else(|| call.request.get("cwd").and_then(Value::as_str).map(str::to_owned));
+        .or_else(|| asked_from.map(str::to_owned));
     match worktree {
         Some(dir) => { record.insert("worktree".into(), json!(dir)); }
         None => { record.remove("worktree"); }
@@ -368,7 +382,7 @@ fn rooms_of(duty: &SeatsDuty, record: &Map<String, Value>, asked_from: Option<&s
     Some((main, rooms))
 }
 
-/// Make [`own_room`]'s folder, by the seat-room door `fleet seat set --cwd DIR --move` uses; one that is there stays as it is.
+/// Make the seat's room, [`own_room`]'s or the one its add names, by the seat-room door `fleet seat set --cwd DIR --move` uses; one that is there stays as it is.
 fn make_own_room(seat: &str, dir: &str) -> String {
     if std::fs::read_dir(dir).is_ok_and(|mut held| held.next().is_some()) {
         return format!("its folder: {dir}, which was there");

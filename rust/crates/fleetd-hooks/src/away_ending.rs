@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use fleetd_infra::ownerwords;
 use fleetd_infra::regex::{python as compile_python_regex, Regex};
-use fleetd_infra::time::Zone;
+use fleetd_infra::time::{UtcTimestamp, Zone};
 use fleetd_seats::identity::{self, SettingRead, Settings as IdentitySettings};
 use serde_json::Value;
 
@@ -191,7 +192,7 @@ pub(crate) fn ending_directive(settings: &Settings, face: Option<&str>) -> Strin
         "off" => "choose the final response format appropriate to the task".to_string(),
         "marker" => {
             let m = turn_marker(settings);
-            format!("final text is exactly {m}, no prose in the turn (prose then {m} on its own line fails)")
+            format!("final text is exactly {m}, no prose in the turn (prose then {m} on its own line fails); what matters goes to your lead or room as a row; a word of his in the turn is answered in full")
         }
         "count" => "final text exactly the integer count of turns since the owner's last message, no prose".to_string(),
         "custom" => format!(
@@ -211,13 +212,13 @@ pub(crate) fn ending_directive(settings: &Settings, face: Option<&str>) -> Strin
                 ("", String::new())
             };
             format!(
-                "end with exactly ONE journal line `{stamp}<N> // <what changed, at most 10 words> / ACL<n>`: {when}{}; nothing changed still gets the line (what changed = no change or the wait reason); all real work and detail go via fleet chat/tasks, no paragraphs",
+                "end with exactly ONE journal line `{stamp}<N> // <what changed, at most 10 words> / ACL<n>`: {when}{}; no text between tools; nothing changed still gets the line (what changed = no change or the wait reason); all real work and detail go via fleet chat/tasks, no paragraphs",
                 glossary(settings)
             )
         }
         _ => {
             let mut directive = format!(
-                "end with ONE headline line of what changed, at most {} chars, no second line; {} alone means nothing changed",
+                "end with ONE headline line of what changed, at most {} chars, no second line; no text between tools; {} alone means nothing changed",
                 ending_max_chars(settings),
                 turn_marker(settings)
             );
@@ -252,6 +253,80 @@ pub(crate) fn ending_directive(settings: &Settings, face: Option<&str>) -> Strin
         }
     }
     text
+}
+
+/// The hours without a proven owner word past which a passive turn is quiet; 0 or less: never.
+fn quiet_after_h(settings: &Settings) -> f64 {
+    setting(settings, "away.quiet_after_h").and_then(Value::as_f64).filter(|h| h.is_finite()).unwrap_or(0.0)
+}
+
+/// How much of the owner record is read, from its end: days of his words.
+const RECORD_TAIL_BYTES: u64 = 1 << 20;
+
+/// The settings of a passive turn of a seat that is [`owner_quiet`]: the marker mode (`dots`) applies to it, whatever
+/// mode is configured.
+pub(crate) fn as_marker(settings: &Settings) -> Settings {
+    let mut quiet = settings.clone();
+    quiet.insert("away.ending_mode".into(), Value::from("marker"));
+    quiet
+}
+
+/// Whether he has been silent to this seat for `away.quiet_after_h` hours: the owner record holds no row newer than that
+/// which proves him ([`ownerwords::attributed`]) and is this session's or a console message sent to this seat. Words another
+/// seat relayed are in no such row. A record that does not read is UNKNOWN and never quiet, as is a transcript that is not
+/// Claude Code's own, where the words typed at its pane cannot be proven.
+pub(crate) fn owner_quiet(global_dir: &Path, settings: &Settings, payload: &Object, seat: Option<&str>, now_epoch_s: f64) -> bool {
+    let hours = quiet_after_h(settings);
+    if hours <= 0.0 {
+        return false;
+    }
+    let field = |k: &str| payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let (Some(session), Some(transcript)) = (field("session_id"), field("transcript_path")) else { return false };
+    if Path::new(transcript).file_name().and_then(|n| n.to_str()) != Some(format!("{session}.jsonl").as_str()) {
+        return false;
+    }
+    let since = now_epoch_s - hours * 3600.0;
+    let raw = setting(settings, ownerwords::RECORD_KEY).and_then(Value::as_str);
+    let record = ownerwords::record_path(global_dir, raw, None);
+    let tail = match crate::transcript_tail::read_tail(&record, RECORD_TAIL_BYTES, settings) {
+        Ok(tail) => tail,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let seat = seat.filter(|s| !s.is_empty());
+    !tail.as_slice().rsplit(|&b| b == b'\n').filter_map(|l| std::str::from_utf8(l).ok()).any(|l| {
+        if !l.contains(session) && !seat.is_some_and(|s| l.contains(s)) {
+            return false;
+        }
+        let Ok(Value::Object(row)) = serde_json::from_str::<Value>(l) else { return false };
+        let here = row.get("session").and_then(Value::as_str) == Some(session)
+            || seat.is_some_and(|s| ownerwords::sent_to(&row) == Some(s));
+        let new = || {
+            let at = row.get("at").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc);
+            at.is_some_and(|t| t.as_unix_f64() >= since)
+        };
+        here && new() && ownerwords::attributed(&row).is_ok()
+    })
+}
+
+/// Whether a seat that is [`owner_quiet`] ended a turn a machine opened with other text than its marker. `heard`: this
+/// context remembers a passive ending; asked before the records are read. Nothing is refused: the seat hears its ending
+/// again on the next passive prompt (`settle::prompt::forget_ending`).
+pub(crate) fn missed_marker(
+    global_dir: &Path,
+    settings: &Settings,
+    payload: &Object,
+    seat: Option<&str>,
+    now_epoch_s: f64,
+    heard: impl FnOnce() -> bool,
+) -> bool {
+    let text = payload.get("last_assistant_message").and_then(Value::as_str).unwrap_or("").trim();
+    !text.is_empty()
+        && text != turn_marker(settings)
+        && ending_mode(settings) != "off"
+        && heard()
+        && owner_quiet(global_dir, settings, payload, seat, now_epoch_s)
+        && StopTurn::read(payload, settings)
+            .is_some_and(|t| t.provenance(global_dir, settings, true) == StopTurnProvenance::Machine)
 }
 
 pub(crate) fn ending_short(settings: &Settings, face: Option<&str>) -> String {
@@ -571,11 +646,28 @@ fn chat_delivery_body(line: &str) -> Option<&str> {
     Some(strip_lead_mention_cut(body))
 }
 
-fn chat_lines_ask_act(block: &str) -> bool {
+fn act_for_names(body: &str, names: &[String]) -> bool {
+    if names.is_empty() {
+        return true;
+    }
+    let (act, fyi) = fleetd_chat::address::lead_act_fyi(body);
+    if !act.is_empty() {
+        return fleetd_chat::address::lead_names_match(&act, names);
+    }
+    if !fyi.is_empty() && fleetd_chat::address::lead_names_match(&fyi, names) {
+        return false;
+    }
+    true
+}
+
+fn chat_lines_ask_act(block: &str, names: &[String]) -> bool {
     block
         .lines()
         .filter_map(chat_delivery_body)
-        .any(|body| fleetd_chat::address::declared_act(body.trim_start()))
+        .any(|body| {
+            let body = body.trim_start();
+            fleetd_chat::address::declared_act(body) && act_for_names(body, names)
+        })
 }
 
 fn extract_tag_inner<'a>(mut rest: &'a str, open: &str, close: &str) -> Vec<&'a str> {
@@ -593,24 +685,23 @@ fn extract_tag_inner<'a>(mut rest: &'a str, open: &str, close: &str) -> Vec<&'a 
     out
 }
 
-/// The act markers a turn's opening prompt carries when it owes an act this turn: a declared `[ACT]` row in a
-/// doorbell/beacon chat delivery (`fleetd_chat::address::declared_act`, never quoted prose in `[FYI]`/`[READY]` rows or
-/// non-chat notifications), or the seat-events assignment line (`idleassigned::LINE_LEAD`) at the prompt's start.
-pub(crate) fn asks_an_act(prompt: &str) -> bool {
+/// The act markers a turn's opening prompt carries when it owes an act this turn: a declared `[ACT]` row in a doorbell/beacon chat delivery (`fleetd_chat::address::declared_act`, never quoted prose in `[FYI]`/`[READY]` rows or non-chat notifications), or the seat-events assignment line (`idleassigned::LINE_LEAD`) at the prompt's start.
+pub(crate) fn asks_an_act(prompt: &str, names: &[String]) -> bool {
     let trimmed = prompt.trim_start();
     if trimmed.starts_with("<task-notification>") {
         return extract_tag_inner(trimmed, "<event>", "</event>")
             .into_iter()
             .chain(extract_tag_inner(trimmed, "<result>", "</result>"))
-            .any(chat_lines_ask_act);
+            .any(|block| chat_lines_ask_act(block, names));
     }
     let lead = strip_from_mark(trimmed);
-    if lead.starts_with(fleetd_tasks::resident::idleassigned::LINE_LEAD)
-        || fleetd_chat::address::declared_act(lead)
-    {
+    if lead.starts_with(fleetd_tasks::resident::idleassigned::LINE_LEAD) {
         return true;
     }
-    chat_lines_ask_act(lead)
+    if fleetd_chat::address::declared_act(lead) && act_for_names(lead, names) {
+        return true;
+    }
+    chat_lines_ask_act(lead, names)
 }
 
 pub(crate) fn stop_ending(
@@ -645,20 +736,48 @@ pub(crate) fn stop_ending(
                 .is_some_and(|t| t.provenance(global_dir, settings, admit_midturn) == StopTurnProvenance::Machine)
         })
     };
+    // The ending is taught when the turn opens; a word he types while it runs must not be met with the marker,
+    // whether the configured mode is marker/headline or a quiet seat switched to marker via owner_quiet.
+    let marker = turn_marker(settings);
+    let bare = text.trim();
+    if idle_act
+        && (bare.is_empty() || bare == marker)
+        && read_turn()
+            .as_ref()
+            .is_some_and(|t| t.leaves_owner_unanswered(global_dir, settings, &marker))
+    {
+        return Some("[fleet stop-guard] AWAY(silent): the owner wrote in this turn and nothing you wrote answers him: answer him in full now; one short line if he only steered (away.ending_refuses_idle_act)".into());
+    }
     // A passive line taught as the turn's ending is read by some models as the whole task: the turn that was handed an
     // act answers it with the headline alone. The re-stop passes (stop_hook_active), so this refuses once per turn.
     if idle_act {
+        let names: Vec<String> = seat.map(|s| vec![s.to_string()]).unwrap_or_default();
         let idle = read_turn()
             .as_ref()
-            .is_some_and(|t| t.tool_calls() == 0 && t.prompt().is_some_and(|p| asks_an_act(&p)));
+            .is_some_and(|t| t.tool_calls() == 0 && t.prompt().is_some_and(|p| asks_an_act(&p, &names)));
         if idle && machine_opened() {
-            let ending = if mode == "headline" { "the headline".to_string() } else { format!("the {mode} ending") };
+            let mode = if owner_quiet(global_dir, settings, payload, seat, now_epoch_s as f64) { "marker".into() } else { mode.clone() };
+            let ending = if mode == "headline" {
+                "the headline".to_string()
+            } else {
+                format!("the {mode} ending")
+            };
             return Some(format!(
                 "[fleet stop-guard] AWAY(idleact): this turn's prompt asks an act ([ACT] or an open assignment) and the turn ran no tool: do the act first, then end with {ending} (away.ending_refuses_idle_act)"
             ));
         }
     }
-    if !enforced || harmless_marker(settings, text) {
+    if !enforced {
+        return None;
+    }
+    let quieted;
+    let (settings, mode) = if owner_quiet(global_dir, settings, payload, seat, now_epoch_s as f64) {
+        quieted = as_marker(settings);
+        (&quieted, "marker".to_string())
+    } else {
+        (settings, mode)
+    };
+    if harmless_marker(settings, text) {
         return None;
     }
     let face = if is_face_mode(&mode) {
@@ -689,6 +808,7 @@ pub(crate) fn stop_ending(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt_lanes::{ending_lane, Arrival};
     use serde_json::json;
     use std::fs;
     use std::path::PathBuf;
@@ -754,7 +874,7 @@ mod tests {
     #[test]
     fn his_console_header_is_read_past() {
         let line = format!("[fleet chat dm \u{2192} demo @2026-12-24T20:00:00Z] sam: {}1a2b3c4d) [ACT] @demo is the pump running", fleetd_chat::names::OWNER_HEADER);
-        assert!(asks_an_act(&line));
+        assert!(asks_an_act(&line, &[]));
         let body = line.split_once("] sam: ").unwrap().1;
         assert_eq!(crate::lookup::row_words(body).as_deref(), Some("is the pump running"));
     }
@@ -768,7 +888,7 @@ mod tests {
             let got = stop_ending(&dir, &settings, &BTreeMap::new(), &p, None, NOW);
             assert!(
                 got.as_deref().is_some_and(|r| r.starts_with("[fleet stop-guard] AWAY(idleact)")
-                    && r.contains("do the act first, then end with the headline")),
+                    && r.contains("do the act first, then end with the marker ending")),
                 "{got:?}"
             );
             // The re-stop passes: one refusal per turn.
@@ -824,8 +944,22 @@ mod tests {
         });
         let mut body = fs::read_to_string(&transcript).unwrap();
         body.push_str(&format!("{mid}\n"));
-        fs::write(&transcript, body).unwrap();
+        fs::write(&transcript, &body).unwrap();
         assert_eq!(stop_ending(&dir, &headline(&[]), &BTreeMap::new(), &p, None, NOW), None);
+        // danger: reached-people: the marker alone would leave those words without an answer; a text after them is one.
+        let mut dot = p.clone();
+        dot.insert("last_assistant_message".into(), json!("."));
+        let refused = |p: &Object| stop_ending(&dir, &headline(&[]), &BTreeMap::new(), p, None, NOW).is_some_and(|w| w.contains("AWAY(silent)"));
+        assert!(refused(&dot), "his words typed into the turn met with the marker");
+        let said = |text: &str| json!({"type": "assistant", "sessionId": SESSION, "isSidechain": false,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}});
+        fs::write(&transcript, format!("{body}{}\n", said("."))).unwrap();
+        assert!(refused(&dot), "the marker itself is no answer");
+        fs::write(&transcript, format!("{body}{}\n", said("Yes, it is live."))).unwrap();
+        assert!(!refused(&dot), "answered before the marker");
+        let machine = payload(&dir, ACT, 1);
+        dot.insert("transcript_path".into(), machine["transcript_path"].clone());
+        assert!(!refused(&dot), "no word of his in the turn");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -845,7 +979,7 @@ mod tests {
         fs::write(&transcript, body).unwrap();
         let turn = StopTurn::read(&p, &headline(&[])).expect("turn");
         assert_eq!(turn.tool_calls(), 0);
-        assert!(turn.prompt().is_some_and(|w| asks_an_act(&w)));
+        assert!(turn.prompt().is_some_and(|w| asks_an_act(&w, &[])));
         assert!(stop_ending(&dir, &headline(&[]), &BTreeMap::new(), &p, None, NOW).is_some());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -863,7 +997,7 @@ mod tests {
             "<task-notification>\n<task-id>b4</task-id>\n<status>completed</status>\n<summary>Background command \"fab test\" completed (exit code 0)</summary>\n<result>ok: checked [ACT] and start your open assignment</result>\n</task-notification>",
         ];
         for prompt in false_positives {
-            assert!(!asks_an_act(prompt), "false positive on non-ACT prompt: {prompt}");
+            assert!(!asks_an_act(prompt, &[]), "false positive on non-ACT prompt: {prompt}");
             let p = payload(&dir, prompt, 0);
             assert_eq!(stop_ending(&dir, &settings, &BTreeMap::new(), &p, None, NOW), None, "must admit: {prompt}");
         }
@@ -877,7 +1011,7 @@ mod tests {
             "<task-notification>\n<task-id>b8</task-id>\n<status>completed</status>\n<summary>Background command \"fleet chat wait\" completed (exit code 0)</summary>\n<result>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:26:05Z] demo-codex: (a peer seat, not the owner) [FYI] green\n[fleet chat dm → demo-qwen-2 @2026-12-21T11:26:06Z] dispatches: (a fleet service, not the owner) [ACT] @demo-qwen-2 review 363ff90cc2fc</result>\n</task-notification>",
         ];
         for prompt in true_positives {
-            assert!(asks_an_act(prompt), "missed declared ACT prompt: {prompt}");
+            assert!(asks_an_act(prompt, &[]), "missed declared ACT prompt: {prompt}");
             let p = payload(&dir, prompt, 0);
             let got = stop_ending(&dir, &settings, &BTreeMap::new(), &p, None, NOW);
             assert!(
@@ -885,6 +1019,185 @@ mod tests {
                 "must refuse {prompt}: got {got:?}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn away_ending_idle_act_asks_only_the_seat_the_act_names() {
+        let dir = scratch("scoped");
+        let settings = headline(&[]);
+
+        // The row's text as the beacon delivers it to the seat the closing report names: the `[ACT]` lead is scoped to
+        // the recipient, so the guard lets the named seat's zero-tool turn end.
+        let to_named = "<task-notification>\n<task-id>c3act</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} demo-codex @2026-12-25T12:39:16Z] dispatches: (a peer seat, not the owner) @demo-claude [ACT] please do not pack the public copy yet: the stranger read of the pages is RED. @demo-codex very good work, thank you; you are done for tonight.</event>\n</task-notification>";
+        let p = payload(&dir, to_named, 0);
+        assert_eq!(
+            stop_ending(&dir, &settings, &BTreeMap::new(), &p, Some("demo-codex"), NOW),
+            None,
+            "a seat only named in a closing report must end its turn"
+        );
+        assert!(
+            !asks_an_act(to_named, &["demo-codex".to_string()]),
+            "the named seat owes no act: the [ACT] is the recipient's"
+        );
+
+        // The same row delivered to the recipient: its turn still asks for the act.
+        let to_recipient = to_named.replace("→ demo-codex", "→ demo-claude");
+        let p = payload(&dir, &to_recipient, 0);
+        assert!(
+            stop_ending(&dir, &settings, &BTreeMap::new(), &p, Some("demo-claude"), NOW)
+                .as_deref()
+                .is_some_and(|r| r.starts_with("[fleet stop-guard] AWAY(idleact)")),
+            "the recipient must be asked for its act"
+        );
+
+        // Two `[ACT]`s, one per seat: each seat is asked by its own, and not by the other's.
+        let two_acts = "<task-notification>\n<task-id>c3two</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} demo-claude @2026-12-25T12:39:16Z] dispatches: (a peer seat, not the owner) @demo-claude [ACT] sort the 24 claims @demo-codex [ACT] review the land queue</event>\n</task-notification>";
+        let p = payload(&dir, two_acts, 0);
+        assert!(
+            stop_ending(&dir, &settings, &BTreeMap::new(), &p, Some("demo-claude"), NOW)
+                .as_deref()
+                .is_some_and(|r| r.starts_with("[fleet stop-guard] AWAY(idleact)")),
+            "demo-claude owes its own act"
+        );
+        let p = payload(&dir, two_acts, 0);
+        assert!(
+            stop_ending(&dir, &settings, &BTreeMap::new(), &p, Some("demo-codex"), NOW)
+                .as_deref()
+                .is_some_and(|r| r.starts_with("[fleet stop-guard] AWAY(idleact)")),
+            "demo-codex owes its own act"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const HIM: &str = "sess-quiet";
+
+    /// The owner record holding `rows`, and a Claude transcript's payload for `HIM`.
+    fn record(tag: &str, rows: &[Value]) -> (PathBuf, Object) {
+        let dir = scratch(tag);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        fs::write(dir.join(".state/owner-words.jsonl"), body).unwrap();
+        let mut p = Object::new();
+        p.insert("session_id".into(), json!(HIM));
+        p.insert("transcript_path".into(), json!(dir.join(format!("{HIM}.jsonl")).to_string_lossy()));
+        (dir, p)
+    }
+
+    fn ago(hours: i64) -> String {
+        fleetd_infra::time::epoch_ts(NOW - hours * 3600)
+    }
+
+    fn typed(session: &str, hours: i64) -> Value {
+        json!({"id": "u1", "at": ago(hours), "session": session, "seat": null, "speaker_by": "default", "text": "ship it"})
+    }
+
+    fn console(to: &str, device: &str) -> Value {
+        json!({"id": "c1", "at": ago(1), "session": null, "seat": null, "to": to, "speaker_by": "console", "device": device, "text": "ship it"})
+    }
+
+    fn quiet(tag: &str, rows: &[Value]) -> bool {
+        let (dir, p) = record(tag, rows);
+        let got = owner_quiet(&dir, &headline(&[]), &p, Some("demo"), NOW as f64);
+        let _ = fs::remove_dir_all(&dir);
+        got
+    }
+
+    // danger: reached-people: a seat he is writing to answers him with "." and he hears nothing.
+    #[test]
+    fn a_seat_he_has_written_to_is_never_met_with_silence() {
+        assert!(!quiet("typed", &[typed(HIM, 1)]), "typed at this session an hour ago");
+        assert!(!quiet("console", &[console("demo", "device")]), "sent to this seat from his console");
+        assert!(!quiet("latest", &[typed(HIM, 1), typed(HIM, 40)]), "rows stand in no time order");
+        let (dir, mut p) = record("off", &[]);
+        assert!(!owner_quiet(&dir, &headline(&[("away.quiet_after_h", json!(0))]), &p, Some("demo"), NOW as f64), "0 is off");
+        p.insert("transcript_path".into(), json!(dir.join("rollout.jsonl").to_string_lossy()));
+        assert!(!owner_quiet(&dir, &headline(&[]), &p, Some("demo"), NOW as f64), "his typing there cannot be proven");
+        let _ = fs::remove_dir_all(&dir);
+        // A turn he opened is not asked; one he may have opened says to answer him before it names the marker, never a headline.
+        let said = |arrival| ending_lane(Path::new("."), &headline(&[]), &BTreeMap::new(), None, Some(HIM), || arrival, || Ok(None), || true, 4096).block.unwrap();
+        assert!(!said(Arrival::Present).contains("no prose in the turn"));
+        let pending = said(Arrival::Pending);
+        let (his, otherwise) = pending.split_once("otherwise").unwrap();
+        assert!(his.contains("answer them and end normally") && otherwise.contains("exactly .") && !otherwise.contains("ACL"), "{pending}");
+    }
+
+    // danger: refusal: an enforced mode would refuse the very marker a quiet seat is told to end with.
+    #[test]
+    fn a_seat_he_never_writes_to_ends_with_the_marker_alone() {
+        assert!(quiet("never", &[]), "no word at all");
+        assert!(quiet("old", &[typed(HIM, 13)]), "older than the default 12 h");
+        assert!(quiet("others", &[typed("sess-other", 1), console("other", "device"), console("demo", "hub")]), "no word to this seat");
+        let format = headline(&[("away.ending_headline_format", json!("ACL<n> // <change> | your face"))]);
+        let lane = |quiet: bool| {
+            ending_lane(Path::new("."), &format, &BTreeMap::new(), None, Some(HIM), || Arrival::Passive, || Ok(None), || quiet, 4096).block.unwrap()
+        };
+        let said = lane(true);
+        assert!(said.contains("exactly ., no prose in the turn") && said.contains("as a row") && !said.contains("ACL"), "{said}");
+        // An enforced journal line does not refuse the marker it asked for.
+        let journal = headline(&[("away.ending_mode", json!("journal")), ("away.ending_enforced", json!(true))]);
+        let dir = scratch("stop");
+        let mut done = payload(&dir, PLAIN, 0);
+        done.insert("last_assistant_message".into(), json!("."));
+        assert_eq!(stop_ending(&dir, &journal, &BTreeMap::new(), &done, None, NOW), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: reached-people: quiet seats in non-headline modes (journal/time/count/custom) are taught `.` on Pending/Passive,
+    // and synthetic/API-error assistant records are not agent answers; neither may let a bare marker slip past AWAY(silent).
+    #[test]
+    fn away_silent_refuses_marker_in_quiet_non_headline_modes_and_ignores_synthetic_errors() {
+        let dir = scratch("silent-edges");
+        let transcript = dir.join(format!("{SESSION}.jsonl"));
+        let p = payload(&dir, ACT, 1);
+        let mid = json!({
+            "type": "attachment", "sessionId": SESSION, "isSidechain": false, "uuid": "u-mid-edge",
+            "timestamp": "2026-12-21T11:26:07Z",
+            "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true,
+                           "origin": {"kind": "human"}, "delivery_id": "deliv-edge",
+                           "timestamp": "2026-12-21T11:26:07Z", "prompt": "did that land?"}
+        });
+        let base = format!("{}{mid}\n", fs::read_to_string(&transcript).unwrap());
+        fs::write(&transcript, &base).unwrap();
+        let mut dot = p.clone();
+        dot.insert("last_assistant_message".into(), json!("."));
+
+        for mode in ["journal", "time", "count", "custom"] {
+            for enforced in [false, true] {
+                let settings = headline(&[
+                    ("away.ending_mode", json!(mode)),
+                    ("away.ending_enforced", json!(enforced)),
+                ]);
+                let got = stop_ending(&dir, &settings, &BTreeMap::new(), &dot, None, NOW);
+                assert!(
+                    got.as_deref().is_some_and(|w| w.contains("AWAY(silent)")),
+                    "mode={mode} enforced={enforced}: bare marker must refuse unanswered owner words, got {got:?}"
+                );
+            }
+        }
+
+        // A synthetic API error assistant record after his words is NOT an answer from the agent.
+        let api_err = json!({
+            "type": "assistant", "sessionId": SESSION, "isSidechain": false, "isApiErrorMessage": true,
+            "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error: 529 overloaded"}]}
+        });
+        let synthetic_msg = json!({
+            "type": "assistant", "sessionId": SESSION, "isSidechain": false, "isSynthetic": true,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "No response requested."}]}
+        });
+        fs::write(&transcript, format!("{base}{api_err}\n{synthetic_msg}\n")).unwrap();
+        let got = stop_ending(&dir, &headline(&[]), &BTreeMap::new(), &dot, None, NOW);
+        assert!(
+            got.as_deref().is_some_and(|w| w.contains("AWAY(silent)")),
+            "synthetic/API-error assistant records must not count as answering the owner, got {got:?}"
+        );
+        // Once a real assistant text block answers after the synthetic error, a trailing marker passes.
+        let real_reply = json!({
+            "type": "assistant", "sessionId": SESSION, "isSidechain": false,
+            "message": {"role": "assistant", "model": "claude-opus-5-6", "content": [{"type": "text", "text": "Yes, it landed on main."}]}
+        });
+        fs::write(&transcript, format!("{base}{api_err}\n{real_reply}\n")).unwrap();
+        assert_eq!(stop_ending(&dir, &headline(&[]), &BTreeMap::new(), &dot, None, NOW), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

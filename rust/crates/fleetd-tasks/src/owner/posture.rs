@@ -816,6 +816,13 @@ fn report(r: &Record, st: &Settings, since: f64, until: f64) -> Result<Vec<Strin
         if seen.is_empty() && !["late", "orphaned"].contains(&state) {
             continue;
         }
+        let full_row;
+        let rec = if record::closed(rec) && r.is_cold(id) {
+            full_row = r.full(id)?;
+            full_row.as_ref().unwrap_or(rec)
+        } else {
+            rec
+        };
         let mut bits = vec![state.to_owned()];
         let rounds: Vec<&Value> = seen
             .iter()

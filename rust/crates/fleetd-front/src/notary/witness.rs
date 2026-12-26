@@ -1614,6 +1614,19 @@ fn submit_witness_batches(
     timeout: Duration,
     max_batches: usize,
 ) -> Result<(Value, i64), String> {
+    submit_witness_batches_counted(fabd, log_path, scan, after_seq, pre_queried_kept, timeout, max_batches)
+        .map(|(reply, seq, _)| (reply, seq))
+}
+
+fn submit_witness_batches_counted(
+    fabd: &dyn Fabd,
+    log_path: &Path,
+    scan: &ScannedLog,
+    after_seq: Option<i64>,
+    pre_queried_kept: Option<Option<i64>>,
+    timeout: Duration,
+    max_batches: usize,
+) -> Result<(Value, i64, usize), String> {
     let Some((&latest_head_seq, _)) = scan.heads.iter().next_back() else {
         return Err(format!("{}: notary log has no signed head row to witness", log_path.display()));
     };
@@ -1635,13 +1648,20 @@ fn submit_witness_batches(
                 full_rows = full_rows.saturating_add(1);
                 full_bytes = full_bytes.saturating_add(entry.len_bytes);
             }
-            if full_rows > MAX_WITNESS_SEAT_ROWS || full_bytes > MAX_WITNESS_SEAT_ROWS_BYTES {
+            let is_rotated = scan.entries.first().is_some_and(|e| e.seq > 1);
+            if is_rotated || full_rows > MAX_WITNESS_SEAT_ROWS || full_bytes > MAX_WITNESS_SEAT_ROWS_BYTES {
                 kept_seq = query_witness_latest(fabd, &scan.log_id, latest_head_seq, timeout)?;
             }
         }
     }
 
+    let first_entry_seq = scan.entries.first().map(|e| e.seq);
+    let has_continuation_genesis = scan
+        .genesis
+        .as_ref()
+        .is_some_and(|(_, g)| g.get("prev").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
     let mut last_result: Option<(Value, i64)> = None;
+    let mut batches_used: usize = 0;
     for _ in 0..max_batches {
         if let Some(k) = kept_seq {
             if latest_head_seq <= k {
@@ -1649,18 +1669,22 @@ fn submit_witness_batches(
                     "ok": true,
                     "unchanged": format!("entry {k} of log {} is already kept", scan.log_id),
                 });
-                return Ok(last_result.unwrap_or((unchanged, k)));
+                let (reply, seq) = last_result.unwrap_or((unchanged, k));
+                return Ok((reply, seq, batches_used));
             }
         }
         let mut batch: Vec<(i64, Value)> = Vec::new();
         let mut batch_bytes: usize = 0;
-        if kept_seq.is_none() {
+        let needs_genesis = kept_seq.is_none()
+            || (has_continuation_genesis && first_entry_seq.is_some_and(|first| kept_seq == first.checked_sub(1)));
+        if needs_genesis {
             let Some((genesis_len, genesis_row)) = scan.genesis.as_ref() else {
                 return Err(format!("{}: notary log is empty", log_path.display()));
             };
             batch.push((0, genesis_row.clone()));
             batch_bytes = *genesis_len;
         }
+        let mut entry_count: usize = 0;
         for entry in &scan.entries {
             if kept_seq.is_some_and(|k| entry.seq <= k) {
                 continue;
@@ -1668,7 +1692,7 @@ fn submit_witness_batches(
             if entry.seq > latest_head_seq {
                 break;
             }
-            if !batch.is_empty()
+            if entry_count > 0
                 && (batch.len() >= MAX_WITNESS_SEAT_ROWS
                     || batch_bytes.saturating_add(entry.len_bytes) > MAX_WITNESS_SEAT_ROWS_BYTES)
             {
@@ -1676,6 +1700,7 @@ fn submit_witness_batches(
             }
             batch.push((entry.seq, entry.row.clone()));
             batch_bytes = batch_bytes.saturating_add(entry.len_bytes);
+            entry_count = entry_count.saturating_add(1);
         }
         let Some(&(max_batch_seq, _)) = batch.last() else {
             return Err(format!("{}: no chain rows after kept head to witness", log_path.display()));
@@ -1705,23 +1730,154 @@ fn submit_witness_batches(
         let reply = witness_put_with(fabd, &payload, timeout)?;
         check_reply_pinned_pk(fabd, &reply)?;
         kept_seq = Some(chosen_seq);
+        batches_used = batches_used.saturating_add(1);
         last_result = Some((reply, chosen_seq));
         if chosen_seq >= latest_head_seq {
             break;
         }
     }
-    last_result.ok_or_else(|| format!("{}: no witness batch submitted", log_path.display()))
+    last_result
+        .map(|(reply, seq)| (reply, seq, batches_used))
+        .ok_or_else(|| format!("{}: no witness batch submitted", log_path.display()))
 }
 
-/// Read a seat's open `notary.jsonl` (without following symlinks), extract its genesis `box_pk`,
-/// latest SLH-DSA-signed head (`k == "h"`), and bounded chain rows, and submit them to the witness via
-/// [`witness_put_with`]. Used for hook-recorded non-proxy seats as well as on-demand witnessing.
+/// Catch up any closed rotated segments `<log>.<first>-<last>` whose `last` is past the
+type ClosedCatchUpResult = Result<(Option<Value>, Option<i64>), (String, Option<ClosedSegmentRefusal>)>;
+
+/// Catch up any closed rotated segments whose end `seq` is past `kept_seq`, optionally returning
+/// the refused closed segment's metadata when the witness returns `WITNESS_REFUSED`.
+fn catch_up_closed_segments_inner(
+    fabd: &dyn Fabd,
+    log_path: &Path,
+    open_log_id: &str,
+    open_box_pk: &str,
+    mut kept_seq: Option<i64>,
+    timeout: Duration,
+    batches_left: &mut usize,
+) -> ClosedCatchUpResult {
+    let segs = fleetd_infra::notary_chain::closed_segments_with_ranges(log_path)
+        .map_err(|e| (format!("{}: list rotated segments: {e}", log_path.display()), None))?;
+    let mut last_reply: Option<Value> = None;
+    for (_seg_first, seg_last, seg_path) in segs {
+        if kept_seq.is_some_and(|k| seg_last <= k) {
+            continue;
+        }
+        if *batches_left == 0 {
+            break;
+        }
+        let Some((_, seg_scan)) = scan_cold_log(&seg_path).map_err(|why| (why, None))? else {
+            return Err((format!("{}: rotated notary segment is empty", seg_path.display()), None));
+        };
+        if seg_scan.log_id != open_log_id || seg_scan.box_pk != open_box_pk {
+            return Err((
+                format!(
+                    "{}: rotated notary segment log/key does not match open log {}",
+                    seg_path.display(),
+                    log_path.display()
+                ),
+                None,
+            ));
+        }
+        let (reply, w_seq, used) = match submit_witness_batches_counted(
+            fabd,
+            &seg_path,
+            &seg_scan,
+            kept_seq,
+            None,
+            timeout,
+            *batches_left,
+        ) {
+            Ok(ok) => ok,
+            Err(why) => {
+                let refused_seg = if why.starts_with("WITNESS_REFUSED:") {
+                    std::fs::symlink_metadata(&seg_path)
+                        .ok()
+                        .filter(|m| m.file_type().is_file())
+                        .map(|m| ClosedSegmentRefusal {
+                            seg_path: seg_path.clone(),
+                            seg_ino: file_ino(&m),
+                            seg_len: m.len(),
+                            seg_mtime_ns: file_mtime_ns(&m),
+                            seg_last,
+                            refused_kept: kept_seq,
+                        })
+                } else {
+                    None
+                };
+                return Err((why, refused_seg));
+            }
+        };
+        *batches_left = batches_left.saturating_sub(used);
+        kept_seq = Some(w_seq);
+        last_reply = Some(reply);
+        if *batches_left == 0 {
+            break;
+        }
+    }
+    Ok((last_reply, kept_seq))
+}
+
+/// witness's kept `seq` (oldest first), spending from `batches_left`.
+fn catch_up_closed_segments(
+    fabd: &dyn Fabd,
+    log_path: &Path,
+    open_log_id: &str,
+    open_box_pk: &str,
+    kept_seq: Option<i64>,
+    timeout: Duration,
+    batches_left: &mut usize,
+) -> Result<(Option<Value>, Option<i64>), String> {
+    catch_up_closed_segments_inner(
+        fabd,
+        log_path,
+        open_log_id,
+        open_box_pk,
+        kept_seq,
+        timeout,
+        batches_left,
+    )
+    .map_err(|(why, _)| why)
+}
+
+/// Read a seat's open `notary.jsonl` (without following symlinks), catching up any closed rotated
+/// segments whose end `seq` exceeds the witness's kept head first, then submitting bounded chain
+/// rows from the open log via [`witness_put_with`]. Used for hook-recorded non-proxy seats as well
+/// as on-demand witnessing.
 pub fn witness_seat_with(fabd: &dyn Fabd, log_path: &Path, timeout: Duration) -> Result<Value, String> {
+    let mut batches_left = MAX_WITNESS_SEAT_BATCHES;
+    let mut pre_queried_kept: Option<Option<i64>> = None;
+    let has_closed = fleetd_infra::notary_chain::closed_segments_with_ranges(log_path)
+        .map_err(|e| format!("{}: list rotated segments: {e}", log_path.display()))
+        .map(|s| !s.is_empty())?;
+    if has_closed {
+        let Some((_, probe)) = probe_cold_large_log(log_path)? else {
+            return Err(format!("{}: notary log is empty", log_path.display()));
+        };
+        let probe_after = probe
+            .latest_head_seq
+            .unwrap_or(0)
+            .max(probe.latest_entry_seq.unwrap_or(0));
+        let probe_after = if probe_after > 0 { probe_after } else { i64::MAX };
+        let kept = query_witness_latest(fabd, &probe.log_id, probe_after, timeout)?;
+        let (seg_reply, kept) = catch_up_closed_segments(
+            fabd,
+            log_path,
+            &probe.log_id,
+            &probe.box_pk,
+            kept,
+            timeout,
+            &mut batches_left,
+        )?;
+        if batches_left == 0 {
+            return seg_reply.ok_or_else(|| format!("{}: no witness batch submitted", log_path.display()));
+        }
+        pre_queried_kept = Some(kept);
+    }
     let Some((_, scan)) = scan_cold_log(log_path)? else {
         return Err(format!("{}: notary log is empty", log_path.display()));
     };
-    submit_witness_batches(fabd, log_path, &scan, None, None, timeout, MAX_WITNESS_SEAT_BATCHES)
-        .map(|(reply, _)| reply)
+    submit_witness_batches_counted(fabd, log_path, &scan, None, pre_queried_kept, timeout, batches_left)
+        .map(|(reply, _, _)| reply)
 }
 
 /// CLI handler for `fleetd notary witness-seat SEAT [--log PATH] [--client-root DIR] [--timeout SECS]`.
@@ -1943,17 +2099,53 @@ enum WarmAttempt {
 /// Maximum seats tracked in `SeatWitnessLoop::refused`.
 const REFUSED_GAP_CAP: usize = 512;
 
-/// Permanent missing-segment refusal on a rotated `notary.jsonl` (`first_entry_seq > witness_latest + 1`):
-/// appending more entries to the same inode can never supply the missing prior segment, so subsequent
-/// passes probe `witness.heads` (zero local file bytes) until either the witness catches up or the log
-/// rotates/shrinks.
+fn file_mtime_ns(meta: &std::fs::Metadata) -> i128 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| i128::from(d.as_nanos()))
+    }
+}
+
+/// Deterministic `WITNESS_REFUSED` on an immutable closed rotated segment (`notary.jsonl.<first>-<last>`):
+/// until the witness head moves away from `refused_kept`, or the segment is replaced/removed, or an
+/// earlier segment appears ahead of it, rescanning 50-100+ MiB from byte 0 every 60s repeats the same refusal.
+#[derive(Clone)]
+struct ClosedSegmentRefusal {
+    seg_path: PathBuf,
+    seg_ino: u64,
+    seg_len: u64,
+    seg_mtime_ns: i128,
+    seg_last: i64,
+    refused_kept: Option<i64>,
+}
+
+#[derive(Clone)]
+enum RefusedKind {
+    /// Missing prior segment on an open `notary.jsonl` (`first_entry_seq > witness_latest + 1`).
+    OpenLogGap {
+        ino: u64,
+        scanned_end: u64,
+        first_entry_seq: i64,
+    },
+    /// Deterministic `WITNESS_REFUSED` on a closed rotated segment.
+    ClosedSegment(ClosedSegmentRefusal),
+}
+
+/// Permanent refusal on a rotated `notary.jsonl` or closed segment: subsequent passes probe
+/// `witness.heads` (zero local file bytes) until either the witness moves or the file changes.
 #[derive(Clone)]
 struct RefusedGap {
-    ino: u64,
-    scanned_end: u64,
     log_id: String,
-    first_entry_seq: i64,
     why: String,
+    kind: RefusedKind,
 }
 
 /// Stateful periodic watcher that countersigns hook-recorded non-proxy seats listed in `notary.seats`
@@ -2104,6 +2296,8 @@ impl SeatWitnessLoop {
         timeout: Duration,
     ) -> SeatOutcome {
         let mut pre_queried_kept: Option<Option<i64>> = None;
+        let mut probed_ids: Option<(String, String)> = None;
+        let mut batches_left = MAX_WITNESS_SEAT_BATCHES;
         if large_probe_len.is_some_and(|len| len > MAX_WITNESS_SEAT_ROWS_BYTES as u64) {
             let Some((mut probe_file, probe)) = (match probe_cold_large_log(log_path) {
                 Ok(v) => v,
@@ -2148,7 +2342,72 @@ impl SeatWitnessLoop {
                     }
                 }
             }
+            probed_ids = Some((probe.log_id, probe.box_pk));
             pre_queried_kept = Some(kept);
+        }
+        let has_closed = match fleetd_infra::notary_chain::closed_segments_with_ranges(log_path) {
+            Ok(segs) => !segs.is_empty(),
+            Err(e) => return SeatOutcome::Error(format!("{}: list rotated segments: {e}", log_path.display())),
+        };
+        if has_closed {
+            let (open_log_id, open_box_pk, kept) = match (probed_ids.take(), pre_queried_kept) {
+                (Some((lid, pk)), Some(k)) => (lid, pk, k),
+                _ => {
+                    let Some((_, probe)) = (match probe_cold_large_log(log_path) {
+                        Ok(v) => v,
+                        Err(why) => return SeatOutcome::Error(why),
+                    }) else {
+                        return SeatOutcome::Skipped;
+                    };
+                    let probe_after = probe
+                        .latest_head_seq
+                        .unwrap_or(0)
+                        .max(probe.latest_entry_seq.unwrap_or(0));
+                    let probe_after = if probe_after > 0 { probe_after } else { i64::MAX };
+                    let k = match query_witness_latest(fabd, &probe.log_id, probe_after, timeout) {
+                        Ok(k) => k,
+                        Err(why) => {
+                            self.seen.remove(seat);
+                            return SeatOutcome::Error(why);
+                        }
+                    };
+                    (probe.log_id, probe.box_pk, k)
+                }
+            };
+            match catch_up_closed_segments_inner(
+                fabd,
+                log_path,
+                &open_log_id,
+                &open_box_pk,
+                kept,
+                timeout,
+                &mut batches_left,
+            ) {
+                Ok((_, new_kept)) => {
+                    pre_queried_kept = Some(new_kept);
+                    if batches_left == 0 {
+                        self.refused.remove(seat);
+                        return SeatOutcome::Witnessed(new_kept.unwrap_or(0));
+                    }
+                }
+                Err((why, refused_seg)) => {
+                    self.seen.remove(seat);
+                    if let Some(seg) = refused_seg {
+                        if !self.refused.contains_key(seat) && self.refused.len() >= REFUSED_GAP_CAP {
+                            self.refused.clear();
+                        }
+                        self.refused.insert(
+                            seat.to_owned(),
+                            RefusedGap {
+                                log_id: open_log_id,
+                                why: why.clone(),
+                                kind: RefusedKind::ClosedSegment(seg),
+                            },
+                        );
+                    }
+                    return SeatOutcome::Error(why);
+                }
+            }
         }
         let Some((mut file, mut scan)) = (match scan_cold_log(log_path) {
             Ok(v) => v,
@@ -2184,7 +2443,7 @@ impl SeatWitnessLoop {
             None,
             pre_queried_kept,
             timeout,
-            MAX_WITNESS_SEAT_BATCHES,
+            batches_left,
         ) {
             Ok((_, witnessed_seq)) => {
                 self.refused.remove(seat);
@@ -2223,11 +2482,13 @@ impl SeatWitnessLoop {
                             self.refused.insert(
                                 seat.to_owned(),
                                 RefusedGap {
-                                    ino: scan.ino,
-                                    scanned_end: scan.scanned_end,
                                     log_id: scan.log_id,
-                                    first_entry_seq,
                                     why: why.clone(),
+                                    kind: RefusedKind::OpenLogGap {
+                                        ino: scan.ino,
+                                        scanned_end: scan.scanned_end,
+                                        first_entry_seq,
+                                    },
                                 },
                             );
                         }
@@ -2297,17 +2558,56 @@ impl SeatWitnessLoop {
                 continue;
             }
             if let Some(gap) = self.refused.get(seat).cloned() {
-                if gap.ino == ino && len >= gap.scanned_end {
-                    match query_witness_latest(fabd, &gap.log_id, gap.first_entry_seq, timeout) {
-                        Ok(Some(k)) if k.saturating_add(1) < gap.first_entry_seq => {
-                            report.errors.push((seat.clone(), gap.why));
-                            continue;
+                match gap.kind {
+                    RefusedKind::OpenLogGap {
+                        ino: gap_ino,
+                        scanned_end,
+                        first_entry_seq,
+                    } => {
+                        if gap_ino == ino && len >= scanned_end {
+                            match query_witness_latest(fabd, &gap.log_id, first_entry_seq, timeout) {
+                                Ok(Some(k)) if k.saturating_add(1) < first_entry_seq => {
+                                    report.errors.push((seat.clone(), gap.why));
+                                    continue;
+                                }
+                                Err(why) => {
+                                    report.errors.push((seat.clone(), why));
+                                    continue;
+                                }
+                                _ => {}
+                            }
                         }
-                        Err(why) => {
-                            report.errors.push((seat.clone(), why));
-                            continue;
+                    }
+                    RefusedKind::ClosedSegment(seg) => {
+                        let same_file = std::fs::symlink_metadata(&seg.seg_path)
+                            .ok()
+                            .filter(|m| m.file_type().is_file())
+                            .is_some_and(|m| {
+                                file_ino(&m) == seg.seg_ino
+                                    && m.len() == seg.seg_len
+                                    && file_mtime_ns(&m) == seg.seg_mtime_ns
+                            });
+                        let still_first_pending = same_file
+                            && fleetd_infra::notary_chain::closed_segments_with_ranges(&log_path)
+                                .ok()
+                                .and_then(|segs| {
+                                    segs.into_iter()
+                                        .find(|(_, last, _)| seg.refused_kept.is_none_or(|k| *last > k))
+                                })
+                                .is_some_and(|(_, _, path)| path == seg.seg_path);
+                        if still_first_pending {
+                            match query_witness_latest(fabd, &gap.log_id, seg.seg_last, timeout) {
+                                Ok(k) if k == seg.refused_kept => {
+                                    report.errors.push((seat.clone(), gap.why));
+                                    continue;
+                                }
+                                Err(why) => {
+                                    report.errors.push((seat.clone(), why));
+                                    continue;
+                                }
+                                Ok(_) => {}
+                            }
                         }
-                        _ => {}
                     }
                 }
                 self.refused.remove(seat);
@@ -2463,6 +2763,24 @@ fn check_rows_log(rows: &[Value], log_id: &str) -> Result<(), String> {
 }
 
 impl Witnesses {
+    pub(super) fn census(&self) -> fleetd_infra::heap::Reading {
+        use fleetd_infra::heap::{bytes_of, peek, Reading};
+        let reading = Reading::new("front.notary.witnesses", "notary/witness.rs:Witnesses::held", "one held cursor per witness scope");
+        match peek(&self.held) {
+            Ok(held) => {
+                let mut total = (held.capacity() * (std::mem::size_of::<(Scope, Held)>() + 1)) as u64;
+                for ((a, b, c, d, e), h) in held.iter() {
+                    total = total.saturating_add((a.capacity() + b.capacity() + c.capacity() + d.capacity() + e.capacity()) as u64);
+                    for v in [&h.first, &h.last, &h.pk, &h.id, &h.scope].into_iter().flatten() {
+                        total = total.saturating_add(bytes_of(v));
+                    }
+                }
+                reading.entries(held.len()).bytes(total)
+            }
+            Err(why) => reading.skipped(why),
+        }
+    }
+
     pub fn rows(&self, root: &str, log_id: &str, every: bool, pages: usize, budget: Duration) -> Result<Rows, String> {
         self.rows_with_lookup(root, log_id, every, pages, budget, None)
     }
@@ -3124,5 +3442,78 @@ mod hardening_tests {
         }
         assert!(dead, "stalled ssh-keygen {pid} must be killed at timeout");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: witness-refused closed rotated segment is rescanned from byte 0 every 60s pass
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_segment_witness_refusal_avoids_rescan_until_segment_or_witness_changes() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicI64, AtomicU8};
+
+        struct SegWitness { mode: AtomicU8, latest: AtomicI64, puts: AtomicI64 }
+        impl Fabd for SegWitness {
+            fn place(&self) -> String { "seg://test".into() }
+            fn project(&self) -> String { "notary".into() }
+            fn repo(&self) -> String { "seats".into() }
+            fn call(&self, req: &Map<String, Value>, _timeout: Duration) -> Result<Value, CallError> {
+                let is_heads = req.get("op").and_then(Value::as_str) == Some("witness.heads");
+                match self.mode.load(Ordering::SeqCst) {
+                    1 => Err(CallError::Unreachable("ssh: transient".into())),
+                    0 if !is_heads => {
+                        self.puts.fetch_add(1, Ordering::SeqCst);
+                        Err(CallError::Refused("WITNESS_REFUSED: entry 101 does not follow entry 100".into()))
+                    }
+                    _ if is_heads => Ok(json!({"ok": true, "latest": self.latest.load(Ordering::SeqCst), "rows": []})),
+                    _ => {
+                        self.puts.fetch_add(1, Ordering::SeqCst);
+                        let seq = req.get("head").and_then(|h| h.get("seq")).and_then(Value::as_i64).unwrap_or(701);
+                        self.latest.store(seq, Ordering::SeqCst);
+                        Ok(json!({"ok": true, "seq": seq}))
+                    }
+                }
+            }
+        }
+
+        let seat = "rot-seat";
+        let (d, seats_dir, log_path) = make_test_notary_log("closed-seg-refused", seat);
+        let seg_path = log_path.with_file_name("notary.jsonl.101-700");
+        let pad = "q".repeat(4000);
+        let mut sf = std::fs::File::create(&seg_path).unwrap();
+        writeln!(sf, "{}", json!({"k":"g","seq":0,"log":"L-rot","pk":"aabb"})).unwrap();
+        for seq in 101..=700i64 {
+            writeln!(sf, "{}", json!({"k":"e","seq":seq,"prev":"00","body":{"p":pad}})).unwrap();
+        }
+        writeln!(sf, "{}", json!({"k":"h","log":"L-rot","seq":700,"fp":"ff","sig":"aa"})).unwrap();
+        let mut of = std::fs::File::create(&log_path).unwrap();
+        writeln!(of, "{}", json!({"k":"g","seq":0,"log":"L-rot","pk":"aabb"})).unwrap();
+        writeln!(of, "{}", json!({"k":"e","seq":701,"prev":"ff","body":{"x":1}})).unwrap();
+        writeln!(of, "{}", json!({"k":"h","log":"L-rot","seq":701,"fp":"ee","sig":"bb"})).unwrap();
+        drop((sf, of));
+
+        let w = SegWitness { mode: AtomicU8::new(0), latest: AtomicI64::new(100), puts: AtomicI64::new(0) };
+        let seats = vec![seat.to_owned()];
+        let mut loop_w = SeatWitnessLoop::default();
+        let dt = Duration::from_secs(5);
+        assert!(loop_w.run_pass_with(&seats_dir, &seats, &w, dt).errors[0].1.starts_with("WITNESS_REFUSED:"));
+        assert_eq!(w.puts.load(Ordering::SeqCst), 1);
+
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let r2 = loop_w.run_pass_with(&seats_dir, &seats, &w, dt);
+        let r3 = loop_w.run_pass_with(&seats_dir, &seats, &w, dt);
+        assert!(r2.errors[0].1.starts_with("WITNESS_REFUSED:") && r3.errors.len() == 1);
+        assert_eq!(w.puts.load(Ordering::SeqCst), 1);
+        assert!(fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0) < 64 * 1024);
+
+        w.mode.store(1, Ordering::SeqCst);
+        let b1 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        assert_eq!(loop_w.run_pass_with(&seats_dir, &seats, &w, dt).errors.len(), 1);
+        assert!(fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b1) < 64 * 1024);
+
+        w.mode.store(2, Ordering::SeqCst);
+        w.latest.store(700, Ordering::SeqCst);
+        let r5 = loop_w.run_pass_with(&seats_dir, &seats, &w, dt);
+        assert!(r5.errors.is_empty() && r5.witnessed == vec![(seat.to_owned(), 701)], "{r5:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

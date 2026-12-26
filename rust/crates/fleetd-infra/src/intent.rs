@@ -78,6 +78,14 @@ pub fn prefix_map(row: &Map<String, Value>, default: &str) -> String {
     prefixed(stated_map(row), default)
 }
 
+/// A title with [`prefix`]'s stage taken off it: a surface that shows the row's own words and no stage reads them
+/// bare, while every surface that keeps the stage keeps [`prefix`]. A title that carries no stage word is itself.
+pub fn bare(title: &str) -> &str {
+    let Some(rest) = title.strip_prefix('[') else { return title };
+    let Some((word, after)) = rest.split_once("] ") else { return title };
+    read(word).map_or(title, |_| after)
+}
+
 /// argparse's `choices=` refusal for `--intent` (and the words `fab task add`'s own refusal names). A flag that
 /// says `work` is taken and read as `probe`, so the refusal names only a word no reader knows.
 pub fn refused_choice(value: &str) -> Option<String> {

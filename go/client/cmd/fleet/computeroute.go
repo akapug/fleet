@@ -906,6 +906,9 @@ func computeBind(release string, args []string) {
 		}
 	}
 	if project == "" {
+		if args[0] == "book" {
+			computeBoxBook(s, args)
+		}
 		cwd, _ := os.Getwd()
 		routeRefuse(2, "%s: REFUSED: %s is no registered project's checkout, so no fabd binds this call: run it from the "+
 			"project's checkout, or name --project or --client-root", word, cwd)
@@ -923,7 +926,34 @@ func computeBind(release string, args []string) {
 	}
 	binary, label := fabClientBinary(s.tree, args)
 	argv0 := "fabc"
-	if label == currentFabClient {
+	if label != fabcBinary {
+		// The pure Go client takes its own name as argv[0]; the compiled one is "fabc".
+		argv0 = binary
+	}
+	err = syscall.Exec(binary, append([]string{argv0}, args...), routeEnv(set))
+	routeFail("cannot exec %s: %v", binary, err)
+}
+
+// computeBoxBook is the one binding a booking takes: a box, not a project. `fab book` reserves cores on a node, and its
+// op reads no project at all (rust/crates/fleetd-fab/src/server.rs op_node_book takes host and params only), so a booking
+// belongs to the one fabd of this hub: the box root (fabd.box_client_root, else <fab home>/_global/fabd-client). The pure
+// Go client's own routing resolves `fab book` that way already (ResolveBind); this gives the front the same answer, and
+// never returns.
+func computeBoxBook(s *routeState, args []string) {
+	root, err := s.boxRoot()
+	if err != nil {
+		routeRefuse(2, "fab: REFUSED: the front could not read this box's fabd client root (%v); nothing was sent", err)
+	}
+	if !holdsClient(root) {
+		routeRefuse(2, "fab book: REFUSED: the box root %s holds no %s: enroll this box once (`python3 -I "+
+			"scripts/fabd_enroll.py enroll --fleet-home FLEET_HOME` from the release, with fabd_node.onboard_fleets "+
+			"naming its fleet), or bind a root with --client-root", root, routeClientFile)
+	}
+	set := map[string]string{"FABD_CLIENT_ROOT": root}
+	binary, label := fabClientBinary(s.tree, args)
+	argv0 := "fabc"
+	if label != fabcBinary {
+		// The pure Go client takes its own name as argv[0]; the compiled one is "fabc".
 		argv0 = binary
 	}
 	err = syscall.Exec(binary, append([]string{argv0}, args...), routeEnv(set))
@@ -1487,13 +1517,10 @@ func (s *routeState) rootHolding(job string) (string, map[string]string, []strin
 			order = append([]string{real}, slices.DeleteFunc(order, func(r string) bool { return r == real })...)
 			split = 1
 			g := groups[real]
-			for i, v := range g.variants {
-				if len(cached.bound) > 0 && v.bound["FABD_PROJECT"] == cached.bound["FABD_PROJECT"] {
-					lead := v
-					g.lead = &lead
-					g.variants = slices.Delete(g.variants, i, i+1)
-					break
-				}
+			// Asked as it was recorded: a submit writes fabd's own prj_ id, and the variants carry onboarding names.
+			if project := cached.bound["FABD_PROJECT"]; project != "" {
+				g.lead = &rootBinding{g.root, cached.bound}
+				g.variants = slices.DeleteFunc(g.variants, func(v rootBinding) bool { return v.bound["FABD_PROJECT"] == project })
 			}
 		}
 	}

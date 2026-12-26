@@ -115,7 +115,8 @@ impl Engine<'_> {
                 },
                 Answer::NotAnswered(why) => {
                     (self.say)(&format!("nobody says whether main builds at {}: {why}", head.commit));
-                    Some(self.conf.look_ms)
+                    // No command will not come by asking again: said once, and this head is asked no more.
+                    Some(if why == crate::far::NO_COMMAND { u64::MAX } else { self.conf.look_ms })
                 }
             };
             silent = rest.map_or(0, |_| silent + 1);

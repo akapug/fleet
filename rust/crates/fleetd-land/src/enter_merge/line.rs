@@ -5,7 +5,7 @@
 use super::{held, Called, Merger, Said};
 use crate::kinds::Oid;
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,9 +31,11 @@ pub(super) struct Load {
 #[derive(Default)]
 pub(super) struct Line {
     /// Main as we saw it last or made it. None: it is to be asked.
-    main: Option<Oid>,
+    pub(super) main: Option<Oid>,
+    /// Sequence of the newest `head()` or push observation stored in `main`, preventing older polls from clobbering newer ones.
+    main_seq: u64,
     /// The last commit of the line and the push it goes with. None: nobody has stood here since main was seen.
-    last: Option<(Oid, Arc<Load>)>,
+    pub(super) last: Option<(Oid, Arc<Load>)>,
     /// The next push.
     next: Arc<Load>,
     pushing: bool,
@@ -42,6 +44,11 @@ pub(super) struct Line {
 }
 
 impl Line {
+    fn set_main(&mut self, main: Option<Oid>, seq: u64) {
+        self.main = main;
+        self.main_seq = seq;
+    }
+
     /// The next push takes so many commits of this one, not one: main that does not take them has not said which.
     pub(super) fn holds(&self, me: &Coming, commits: usize) {
         held(&self.next.who).extend(std::iter::repeat_n(me.1, commits.saturating_sub(1)));
@@ -54,7 +61,9 @@ impl Line {
 
 #[derive(Default)]
 pub(super) struct Lines {
-    line: Mutex<Line>,
+    pub(super) line: Mutex<Line>,
+    /// Monotonic sequence for ordering `head()` polls and push completions against `Line::main`.
+    head_seq: AtomicU64,
     /// Who has passed and does not stand there yet. A push waits for those that were on their way when it was due.
     coming: Mutex<BTreeSet<u64>>,
     moved: Condvar,
@@ -154,12 +163,20 @@ impl Merger {
         }
         line.pushing = true;
         drop(line);
-        let sent = self.swap(main, tip).map_or_else(Sent::Unknown, |(sent, _)| sent);
+        let (sent, observed) = match self.swap(main, tip) {
+            Ok((sent, _, observed)) => (sent, observed),
+            Err(why) => (Sent::Unknown(why), None),
+        };
         let mut line = held(&self.lines.line);
         line.pushing = false;
         // Whoever came to stand there meanwhile stands on what main was.
         self.once_more(&mut line, Sent::Again);
-        line.main = (sent == Sent::In).then(|| tip.clone());
+        let seq = self.next_head_seq();
+        match sent {
+            Sent::In => line.set_main(Some(observed.unwrap_or_else(|| tip.clone())), seq),
+            Sent::Again | Sent::Split => line.set_main(observed, seq),
+            _ => {}
+        }
         drop(line);
         self.lines.moved.notify_all();
         sent
@@ -179,7 +196,8 @@ impl Merger {
         line.pushing = false;
         self.once_more(&mut line, Sent::Again);
         if let Ok(Called::In(merged)) = &said {
-            line.main = Some(merged.place.commit.clone());
+            let seq = self.next_head_seq();
+            line.set_main(Some(merged.place.commit.clone()), seq);
         }
         self.lines.moved.notify_all();
         (line, said)
@@ -189,8 +207,24 @@ impl Merger {
     fn once_more(&self, line: &mut Line, sent: Sent) {
         let after = std::mem::take(&mut line.next);
         held(&self.lines.coming).extend(held(&after.who).iter());
-        (line.main, line.last) = (None, None);
+        let seq = self.next_head_seq();
+        line.set_main(None, seq);
+        line.last = None;
         let _ = after.sent.set(sent);
+    }
+
+    pub(super) fn next_head_seq(&self) -> u64 {
+        self.lines.head_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Records a remote head read before `seq` when the push line is idle and no newer observation has landed.
+    pub(super) fn observe_main(&self, seq: u64, head: &Oid) {
+        let mut line = held(&self.lines.line);
+        let idle = !line.pushing && line.last.as_ref().is_none_or(|(_, l)| l.sent.get() == Some(&Sent::In));
+        if idle && seq >= line.main_seq {
+            line.last = None;
+            line.set_main(Some(head.clone()), seq);
+        }
     }
 
     pub(super) fn comes(&self) -> (Coming<'_>, MutexGuard<'_, Line>) {
@@ -199,20 +233,45 @@ impl Merger {
         (Coming(self, id), held(&self.lines.line))
     }
 
-    /// What the next commit stands on, and the push that has to go through before that is main. `mine` is where the change
-    /// was merged last: when nobody stands in the line and that is not main as we know it, main itself is asked.
-    pub(super) fn end_of(&self, line: &mut Line, mine: &Oid) -> Said<(Oid, Option<Arc<Load>>)> {
-        if let Some((commit, load)) = &line.last {
-            if load.sent.get() != Some(&Sent::In) {
-                return Ok((commit.clone(), Some(load.clone())));
+    /// What the next commit stands on, and the push that has to go through before that is main. When nobody stands in the
+    /// line, a known `line.main` (maintained by `head()`, `swap()`, `called()`, and `push_whole()`) is reused without polling
+    /// the remote; only when `line.main` is unset is `self.head()` queried, with `self.lines.line` and `coming` released so
+    /// remote I/O never stalls other pushers.
+    pub(super) fn end_of<'a>(&'a self, mut line: MutexGuard<'a, Line>, me: &Coming) -> Said<(MutexGuard<'a, Line>, Oid, Option<Arc<Load>>)> {
+        loop {
+            if let Some((commit, load)) = &line.last {
+                if load.sent.get() != Some(&Sent::In) {
+                    let out = (commit.clone(), Some(load.clone()));
+                    return Ok((line, out.0, out.1));
+                }
+            }
+            line.last = None;
+            if let Some(main) = line.main.clone() {
+                return Ok((line, main, None));
+            }
+            let seq_before = line.main_seq;
+            let was_coming = held(&self.lines.coming).remove(&me.1);
+            if was_coming {
+                self.lines.moved.notify_all();
+            }
+            drop(line);
+            let head = self.head()?;
+            if was_coming {
+                held(&self.lines.coming).insert(me.1);
+            }
+            line = held(&self.lines.line);
+            if line.last.as_ref().is_some_and(|(_, l)| l.sent.get() != Some(&Sent::In)) {
+                continue;
+            }
+            if let Some(main) = line.main.clone() {
+                return Ok((line, main, None));
+            }
+            if line.main_seq == seq_before {
+                let seq = self.next_head_seq();
+                line.set_main(Some(head.clone()), seq);
+                return Ok((line, head, None));
             }
         }
-        line.last = None;
-        if line.main.as_ref() != Some(mine) {
-            line.main = None;
-            line.main = Some(self.head()?);
-        }
-        Ok((line.main.clone().ok_or("main was not read")?, None))
     }
 
     /// Puts a commit made on `end_of` at the end and answers when it is main, or is not.
@@ -252,14 +311,17 @@ impl Merger {
             let going = std::mem::take(&mut line.next);
             drop(line);
             let many = held(&going.who).len();
-            let sent = match self.swap(&old, &new) {
+            let (sent, observed) = match self.swap(&old, &new) {
                 // Main is as it was and answers. When the guard says no to it again, it is the change.
-                Ok((Sent::Split, why)) if many < 2 => match self.hook_says(&old, &new, &self.repo.store) {
-                    Ok(Some(words)) => Sent::Refused(words),
-                    _ => Sent::Unknown(why),
-                },
-                Ok((sent, _)) => sent,
-                Err(why) => Sent::Unknown(why),
+                Ok((Sent::Split, why, _)) if many < 2 => (
+                    match self.hook_says(&old, &new, &self.repo.store) {
+                        Ok(Some(words)) => Sent::Refused(words),
+                        _ => Sent::Unknown(why),
+                    },
+                    None,
+                ),
+                Ok((sent, _, observed)) => (sent, observed),
+                Err(why) => (Sent::Unknown(why), None),
             };
             line = held(&self.lines.line);
             line.pushing = false;
@@ -269,12 +331,21 @@ impl Merger {
                 _ => {}
             }
             if sent == Sent::In {
-                line.main = Some(new);
+                // Main holds more than was pushed: whoever stands in the line stands on what main is not.
+                if observed.as_ref().is_some_and(|main| *main != new) {
+                    self.once_more(&mut line, Sent::Again);
+                }
+                let seq = self.next_head_seq();
+                line.set_main(Some(observed.unwrap_or(new)), seq);
             } else {
                 if !matches!(sent, Sent::Unknown(_) | Sent::Refused(_)) {
                     held(&self.lines.coming).extend(held(&going.who).iter());
                 }
                 self.once_more(&mut line, if sent == Sent::Again { Sent::Again } else { Sent::Split });
+                if matches!(sent, Sent::Again | Sent::Split) {
+                    let seq = self.next_head_seq();
+                    line.set_main(observed, seq);
+                }
             }
             let _ = going.sent.set(sent);
             self.lines.moved.notify_all();

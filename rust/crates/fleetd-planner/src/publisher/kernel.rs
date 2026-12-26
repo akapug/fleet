@@ -60,13 +60,17 @@ pub fn window_of(m: &Value, hours: f64) -> Option<&Value> {
     m["windows"].as_array()?.iter().find(|w| label_hours(&w["kind"]) == Some(hours))
 }
 
-/// The window an account's own pool is judged on when no member has the family's: the one the vendor names first (a free
-/// plan's 30 days), when every member names the same. A shared pool sums one window only.
+/// The window an account's own pool is judged on when no member has the family's: the single window the vendor names
+/// (a free plan's 30 days), when every member names that same sole window. A shared pool sums one window only, and a
+/// vendor naming two or more windows without the family's is never guessed from `windows[0]`.
 pub fn named_window(scope: &str, members: &[Value], family_h: f64) -> Option<f64> {
     if scope == SHARED || members.iter().any(|m| window_of(m, family_h).is_some()) {
         return None;
     }
-    let mut named = members.iter().map(|m| label_hours(&m["windows"][0]["kind"]));
+    let mut named = members.iter().map(|m| {
+        let ws = m["windows"].as_array().filter(|ws| ws.len() == 1)?;
+        label_hours(&ws[0]["kind"])
+    });
     let first = named.next()??;
     named.all(|h| h == Some(first)).then_some(first)
 }
@@ -814,8 +818,12 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
         let Some(w0) = window_of(&m, hours).cloned() else {
             let kinds: Vec<String> = m["windows"].as_array().into_iter().flatten().map(|x| text(&x["kind"])).collect();
             let why = m["quota_read_issue"]["why"].as_str().map(str::to_owned).unwrap_or_else(|| {
-                format!("no {}h window read (has: {})", crate::rooms::g(hours),
-                        if kinds.is_empty() { "none".into() } else { kinds.join(", ") })
+                if a.scope != SHARED && m.get("pace_hours").is_none() && kinds.len() > 1 {
+                    "not read: two windows".to_owned()
+                } else {
+                    format!("no {}h window read (has: {})", crate::rooms::g(hours),
+                            if kinds.is_empty() { "none".into() } else { kinds.join(", ") })
+                }
             });
             unread.push(json!({"label": m["label"], "why": why}));
             rows.push((m.clone(), null));
@@ -1348,5 +1356,45 @@ mod hardening_tests {
         let rendered = out.to_string();
         assert!(!rendered.contains('@'), "a raw login leaked into the pool record: {rendered}");
         assert!(!rendered.contains("example.com"), "a raw login leaked into the pool record: {rendered}");
+    }
+
+    #[test]
+    fn two_unnamed_windows_do_not_pick_first_and_surface_unread_reason() {
+        use crate::settings::Settings;
+        let now = 1_000_000.0;
+        let cfg = Cfg::of(&Settings::empty());
+        let mk = |wins: Value| vec![json!({
+            "key": "0123456789abcdef", "label": "acct-two", "plan": "free",
+            "effective_plan": {"state": "baseline"}, "authority": true, "selected": true,
+            "capacity_weight": 1.0, "weight_source": "measured", "usable": true, "windows": wins
+        })];
+
+        // Two windows, neither matching family_h (168h): named_window must return None, never windows[0] (5h).
+        let two = mk(json!([
+            {"kind": "5h", "used_pct": 10.0, "reset_at": now + 3600.0, "pct_per_h": 1.0},
+            {"kind": "30d", "used_pct": 20.0, "reset_at": now + 30.0 * 86400.0, "pct_per_h": 0.1},
+        ]));
+        assert_eq!(named_window(DETAIL, &two, 168.0), None, "must not silently pick windows[0] when two+ windows exist");
+        let hours = named_window(DETAIL, &two, 168.0).unwrap_or(168.0);
+        let args = PoolArgs { name: "acct-two pool".into(), family: "codex", hours, why: None,
+            horizon: None, prior: None, scope: DETAIL, pool_id: "acct-two pool".into(), owner_resets: None };
+        let out = pool_pace(&cfg, args, &two, now);
+        assert_eq!(out["state"], UNKNOWN, "ambiguous two windows must remain UNKNOWN: {out}");
+        assert_eq!(out["unread"], json!([{"label": "acct-two", "why": "not read: two windows"}]), "{out}");
+
+        // Control: a single non-family window (e.g. free plan 30d) is still named cleanly.
+        let one = mk(json!([{"kind": "30d", "used_pct": 20.0, "reset_at": now + 30.0 * 86400.0, "pct_per_h": 0.1}]));
+        assert_eq!(named_window(DETAIL, &one, 168.0), Some(720.0));
+
+        // Control: two windows where one matches family_h still resolves on family_h.
+        let with_family = mk(json!([
+            {"kind": "5h", "used_pct": 10.0, "reset_at": now + 3600.0, "pct_per_h": 1.0},
+            {"kind": "7d", "used_pct": 25.0, "reset_at": now + 5.0 * 86400.0, "pct_per_h": 0.5},
+        ]));
+        assert_eq!(named_window(DETAIL, &with_family, 168.0), None);
+        let args = PoolArgs { name: "acct-two pool".into(), family: "codex", hours: 168.0, why: None,
+            horizon: None, prior: None, scope: DETAIL, pool_id: "acct-two pool".into(), owner_resets: None };
+        let ok = pool_pace(&cfg, args, &with_family, now);
+        assert_eq!(ok["unread"], json!([]), "family window present must read cleanly: {ok}");
     }
 }

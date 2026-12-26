@@ -1,5 +1,6 @@
 //! `fab work list` (op work.list): the lane board.
 
+use crate::boardgate::Answer;
 use crate::custody::{Book, Grants};
 use crate::git::{Git, How, Ran};
 use crate::kept::{self, Bounds, Kept};
@@ -23,7 +24,7 @@ const RECENT_WRITE_S: u64 = 15 * 60;
 const STATUS_BYTES: usize = 160;
 const HOLDER_BYTES: usize = 40;
 const LEASE_BYTES: usize = 64;
-const PROC: &str = "/proc";
+pub(crate) const PROC: &str = "/proc";
 const ANCESTRY_HOPS: usize = 32;
 const GEN_KEY: &str = "fableasegeneration";
 const HOLDER_KEY: &str = "fableaseholder";
@@ -56,10 +57,11 @@ const DANGLING_NOTE: &str = "    !! DANGLING CONFLICT: {n} unmerged path(s) with
        Refer to a stash by MESSAGE, never `stash@{N}`: an index is a
        POSITION and shifts under everyone when any stash is dropped.";
 
-pub(crate) fn warming(waited: std::time::Duration, held_by: &str) -> String {
+pub(crate) fn warming(waited: std::time::Duration, held_by: &str, left: std::time::Duration) -> String {
     format!(
-        "fab work: lane board UNKNOWN — the resident's room fold is warming ({held_by} holds its kept git answers; this read waited {}ms for it); UNKNOWN, not absent",
-        waited.as_millis()
+        "fab work: lane board UNKNOWN — the resident's room fold is warming ({held_by} holds its kept git answers; this read waited {}ms for it; {}ms of the caller's --timeout budget remain, --timeout is in milliseconds); UNKNOWN, not absent",
+        waited.as_millis(),
+        left.as_millis()
     )
 }
 
@@ -219,55 +221,49 @@ pub(crate) fn stops(args: &[String]) -> Option<Say> {
     Some(say.fail(code, &line))
 }
 
-/// What a read asks, whoever asks it from wherever in the checkout: the checkout ("" for `--all`) and the words that change
-/// the answer; or the answer that needs no walk.
-pub(crate) fn question(args: &[String], cwd: &str) -> Result<(String, Vec<String>), Say> {
+/// What a read asks, whoever asks it from wherever in the checkout: the checkout ("" for `--all`), its scope, and whether the caller asked for the JSON rendering; or the answer that needs no walk.
+pub(crate) fn question(args: &[String], cwd: &str) -> Result<(String, bool, bool), Say> {
     if let Some(say) = stops(args) {
         return Err(say);
     }
-    let words: Vec<String> = SWITCHES.iter().filter(|s| args.iter().any(|a| a == *s)).map(|s| s.to_string()).collect();
+    let json = args.iter().any(|a| a == "--json");
     if args.iter().any(|a| a == "--all") {
-        return Ok((String::new(), words));
+        return Ok((String::new(), true, json));
     }
     match crate::work::checkout_root(&Path::new(cwd).join(flag(args, "--repo").unwrap_or(cwd))) {
-        Some(root) => Ok((root.display().to_string(), words)),
+        Some(root) => Ok((root.display().to_string(), false, json)),
         None => Err(Say::default().fail(2, NO_ROOT)),
     }
 }
 
-/// `fab work list ARGS` in `cwd`, for no seat in particular ([`seen_by`] fits it to one): one walk, yielding the resident lock between worktrees (and during
-/// per-worktree git subprocesses) so no concurrent reader is stalled behind a multi-worktree refill.
+/// One walk of `fab work list`, answering BOTH renderings from the same rows: the text board and the `--json` document,
+/// with the lines beside them. For no seat in particular ([`seen_by`] fits an answer to one): one walk, yielding the
+/// resident lock between worktrees (and during per-worktree git subprocesses) so no concurrent reader is stalled behind
+/// a multi-worktree refill.
+pub(crate) struct Walked {
+    pub text: Answer,
+    pub json: Answer,
+}
+
+/// `fab work list` for the `--all` scope (`everywhere`) or the one checkout in `cwd`, for no seat in particular.
 pub(crate) fn list_gated(
     env: &Env,
     gate: &crate::boardgate::Gate,
     what: &str,
     st: &Settings,
-    args: &[String],
+    everywhere: bool,
     cwd: &str,
-) -> Say {
+) -> Walked {
     crate::git::with_scoped_bin(env.root(), st.git_bin.as_deref(), || {
-        list_inner(env, gate, what, st, args, cwd)
+        list_inner(env, gate, what, st, everywhere, cwd)
     })
 }
 
-fn list_inner(
-    env: &Env,
-    gate: &crate::boardgate::Gate,
-    what: &str,
-    st: &Settings,
-    args: &[String],
-    cwd: &str,
-) -> Say {
-    if let Some(say) = stops(args) {
-        return say;
-    }
-    let mut say = Say::default();
-    let repo = flag(args, "--repo");
-    let everywhere = args.iter().any(|a| a == "--all");
-    let start = Path::new(cwd).join(repo.unwrap_or(cwd));
-    let root = crate::work::checkout_root(&start);
+fn list_inner(env: &Env, gate: &crate::boardgate::Gate, what: &str, st: &Settings, everywhere: bool, cwd: &str) -> Walked {
+    let root = crate::work::checkout_root(Path::new(cwd));
     if root.is_none() && !everywhere {
-        return say.fail(2, NO_ROOT);
+        let answer = Answer::of(&Say::default().fail(2, NO_ROOT));
+        return Walked { text: answer.clone(), json: answer };
     }
     let read = Book::open(env.root(), st).read();
     let unread = read.as_ref().err().cloned();
@@ -282,20 +278,17 @@ fn list_inner(
         err: Vec::new(),
         saved: std::cell::Cell::new(std::time::Instant::now()),
     };
-    let json = args.iter().any(|a| a == "--json");
-    let (code, out) = if everywhere {
-        all(&mut ctx, json, unread.as_deref())
+    let room = if everywhere {
+        all(&mut ctx, unread.as_deref())
     } else {
-        one(&mut ctx, &root.expect("checked above"), json, unread.as_deref())
+        one(&mut ctx, &root.expect("checked above"), unread.as_deref())
     };
-    if !out.is_empty() {
-        say.out(out.strip_suffix('\n').unwrap_or(&out));
+    let notes = ctx.err.join("\n");
+    let notes = if notes.is_empty() { String::new() } else { format!("{notes}\n") };
+    Walked {
+        text: Answer { stdout: room.text, stderr: notes.clone(), code: room.code },
+        json: Answer { stdout: room.json, stderr: notes, code: room.json_code },
     }
-    if !ctx.err.is_empty() {
-        say.err(&ctx.err.join("\n"));
-    }
-    say.code = code;
-    say
 }
 
 fn guard(args: &[String]) -> Option<(i32, String, bool)> {
@@ -331,8 +324,12 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.get(at + 1).map(String::as_str).filter(|v| !v.starts_with('-'))
 }
 
-fn all(ctx: &mut Ctx, json: bool, unread: Option<&str>) -> (i32, String) {
+fn all(ctx: &mut Ctx, unread: Option<&str>) -> Room {
     let path = ctx.env.root().join("registry.json");
+    let mut unread_registry = |why: String| {
+        ctx.err.push(why);
+        Room::unreadable()
+    };
     let projects = match fleetd_infra::fs::shared_target(&path)
         .and_then(|p| fleetd_infra::fs::read_regular(&p))
         .map_err(|e| crate::text::strerror(&e))
@@ -340,63 +337,57 @@ fn all(ctx: &mut Ctx, json: bool, unread: Option<&str>) -> (i32, String) {
     {
         Ok(doc) => doc.get("projects").cloned(),
         Err(why) => {
-            ctx.err.push(format!("fab work: the project registry is UNREADABLE ({why}), so `--all` has no projects to walk; nothing read"));
-            return (1, String::new());
+            return unread_registry(format!(
+                "fab work: the project registry is UNREADABLE ({why}), so `--all` has no projects to walk; nothing read"
+            ));
         }
     };
     let Some(Value::Object(projects)) = projects else {
-        ctx.err.push("fab work: the project registry is UNREADABLE (not a mapping of projects); nothing read".into());
-        return (1, String::new());
+        return unread_registry("fab work: the project registry is UNREADABLE (not a mapping of projects); nothing read".into());
     };
     let mut every = Payload::default();
-    let (mut answered, mut failed, mut out) = (0, 0, String::new());
+    let (mut json_read, mut text_read, mut failed, mut out) = (0, 0, 0, String::new());
     for (key, record) in &projects {
         let Some(path) = record.get("path").and_then(Value::as_str) else { continue };
         if !path.starts_with('/') || !Path::new(path).join(".git").is_dir() {
             continue;
         }
         let mark = ctx.err.len();
-        let (code, board, doc) = render(ctx, Path::new(path), json, unread);
-        if json {
-            match doc {
-                Some(doc) => {
-                    answered += 1;
-                    every.lanes.extend(doc.lanes);
-                    every.peeks.extend(doc.peeks);
-                    every.unguarded.extend(doc.unguarded);
-                    every.errors.extend(doc.errors);
-                }
-                None => {
-                    failed += 1;
-                    let why = ctx.err.get(mark).and_then(|e| e.lines().next()).map(str::to_owned).unwrap_or(format!("exit {code}"));
-                    every.errors.push(format!("{key}: its lane board UNKNOWN — {why}"));
-                }
+        let room = render(ctx, Path::new(path), unread);
+        match room.doc {
+            Some(doc) => {
+                json_read += 1;
+                every.lanes.extend(doc.lanes);
+                every.peeks.extend(doc.peeks);
+                every.unguarded.extend(doc.unguarded);
+                every.errors.extend(doc.errors);
             }
+            None => {
+                failed += 1;
+                let why = ctx.err.get(mark).and_then(|e| e.lines().next()).map(str::to_owned).unwrap_or(format!("exit {}", room.code));
+                every.errors.push(format!("{key}: its lane board UNKNOWN — {why}"));
+            }
+        }
+        failed += (room.code != 0) as usize;
+        if room.code != 0 || room.text.starts_with(NO_ROOMS) {
             continue;
         }
-        failed += (code != 0) as usize;
-        if code != 0 || board.starts_with(NO_ROOMS) {
-            continue;
-        }
-        out.push_str(&format!("== {key}  {path}\n{board}"));
-        answered += 1;
+        out.push_str(&format!("== {key}  {path}\n{}", room.text));
+        text_read += 1;
     }
-    if json {
-        every.root = None;
-        return (if answered > 0 { 0 } else { 1 }, format!("{}\n", every.dump()));
-    }
-    if answered == 0 {
+    every.root = None;
+    let json = format!("{}\n", every.dump());
+    if text_read == 0 {
         if failed == 0 {
             ctx.err.push("fab work: no registered project reads as a shared checkout, so `--all` walked no lane room".into());
         }
-        return (1, out);
+        return Room { code: 1, text: out, json, json_code: i32::from(json_read > 0), doc: None };
     }
-    (0, out)
+    Room { code: 0, text: out, json, json_code: 0, doc: None }
 }
 
-fn one(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32, String) {
-    let (code, out, _) = render(ctx, root, json, unread);
-    (code, out)
+fn one(ctx: &mut Ctx, root: &Path, unread: Option<&str>) -> Room {
+    render(ctx, root, unread)
 }
 
 struct Row {
@@ -470,11 +461,28 @@ fn int(n: impl ToString) -> PyJson {
     PyJson::Int(n.to_string())
 }
 
-fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32, String, Option<Payload>) {
+struct Room {
+    code: i32,
+    text: String,
+    /// The same board as the `--json` document.
+    json: String,
+    /// The exit code the `--json` form gave for the same walk.
+    json_code: i32,
+    /// The document itself, for `--all` to aggregate; None when the room did not read.
+    doc: Option<Payload>,
+}
+
+impl Room {
+    fn unreadable() -> Room {
+        Room { code: 1, text: String::new(), json: String::new(), json_code: 1, doc: None }
+    }
+}
+
+fn render(ctx: &mut Ctx, root: &Path, unread: Option<&str>) -> Room {
     let root_text = root.display().to_string();
     let Some((_, common)) = vcs::common_of(root) else {
         ctx.err.push(format!("fab work: lane board UNKNOWN — {} is no readable checkout", root_text));
-        return (1, String::new(), None);
+        return Room::unreadable();
     };
     let listed = ctx.with_repo(root, &common, |repo| repo.text_raw(&["worktree", "list", "--porcelain", "-z"]));
     let (registered, registry_error) = match worktrees(&listed) {
@@ -483,18 +491,22 @@ fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32,
     };
     if unread.is_some() {
         ctx.err.push(CLAIMS_UNREAD.into());
-        return (1, String::new(), None);
+        return Room::unreadable();
     }
     let rows = rows(ctx, root, &common, &registered);
     let area = format!("{root_text}-wt/peeks");
     let peeks: Vec<&Worktree> = registered.iter().filter(|w| parent(&w.path) == area).collect();
     let (loose, errors) = unguarded(ctx, root, &common, &registered, registry_error);
-    if json {
-        let doc = payload(Some(root_text), &rows, &peeks, &loose, errors);
-        return (0, format!("{}\n", doc.dump()), Some(doc));
-    }
+    let doc = payload(Some(root_text.clone()), &rows, &peeks, &loose, errors.clone());
+    let json = format!("{}\n", doc.dump());
     if rows.is_empty() && peeks.is_empty() && loose.is_empty() && errors.is_empty() {
-        return (0, format!("{NO_ROOMS} — `fab work claim <lane>` opens one at {root_text}-wt/<lane>\n"), None);
+        return Room {
+            code: 0,
+            text: format!("{NO_ROOMS} — `fab work claim <lane>` opens one at {root_text}-wt/<lane>\n"),
+            json,
+            json_code: 0,
+            doc: Some(doc),
+        };
     }
     let mut out = String::new();
     let mut put = |line: String| {
@@ -603,7 +615,7 @@ fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32,
             ));
         }
     }
-    (0, out, None)
+    Room { code: 0, text: out, json, json_code: 0, doc: Some(doc) }
 }
 
 fn payload(root: Option<String>, rows: &[Row], peeks: &[&Worktree], loose: &[Loose], errors: Vec<String>) -> Payload {
@@ -1612,6 +1624,13 @@ impl Census {
         }
     }
 
+    pub(crate) fn held(&self, room: &Path, proc_root: &Path) -> Option<String> {
+        let path = room.to_string_lossy();
+        let why = self.why(&path)?;
+        let units = units_of(&self.pids(&path), proc_root);
+        Some(if units.is_empty() { why } else { format!("{why} (unit {})", units.into_iter().collect::<Vec<_>>().join(", ")) })
+    }
+
     /// Every pid that sits in the room or holds a file in it, sorted and deduplicated.
     pub(crate) fn pids(&self, path: &str) -> Vec<String> {
         let mut all: Vec<String> = self.cwd.get(path).cloned().unwrap_or_default();
@@ -1890,12 +1909,13 @@ mod tests {
         }
         std::fs::write(dir.join("8/cgroup"), "0::/user.slice/user@1000.service/c1-night.service/inner\n").unwrap();
         let census = whole_box(&[&rooms[0], &rooms[1]], &dir);
-        let units = units_of(&census.pids(&rooms[1]), &dir);
+        let held = census.held(Path::new(&rooms[1]), &dir);
         std::fs::remove_dir_all(&dir).unwrap();
         for (room, pid) in rooms.iter().zip(["7", "8"]) {
             assert_eq!(census.why(room), Some(format!("occupied: pid {pid} holds a file in it open")));
         }
-        assert_eq!(units.into_iter().collect::<Vec<_>>(), ["c1-night.service"]);
+        // The room stays and the answer names pid AND unit: every keeper reads this one answer.
+        assert_eq!(held, Some("occupied: pid 8 holds a file in it open (unit c1-night.service)".into()));
     }
 
     #[test]

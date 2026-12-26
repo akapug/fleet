@@ -533,29 +533,107 @@ judge() {
 }
 `
 
-// wrongRoot refuses a bare `cargo test` or `go test` in a tree with nothing to build at its root: the job could only fail.
-func wrongRoot(repo, tip string, command []string) string {
-	if len(command) < 2 || command[1] != "test" {
-		return ""
-	}
-	var need []string
-	switch command[0] {
-	case "cargo":
-		need = []string{"Cargo.toml"}
-	case "go":
-		need = []string{"go.mod", "go.work"}
-	default:
-		return ""
-	}
-	for _, w := range command[2:] {
-		if w == "-C" || strings.HasPrefix(w, "--manifest-path") || strings.HasSuffix(w, ".go") {
-			return ""
+// manifestNeed is the file a command's --manifest-path / -C points at, or `root` when it names none. asked says the
+// command named one. pass is true when it points somewhere this cannot read — a folder in the path, a value built at
+// run time, more than one, or a .go file named — and wrongRoot then says nothing.
+func manifestNeed(args []string, root []string) (need []string, asked, pass bool) {
+	file := ""
+	for i, w := range args {
+		if strings.HasSuffix(w, ".go") {
+			return nil, false, true
 		}
+		var value string
+		switch {
+		case w == "-C" || w == "--manifest-path":
+			if i+1 >= len(args) {
+				return nil, false, true
+			}
+			value = args[i+1]
+		case strings.HasPrefix(w, "--manifest-path="):
+			value = strings.TrimPrefix(w, "--manifest-path=")
+		case len(w) > 2 && strings.HasPrefix(w, "-C"):
+			value = strings.TrimPrefix(w, "-C")
+		default:
+			continue
+		}
+		if strings.ContainsAny(value, "$*?") || file != "" || strings.Contains(value, "/") {
+			return nil, false, true
+		}
+		file = value
+	}
+	if file != "" {
+		return []string{file}, true, false
+	}
+	return root, false, false
+}
+
+// wrongRoot reads a `cargo test|check|clippy` or `go test` in a tree with nothing to build where the command points. A
+// cargo command that names no manifest, over a tree with one workspace manifest one folder down, has its folder: the job
+// runs there. Anything else could only fail and is refused. Its own --manifest-path is read too: `--manifest-path
+// Cargo.toml` at a root with no Cargo.toml is the same fault, and says so with the path it named.
+func wrongRoot(repo, tip string, command []string) (folder, why string) {
+	if len(command) < 2 {
+		return "", ""
+	}
+	var root []string
+	switch {
+	case command[0] == "cargo" && (command[1] == "test" || command[1] == "check" || command[1] == "clippy"):
+		root = []string{"Cargo.toml"}
+	case command[0] == "go" && command[1] == "test":
+		root = []string{"go.mod", "go.work"}
+	default:
+		return "", ""
+	}
+	need, asked, pass := manifestNeed(command[2:], root)
+	if pass {
+		return "", ""
 	}
 	out, err := exec.Command("git", append([]string{"-C", repo, "ls-tree", "--name-only", "--full-tree", tip, "--"}, need...)...).Output()
 	if err != nil || len(out) > 0 {
-		return ""
+		return "", ""
 	}
-	return fmt.Sprintf("fab test: the job starts at the checkout's root, which has no %s, so `%s test` there fails; no job was sent. "+
-		"Run tests by name from any folder: fab test NAME|FILE... (or `cd` to it: fab test -- sh -c 'cd DIR && %s')", need[0], command[0], strings.Join(command, " "))
+	verb := command[0] + " " + command[1]
+	if asked {
+		return "", fmt.Sprintf("fab test: REFUSED, nothing sent: --manifest-path names %s and the tree this job ships has no such file, so `%s` there fails; no job was sent. %s", need[0], verb, readyLine(command))
+	}
+	several := ""
+	if command[0] == "cargo" {
+		found := foldersWithManifest(repo, tip)
+		if len(found) == 1 {
+			return found[0], ""
+		}
+		if len(found) > 1 {
+			several = " More than one folder has one: " + strings.Join(found, "/, ") + "/."
+		}
+	}
+	return "", fmt.Sprintf("fab test: the job starts at the checkout's root, which has no %s, so `%s` there fails; no job was sent.%s "+
+		"Run tests by name from any folder: fab test NAME|FILE... (or `cd` to it: fab test -- sh -c 'cd DIR && %s')", need[0], verb, several, strings.Join(command, " "))
+}
+
+// foldersWithManifest is the folders one level down whose Cargo.toml the command could mean: those that declare a
+// workspace, or, when none does, every one that has a Cargo.toml (a lone package is its own workspace).
+func foldersWithManifest(repo, tip string) []string {
+	list := func(args ...string) (folders []string) {
+		out, _ := exec.Command("git", append([]string{"-C", repo}, args...)...).Output()
+		for _, line := range strings.Split(string(out), "\n") {
+			// git grep names a hit TIP:PATH.
+			if folder, file, ok := strings.Cut(strings.TrimPrefix(line, tip+":"), "/"); ok && file == "Cargo.toml" {
+				folders = append(folders, folder)
+			}
+		}
+		return folders
+	}
+	if workspaces := list("grep", "--full-name", "-l", "-E", `^\[workspace[].]`, tip, "--", ":(top,glob)*/Cargo.toml"); len(workspaces) > 0 {
+		return workspaces
+	}
+	return list("ls-tree", "-r", "--name-only", "--full-tree", tip)
+}
+
+// inFolder is command run from folder, spelled as a seat would type it: fabd sizes a job by its script's first program.
+func inFolder(folder string, command []string) []string {
+	words := make([]string, len(command))
+	for i, w := range command {
+		words[i] = shellQuote(w)
+	}
+	return []string{"sh", "-c", "cd " + shellQuote(folder) + " && " + strings.Join(words, " ")}
 }

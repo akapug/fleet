@@ -36,7 +36,7 @@ const USAGE: &str = "usage: fleet superfan run [--dry-run] [--only NAME[,NAME]]\
        fleet superfan status | selftest | stats [--json] | outcome <id> real|noise|dup [--note TEXT] | install\n  \
        one cheap watcher per component, anomaly-only; each post is answered with an outcome id";
 
-const SETTING_KEYS: [&str; 25] = [
+const SETTING_KEYS: [&str; 26] = [
     "superfan.enabled",
     "superfan.components",
     "superfan.model",
@@ -47,6 +47,7 @@ const SETTING_KEYS: [&str; 25] = [
     "superfan.router_key_seat",
     "superfan.answer_budget",
     "superfan.answer_bytes",
+    "superfan.reader_think",
     "superfan.model_timeout_s",
     "superfan.window_s",
     "superfan.fab_output_bytes",
@@ -739,15 +740,19 @@ fn decode_chunked(mut src: &[u8], cap: usize) -> Vec<u8> {
     out
 }
 
-fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, notes: &mut Vec<String>) -> Result<String, String> {
+fn post_router_json(
+    global: &Path,
+    state_root: &Path,
+    st: &Settings,
+    body_doc: &Value,
+    notes: &mut Vec<String>,
+) -> Result<(Value, u64), String> {
     if judge_base(st).is_none() {
         return Err("its endpoint is unconfigured (superfan.router_port=0), so no model call was made".into());
     }
     let host = st.str("superfan.router_host", "127.0.0.1");
     let port = st.i64("superfan.router_port", 0) as u16;
     let provider = st.str("superfan.provider", "openrouter");
-    let model = st.str("superfan.model", "or-free");
-    let budget = st.i64("superfan.answer_budget", 700).max(1);
     let answer_cap = st.i64("superfan.answer_bytes", 262_144).max(1024) as usize;
     let timeout = Duration::from_secs(st.i64("superfan.model_timeout_s", 60).max(1) as u64);
 
@@ -762,13 +767,9 @@ fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, no
     }
     let at = format!("{host}:{port}");
     let unreached = |e: std::io::Error| format!("{at} was not reached ({e}): {}", who_should_listen(state_root, st, port));
-    let body = serde_json::to_vec(&json!({
-        "model": model,
-        "max_tokens": budget,
-        "messages": [{"role": "user", "content": prompt}]
-    }))
-    .unwrap_or_default();
+    let body = serde_json::to_vec(body_doc).unwrap_or_default();
 
+    let started = Instant::now();
     let addr = at.to_socket_addrs().and_then(|mut addrs| addrs.next().ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())).map_err(unreached)?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(unreached)?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -790,6 +791,7 @@ fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, no
     let mut raw = Vec::new();
     let max_wire = answer_cap.saturating_add(16 * 1024);
     let _ = stream.take(max_wire as u64).read_to_end(&mut raw);
+    let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err(format!("{at} gave no HTTP answer within {}s (InvalidHTTP)", timeout.as_secs()));
     };
@@ -813,12 +815,25 @@ fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, no
         let slice = &raw[sep + 4..];
         slice[..slice.len().min(answer_cap)].to_vec()
     };
-    let doc: Value = match serde_json::from_slice(&payload) {
-        Ok(v) => v,
-        Err(e) => {
-            return Err(format!("{at} answered something that is not JSON: {e}"));
-        }
-    };
+    let doc: Value = serde_json::from_slice(&payload).map_err(|e| format!("{at} answered something that is not JSON: {e}"))?;
+    if let Some(id) = doc.get("id").and_then(Value::as_str).filter(|id| id.starts_with("msg_gate_")) {
+        return Err(format!("{at} has no model free ({id})"));
+    }
+    Ok((doc, wall_ms))
+}
+
+fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, notes: &mut Vec<String>) -> Result<String, String> {
+    let model = st.str("superfan.model", "or-free");
+    let budget = st.i64("superfan.answer_budget", 700).max(1);
+    let mut body_doc = json!({
+        "model": model,
+        "max_tokens": budget,
+        "messages": [{"role": "user", "content": prompt}]
+    });
+    if !reader_thinks(st) {
+        thinking_off(&mut body_doc);
+    }
+    let (doc, _) = post_router_json(global, state_root, st, &body_doc, notes)?;
     if let Some(blocks) = doc.get("content").and_then(Value::as_array) {
         for block in blocks {
             if block.get("type").and_then(Value::as_str) == Some("text") {
@@ -828,14 +843,67 @@ fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, no
             }
         }
     }
+    let at = format!("{}:{}", st.str("superfan.router_host", "127.0.0.1"), st.i64("superfan.router_port", 0) as u16);
     Err(format!("the answer of {at} {}", fleetd_infra::ownerwords::NO_TEXT))
 }
 
-/// The tokens a reader asked through [`ask_route`] may write, its thinking included.
+/// A seat's own local proxy as a route `seat:<seat>:<model>` names it: where it listens, its client key when its config holds
+/// one, and the model asked for.
+pub struct SeatDoor {
+    pub url: String,
+    pub key: Option<String>,
+    pub model: String,
+}
+
+fn seat_port(state_root: &Path, route: &str, seat: &str) -> Result<i64, String> {
+    if seat.is_empty() {
+        return Err(format!("route {route:?} names no seat"));
+    }
+    fleetd_seats::proxy::proxy_port(&key_seat_record(state_root, seat)?).ok_or_else(|| format!("seat {seat} names no proxy port"))
+}
+
+/// The door `seat:<seat>:<model>` names, for a caller that writes its own request (fire_cure.rs): the same port and key
+/// [`ask_route`] asks with.
+pub fn seat_door(global: &Path, state_root: &Path, route: &str) -> Result<SeatDoor, String> {
+    let mut parts = route.splitn(3, ':');
+    let (kind, seat, model) = (parts.next(), parts.next().unwrap_or(""), parts.next().unwrap_or("").trim());
+    if kind != Some("seat") || model.is_empty() {
+        return Err(format!("route {route:?} is not seat:<seat>:<model>"));
+    }
+    let port = seat_port(state_root, route, seat)?;
+    let mut st = Settings::load(global);
+    st.values.insert("superfan.router_key_ref".into(), Value::String(String::new()));
+    st.values.insert("superfan.router_key_seat".into(), Value::String(seat.to_string()));
+    let key = resolve_router_key(global, state_root, &st, &mut Vec::new());
+    Ok(SeatDoor { url: format!("http://127.0.0.1:{port}/v1/messages"), key, model: model.to_string() })
+}
+
+/// The tokens a reader asked through [`ask_route`] may write.
 const READER_BUDGET: i64 = 6000;
 /// The seconds that many tokens take a busy local model, the prompt's reading included. At superfan's own 60 s the
 /// long answers were cut and read as "gave no HTTP answer".
 const READER_SECONDS: i64 = 180;
+
+/// Whether a reader asked through [`ask_route`] thinks before it writes.
+fn reader_thinks(st: &Settings) -> bool {
+    match st.values.get("superfan.reader_think") {
+        None => false,
+        Some(v) if v.is_boolean() => v.as_bool().unwrap_or(false),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(s)) => {
+            let s = s.trim().to_ascii_lowercase();
+            !s.is_empty() && !matches!(s.as_str(), "false" | "0" | "no" | "off")
+        }
+        Some(_) => false,
+    }
+}
+
+/// The knob that turns thinking off on the engine `ask_route`'s `seat:` route reaches: `"thinking": {"type": "disabled"}`, the word `sendcheck` (fleetd-chat `sendcheck.rs:452`, same engine) and the console voice front (`no_think_chat_body`) already send.
+fn thinking_off(body: &mut Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("thinking".into(), json!({"type": "disabled"}));
+    }
+}
 
 pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) -> Result<String, String> {
     let mut st = Settings::load(global);
@@ -869,9 +937,8 @@ pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) ->
         }
         "seat" | "router" => {
             if kind == "seat" {
-                let seat = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| format!("route {route:?} names no seat"))?;
-                let rec = key_seat_record(state_root, seat)?;
-                let port = fleetd_seats::proxy::proxy_port(&rec).ok_or_else(|| format!("seat {seat} names no proxy port"))?;
+                let seat = parts.next().unwrap_or("");
+                let port = seat_port(state_root, route, seat)?;
                 st.values.insert("superfan.router_host".into(), Value::String("127.0.0.1".into()));
                 st.values.insert("superfan.router_port".into(), Value::from(port));
                 st.values.insert("superfan.router_key_ref".into(), Value::String(String::new()));
@@ -888,6 +955,93 @@ pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) ->
             let mut notes = Vec::new();
             call_router(global, state_root, &st, prompt, &mut notes)
                 .map_err(|why| if notes.is_empty() { why } else { format!("{why} ({})", notes.join("; ")) })
+        }
+        _ => Err(format!("route {route:?} is none of codex, seat, router")),
+    }
+}
+
+/// Anthropic `/v1/messages` request body for the measured v2 step-in alignment judge routed through a seat's local proxy (`seat:<seat>:<model>`) or superfan router (`router[:model]`).
+pub fn step_in_messages_body(model: &str, system: &str, user: &str, max_tokens: u64) -> Value {
+    json!({
+        "model": model,
+        "system": system,
+        "messages": [{"role": "user", "content": user}],
+        "temperature": 0.0,
+        "max_tokens": max_tokens.max(1),
+        "thinking": {"type": "disabled"},
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "thinking_token_budget": 0,
+        "chat_template_kwargs": {"enable_thinking": false},
+    })
+}
+
+/// One structured v2 step-in answer returned by [`ask_step_in_route`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepInReply {
+    pub text: String,
+    pub response: Option<Value>,
+    pub wall_ms: u64,
+}
+
+/// Ask a `seat:<seat>[:<model>]`, `router[:<model>]`, or `codex[:<model>]` route with the measured v2 step-in judge
+/// payload. `seat:` routes go through that seat's own local proxy (`POST /v1/messages` with `x-api-key`), keeping the
+/// proxy's one-count-per-card accounting while sending separate `system` + `user`, `temperature: 0`, `max_tokens`,
+/// all thinking-off knobs, and returning the raw response JSON + wall latency so `second-time.jsonl` records server
+/// token usage even when the text content is empty.
+pub fn ask_step_in_route(
+    global: &Path,
+    state_root: &Path,
+    route: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u64,
+) -> Result<StepInReply, String> {
+    let mut parts = route.splitn(3, ':');
+    let kind = parts.next().unwrap_or("");
+    match kind {
+        "seat" | "router" => {
+            let mut st = Settings::load(global);
+            if kind == "seat" {
+                let seat = parts.next().unwrap_or("");
+                let port = seat_port(state_root, route, seat)?;
+                st.values.insert("superfan.router_host".into(), Value::String("127.0.0.1".into()));
+                st.values.insert("superfan.router_port".into(), Value::from(port));
+                st.values.insert("superfan.router_key_ref".into(), Value::String(String::new()));
+                st.values.insert("superfan.router_key_seat".into(), Value::String(seat.to_string()));
+            }
+            let model = parts
+                .next()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| st.str("superfan.model", "or-free"));
+            let timeout_s = st.i64("superfan.model_timeout_s", 60).max(1);
+            st.values.insert("superfan.model_timeout_s".into(), Value::from(timeout_s));
+            let body_doc = step_in_messages_body(&model, system, user, max_tokens);
+            let mut notes = Vec::new();
+            let (doc, wall_ms) = post_router_json(global, state_root, &st, &body_doc, &mut notes)
+                .map_err(|why| if notes.is_empty() { why } else { format!("{why} ({})", notes.join("; ")) })?;
+            let text = doc
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            Ok(StepInReply { text, response: Some(doc), wall_ms })
+        }
+        "codex" => {
+            let started = Instant::now();
+            let prompt = format!("{system}\n\n{user}");
+            let text = ask_route(global, state_root, route, &prompt)?;
+            let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok(StepInReply { text, response: None, wall_ms })
         }
         _ => Err(format!("route {route:?} is none of codex, seat, router")),
     }

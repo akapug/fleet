@@ -107,10 +107,84 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     fleetd_infra::fabhome::fab_home().map(|h| h.join("_global").join(DIR))
 }
 
+#[allow(dead_code)]
 pub(crate) fn archived(row: &Value, dir: &Path, find: fn(&str) -> Option<String>) -> Result<Option<String>, String> {
     let ids: Vec<&str> = ["id", "legacy_id"].iter().filter_map(|k| row[*k].as_str()).collect();
     let refs = row["comment_archives"].as_array().map_or(&[][..], Vec::as_slice);
     refs.iter().find_map(|r| entry(r, dir, &ids, find, u64::MAX).transpose()).transpose()
+}
+
+pub(crate) fn archived_block_events(
+    row: &Value,
+    dir: &Path,
+) -> Result<Vec<fleetd_bones::row_block::CommentEvent>, String> {
+    let ids: Vec<&str> = ["id", "legacy_id"].iter().filter_map(|k| row[*k].as_str()).collect();
+    let refs = row["comment_archives"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = Vec::new();
+    for r in refs {
+        out.extend(entry_events(r, dir, &ids, u64::MAX)?);
+    }
+    Ok(out)
+}
+
+type HeldEvents = std::collections::HashMap<(PathBuf, String), Vec<fleetd_bones::row_block::CommentEvent>>;
+
+fn held_events() -> &'static std::sync::Mutex<HeldEvents> {
+    static HELD: std::sync::OnceLock<std::sync::Mutex<HeldEvents>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new("tasks.archive.block_events", "archive.rs:held_events", "digest-keyed comment archive block/unblock events")
+                .bound(HELD_MAX);
+            Some(vec![r.read(held_events(), |r, m| r.entries(m.len()))])
+        });
+        std::sync::Mutex::new(HeldEvents::new())
+    })
+}
+
+fn entry_events(
+    reference: &Value,
+    dir: &Path,
+    ids: &[&str],
+    below: u64,
+) -> Result<Vec<fleetd_bones::row_block::CommentEvent>, String> {
+    let level = level(reference).filter(|l| *l < below).ok_or("a comment archive reference is malformed")?;
+    let digest = reference["digest"].as_str().filter(|d| d.len() == 32 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let digest = digest.ok_or("a comment archive reference names no digest")?;
+    let key = (dir.join(format!("{digest}.txt")), ids.join(" "));
+    let held = |f: &mut dyn FnMut(&mut HeldEvents)| f(&mut held_events().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let mut known = None;
+    held(&mut |m| known = m.get(&key).cloned());
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let path = key.0.display();
+    let bytes = read(&key.0).map_err(|e| format!("comment archive {path}: {e}"))?.ok_or_else(|| format!("comment archive {path} is missing"))?;
+    if reference["bytes"].as_u64() != Some(bytes.len() as u64) || fleetd_infra::crypto::blake2b_hex(&bytes, 16) != digest {
+        return Err(format!("comment archive {path} is not the one the row wrote"));
+    }
+    let body: Value = serde_json::from_slice(&bytes).map_err(|e| format!("comment archive {path}: {e}"))?;
+    let (kind, list) = if level == 0 { (KIND, "comments") } else { (INDEX_KIND, "archives") };
+    let (true, true, Some(items)) = (body["kind"] == kind, body["task"].as_str().is_some_and(|t| ids.contains(&t)), body[list].as_array()) else {
+        return Err(format!("comment archive {path} is another task's or another kind"));
+    };
+    let mut got = Vec::new();
+    if level == 0 {
+        for c in items {
+            got.extend(fleetd_bones::row_block::comment_events(c));
+        }
+    } else {
+        for r in items {
+            got.extend(entry_events(r, dir, ids, level)?);
+        }
+    }
+    held(&mut |m| {
+        if m.len() >= HELD_MAX {
+            m.clear();
+        }
+        m.insert(key.clone(), got.clone());
+    });
+    Ok(got)
 }
 
 type Held = std::collections::HashMap<(PathBuf, String), Option<String>>;

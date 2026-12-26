@@ -767,8 +767,10 @@ impl Beacons {
 
     /// Whether `seat` is a guest a post's row starts no session of ([`Self::guest_row`]).
     pub(crate) fn guest_keeps(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>) -> bool {
-        self.seats.guest(seat) && !self.guest_row(seat, row, room)
+        self.seats.guest(seat) && (self.guest_reads_itself(seat) || !self.guest_row(seat, row, room))
     }
+
+    pub(crate) fn guest_reads_itself(&self, seat: &str) -> bool { self.seats.guest_reads_itself(seat) }
 
     /// One more session for a row whose first gave no answer. -> it started, and the row's ledger holds both starts.
     fn guest_again(&self, side: &dyn PaneSide, seat: &str, id: &str) -> bool {
@@ -821,7 +823,7 @@ impl Beacons {
         Some(((offer, room), newest))
     }
 
-    fn rearm_pass(&self, side: &dyn PaneSide, rep: &Map<String, Value>, attendance: &Attendance, images: &BTreeMap<String, Value>) -> Vec<String> {
+    fn rearm_pass(&self, side: &dyn PaneSide, rep: &Map<String, Value>, attendance: &Attendance, images: &BTreeMap<String, Value>, heard: &mut Option<(&'static str, String)>) -> Vec<String> {
         let (now, mut typed) = (now_epoch(), Vec::new());
         for row in rep.get("seats").and_then(Value::as_array).into_iter().flatten() {
             let seat = field(row, "seat");
@@ -914,11 +916,47 @@ impl Beacons {
                 None => (None, None),
             };
             let ask = NagAsk { reserve: &reserve, typed: &landed, row: row_offer, room, line, still_owed: &still_owed, in_turn: into_turn };
-            if matches!(self.nag(side, seat, &ask).map(|s| s.0), Some("sent" | "queued")) {
+            *heard = self.nag(side, seat, &ask);
+            if matches!(heard, Some(("sent" | "queued", _))) {
                 typed.push(seat.to_owned());
             }
         }
         typed
+    }
+
+    /// THE KEEPER ASKED FOR ONE SEAT, off its clock (fleetd-seats seatdots.rs, at its first look at a dead beacon): the
+    /// same census, attendance and `rearm_pass`, so the same reservation, cooldown, in-turn rule and spell bound, over that
+    /// seat's row alone. -> (whether that was a try: false while it only waits; what it did, and the command by hand).
+    pub fn rearm_one(&self, seat: &str, side: &dyn PaneSide) -> (bool, String) {
+        let arm = own_arm(&self.settings, &side.record(seat).unwrap_or_default(), seat);
+        let (counts, what) = self.rearm_asked(seat, side);
+        (counts, format!("{what}; by hand: fleet seat type {seat} --text 'arm your inbox beacon now: {}'", arm.call))
+    }
+
+    fn rearm_asked(&self, seat: &str, side: &dyn PaneSide) -> (bool, String) {
+        if side.setting("beacons.pass_enabled").as_bool() != Some(true) {
+            return (true, "the beacon keeper is off (beacons.pass_enabled), so nothing was typed".into());
+        }
+        let mut rep = self.census(Some(&[seat.to_owned()]));
+        let attendance = Attendance::new(self.store.clone(), self.settings.clone());
+        let attended = attendance.attend(&mut rep, now_epoch(), false);
+        if let Some(why) = attended.error {
+            return (true, format!("the beacon keeper could not record its reading: {why}"));
+        }
+        let mut heard = None;
+        if !self.rearm_pass(side, &rep, &attendance, &attended.images, &mut heard).is_empty() {
+            return (true, "the beacon keeper typed it its way back".into());
+        }
+        let verdict = rep.get("seats").and_then(Value::as_array).and_then(|rows| rows.first()).map_or("", |row| field(row, "verdict"));
+        match heard {
+            Some(("busy", why)) if verdict == "BUSY" => (false, format!("it is in a turn ({why}), and the beacon keeper types it when its rule for a turn allows")),
+            Some((_, why)) => (true, format!("the beacon keeper did not type it: {why}")),
+            None if verdict == "WAKING" => (false, "it is arming itself (WAKING), so the beacon keeper waits".into()),
+            None if attended.images.values().any(|img| img["repair"]["outcome"] == "typed") => {
+                (true, "the beacon keeper had typed its re-arm already, and types it again after beacons.rearm_verify_s, at most beacons.rearm_typed_bound times".into())
+            }
+            None => (true, format!("the beacon keeper typed nothing: its census reads it {verdict}")),
+        }
     }
 
     pub fn post(&self, selected: Option<&[String]>, side: Option<&dyn PaneSide>) -> Posted {
@@ -972,7 +1010,7 @@ impl Beacons {
             }
         }
         if let Some(side) = side {
-            let woke = parts.time("rearm", || self.rearm_pass(side, &rep, &attendance, &attended.images));
+            let woke = parts.time("rearm", || self.rearm_pass(side, &rep, &attendance, &attended.images, &mut None));
             if !woke.is_empty() {
                 sent.insert("panewake".into(), json!(woke));
             }

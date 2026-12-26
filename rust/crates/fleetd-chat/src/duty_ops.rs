@@ -16,6 +16,22 @@ pub(crate) fn caller_has_capability(call: &Call<'_>, cap: &str) -> bool {
         .is_some_and(|arr| arr.iter().any(|v| matches!(v.as_str(), Some(s) if s == cap || s == "*")))
 }
 
+/// The writer refused a row this front had already taken: the sender gets one row in its own lane.
+pub(crate) fn tell_not_delivered(store: &crate::store::ChatStore, wake: &crate::wait::WakePlane, seat: &str, row: &Value, why: &str) {
+    let word = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
+    let to = [word("dm_display"), word("dm"), word("room")].into_iter().find(|s| !s.is_empty()).unwrap_or("its room");
+    let why = why.strip_prefix("fleet chat: ").unwrap_or(why).split("\n").next().unwrap_or("");
+    let first: String = word("text").lines().next().unwrap_or("").chars().take(200).collect();
+    let note = json!({"ts": crate::readop::epoch_ts(crate::readop::now_epoch()), "from": "fleetd", "id": format!("nd-{}", word("id")),
+        "dm": seat, "text": format!("not delivered: {to}, {why}\n  your words: {first}")});
+    let wrote = serde_json::from_value(note).map_err(|e| e.to_string())
+        .and_then(|r| store.append_row(&crate::store::dm_room(seat), &r).map_err(|e| e.to_string()));
+    match wrote {
+        Ok(_) => wake.notify_seat(crate::roster::aliases_for(store, seat)),
+        Err(e) => eprintln!("room-outbox: {seat} was not told its row {} is refused: {e}", word("id")),
+    }
+}
+
 fn opt_str_vec(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, Refusal> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -48,7 +64,7 @@ impl ChatDuty {
         requested_ms.min(Self::WAIT_SHARE_MS).min(share_ms)
     }
 
-    fn poster(&self, call: &Call<'_>) -> Result<crate::postop::Poster<'_>, Refusal> {
+    fn poster<'a>(&'a self, call: &Call<'_>, settings: &'a crate::settings::Settings) -> Result<crate::postop::Poster<'a>, Refusal> {
         let name = resolve_seat(call)?;
         let public_key_hex = call.caller_text("public_key_hex").map(str::to_string)
             .ok_or_else(|| Refusal::with("signing_error", "chat.post: the caller proved no key"))?;
@@ -72,11 +88,12 @@ impl ChatDuty {
             .map(str::trim)
             .filter(|s| crate::delivery::valid_helper_id(s))
             .map(str::to_owned);
-        Ok(crate::postop::Poster::new(&self.store, &self.settings, &self.wake, me)
+        Ok(crate::postop::Poster::new(&self.store, settings, &self.wake, me)
             .with_party(party)
             .with_helper(helper)
             .with_seats(self.census.as_ref().map(|c| &**c.seats()))
             .with_pane(self.census.as_ref().zip(self.pane.as_deref()))
+            .with_rows(self.rows.as_deref())
             .with_read_any_lane(caller_has_capability(call, "chat.read_any_lane")))
     }
 
@@ -102,7 +119,8 @@ impl ChatDuty {
         if !matches!(verb, "post" | "reply" | "dm") || !crate::postop::valid_row_id(row_id) {
             return Err(Refusal::with("invalid_request", "chat.post_prepare needs a verb, its args and the client's row id"));
         }
-        let poster = self.poster(call)?;
+        let settings = self.settings.snapshot();
+        let mut poster = self.poster(call, &settings)?;
         let client = req.get("client");
         let home = match room {
             Some(r) => r.to_string(),
@@ -128,7 +146,8 @@ impl ChatDuty {
         let meld = req.get("meld").is_some_and(|m| crate::render::truthy(Some(m)));
         let typed = req.get("typed").is_some_and(|m| crate::render::truthy(Some(m)));
         let to = req.get("to").and_then(Value::as_str);
-        let poster = self.poster(call)?;
+        let settings = self.settings.snapshot();
+        let poster = self.poster(call, &settings)?;
         // A sealed [DONE] closes a side by whichever call posts it, so its block is heard first here too.
         let closes = row.get("meld_marker").and_then(Value::as_str) == Some("DONE");
         if meld || closes {
@@ -136,16 +155,53 @@ impl ChatDuty {
                 return Ok(Value::Object(crate::readop::answer(Vec::new(), vec![why], 2)));
             }
         }
-        match poster.commit(&row, room, sig, meld) {
+        let far = row.get("dm").and_then(Value::as_str).filter(|to| !meld && crate::outbox::has_writer(&self.root) && poster.unknown_here(to));
+        let mut asked = None;
+        let committed = poster.commit_after(&row, room, sig, meld, &mut || {
+            if far.is_none() {
+                return Ok(());
+            }
+            let key_of = crate::outbox::keys_in(self.store.settings_root().to_path_buf(), self.settings.foreign("seats.key_dir"));
+            let post = json!({"op": "chat.post", "row": row, "room": room, "sig": sig});
+            let within = call.deadline.saturating_duration_since(std::time::Instant::now()) / 2;
+            let tell = |seat: &str, row: &Value, why: &str| tell_not_delivered(&self.store, &self.wake, seat, row, why);
+            let said = crate::outbox::ask(&self.root, &key_of, &poster.me.name, &post, within, &tell)
+                .map_err(|e| crate::postop::Refused { text: format!("fleet chat: {e}; nothing was sent"), rc: 2 })?;
+            if let crate::outbox::Asked::Refused(notes, rc) = &said {
+                return Err(crate::postop::Refused { text: notes.join("\n"), rc: *rc });
+            }
+            asked = Some(said);
+            Ok(())
+        });
+        match committed {
             Err(r) => Ok(Value::Object(crate::readop::answer(Vec::new(), vec![r.text], r.rc))),
             Ok((stored, target, wrote)) => {
                 let (lines, mut notes) = poster.echo(&stored, &target, typed, to, wrote);
-                let kept = crate::outbox::hold(&self.root, &poster.me.name, &row, room, sig.unwrap_or(""));
+                let kept = match &asked {
+                    Some(crate::outbox::Asked::Wrote(_)) => Ok(None),
+                    _ => crate::outbox::hold(&self.root, &poster.me.name, &row, room, sig.unwrap_or("")),
+                };
+                let failed = kept.is_err();
                 if let (Err(e), false) = (kept, meld) {
                     notes.push(format!("NOT KEPT for the rooms' writer: {}; this row is on this box only", e.to_string().chars().take(160).collect::<String>()));
                 }
-                let lines = if meld { Vec::new() } else { lines };
-                let down = self.recipient_down_notes(&poster, &stored, &target);
+                let mut lines = if meld { Vec::new() } else { lines };
+                let down = match asked {
+                    // The writer knows the recipient and this front does not: its echo is the answer.
+                    Some(crate::outbox::Asked::Wrote(said)) => {
+                        let words = |k: &str| said.get(k).and_then(Value::as_array).into_iter().flatten().map(crate::render::py_str).collect::<Vec<_>>();
+                        lines = words("lines");
+                        notes = words("notes");
+                        Vec::new()
+                    }
+                    Some(_) if !failed => {
+                        let to = far.unwrap_or("");
+                        lines = vec![format!("fleet chat: NOT DELIVERED YET to @{to}: the rooms' writer was not reached. The message waits on this computer and goes by itself; do not send it again. If the writer refuses it, a row in your own lane says so.")];
+                        notes.clear();
+                        Vec::new()
+                    }
+                    _ => self.recipient_down_notes(&poster, &stored, &target),
+                };
                 let rc = i64::from(!down.is_empty());
                 notes.extend(down);
                 let mut out = crate::readop::answer(lines, notes, rc);
@@ -178,11 +234,16 @@ impl ChatDuty {
         for seat in seats {
             let Some((state, saved, rec)) = poster.down_claim(&seat, Some(room), now) else { continue };
             let rrow = crate::roster::seat_row(&seat, &roster_rows);
-            let att = rrow.and_then(|r| r.get("attendance")?.as_object()).filter(|a| a.get("state").and_then(Value::as_str) == Some(state.as_str())).and_then(|a| a.get("since"));
-            let when = match att.or_else(|| rec.get("ts")) {
-                Some(v) if v.is_number() => v.as_f64().map_or_else(|| "an unrecorded time".into(), |f| crate::readop::epoch_ts(f as i64)),
-                Some(Value::String(s)) if !s.is_empty() => s.clone(),
-                _ => "an unrecorded time".into(),
+            let heard = rrow.and_then(|r| r.get("attendance"))
+                .and_then(|a| crate::beacons::listens(&self.store, &seat, Some(a), now))
+                .filter(|l| !l.listens());
+            let when = match heard.and_then(|l| l.since) {
+                Some(f) => crate::readop::epoch_ts(f as i64),
+                None => match rec.get("ts") {
+                    Some(v) if v.is_number() => v.as_f64().map_or_else(|| "an unrecorded time".into(), |f| crate::readop::epoch_ts(f as i64)),
+                    Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                    _ => "an unrecorded time".into(),
+                },
             };
             let verb = if saved == Some(false) { "spawn" } else { "resume" };
             out.push(format!("RECIPIENT DOWN: {seat} {state} since {when}; relaunch: fleet seat {verb} {seat}"));
@@ -369,7 +430,7 @@ impl ChatDuty {
                 None => return err_reply("fleet chat: react needs a message id".into()),
             },
         };
-        let Some(target) = crate::span_index::find_first_obj_by_id_path(&self.store.room_path(&room), &rid)
+        let Some(target) = crate::span_index::find_first_obj_by_id_fast(&self.store, &room, &rid)
             .ok()
             .flatten()
         else {
@@ -498,8 +559,9 @@ impl ChatDuty {
         let token = opt_str(call.request, "token").map_err(|_| bad())?.map(str::to_owned);
         let room = opt_str(call.request, "room").map_err(|_| bad())?.filter(|r| !r.is_empty()).map(str::to_owned);
         let ambient = crate::render::truthy(call.request.get("ambient"));
+        let settings = self.settings.snapshot();
         let requested_hold_ms = opt_u64(call.request, "hold_ms").map_err(|_| bad())?
-            .unwrap_or_else(|| self.settings.int("chat.wait_hold_ms").max(0) as u64);
+            .unwrap_or_else(|| settings.int("chat.wait_hold_ms").max(0) as u64);
         let hold_ms = Self::clamp_wait_hold_ms(
             requested_hold_ms,
             call.deadline.saturating_duration_since(std::time::Instant::now()),
@@ -530,7 +592,7 @@ impl ChatDuty {
                 ),
             },
         };
-        let kind = (self.settings.text("chat.wait_takeover") != "seat").then(|| if follow { "follow" } else { "once" }.to_string());
+        let kind = (settings.text("chat.wait_takeover") != "seat").then(|| if follow { "follow" } else { "once" }.to_string());
         let fence = authority.filter(|_| !follow).map(|a| WaitFence::for_caller(&self.store, a)).transpose()?.flatten();
         let session = fence.as_ref().map(|f| f.session.clone()).or(session);
         if let Some(doc) = session.as_deref().and_then(|s| fleetd_seats::foldswitch::keeper_of(&self.store.global_dir, &seat, s)) {
@@ -538,7 +600,7 @@ impl ChatDuty {
         }
         let req = WaitRequest {
             seat, session, primary, ambient, follow, kind, token, release, hold_ms,
-            pid, start, rings_max: self.settings.usize("chat.wait_rings_max").max(1),
+            pid, start, rings_max: settings.usize("chat.wait_rings_max").max(1),
         };
         if let Some(why) = crate::look::rest_refusal(&self.store, &req.seat, crate::readop::now_epoch_f64()) {
             return Err(Refusal::with("resting", why));
@@ -844,7 +906,8 @@ impl ChatDuty {
         let body = opt_str(call.request, "body")?;
         let session = opt_str(call.request, "session")?.map(str::to_string);
         let client = call.request.get("client").filter(|c| c.is_object()).cloned().unwrap_or_else(|| json!({}));
-        let poster = self.poster(call)?;
+        let settings = self.settings.snapshot();
+        let poster = self.poster(call, &settings)?;
         let req = meld::Request { via, args, body, client, session };
         let bench = meld::review::Bench { store: &self.store, settings: poster.settings, asker: poster.me.name.clone(), project_id: poster.me.project_id.clone() };
         let reply = meld::answer(&self.store, &poster, req, &|tip: &str, peers: &[String]| bench.answer(tip, peers));

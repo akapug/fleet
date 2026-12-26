@@ -5,25 +5,41 @@ use crate::bad::Bad;
 use crate::behind;
 use crate::clocks::Clocks;
 use crate::joined::Builds;
-use crate::kinds::{TestsBehind, Answer, Change, ChangeId, Check, Fault, Landed, Oid, Proof, TestId, Through};
-use crate::log::{self, Catalog, Ending, Entry, Event, IncrementalCache, Strange};
+use crate::kinds::{TestsBehind, Answer, Change, ChangeId, Check, Fault, Landed, Oid, Proof, Refusal, TestId, Through};
+use crate::log::{self, Catalog, Ended, Ending, Entry, Event, IncrementalCache, Strange};
 use crate::names::Names;
 use crate::project::Kept;
 use crate::scans::Scans;
-use crate::take_out::GREEN_ON;
+use crate::take_out::{GREEN_ON, ONE_RED};
+use crate::said::Green;
 use crate::watch;
 use crate::words::ProofAgain;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-/// Bounded resident cache of folded landing-log state shared across `heads`, `unread_book`, `pace`, and `lifecycle`.
+/// Bounded resident cache of folded landing-log state shared across `heads`, `pace` and `lifecycle`.
 const HEADS_CACHE_CAP: usize = 16;
+/// Matches `land-watch`'s quiet gap threshold (every part beats once a minute; 10 min without a row is quiet).
+const WATCH_QUIET_S: f64 = 600.0;
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// A commit pushed on main past the landing engine (`land-watch` / `past`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PastPush {
+    pub at_ms: u64,
+    pub commit: String,
+    pub author: String,
+    pub paths: Vec<String>,
+}
 
 struct CachedHeads {
     next_seq: u64,
+    /// Sequence number of the last entry that could change [`Told`] (`open`, `lifecycle`, `failed`, or `strange`).
+    told_seq: u64,
     passed: Strange,
     catalog: Catalog,
     asked_by_id: HashMap<ChangeId, Change>,
@@ -41,6 +57,8 @@ struct CachedHeads {
     landed: u32,
     refused: u32,
     behind_beat: Option<String>,
+    /// Since when the project's tests have been its own; a restart in between ends it not.
+    own_since: Option<u64>,
     /// Changes asked once more the tests that what they bring back went out for: all, still red, without an answer in time.
     proofs_again: [u32; 3],
     builds: Builds,
@@ -59,7 +77,6 @@ struct CachedHeads {
     lifecycle: Vec<Entry>,
     /// The answers that said red: with `lifecycle`, the rows a red is told from.
     failed: Vec<Entry>,
-    unread: Vec<Entry>,
     pace: crate::pace::PaceState,
 }
 
@@ -67,6 +84,7 @@ impl Default for CachedHeads {
     fn default() -> Self {
         Self {
             next_seq: 1,
+            told_seq: 0,
             passed: Strange::new(),
             catalog: Catalog::default(),
             asked_by_id: HashMap::new(),
@@ -83,6 +101,7 @@ impl Default for CachedHeads {
             landed: 0,
             refused: 0,
             behind_beat: None,
+            own_since: None,
             proofs_again: [0; 3],
             builds: Builds::default(),
             last_at_ms: None,
@@ -96,9 +115,143 @@ impl Default for CachedHeads {
             rounds: BTreeMap::new(),
             lifecycle: Vec::new(),
             failed: Vec::new(),
-            unread: Vec::new(),
             pace: crate::pace::PaceState::default(),
         }
+    }
+}
+
+/// Slim watch-only fold kept in [`watch_cache`]: retains only the fields [`show_watch`] reads, avoiding
+/// duplicating `lifecycle`, `failed`, `verdicts`, `order`/`seen`/`rounds`, `builds`, `scans`, `names`,
+/// `areas`, `unanswered`, `pace`, and `open` beside [`heads_cache`].
+struct WatchHeads {
+    generation: u64,
+    next_seq: u64,
+    passed: Strange,
+    catalog: Catalog,
+    asked_by_id: HashMap<ChangeId, Change>,
+    first_landed_by_commit: HashMap<Oid, ChangeId>,
+    bad: Bad,
+    still: crate::engine::Still,
+    reds: Reds,
+    silent: watch::SilentState,
+    last_at_ms: Option<u64>,
+    lands: crate::lands::Lands,
+    first_at_ms: Option<u64>,
+    quiet: Vec<(u64, u64)>,
+    behind_round: Option<(u64, behind::Tally, Ended)>,
+    lints: crate::lints::Lints,
+    now: crate::answered::Now,
+    left: watch::LeftState,
+    past_begun: bool,
+    past_pushes: Vec<PastPush>,
+    speed: crate::speed::SpeedState,
+}
+
+impl Default for WatchHeads {
+    fn default() -> Self {
+        Self {
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            next_seq: 1,
+            passed: Strange::new(),
+            catalog: Catalog::default(),
+            asked_by_id: HashMap::new(),
+            first_landed_by_commit: HashMap::new(),
+            bad: Bad::default(),
+            still: crate::engine::Still::default(),
+            reds: Reds::default(),
+            silent: watch::SilentState::default(),
+            last_at_ms: None,
+            lands: crate::lands::Lands::default(),
+            first_at_ms: None,
+            quiet: Vec::new(),
+            behind_round: None,
+            lints: crate::lints::Lints::default(),
+            now: crate::answered::Now::default(),
+            left: watch::LeftState::default(),
+            past_begun: false,
+            past_pushes: Vec::new(),
+            speed: crate::speed::SpeedState::default(),
+        }
+    }
+}
+
+impl WatchHeads {
+    #[allow(clippy::cast_precision_loss, reason = "milliseconds since 1970 fit")]
+    fn take(&mut self, mut entry: Entry) {
+        // Fold `left` before `Event::Through` is rewritten to `Event::Asked(through: Some)` so refusal clearance matches `watch::left`.
+        self.left.take(&entry);
+        if let Event::Through { change, commit } = &entry.event {
+            if let (Some(asked), Some(by)) = (self.asked_by_id.get(change), self.first_landed_by_commit.get(commit)) {
+                entry.event = Event::Asked(Change {
+                    through: Some(Through { change: by.clone(), commit: commit.clone() }),
+                    ..asked.clone()
+                });
+            }
+        }
+        if let Event::Asked(c) = &entry.event {
+            self.asked_by_id.insert(c.id.clone(), c.clone());
+        }
+        if let Event::Landed(l) = &entry.event {
+            self.first_landed_by_commit.entry(l.place.commit.clone()).or_insert_with(|| l.change.clone());
+        }
+        let one = std::slice::from_ref(&entry);
+        self.first_at_ms.get_or_insert(entry.at_ms);
+        if let Some(prev) = self.last_at_ms {
+            if prev > 0 && (entry.at_ms as f64 / 1000.0) - (prev as f64 / 1000.0) > WATCH_QUIET_S {
+                self.quiet.push((prev, entry.at_ms));
+            }
+        }
+        self.last_at_ms = Some(entry.at_ms);
+        if let Event::Beat { part, did, ended: Some(ended), .. } = &entry.event {
+            if part == behind::PART {
+                if let Some(t) = behind::tally(did) {
+                    self.behind_round = Some((entry.at_ms, t, *ended));
+                }
+            }
+        }
+        self.lints.read(one);
+        self.now.take(&entry);
+        if let Event::Landed(l) = &entry.event {
+            if std::mem::replace(&mut self.past_begun, true) && l.undoes.is_none() && l.change.0 == l.place.commit.as_str() {
+                let paths = l.touched.paths.iter().map(ToString::to_string).collect();
+                self.past_pushes.push(PastPush { at_ms: entry.at_ms, commit: l.place.commit.to_string(), author: l.author.clone(), paths });
+            }
+        }
+        self.bad.read(one);
+        self.still.take(&entry);
+        self.reds.read_deferred(one);
+        self.lands.take(entry.clone());
+        let asked_at_ms = match &entry.event {
+            Event::Landed(l) if l.undoes.is_none() => self
+                .lands
+                .landed
+                .last()
+                .filter(|x| x.commit == l.place.commit)
+                .and_then(|x| x.asked.as_ref().map(|(_, at)| *at)),
+            _ => None,
+        };
+        let first_red_ms = match &entry.event {
+            Event::TakenOut { because: crate::kinds::Because::Test(test), .. } => self.reds.first_red_ms(test),
+            _ => None,
+        };
+        self.speed.take(&entry, asked_at_ms, first_red_ms);
+        self.silent.take(&entry);
+    }
+
+    fn approx_bytes(&self) -> u64 {
+        std::mem::size_of::<Self>() as u64
+            + self.catalog.approx_bytes()
+            + (self.asked_by_id.capacity() * std::mem::size_of::<(ChangeId, Change)>()) as u64
+            + (self.first_landed_by_commit.capacity() * std::mem::size_of::<(Oid, ChangeId)>()) as u64
+            + self.silent.approx_bytes()
+            + self.reds.approx_bytes()
+            + self.lands.approx_bytes()
+            + (self.quiet.capacity() * std::mem::size_of::<(u64, u64)>()) as u64
+            + self.lints.approx_bytes()
+            + self.now.approx_bytes()
+            + self.left.approx_bytes()
+            + (self.past_pushes.capacity() * std::mem::size_of::<PastPush>()) as u64
+            + self.speed.approx_bytes()
     }
 }
 
@@ -118,13 +271,14 @@ impl CachedHeads {
         if let Event::Landed(l) = &entry.event {
             self.first_landed_by_commit.entry(l.place.commit.clone()).or_insert_with(|| l.change.clone());
         }
+        let had_red = !self.reds.red.is_empty() || !self.reds.clocks().red_tests().is_empty();
         let one = std::slice::from_ref(&entry);
         self.last_at_ms = Some(entry.at_ms);
         self.bad.read(one);
         self.builds.read(one);
         self.still.take(&entry);
         self.names.take(&entry);
-        self.reds.read(one);
+        self.reds.read_deferred(one);
         self.record_verdict(&entry);
         self.lands.take(entry.clone());
         self.areas.take(&entry);
@@ -132,22 +286,25 @@ impl CachedHeads {
         self.unanswered.take(&entry);
         self.scans.read(one);
         self.pace.take(&entry);
-        if matches!(
+        let in_lifecycle = matches!(
             entry.event,
             Event::Asked(_) | Event::Landed(_) | Event::Refused { .. } | Event::TakenOut { .. } | Event::Through { .. }
-        ) {
+        );
+        if in_lifecycle {
             self.lifecycle.push(entry.clone());
         }
-        if matches!(&entry.event, Event::Answered(Proof { answer: Answer::Failed, .. })) {
+        let in_failed = matches!(&entry.event, Event::Answered(Proof { answer: Answer::Failed, .. }));
+        if in_failed {
             self.failed.push(entry.clone());
         }
-        let is_unread = match &entry.event {
-            Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Landed(_) => true,
-            Event::Beat { did, .. } => crate::words::no(did).is_some(),
-            _ => false,
-        };
-        if is_unread {
-            self.unread.push(entry.clone());
+        let affects_told = in_lifecycle
+            || in_failed
+            || matches!(&entry.event, Event::Hunted { .. } | Event::Shaky { .. } | Event::Listed { .. })
+            || matches!(&entry.event, Event::Beat { did, .. } if crate::words::new_words(did).is_some())
+            || (matches!(&entry.event, Event::Answered(Proof { check: Check::Test(_), answer: Answer::Passed, .. }) | Event::PassedBatch(_))
+                && (had_red || !self.reds.clocks().red_tests().is_empty()));
+        if affects_told {
+            self.told_seq = entry.seq;
         }
         if let Some(id) = entry.event.answers() {
             self.open.remove(id);
@@ -170,6 +327,11 @@ impl CachedHeads {
             }
             Event::Beat { part, did, .. } if part == behind::PART => {
                 self.behind_beat = Some(did.clone());
+                if did == behind::OWN || did == behind::OWN_BEFORE {
+                    self.own_since.get_or_insert(entry.at_ms);
+                } else if !did.starts_with("begins") {
+                    self.own_since = None;
+                }
                 if let Some(t) = behind::tally(did) {
                     let whole = t.whole();
                     self.rounds.insert(t.head, whole);
@@ -231,6 +393,7 @@ impl CachedHeads {
         let own_tests = kept.map_or_else(|| self.behind_beat.as_deref() == Some(behind::OWN), |k| k.project.tests_behind == TestsBehind::Own);
         if own_tests {
             out.push(behind::OWN.to_string());
+            out.extend(self.own_since.map(|at| format!("its tests are its own since {}, for {} h now", fleetd_infra::time::epoch_ts((at / 1000) as i64), now_ms.saturating_sub(at) / 3_600_000)));
         }
         out.extend(kept.filter(|k| k.project.tests_behind == TestsBehind::Engine).map(|k| match k.engine.out.tests_at.as_slice() {
             [] => "tests_at: not said, so a change that brings its own red test is only named".to_string(),
@@ -299,9 +462,38 @@ impl CachedHeads {
             + (self.seen.capacity() * std::mem::size_of::<Oid>()) as u64
             + (self.rounds.len() * std::mem::size_of::<(Oid, bool)>()) as u64
             + (self.lifecycle.capacity() * std::mem::size_of::<Entry>()) as u64
-            + (self.unread.capacity() * std::mem::size_of::<Entry>()) as u64
+            + (self.failed.capacity() * std::mem::size_of::<Entry>()) as u64
             + self.pace.approx_bytes()
     }
+}
+
+trait FoldDelta {
+    fn next_seq(&self) -> u64;
+    fn bump_seq(&mut self);
+    fn catalog_mut(&mut self) -> &mut Catalog;
+    fn catalog_and_passed_mut(&mut self) -> (&mut Catalog, &mut Strange);
+    fn note_strange(&mut self, _seq: u64) {}
+    fn take_entry(&mut self, entry: Entry);
+    fn flush_reds(&mut self);
+}
+
+impl FoldDelta for CachedHeads {
+    fn next_seq(&self) -> u64 { self.next_seq }
+    fn bump_seq(&mut self) { self.next_seq += 1; }
+    fn catalog_mut(&mut self) -> &mut Catalog { &mut self.catalog }
+    fn catalog_and_passed_mut(&mut self) -> (&mut Catalog, &mut Strange) { (&mut self.catalog, &mut self.passed) }
+    fn note_strange(&mut self, seq: u64) { self.told_seq = seq; }
+    fn take_entry(&mut self, entry: Entry) { self.take(entry); }
+    fn flush_reds(&mut self) { self.reds.flush(); }
+}
+
+impl FoldDelta for WatchHeads {
+    fn next_seq(&self) -> u64 { self.next_seq }
+    fn bump_seq(&mut self) { self.next_seq += 1; }
+    fn catalog_mut(&mut self) -> &mut Catalog { &mut self.catalog }
+    fn catalog_and_passed_mut(&mut self) -> (&mut Catalog, &mut Strange) { (&mut self.catalog, &mut self.passed) }
+    fn take_entry(&mut self, entry: Entry) { self.take(entry); }
+    fn flush_reds(&mut self) { self.reds.flush(); }
 }
 
 fn heads_cache() -> &'static IncrementalCache<CachedHeads> {
@@ -309,7 +501,13 @@ fn heads_cache() -> &'static IncrementalCache<CachedHeads> {
     CACHE.get_or_init(|| IncrementalCache::new(HEADS_CACHE_CAP, "land.heads.cache", "heads.rs:HEADS_CACHE", "heads.rs:HEADS_CACHE_CAP", CachedHeads::approx_bytes))
 }
 
-fn scan_delta(path: &Path, file: &mut File, read_to: &mut u64, state: &mut CachedHeads) -> Result<(), Fault> {
+/// Land-watch's own slim reading of the same logs. A reading is held while it is filled, and the watch waits for no reader.
+fn watch_cache() -> &'static IncrementalCache<WatchHeads> {
+    static CACHE: OnceLock<IncrementalCache<WatchHeads>> = OnceLock::new();
+    CACHE.get_or_init(|| IncrementalCache::new(HEADS_CACHE_CAP, "land.heads.watch", "heads.rs:WATCH_CACHE", "heads.rs:HEADS_CACHE_CAP", WatchHeads::approx_bytes))
+}
+
+fn scan_delta<S: FoldDelta>(path: &Path, file: &mut File, read_to: &mut u64, state: &mut S) -> Result<(), Fault> {
     let fault = |e: String| Fault(format!("{}: {e}", path.display()));
     file.seek(SeekFrom::Start(*read_to)).map_err(|e| fault(e.to_string()))?;
     let mut from = BufReader::with_capacity(log::SCAN_BUF_BYTES, file);
@@ -320,23 +518,32 @@ fn scan_delta(path: &Path, file: &mut File, read_to: &mut u64, state: &mut Cache
         if line.last() != Some(&b'\n') {
             break;
         }
-        let n = state.next_seq;
-        let (seq, entry) = match log::whole(&line, &state.catalog, &mut |kind| log::pass(&mut state.passed, kind)) {
+        let n = state.next_seq();
+        let mut saw_strange = false;
+        let (catalog, passed) = state.catalog_and_passed_mut();
+        let (seq, entry) = match log::whole(&line, catalog, &mut |kind| {
+            saw_strange = true;
+            log::pass(passed, kind)
+        }) {
             Err(_) if line.contains(&0) && log::in_one_write(&mut from) => break,
             read => read.map_err(|e| fault(format!("line {n}: {e}")))?,
         };
         if seq != n {
             return Err(fault(format!("line {n} holds entry {seq}")));
         }
+        if saw_strange {
+            state.note_strange(seq);
+        }
         if let Some(entry) = entry {
             if let Event::Listed { reads, gone, .. } = &entry.event {
-                state.catalog.observe_listed(reads, gone);
+                state.catalog_mut().observe_listed(reads, gone);
             }
-            state.take(entry);
+            state.take_entry(entry);
         }
-        state.next_seq += 1;
+        state.bump_seq();
         *read_to += read as u64;
     }
+    state.flush_reds();
     Ok(())
 }
 
@@ -366,28 +573,13 @@ pub fn say(from: &Path, now_ms: u64) -> Result<Vec<String>, Fault> {
         for e in rows {
             state.take(e);
         }
+        state.reds.flush();
         return Ok(state.format(&log, kept.as_ref(), now_ms, strange));
     }
     heads_cache().read(
         &log,
         |file, read_to, state| scan_delta(&log, file, read_to, state),
         |state| state.format(&log, kept.as_ref(), now_ms, None),
-    )
-}
-
-pub fn late_and_silent(log: &Path, now_ms: u64, limit_ms: u64) -> Result<(Vec<String>, Vec<watch::Silent>), Fault> {
-    if log.extension().is_some_and(|x| x == "zst") {
-        let (rows, _) = log::look(log)?;
-        let mut state = CachedHeads::default();
-        for e in rows {
-            state.take(e);
-        }
-        return Ok((late_from(&state.bad, &state.reds, now_ms), state.silent.lines(state.reds.clocks(), now_ms, limit_ms)));
-    }
-    heads_cache().read(
-        log,
-        |file, read_to, state| scan_delta(log, file, read_to, state),
-        |state| (late_from(&state.bad, &state.reds, now_ms), state.silent.lines(state.reds.clocks(), now_ms, limit_ms)),
     )
 }
 
@@ -406,6 +598,7 @@ fn folded(log: &Path) -> Result<CachedHeads, Fault> {
     for e in rows {
         state.take(e);
     }
+    state.reds.flush();
     if let Some(said) = log::say(&state.passed) {
         return Err(Fault(format!("{}: {said}", log.display())));
     }
@@ -493,39 +686,240 @@ pub struct Told {
     pub strange: Option<String>,
 }
 
-/// Whoever tells the reds of a log takes them from the one reading the process keeps ([`heads_cache`]). None where the next
-/// entry is still `seen`.
+/// Whoever tells the reds of a log takes them from the one reading the process keeps ([`heads_cache`]). None where
+/// nothing affecting `open`, `rows`, or `strange` has been appended since `seen`.
 pub fn told(log: &Path, seen: Option<u64>) -> Result<Option<Told>, Fault> {
     heads_cache().read(
         log,
         |file, read_to, state| scan_delta(log, file, read_to, state),
         |state| {
-            (seen != Some(state.next_seq)).then(|| {
+            (seen != Some(state.told_seq)).then(|| {
                 let mut rows: Vec<Entry> = state.lifecycle.iter().chain(&state.failed).cloned().collect();
                 rows.sort_by_key(|e| e.seq);
-                Told { open: state.reds.open(), rows, next_seq: state.next_seq, strange: log::say(&state.passed) }
+                Told { open: state.reds.open(), rows, next_seq: state.told_seq, strange: log::say(&state.passed) }
             })
         },
     )
 }
 
-/// Reads unread-book entries (`Reading`, `ReadingOver`, `ReadAfter`, `Read`, `Landed`) from `log`
-/// through the shared [`heads_cache`], failing closed on unknown event kinds.
-pub(crate) fn unread_entries(log: &Path) -> Result<Vec<Entry>, Fault> {
-    if log.extension().is_some_and(|x| x == "zst") {
-        return Ok(log::read(log)?
-            .into_iter()
-            .filter(|e| matches!(e.event, Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Landed(_)))
-            .collect());
-    }
-    heads_cache().read(
+/// The reds of a log as a watch shows them.
+#[derive(Debug, Default)]
+pub struct Shown {
+    pub open: Vec<OpenRed>,
+    /// Every red that is over: from when to when.
+    pub mended: Vec<(u64, u64)>,
+    /// [`Reds::judged`]: the commits a test gave its answer on.
+    pub judged: BTreeSet<Oid>,
+    /// [`Reds::shaky`].
+    pub shaky: Vec<(TestId, Oid, u64)>,
+}
+
+/// Full watch state of one landing log, as land-watch holds it between looks.
+#[derive(Debug, Default)]
+pub struct WatchShown {
+    pub beats: crate::engine::Still,
+    pub reds: Shown,
+    pub red_lint: Option<crate::lints::RedOwned>,
+    pub landed: Vec<crate::lands::Land>,
+    pub waits: Vec<(String, u64)>,
+    pub past: Vec<PastPush>,
+    pub from: Option<u64>,
+    pub to: u64,
+    pub quiet: Vec<(u64, u64)>,
+    pub head_commit: Option<Oid>,
+    pub head_stand: Option<crate::answered::Stand>,
+    pub round: Option<(u64, behind::Tally, Ended)>,
+    pub strange: Option<String>,
+    pub left: Vec<(u64, Change, Refusal)>,
+    pub speed: crate::speed::SpeedSamples,
+    generation: u64,
+    next_seq: u64,
+}
+
+/// Brings `shown` up to date from [`watch_cache`], reading only delta bytes
+/// (0 bytes when another pass already scanned the log) and skipping snapshot clones when neither
+/// generation nor `next_seq` moved. When `owes_due` is true or the log was newly loaded/replaced,
+/// returns `(late, silent)` for `now_ms` and `red_lies_ms` inside the same cache read.
+#[allow(clippy::type_complexity)]
+pub fn show_watch(
+    log: &Path,
+    shown: &mut WatchShown,
+    now_ms: u64,
+    owes_due: bool,
+    red_lies_ms: u64,
+    left_after_ms: Option<u64>,
+) -> Result<Option<(Vec<String>, Vec<watch::Silent>)>, Fault> {
+    watch_cache().read(
         log,
         |file, read_to, state| scan_delta(log, file, read_to, state),
         |state| {
-            if let Some(said) = log::say(&state.passed) {
-                return Err(Fault(format!("{}: {said}", log.display())));
+            let anew = shown.generation != state.generation;
+            if anew || shown.next_seq != state.next_seq {
+                let shaky = state.reds.shaky().map(|(t, c, at)| (t.clone(), c.clone(), at)).collect();
+                shown.beats = state.still.clone();
+                shown.reds = Shown {
+                    open: state.reds.open(),
+                    mended: state.reds.mended.clone(),
+                    judged: state.reds.judged.clone(),
+                    shaky,
+                };
+                shown.red_lint = state.lints.red_owned();
+                shown.landed = state.lands.landed.clone();
+                shown.waits = state.lands.waits().map(|(b, at)| (b.to_owned(), at)).collect();
+                shown.past = state.past_pushes.clone();
+                shown.from = state.first_at_ms;
+                shown.to = state.last_at_ms.unwrap_or(0);
+                shown.quiet = state.quiet.clone();
+                shown.head_commit = state.now.commit().cloned();
+                shown.head_stand = state.now.stand();
+                shown.round = state.behind_round.clone();
+                shown.strange = log::say(&state.passed);
+                shown.speed = state.speed.snapshot();
+                shown.generation = state.generation;
+                shown.next_seq = state.next_seq;
             }
-            Ok(state.unread.clone())
+            if let Some(after_ms) = left_after_ms {
+                shown.left = state.left.left(now_ms, after_ms);
+            }
+            (anew || owes_due).then(|| (late_from(&state.bad, &state.reds, now_ms), state.silent.lines(state.reds.clocks(), now_ms, red_lies_ms)))
+        },
+    )
+}
+
+/// The rows the unread count reads: who has a change in hand, who read what, what landed and what a reader found clean.
+#[derive(Default)]
+struct CachedUnread {
+    rows: Vec<Entry>,
+    lines: u64,
+    /// Lines that were decoded. A log is mostly lists and answers of tests, and those are passed over unread.
+    decoded: u64,
+    passed: log::Strange,
+}
+
+/// The kinds no reader of [`unread_entries`] looks at. A kind that is not here is decoded, so a new one still fails closed.
+const UNREAD_PASSES: [&str; 15] = [
+    "answered", "asked", "found", "hunted", "judged", "line", "listed", "live_may_follow", "passed_batch", "refused", "reread", "shaky",
+    "stays", "taken_out", "through",
+];
+
+fn unread_cache() -> &'static IncrementalCache<CachedUnread> {
+    static CACHE: OnceLock<IncrementalCache<CachedUnread>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        IncrementalCache::new(HEADS_CACHE_CAP, "land.heads.unread", "heads.rs:UNREAD_CACHE", "heads.rs:HEADS_CACHE_CAP", |s| {
+            (std::mem::size_of::<CachedUnread>() + s.rows.capacity() * std::mem::size_of::<Entry>()) as u64
+        })
+    })
+}
+
+/// A line's number and the name of its event's kind, from its first bytes, without decoding it.
+fn head_of(line: &[u8]) -> Option<(u64, &str)> {
+    let rest = line.strip_prefix(b"{\"seq\":")?;
+    let seq = std::str::from_utf8(rest.split(|b| !b.is_ascii_digit()).next()?).ok()?.parse().ok()?;
+    let head = &line[..line.len().min(96)];
+    let needle = b"\"event\":{\"";
+    let from = head.windows(needle.len()).position(|w| w == needle)? + needle.len();
+    let kind = head[from..].split(|b| *b == b'"').next()?;
+    Some((seq, std::str::from_utf8(kind).ok()?))
+}
+
+/// A landing without the names of the tests chosen for it: they are most of the row and in its short form cannot be read
+/// without the log's lists.
+fn landed_of(line: &[u8]) -> Result<(u64, Option<Entry>), String> {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        seq: u64,
+        at_ms: u64,
+        event: Kind,
+    }
+    #[derive(serde::Deserialize)]
+    struct Kind {
+        landed: Bare,
+    }
+    #[derive(serde::Deserialize)]
+    struct Bare {
+        change: ChangeId,
+        author: String,
+        place: crate::kinds::Place,
+        touched: crate::kinds::Touched,
+        asked_at_ms: u64,
+        #[serde(default)]
+        undoes: Option<ChangeId>,
+        #[serde(default)]
+        unread: bool,
+    }
+    let Line { seq, at_ms, event: Kind { landed: l } } = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+    let landed = crate::kinds::Landed {
+        change: l.change,
+        author: l.author,
+        place: l.place,
+        touched: l.touched,
+        chosen: Vec::new(),
+        asked_at_ms: l.asked_at_ms,
+        waited: Vec::new(),
+        undoes: l.undoes,
+        unread: l.unread,
+        none_owed: None,
+    };
+    Ok((seq, Some(Entry::new(seq, at_ms, Event::Landed(landed)))))
+}
+
+fn wanted_unread(event: &Event) -> bool {
+    match event {
+        Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Landed(_) => true,
+        Event::Beat { did, .. } => crate::words::no(did).is_some(),
+        _ => false,
+    }
+}
+
+fn scan_unread(path: &Path, file: &mut File, read_to: &mut u64, state: &mut CachedUnread) -> Result<(), Fault> {
+    let fault = |e: String| Fault(format!("{}: {e}", path.display()));
+    file.seek(SeekFrom::Start(*read_to)).map_err(|e| fault(e.to_string()))?;
+    let mut from = BufReader::with_capacity(log::SCAN_BUF_BYTES, file);
+    let (mut line, none) = (Vec::new(), log::Catalog::default());
+    loop {
+        line.clear();
+        let read = from.read_until(b'\n', &mut line).map_err(|e| fault(e.to_string()))?;
+        if line.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        let n = state.lines + 1;
+        let head = head_of(&line).filter(|_| !line.contains(&0));
+        let (seq, entry) = match head {
+            Some((seq, kind)) if UNREAD_PASSES.contains(&kind) => (seq, None),
+            _ => {
+                state.decoded += 1;
+                let decoded = match head {
+                    Some((_, "landed")) => landed_of(&line),
+                    _ => log::whole(&line, &none, &mut |kind| log::pass(&mut state.passed, kind)),
+                };
+                match decoded {
+                    Err(_) if line.contains(&0) && log::in_one_write(&mut from) => return Ok(()),
+                    decoded => decoded.map_err(|e| fault(format!("line {n}: {e}")))?,
+                }
+            }
+        };
+        if seq != n {
+            return Err(fault(format!("line {n} holds entry {seq}")));
+        }
+        state.rows.extend(entry.filter(|e| wanted_unread(&e.event)));
+        state.lines = n;
+        *read_to += read as u64;
+    }
+}
+
+/// The unread count's entries of `log` (`Reading`, `ReadingOver`, `ReadAfter`, `Read`, `Landed`, a clean word in a beat),
+/// failing closed on unknown event kinds. Its own reading of the log, not [`heads_cache`]: whoever counts holds up nobody
+/// who reads the heads, and decodes only what it counts.
+pub(crate) fn unread_entries(log: &Path) -> Result<Vec<Entry>, Fault> {
+    if log.extension().is_some_and(|x| x == "zst") {
+        return Ok(log::read(log)?.into_iter().filter(|e| wanted_unread(&e.event)).collect());
+    }
+    unread_cache().read(
+        log,
+        |file, read_to, state| scan_unread(log, file, read_to, state),
+        |state| match log::say(&state.passed) {
+            Some(said) => Err(Fault(format!("{}: {said}", log.display()))),
+            None => Ok(state.rows.clone()),
         },
     )?
 }
@@ -559,7 +953,7 @@ pub struct OpenRed {
     pub guilty: Option<ChangeId>,
     /// What kept that hunt from taking a change out.
     pub kept_by: Option<String>,
-    /// Failed answers on the newest head it is red on: the second, with no pass since, is a red confirmed.
+    /// Failed answers with no pass since ([crate::clocks::Clock::red_fails]): the second is a red confirmed.
     pub fails: u32,
 }
 
@@ -586,6 +980,9 @@ pub struct Reds {
     judged: BTreeSet<Oid>,
     /// When a test that is red now went red.
     red: BTreeMap<TestId, u64>,
+    /// Most recent first-red onset per test (retained across an immediately preceding revert `Landed` so `TakenOut` still reads it).
+    last_first_red: BTreeMap<TestId, u64>,
+    /// Every red that is over: from when to when.
     mended: Vec<(u64, u64)>,
     /// Each time a red ended with no cause found: the test passed when it was asked, on a commit it also failed on.
     causeless: Vec<(TestId, u64)>,
@@ -597,8 +994,17 @@ pub struct Reds {
 
 impl Reds {
     pub fn read(&mut self, rows: &[Entry]) {
+        self.read_deferred(rows);
+        self.flush();
+    }
+
+    pub(crate) fn flush(&mut self) {
+        self.clocks.flush();
+    }
+
+    pub(crate) fn read_deferred(&mut self, rows: &[Entry]) {
         for e in rows {
-            self.clocks.read(std::slice::from_ref(e));
+            self.clocks.read_deferred(std::slice::from_ref(e));
             match &e.event {
                 Event::Hunted { test, first_red, end, guilty, why } => {
                     // Green once and still open is not over.
@@ -645,8 +1051,10 @@ impl Reds {
                     if let Event::Landed(l) = &e.event {
                         self.landed.push((e.seq, l.place.commit.clone(), l.change.clone()));
                     }
-                    let all: Vec<TestId> = self.clocks.all().filter(|(t, c)| c.first_red().is_some() != self.red.contains_key(*t)).map(|(t, _)| t.clone()).collect();
-                    self.turned(&all, e.at_ms);
+                    let red_now = self.clocks.red_tests();
+                    let mut changed: Vec<TestId> = red_now.iter().filter(|t| !self.red.contains_key(*t)).cloned().collect();
+                    changed.extend(self.red.keys().filter(|t| !red_now.contains(*t)).cloned());
+                    self.turned(&changed, e.at_ms);
                 }
                 _ => {}
             }
@@ -670,6 +1078,7 @@ impl Reds {
                 }
                 self.green_again.push((test.clone(), at_ms, self.landed[green].1.clone(), lanes));
             }
+            _ if on.is_some_and(|words| words.contains(ONE_RED)) => {}
             _ => self.causeless.push((test.clone(), at_ms)),
         }
     }
@@ -678,11 +1087,18 @@ impl Reds {
     fn turned(&mut self, tests: &[TestId], at_ms: u64) {
         for test in tests {
             match (self.clocks.of(test).and_then(|c| c.first_red()), self.red.contains_key(test)) {
-                (Some(red), false) => drop(self.red.insert(test.clone(), red.at_ms)),
+                (Some(red), false) => {
+                    self.red.insert(test.clone(), red.at_ms);
+                    self.last_first_red.insert(test.clone(), red.at_ms);
+                }
                 (None, true) => self.mended.extend(self.red.remove(test).map(|since| (since, at_ms))),
                 _ => {}
             }
         }
+    }
+
+    pub(crate) fn first_red_ms(&self, test: &TestId) -> Option<u64> {
+        self.red.get(test).copied().or_else(|| self.last_first_red.get(test).copied())
     }
 
     /// The tests that were red and green on one commit: that commit, and when that was found.
@@ -715,11 +1131,6 @@ impl Reds {
         newest
     }
 
-    /// Every red that is over: from when to when.
-    pub fn mended(&self) -> &[(u64, u64)] {
-        &self.mended
-    }
-
     pub(crate) fn clocks(&self) -> &Clocks {
         &self.clocks
     }
@@ -732,40 +1143,85 @@ impl Reds {
             + self.landed.capacity() * std::mem::size_of::<(u64, Oid, ChangeId)>()
             + self.judged.len() * std::mem::size_of::<Oid>()
             + self.red.len() * std::mem::size_of::<(TestId, u64)>()
+            + self.last_first_red.len() * std::mem::size_of::<(TestId, u64)>()
             + self.mended.capacity() * std::mem::size_of::<(u64, u64)>()) as u64
     }
 
     pub fn open(&self) -> Vec<OpenRed> {
-        let open = self.clocks.all().filter_map(|(test, clock)| {
-            let red = clock.first_red()?;
-            let green = clock.last_green.as_ref();
-            let from = clock.from().map_or(0, |g| g.head);
-            let of = (test.clone(), red.commit.clone());
-            // A hunt asks older heads too, and so finds that the red it began with is older: its end is this red's end. Green
-            // since then, and the first red stands behind the head it hunted from: that is another red.
-            let same = |c: &Oid| *c == red.commit || self.landed.iter().any(|(seq, commit, _)| commit == c && *seq >= red.head);
-            let end = self.ends.iter().filter(|((t, c), _)| t == test && same(c)).max_by_key(|(_, (_, at_ms))| *at_ms);
-            Some(OpenRed {
-                test: test.clone(),
-                first_red: red.commit.clone(),
-                since_ms: red.at_ms,
-                last_green: green.map(|g| g.commit.clone()),
-                suspects: self.landed.iter().filter(|(seq, ..)| *seq > from && *seq <= red.head).map(|(.., c)| c.clone()).collect(),
-                job: self.jobs.get(&of).cloned().unwrap_or_default(),
-                ended: end.map(|(_, ended)| *ended),
-                guilty: end.and_then(|(of, _)| self.guilty.get(of).cloned()),
-                kept_by: end.and_then(|(of, _)| self.kept_by.get(of).cloned()),
-                fails: clock.red_fails(),
+        let mut red_ids: Vec<&TestId> = self.clocks.red_tests().iter().collect();
+        red_ids.sort();
+        red_ids
+            .into_iter()
+            .filter_map(|test| {
+                let clock = self.clocks.of(test)?;
+                let red = clock.first_red()?;
+                let green = clock.last_green.as_ref();
+                let from = clock.from().map_or(0, |g| g.head);
+                let of = (test.clone(), red.commit.clone());
+                // A hunt asks older heads too, and so finds that the red it began with is older: its end is this red's end. Green
+                // since then, and the first red stands behind the head it hunted from: that is another red.
+                let same = |c: &Oid| *c == red.commit || self.landed.iter().any(|(seq, commit, _)| commit == c && *seq >= red.head);
+                let end = self.ends.iter().filter(|((t, c), _)| t == test && same(c)).max_by_key(|(_, (_, at_ms))| *at_ms);
+                Some(OpenRed {
+                    test: test.clone(),
+                    first_red: red.commit.clone(),
+                    since_ms: red.at_ms,
+                    last_green: green.map(|g| g.commit.clone()),
+                    suspects: self.landed.iter().filter(|(seq, ..)| *seq > from && *seq <= red.head).map(|(.., c)| c.clone()).collect(),
+                    job: self.jobs.get(&of).cloned().unwrap_or_default(),
+                    ended: end.map(|(_, ended)| *ended),
+                    guilty: end.and_then(|(of, _)| self.guilty.get(of).cloned()),
+                    kept_by: end.and_then(|(of, _)| self.kept_by.get(of).cloned()),
+                    fails: clock.red_fails(),
+                })
             })
-        });
-        open.collect()
+            .collect()
     }
 }
 
 /// The one line a red's own job says is wrong, its numbers folded so two reds of one cause read as one. None: its words are
-/// not to be had there, or they name no single cause.
-pub fn red_says(words: &str, test: &TestId) -> Option<String> {
-    crate::said::common(crate::said::reasons(words, test)).map(|reason| reason.line)
+/// not to be had there, or they name no single cause. `green`: what [greens] has of that test.
+pub fn red_says(words: &str, green: &Green, test: &TestId) -> Option<String> {
+    crate::said::common(crate::said::reasons(words, green, test)).map(|reason| reason.line)
+}
+
+/// What each of these tests' newest job printed in which the test passed and nothing failed: what is said there is said when
+/// nothing is wrong. A job with a red of another test is none, for the same fault may stand in it. One look at the log and
+/// one at each job, however many tests ask. A test without such a job is left out.
+pub fn greens(rows: &[Entry], tests: &BTreeSet<TestId>, words: &dyn Fn(&Proof) -> Option<String>) -> HashMap<TestId, Arc<Green>> {
+    if tests.is_empty() {
+        return HashMap::new();
+    }
+    let red: HashSet<&str> = rows.iter().filter_map(|e| if let Event::Answered(p) = &e.event { (p.answer == Answer::Failed).then_some(p.job.as_str()) } else { None }).collect();
+    let clean = |job: &str| !job.is_empty() && !red.contains(job);
+    let mut newest: HashMap<&TestId, Proof> = HashMap::new();
+    for e in rows.iter().rev() {
+        if newest.len() == tests.len() {
+            break;
+        }
+        match &e.event {
+            Event::Answered(p) if p.answer == Answer::Passed && clean(&p.job) => {
+                if let Check::Test(t) = &p.check {
+                    if let Some(t) = tests.get(t) {
+                        newest.entry(t).or_insert_with(|| p.clone());
+                    }
+                }
+            }
+            Event::PassedBatch(b) if clean(&b.job) => {
+                for t in b.tests.iter().filter_map(|item| tests.get(&item.test)) {
+                    if !newest.contains_key(t) {
+                        newest.extend(b.proofs().find(|p| matches!(&p.check, Check::Test(own) if own == t)).map(|p| (t, p)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut printed: HashMap<String, Option<Arc<Green>>> = HashMap::new();
+    newest
+        .into_iter()
+        .filter_map(|(t, p)| Some((t.clone(), printed.entry(p.job.clone()).or_insert_with(|| words(&p).map(|w| Arc::new(Green::of(&w)))).clone()?)))
+        .collect()
 }
 
 /// Up to `few` of these landed changes whose files the folded failure `line` names, the likeliest by the names their changed
@@ -928,6 +1384,7 @@ mod tests {
                 waited: Vec::new(),
                 undoes: None,
                 unread: false,
+                none_owed: None,
             }));
             writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
         };
@@ -1030,7 +1487,7 @@ mod tests {
             let mut f = std::fs::File::create(&log_path).unwrap();
             let seed = [
                 Entry::new(1, 1000, Event::Listed { place: place(c1, c0), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
-                Entry::new(2, 1001, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "a".into(), place: place(c1, c0), touched: Touched::default(), chosen: vec![t1.clone()], asked_at_ms: 900, waited: vec![], undoes: None, unread: false })),
+                Entry::new(2, 1001, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "a".into(), place: place(c1, c0), touched: Touched::default(), chosen: vec![t1.clone()], asked_at_ms: 900, waited: vec![], undoes: None, unread: false, none_owed: None })),
                 Entry::new(3, 1002, Event::Answered(Proof { check: Check::Test(t1.clone()), place: place(c1, c0), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j1".into(), started_ms: 1001, ended_ms: 1002, core_ms: 10 })),
             ];
             for e in &seed {
@@ -1044,7 +1501,7 @@ mod tests {
             log.append_all(
                 2000,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "b".into(), place: place(c2, c1), touched: Touched::default(), chosen: vec![t1.clone(), t2.clone()], asked_at_ms: 1900, waited: vec![], undoes: None, unread: false }),
+                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "b".into(), place: place(c2, c1), touched: Touched::default(), chosen: vec![t1.clone(), t2.clone()], asked_at_ms: 1900, waited: vec![], undoes: None, unread: false, none_owed: None }),
                     Event::PassedBatch(PassedBatch {
                         place: place(c2, c1),
                         runner: "box".into(),
@@ -1106,7 +1563,7 @@ mod tests {
         )
         .unwrap();
         let words = "crate: fleetd-front\n---- refusals_teach_live_commands::every_command_a_commit_refusal_teaches_is_one_its_verb_accepts stdout ----\n\nthread 'refusals_teach_live_commands::every_command_a_commit_refusal_teaches_is_one_its_verb_accepts' (17118) panicked at crates/fleetd-front/tests/refusals_teach_live_commands.rs:194:5:\na refusal teaches a command its verb refuses:\n/tmp/fab-sccache/src/rust/crates/fleetd-front/../../../rust/crates/fleetd-gates/src/commitguard/hooks.rs: `fab work install-guard --apply here, then $fab_way`: exit Some(2): fab work install-guard: here, is not a word of this verb, REFUSED rather than dropped\n\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\ntest result: FAILED. 13 passed; 1 failed\n";
-        let line = red_says(words, &test).expect("the red says its line");
+        let line = red_says(words, &Green::default(), &test).expect("the red says its line");
         assert!(line.contains("a refusal teaches a command its verb refuses:") && line.contains("commitguard/hooks.rs"), "{line}");
         assert!(line.chars().count() <= crate::said::MAX_LINE_CHARS, "{line}");
         // Six suspects landed since the last green; only one touched the file the line below names, and every diff
@@ -1123,6 +1580,7 @@ mod tests {
             waited: vec![],
             undoes: None,
             unread: false,
+            none_owed: None,
         };
         let suspects = vec![
             suspect("lane/one", 1, "rust/crates/fleetd-land/src/one.rs"),
@@ -1172,6 +1630,7 @@ mod tests {
                 waited: vec![],
                 undoes: None,
                 unread: false,
+                none_owed: None,
             }))
         };
         let beat = |seq: u64, at: u64, did: String| {
@@ -1228,10 +1687,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: warming heads::say then reading unread_log_entries and pace::Reader must share one incremental log scan instead of rescanning the entire multi-MB landing log three times.
+    /// danger: stuck: warming heads::say then reading pace::Reader must share one incremental log scan instead of rescanning the entire multi-MB landing log twice.
     #[test]
     #[cfg(target_os = "linux")]
-    fn shared_heads_cache_serves_unread_and_pace_without_rescanning_log() {
+    fn shared_heads_cache_serves_pace_without_rescanning_log() {
         use std::io::Write as _;
         let log_dir = std::env::temp_dir().join(format!(
             "fleetd-land-shared-cache-{}-{}",
@@ -1272,6 +1731,7 @@ mod tests {
                 waited: vec![],
                 undoes: None,
                 unread: false,
+                none_owed: None,
             }));
             writeln!(f, "{}", serde_json::to_string(&ask).unwrap()).unwrap();
             writeln!(f, "{}", serde_json::to_string(&landed).unwrap()).unwrap();
@@ -1295,16 +1755,200 @@ mod tests {
         assert!(said.first().is_some_and(|l| l.contains("1 landed")), "{said:?}");
 
         let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
-        let unread_rows = crate::unread_book::unread_log_entries(&log_path).unwrap();
         let pace = crate::pace::Reader::default().read(&log_path, query_ms).unwrap();
         let delta = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
-        assert_eq!(unread_rows.len(), 1, "unread_log_entries must see the Landed row");
         assert_eq!(pace.landed_1h, 1, "pace::Reader must see the Landed row");
         assert!(
             delta < 65_536,
-            "unread_log_entries + pace::Reader read {delta} B after heads::say warmed {file_len} B log (expected < 64 KiB shared cache)"
+            "pace::Reader read {delta} B after heads::say warmed {file_len} B log (expected < 64 KiB shared cache)"
         );
 
         let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    /// A log in a new folder of its own.
+    fn scratch(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("fleetd-land-heads-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("p.jsonl");
+        (dir, log)
+    }
+
+    /// Rows of the kinds and numbers of a real log of 107,800, short ones: answers most of all, then batches, landings, lists.
+    fn a_long_log(path: &Path) -> u64 {
+        use std::io::Write as _;
+        // The number first, as the writer of a log puts it: a map would sort it last.
+        #[derive(serde::Serialize)]
+        struct Line {
+            seq: u64,
+            at_ms: u64,
+            event: serde_json::Value,
+        }
+        let oid = |n: u64| format!("{n:040x}");
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut landed = 0u64;
+        for i in 0..107_800u64 {
+            let event = if i % 46 == 0 {
+                landed += 1;
+                // The names of the chosen tests are references into lists, as the short form writes them.
+                let place = serde_json::json!({"commit": oid(i + 2), "tree": oid(i + 3), "parent": oid(i + 1)});
+                serde_json::json!({"landed": {"change": format!("c{i}"), "author": "ann", "place": place, "touched": crate::kinds::Touched::default(), "chosen": [1, 2, 3], "asked_at_ms": 1}})
+            } else if i % 23 == 0 {
+                serde_json::json!({"passed_batch": {"of": "not decoded"}})
+            } else if i % 455 == 0 {
+                serde_json::json!({"listed": {"reads": "not decoded"}})
+            } else {
+                serde_json::json!({"answered": {"check": "not decoded"}})
+            };
+            writeln!(f, "{}", serde_json::to_string(&Line { seq: i + 1, at_ms: i + 1, event }).unwrap()).unwrap();
+        }
+        f.flush().unwrap();
+        landed
+    }
+
+    fn decoded(log: &Path) -> u64 {
+        unread_cache().read(log, |_, _, _| Ok(()), |state| state.decoded).unwrap()
+    }
+
+    // danger: stuck: one count decoded every list and answer of a 509 MB log, held the reading the whole fleet shares for
+    // half a minute, and the pages, the alarms' look and the door stood behind it
+    #[test]
+    fn a_count_decodes_only_the_rows_it_counts() {
+        use std::io::Write as _;
+        let (dir, path) = scratch("decodes");
+        let landed = a_long_log(&path);
+        let rows = unread_entries(&path).unwrap();
+        assert_eq!((rows.len() as u64, decoded(&path)), (landed, landed));
+        let read = Entry::new(107_801, 9, Event::Read { tip: Oid::try_from("a".repeat(40)).unwrap(), by: "bob".into(), family: "b".into() });
+        writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{}", serde_json::to_string(&read).unwrap()).unwrap();
+        assert_eq!((unread_entries(&path).unwrap().len() as u64, decoded(&path)), (landed + 1, landed + 1), "a second count reads what is new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: stuck: land-watch shared one reading with whoever filled it, and its look stood still with a count
+    #[test]
+    fn the_watch_waits_for_no_reader() {
+        let (dir, path) = scratch("watch");
+        log::Log::append(&log::Rows::open(&path).unwrap(), 1, Event::Beat { part: "behind".into(), round: 1, did: "begins".into(), ended: None }).unwrap();
+        // A reader holds the shared reading for as long as its closure runs.
+        with_lifecycle(&path, false, |_| {
+            let (done, waited) = std::sync::mpsc::channel();
+            let log = path.clone();
+            std::thread::spawn(move || done.send(show_watch(&log, &mut WatchShown::default(), 2, true, 1, None).is_ok()));
+            assert_eq!(waited.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "the watch stood behind a reader");
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: hundreds of reds of one job each read the whole log and fetch that job's output anew, and the round waits
+    #[test]
+    fn the_green_run_of_many_tests_is_read_once_and_holds_no_red() {
+        let log = log::Rows::default();
+        let id = |name: &str| TestId::try_from(["app", "front", name].map(String::from)).unwrap();
+        let commit = Oid::try_from("a".repeat(40)).unwrap();
+        let say = |name: &str, job: &str, answer: Answer| {
+            let place = crate::kinds::Place { commit: commit.clone(), tree: commit.clone(), parent: commit.clone() };
+            log::Log::append(&log, 1, Event::Answered(Proof { check: Check::Test(id(name)), place, answer, inputs: None, runner: "box".into(), job: job.into(), started_ms: 1, ended_ms: 2, core_ms: 1 })).unwrap();
+        };
+        for (name, job, answer) in [("a", "whole", Answer::Passed), ("b", "whole", Answer::Passed), ("a", "part", Answer::Passed), ("c", "part", Answer::Failed)] {
+            say(name, job, answer);
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let words = |p: &Proof| {
+            asked.borrow_mut().push(p.job.clone());
+            Some("the front did not start".to_owned())
+        };
+        let tests: BTreeSet<TestId> = ["a", "b", "c"].map(id).into();
+        let got = greens(&log::Log::after(&log, 0, usize::MAX).unwrap(), &tests, &words);
+        assert_eq!(*asked.borrow(), ["whole"], "the job with a red is none, and the other is read once");
+        assert!(Arc::ptr_eq(&got[&id("a")], &got[&id("b")]) && !got.contains_key(&id("c")));
+    }
+
+    #[test]
+    fn reds_that_are_one_are_counted_once_among_those_without_a_cause() {
+        let log = log::Rows::default();
+        let hunted = |name: &str, why: String| {
+            let test = TestId::try_from(["app", "front", name].map(String::from)).unwrap();
+            let first_red = Oid::try_from("a".repeat(40)).unwrap();
+            log::Log::append(&log, 1, Event::Hunted { test, first_red, end: Ending::Cured, guilty: None, why: Some(why) }).unwrap();
+        };
+        hunted("a", format!("{GREEN_ON}{}, so it was not hunted", "b".repeat(40)));
+        hunted("b", format!("{GREEN_ON}{}, so it was not hunted{ONE_RED}a", "b".repeat(40)));
+        let mut reds = Reds::default();
+        reds.read(&log::Log::after(&log, 0, usize::MAX).unwrap());
+        assert_eq!(reds.causeless(2).len(), 1);
+    }
+
+    /// danger: stuck: told() cloning and sorting all lifecycle+failed entries on every Beat append burns clock CPU every minute even when no red or lifecycle row changed.
+    #[test]
+    fn told_skips_recompute_when_only_non_red_beats_are_appended() {
+        let dir = std::env::temp_dir().join(format!("told-beats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+        let commit = Oid::try_from("a".repeat(40)).unwrap();
+        let landed = Entry::new(
+            1,
+            1_700_000_000_000,
+            Event::Landed(Landed {
+                change: ChangeId("lane/init".into()),
+                author: "author-a".into(),
+                place: crate::kinds::Place { commit: commit.clone(), tree: commit.clone(), parent: commit.clone() },
+                touched: crate::kinds::Touched { paths: Default::default(), parts: Default::default(), dangers: Default::default(), unnamed: 0 },
+                chosen: Vec::new(),
+                asked_at_ms: 1_700_000_000_000,
+                waited: Vec::new(),
+                undoes: None,
+                unread: false,
+                none_owed: None,
+            }),
+        );
+        std::fs::write(&log_path, format!("{}\n", serde_json::to_string(&landed).unwrap())).unwrap();
+
+        let first = told(&log_path, None).unwrap().expect("initial told returns Some");
+        assert_eq!(first.rows.len(), 1);
+
+        // Append 20 plain engine beats: no red, no lifecycle, no failed entry changed.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            for seq in 2..=21u64 {
+                let beat = Entry::new(seq, 1_700_000_000_000 + seq * 1000, Event::Beat { part: "engine".into(), round: seq, did: "tick".into(), ended: None });
+                writeln!(f, "{}", serde_json::to_string(&beat).unwrap()).unwrap();
+            }
+        }
+        assert!(
+            told(&log_path, Some(first.next_seq)).unwrap().is_none(),
+            "appending plain Beat rows must not force told() to clone and sort all lifecycle+failed rows"
+        );
+
+        // Appending a new Landed row MUST make told() return Some again.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            let landed2 = Entry::new(
+                22,
+                1_700_000_030_000,
+                Event::Landed(Landed {
+                    change: ChangeId("lane/next".into()),
+                    author: "author-a".into(),
+                    place: crate::kinds::Place { commit: Oid::try_from("b".repeat(40)).unwrap(), tree: commit.clone(), parent: commit },
+                    touched: crate::kinds::Touched { paths: Default::default(), parts: Default::default(), dangers: Default::default(), unnamed: 0 },
+                    chosen: Vec::new(),
+                    asked_at_ms: 1_700_000_029_000,
+                    waited: Vec::new(),
+                    undoes: None,
+                    unread: false,
+                    none_owed: None,
+                }),
+            );
+            writeln!(f, "{}", serde_json::to_string(&landed2).unwrap()).unwrap();
+        }
+        let next = told(&log_path, Some(first.next_seq)).unwrap().expect("new Landed row must invalidate told()");
+        assert_eq!(next.rows.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -539,9 +539,41 @@ pub fn link_gates_shared(rows: &mut [Arc<StoreEntry>], now: f64) {
 
 /// `_probes(e)`: the entry's own probes (id + keyword cells, + a lexicon's alias triggers; a capability's
 /// keywords only) and the ones it borrows through the gate fold, each with its generic flag. `own` alone feeds df.
+///
+/// Every project's index holds its own set of these for thousands of entries, so a set is one string and its ends, not a tree
+/// of strings.
 pub struct Probes {
-    pub own: BTreeSet<(String, bool)>,
-    gate: BTreeSet<(String, bool)>,
+    pub own: Cells,
+    gate: Cells,
+}
+
+/// Sorted probes with their generic flags, end to end in one string.
+pub struct Cells {
+    text: Box<str>,
+    ends: Box<[(u32, bool)]>,
+}
+
+impl Cells {
+    fn of(set: BTreeSet<(String, bool)>) -> Self {
+        let (mut text, mut ends) = (String::with_capacity(set.iter().map(|(p, _)| p.len()).sum()), Vec::with_capacity(set.len()));
+        for (p, generic) in set {
+            text.push_str(&p);
+            ends.push((text.len() as u32, generic));
+        }
+        Self { text: text.into_boxed_str(), ends: ends.into_boxed_slice() }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> {
+        let mut from = 0;
+        self.ends.iter().map(move |&(end, generic)| {
+            let to = end as usize;
+            (&self.text[std::mem::replace(&mut from, to)..to], generic)
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.text.len() + std::mem::size_of_val(&*self.ends)
+    }
 }
 
 impl Probes {
@@ -569,19 +601,15 @@ impl Probes {
             .filter(|k| !have.contains(k.as_str()))
             .map(flag)
             .collect();
-        Self { own, gate }
+        Self { own: Cells::of(own), gate: Cells::of(gate) }
     }
 
-    pub fn all(&self) -> impl Iterator<Item = &(String, bool)> {
+    pub fn all(&self) -> impl Iterator<Item = (&str, bool)> {
         self.own.iter().chain(self.gate.iter())
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        let set_bytes = |s: &BTreeSet<(String, bool)>| -> usize {
-            s.len() * std::mem::size_of::<(String, bool)>() * 2
-                + s.iter().map(|(p, _)| p.capacity()).sum::<usize>()
-        };
-        set_bytes(&self.own) + set_bytes(&self.gate)
+        self.own.heap_bytes() + self.gate.heap_bytes()
     }
 }
 
@@ -694,13 +722,13 @@ fn probe_hits<'p>(e: &StoreEntry, probes: &'p Probes, text: &Text) -> ProbeHits<
         if p.is_empty()
             || !text.may_hold(p)
             || (min_len > 1 && p.chars().count() < min_len)
-            || !low.contains(p.as_str())
+            || !low.contains(p)
         {
             continue;
         }
         if let Some(span) = probe_find(p, low) {
             matched.push(p);
-            spans.push((p.as_str(), span));
+            spans.push((p, span));
             if !generic {
                 specific = true;
             }
@@ -792,14 +820,14 @@ impl Lane {
         probes.shrink_to_fit();
         let mut df: HashMap<String, usize> = HashMap::new();
         for ps in &probes {
-            let own: BTreeSet<&str> = ps.own.iter().map(|(p, _)| p.as_str()).collect();
+            let own: BTreeSet<&str> = ps.own.iter().map(|(p, _)| p).collect();
             for p in own {
                 *df.entry(p.to_string()).or_insert(0) += 1;
             }
         }
         for ps in &probes {
-            for (p, _) in &ps.gate {
-                df.entry(p.clone()).or_insert(1);
+            for (p, _) in ps.gate.iter() {
+                df.entry(p.to_owned()).or_insert(1);
             }
         }
         df.shrink_to_fit();
@@ -985,14 +1013,14 @@ pub(crate) fn df_map(entries: &[StoreEntry], generic: &Generic) -> HashMap<Strin
     let mut df: HashMap<String, usize> = HashMap::new();
     let probes: Vec<Probes> = entries.iter().map(|e| Probes::of(e, generic)).collect();
     for ps in &probes {
-        let own: BTreeSet<&str> = ps.own.iter().map(|(p, _)| p.as_str()).collect();
+        let own: BTreeSet<&str> = ps.own.iter().map(|(p, _)| p).collect();
         for p in own {
             *df.entry(p.to_string()).or_insert(0) += 1;
         }
     }
     for ps in &probes {
-        for (p, _) in &ps.gate {
-            df.entry(p.clone()).or_insert(1);
+        for (p, _) in ps.gate.iter() {
+            df.entry(p.to_owned()).or_insert(1);
         }
     }
     df

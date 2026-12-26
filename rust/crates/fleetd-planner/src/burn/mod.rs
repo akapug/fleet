@@ -560,9 +560,12 @@ fn serve_read(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> Read {
         Ok(s) => s,
         Err(why) => return Read::Answer(Answer { lines: Vec::new(), notes: vec![format!("fleet burn: UNKNOWN: {why}")], rc: 1 }),
     };
-    if let Some(max) = settings.number("burn.record_max_bytes").filter(|n| *n >= 1.0) {
-        RECORD_MAX_BYTES.store(max as u64, Ordering::Relaxed);
-    }
+    RECORD_MAX_BYTES.store(
+        settings
+            .spec()
+            .int(&fleetd_infra::settings_spec::planner::BURN_RECORD_MAX_BYTES) as u64,
+        Ordering::Relaxed,
+    );
     let cfg = BurnCfg::load(&settings);
     let state_dir = call.state_root.join(".state");
     if sub == Some("certify") {

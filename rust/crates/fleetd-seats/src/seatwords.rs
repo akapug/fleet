@@ -414,7 +414,7 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         lines.push(format!("You are a TEST seat for {for_what}, ending {until}. At {until} run `fleet seat stop {seat}`; a test seat stops itself at its end."));
     }
     let claude = matches!(record.get("harness").and_then(Value::as_str), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY));
-    if claude && traits.on(role_traits::GOAL_LOOP) {
+    if claude && !crate::record::is_test_seat(record) && traits.on(role_traits::GOAL_LOOP) {
         let period = traits.get(role_traits::GOAL_PERIOD).value;
         let prompt = text_of(setting("goals.refresh_prompt")).unwrap_or_default().replace("<room>", room.as_deref().unwrap_or("main")).replace("<seat>", seat);
         lines.push(pyfmt(&text_of(setting("seats.brief_goal_refresh_step")).unwrap_or_default(), &[("goal_period", &period), ("goal_prompt", &prompt)]));
@@ -786,5 +786,27 @@ mod hardening_w3_tests {
         assert!(!asks(&worn), "a seat that wears a face is not told: {worn:?}");
         let other = brief(Some(serde_json::json!({ "d4".repeat(32): {"name": "seat-b", "face": "(o_o)"} })), "other");
         assert!(asks(&other), "another seat's face is not this seat's: {other:?}");
+    }
+
+    #[test]
+    fn test_seat_gets_no_goal_loop() {
+        let mut shipped = crate::duty::settings::shipped_defaults().clone();
+        shipped.insert(fleetd_infra::role_traits::KEY.into(), serde_json::json!(["*=goal_loop:on,goal_period:1h,reviews:on,brief:worker,offers:on,effort:high"]));
+        let setting = |key: &str| shipped.get(key).cloned();
+        let global = std::env::temp_dir().join(format!("fleetd-seats-test-goal-14838-{}", std::process::id()));
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let env = Map::new();
+        for (seat, rec) in [
+            ("standin-a", serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "test": {"for": "verify", "until": 1798185707.0}})),
+            ("standin-b", serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "title": "standin (TEST seat)"})),
+        ] {
+            let map = rec.as_object().unwrap();
+            let lines = boot_brief(&BriefInputs { seat, record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None }, false).lines;
+            assert!(!lines.iter().any(|l| l.contains("goal") || l.contains("1h")), "TEST seat {seat} must arm no goal loop: {lines:?}");
+        }
+        let real = serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "title": "worker"}).as_object().unwrap().clone();
+        let real_lines = boot_brief(&BriefInputs { seat: "real-seat", record: &real, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None }, false).lines;
+        assert!(real_lines.iter().any(|l| l.contains("1h")), "control: non-TEST seat arms goal loop: {real_lines:?}");
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

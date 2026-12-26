@@ -13,7 +13,7 @@ use fleetd_store::settings::catalog::{Catalog, shipped_fleet_json};
 use fleetd_store::settings::products::Product;
 use fleetd_store::settings::products_write::{SetOpts, WordApply, WordOp};
 use fleetd_store::settings::wordgrammar;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1269,6 +1269,7 @@ impl Cards {
         Ok((false, self.author(by, act).map_err(|e| format!("{}. {door_msg}.", author_error(&e)))?.0))
     }
 
+    #[allow(clippy::too_many_arguments)] // as `file_request` below: a card is filed with everything it is made of.
     pub fn file_decision(
         &mut self,
         title: &str,
@@ -1277,6 +1278,7 @@ impl Cards {
         asker: &str,
         refs: Vec<String>,
         source: Option<String>,
+        answers: &Map<String, Value>,
     ) -> Result<Row, String> {
         let title = check_title_context("decision", title, context)?;
         let asker = asker.trim().trim_start_matches('@');
@@ -1301,6 +1303,12 @@ impl Cards {
             "owner_pushed_ts": null, "delivered_ref": null, "last_updated": ts, "rev": 1, "revisions": [], "rev_ts": ts,
             "answering_comment_ts": null, CLAIM: null,
         }));
+        let mut row = row;
+        for (key, _) in fleetd_infra::owner_wait::CARD_ANSWERS {
+            if let Some(words) = answers.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+                row.insert(key.to_owned(), Value::from(words.to_owned()));
+            }
+        }
         self.book.append_locked(&row)
             .map_err(|why| format!("ledger unwritable ({}) — card NOT recorded: {why}", self.book.path()))?;
         Ok(row)
@@ -2264,7 +2272,7 @@ mod tests {
 
     fn deliver_decision(cards: &mut Cards, chat: &StoreChat, title: &str, asker: &str) -> String {
         let filed = cards
-            .file_decision(title, "Need review.", default_options(), asker, Vec::new(), None)
+            .file_decision(title, "Need review.", default_options(), asker, Vec::new(), None, &Map::new())
             .unwrap();
         let rid = s(&filed, "id").to_owned();
         cards.decide(&rid, "approve", "go", By::Owner("web"), Some(1)).unwrap();
@@ -2340,7 +2348,7 @@ mod tests {
             delivered_dms.push(deliver_decision(&mut cards, &chat, &format!("Ship cure {i}?"), "seat-meta"));
         }
         let _open = cards
-            .file_decision("Still waiting?", "Open card.", default_options(), "seat-meta", Vec::new(), None)
+            .file_decision("Still waiting?", "Open card.", default_options(), "seat-meta", Vec::new(), None, &Map::new())
             .unwrap();
 
         // Pad `seat-meta`'s DM lane past `chat.rows_hold_bytes` (~2.3 MiB).
@@ -2435,7 +2443,7 @@ mod tests {
         let ledger_path = root.join(DECISIONS_LEDGER);
         let mut writer = Cards::new(ledger_path.clone(), Bounds::default());
         let filed = writer
-            .file_decision("Check lock order", "Verify under lock.", default_options(), "seat-a", Vec::new(), None)
+            .file_decision("Check lock order", "Verify under lock.", default_options(), "seat-a", Vec::new(), None, &Map::new())
             .unwrap();
         let rid = s(&filed, "id").to_owned();
 
@@ -2465,7 +2473,7 @@ mod tests {
         let ledger_path = root.join(DECISIONS_LEDGER);
         let mut writer = Cards::new(ledger_path.clone(), Bounds::default());
         let filed = writer
-            .file_decision("Ship the cure?", "A write seals while a read verifies.", default_options(), "seat-a", Vec::new(), None)
+            .file_decision("Ship the cure?", "A write seals while a read verifies.", default_options(), "seat-a", Vec::new(), None, &Map::new())
             .unwrap();
         let rid = s(&filed, "id").to_owned();
 
@@ -2502,7 +2510,7 @@ mod tests {
         let ledger_path = root.join(DECISIONS_LEDGER);
         let mut writer = Cards::new(ledger_path.clone(), Bounds::default());
         writer
-            .file_decision("Ship the cure?", "The chain stays torn.", default_options(), "seat-a", Vec::new(), None)
+            .file_decision("Ship the cure?", "The chain stays torn.", default_options(), "seat-a", Vec::new(), None, &Map::new())
             .unwrap();
 
         // A chain that does not verify on ANY try — here torn for good — spends the bound and still refuses, and the
@@ -2534,7 +2542,7 @@ mod tests {
         )
         .unwrap();
         let filed = cards
-            .file_decision("Admit devin", "Admit metered family.", opts, "seat-a", Vec::new(), None)
+            .file_decision("Admit devin", "Admit metered family.", opts, "seat-a", Vec::new(), None, &Map::new())
             .unwrap();
         let rid = s(&filed, "id").to_owned();
         let ruled = cards.decide(&rid, "1", "ok", By::Owner("web"), Some(1)).unwrap();
@@ -2550,16 +2558,16 @@ mod tests {
         )
         .unwrap();
         cards
-            .file_decision("Revert devin", "Revert paid families.", rev_opts, "seat-a", Vec::new(), None)
+            .file_decision("Revert devin", "Revert paid families.", rev_opts, "seat-a", Vec::new(), None, &Map::new())
             .unwrap();
 
         // Unknown key, non-owner-only key, wrong value type, and refusal-labelled grant all refuse.
         let (_, unk_opts) = parse_body("Ctx.\n* Yes :: ok :: authorize settings revert no.such.key\n", 9).unwrap();
-        let err = cards.file_decision("Bad", "Ctx.", unk_opts, "seat-a", Vec::new(), None).unwrap_err();
+        let err = cards.file_decision("Bad", "Ctx.", unk_opts, "seat-a", Vec::new(), None, &Map::new()).unwrap_err();
         assert!(err.contains("authorize names no settings key"), "unexpected: {err}");
 
         let (_, non_owner) = parse_body("Ctx.\n* Yes :: ok :: authorize settings set owner_asks.enabled true\n", 9).unwrap();
-        let err = cards.file_decision("Bad", "Ctx.", non_owner, "seat-a", Vec::new(), None).unwrap_err();
+        let err = cards.file_decision("Bad", "Ctx.", non_owner, "seat-a", Vec::new(), None, &Map::new()).unwrap_err();
         assert!(err.contains("not an owner-only settings key"), "unexpected: {err}");
 
         let (_, bad_val) = parse_body(
@@ -2567,7 +2575,7 @@ mod tests {
             9,
         )
         .unwrap();
-        let err = cards.file_decision("Bad", "Ctx.", bad_val, "seat-a", Vec::new(), None).unwrap_err();
+        let err = cards.file_decision("Bad", "Ctx.", bad_val, "seat-a", Vec::new(), None, &Map::new()).unwrap_err();
         assert!(err.contains("the authorized value cannot ever be written"), "unexpected: {err}");
 
         let _ = std::fs::remove_dir_all(&root);
@@ -2580,7 +2588,7 @@ mod tests {
         // An option that borrows the word and carries a grant: a typed answer must not pick it.
         let options = vec![json!({"key": OWN_WORDS, "label": OWN_WORDS, "consequence": "sets it", "recommended": false,
             "authorize": {"kind": "settings", "action": "revert", "key": "seat.paid_families_allowed"}})];
-        let row = cards.file_decision("Which one?", "Pick.", options, "seat-a", Vec::new(), None).unwrap();
+        let row = cards.file_decision("Which one?", "Pick.", options, "seat-a", Vec::new(), None, &Map::new()).unwrap();
         let rid = sk(&row, "id");
         let web = || By::Owner("web");
         let Err(empty) = cards.decide(&rid, OWN_WORDS, "  ", web(), Some(1)) else { panic!("no words, no verdict") };
@@ -2623,11 +2631,11 @@ mod tests {
 
         let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
         let filed = cards
-            .file_decision("Ship cache", "Need ruling.", default_options(), "demo-lead", Vec::new(), None)
+            .file_decision("Ship cache", "Need ruling.", default_options(), "demo-lead", Vec::new(), None, &Map::new())
             .unwrap();
         let rid = s(&filed, "id").to_owned();
         let citer = cards
-            .file_decision("Follow-up", &format!("Depends on decide:{rid}."), default_options(), "demo-lead", Vec::new(), None)
+            .file_decision("Follow-up", &format!("Depends on decide:{rid}."), default_options(), "demo-lead", Vec::new(), None, &Map::new())
             .unwrap();
         let citer_id = s(&citer, "id").to_owned();
 
@@ -2642,7 +2650,7 @@ mod tests {
 
         // Unregistered asker falls back to CITATIONS_NOT_BUILT.
         let orphan = cards
-            .file_decision("Orphan", "No project.", default_options(), "unregistered-seat", Vec::new(), None)
+            .file_decision("Orphan", "No project.", default_options(), "unregistered-seat", Vec::new(), None, &Map::new())
             .unwrap();
         let oid = s(&orphan, "id").to_owned();
         let (closed_orphan, _) = cards.withdraw(&NoChat, &oid, "done", By::Seat("unregistered-seat")).unwrap();
@@ -2673,7 +2681,7 @@ mod tests {
             json!({"kind": "settings", "action": "add", "key": "judge.outward_allowed", "value": word_a})
         );
         let card_a = cards
-            .file_decision("Allow repo-a push", &ctx_a, opts_a, "seat-a", Vec::new(), None)
+            .file_decision("Allow repo-a push", &ctx_a, opts_a, "seat-a", Vec::new(), None, &Map::new())
             .expect("card A files cleanly");
         let id_a = s(&card_a, "id").to_owned();
 
@@ -2710,7 +2718,7 @@ mod tests {
         )
         .unwrap();
         let card_dup = cards
-            .file_decision("Repeat repo-a", &ctx_dup, opts_dup, "seat-a", Vec::new(), None)
+            .file_decision("Repeat repo-a", &ctx_dup, opts_dup, "seat-a", Vec::new(), None, &Map::new())
             .unwrap();
         let id_dup = s(&card_dup, "id").to_owned();
         let ruled_dup = cards.decide(&id_dup, "1", "", By::Owner("web"), Some(1)).unwrap();
@@ -2727,7 +2735,7 @@ mod tests {
         )
         .expect("authorize settings remove must parse");
         let card_rm = cards
-            .file_decision("Revoke repo-b", &ctx_rm, opts_rm, "seat-a", Vec::new(), None)
+            .file_decision("Revoke repo-b", &ctx_rm, opts_rm, "seat-a", Vec::new(), None, &Map::new())
             .unwrap();
         let id_rm = s(&card_rm, "id").to_owned();
         let ruled_rm = cards.decide(&id_rm, "1", "revoke b", By::Owner("web"), Some(1)).unwrap();
@@ -2752,7 +2760,7 @@ mod tests {
             9,
         )
         .unwrap();
-        let err = cards.file_decision("Bad text", "Ctx.", text_opts, "seat-a", Vec::new(), None).unwrap_err();
+        let err = cards.file_decision("Bad text", "Ctx.", text_opts, "seat-a", Vec::new(), None, &Map::new()).unwrap_err();
         assert!(err.contains("words"), "non-list text setting must be refused: {err}");
 
         let (_, bool_opts) = parse_body(
@@ -2760,7 +2768,7 @@ mod tests {
             9,
         )
         .unwrap();
-        let err = cards.file_decision("Bad bool", "Ctx.", bool_opts, "seat-a", Vec::new(), None).unwrap_err();
+        let err = cards.file_decision("Bad bool", "Ctx.", bool_opts, "seat-a", Vec::new(), None, &Map::new()).unwrap_err();
         assert!(err.contains("words"), "non-list bool setting must be refused: {err}");
 
         // Multiple words, JSON array, or missing word must be refused at parse_body.
@@ -2799,7 +2807,7 @@ mod tests {
         )
         .unwrap();
         let sym_card = cards
-            .file_decision("Symlink guard", &ctx_sym, opts_sym, "seat-a", Vec::new(), None)
+            .file_decision("Symlink guard", &ctx_sym, opts_sym, "seat-a", Vec::new(), None, &Map::new())
             .unwrap();
         let sym_id = s(&sym_card, "id").to_owned();
         let err = cards.decide(&sym_id, "1", "go", By::Owner("web"), Some(1)).unwrap_err();
@@ -2816,7 +2824,7 @@ mod tests {
             9,
         )
         .unwrap();
-        let card = cards.file_decision("One word", &ctx, opts, "seat-a", Vec::new(), None).unwrap();
+        let card = cards.file_decision("One word", &ctx, opts, "seat-a", Vec::new(), None, &Map::new()).unwrap();
         let id = s(&card, "id").to_owned();
         cards.decide(&id, "1", "go", By::Owner("web"), Some(1))
     }

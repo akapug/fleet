@@ -3,11 +3,12 @@
 //! parsed again only when its file identity moved, and the union is rebuilt only when a member or the index changed.
 //! A read with nothing moved costs one stat per file and returns the published union itself.
 
-use crate::ledger::{Bounds, Fault, Ledger, Row};
+use crate::ledger::{Bounds, Fault, Ledger, Row, Stand, Whole};
 use crate::legacy;
 use crate::record::{s, Record};
 use crate::settings::Settings;
 use fleetd_infra::checkpoint::{self, Cursor};
+use fleetd_infra::crypto::Sha256Running;
 use fleetd_infra::json::truthy;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -20,6 +21,8 @@ const KIND: &str = "fab-ledger-routes";
 const RESERVED: [&str; 1] = ["task"];
 const ROUTE_FIELDS: [&str; 8] = ["prefix", "keep_numbers", "org", "ledger", "aliases", "archive", "switched", "proof"];
 const CONTINUED_AS: &str = "continued_as";
+/// The rows a start folds past which what they leave behind is worth the second that [`Union::take_up_again`] costs.
+const HOLES_ROWS: u64 = 10_000;
 
 /// Where the union reads: the fab home and, beneath it, the fleet ledger and the route index.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +65,58 @@ pub struct Route {
 /// published union it came through: a row nothing changed is one allocation however many views hold it.
 pub type View = BTreeMap<String, Arc<Row>>;
 
+/// On-disk byte slice of a cold-slimmed closed row in its ledger file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ColdLoc {
+    pub offset: u64,
+    pub len: u32,
+}
+
+impl fleetd_infra::heap::HeapSize for ColdLoc {
+    fn heap_bytes(&self) -> usize { 0 }
+}
+
+/// Fields kept hot in RAM for an ended (closed/done/archived/abandoned/dropped/cancelled) row: everything bulk scans
+/// (`fab task list`, `priorities`, `legacy::pick`, `relinked`, `current`, `map_index` rev & hit rendering) read without
+/// touching disk. Heavy prose (`comments`, `note`, `closed_reason`, `observed`, `refs`, etc.) stays on its ledger line
+/// and rehydrates via [`Rows::full`] or [`Union::amend`].
+const CLOSED_HOT_FIELDS: &[&str] = &[
+    "id", "status", "state", "title", "subject", "ask",
+    "owner", "by", "project", "about", "priority", "kind", "intent",
+    "last_updated", "ts", "at", "created", "closed_at", "closed_by", "closed",
+    "continued_as", "continues", "order", "labels", "close_proposal",
+];
+
+fn row_id(row: &Row) -> Option<String> {
+    match row.get("id") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(Value::Number(n)) if n.as_f64() != Some(0.0) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn is_ended_row(row: &Row) -> bool {
+    let st = s(row, "status");
+    let st = if st.is_empty() { s(row, "state") } else { st };
+    matches!(st, "closed" | "done" | "archived" | "abandoned" | "dropped" | "cancelled" | "canceled")
+}
+
+/// Rehydrate one cold-slimmed row from its exact ledger byte slice and verify its id still matches.
+pub(crate) fn read_cold_row(path: &Path, loc: ColdLoc, expected_id: &str) -> Result<Row, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let why = |e: std::io::Error| format!("cold row {expected_id} unreadable in {} at {}+{}: {e}", path.display(), loc.offset, loc.len);
+    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(why)?;
+    file.seek(SeekFrom::Start(loc.offset)).map_err(why)?;
+    let mut buf = vec![0u8; loc.len as usize];
+    file.read_exact(&mut buf).map_err(why)?;
+    let row: Row = fleetd_infra::json::decode(&buf)
+        .map_err(|e| format!("cold row {expected_id} in {} at {}+{} does not decode: {e}", path.display(), loc.offset, loc.len))?;
+    if row_id(&row).as_deref() != Some(expected_id) {
+        return Err(format!("cold row {expected_id} moved in {} at {}+{}", path.display(), loc.offset, loc.len));
+    }
+    Ok(row)
+}
+
 /// The published union: the latest row of every id, each migrated id's current one, and each own-ledger row's project.
 #[derive(Debug, Default)]
 pub struct Rows {
@@ -69,6 +124,8 @@ pub struct Rows {
     pub aliases: BTreeMap<String, String>,
     pub homes: BTreeMap<String, String>,
     pub routes: BTreeMap<String, Route>,
+    /// On-disk `(ledger_path, offset, len)` for cold-slimmed closed rows; empty for open or un-slimmed rows.
+    pub cold: HashMap<String, (Arc<PathBuf>, ColdLoc)>,
     /// Whether the fab home holds a task fold on disk (route index or fleet ledger open).
     pub bound: bool,
 }
@@ -77,6 +134,24 @@ impl Rows {
     pub fn resolve<'a>(&'a self, id: &'a str) -> &'a str { self.aliases.get(id).map_or(id, String::as_str) }
 
     pub fn get(&self, id: &str) -> Option<&Row> { self.rows.get(self.resolve(id)).map(|r| &**r) }
+
+    /// The complete row `id` names, rehydrating a cold-slimmed closed row from its ledger line on demand.
+    pub fn full(&self, id: &str) -> Result<Option<Row>, String> {
+        let key = self.resolve(id);
+        let Some(slim) = self.rows.get(key) else { return Ok(None); };
+        if let Some((path, loc)) = self.cold.get(key) {
+            let full = read_cold_row(path, *loc, key)?;
+            let row = if self.aliases.is_empty() { full } else { (*relinked(&Arc::new(full), &self.aliases)).clone() };
+            return Ok(Some(row));
+        }
+        Ok(Some((**slim).clone()))
+    }
+
+    /// On-disk cold-row location for `id`, if slimmed (for `map_index` cold indexing without holding closed prose in RAM).
+    pub fn cold_loc(&self, id: &str) -> Option<(Arc<PathBuf>, u64, u32)> {
+        let key = self.resolve(id);
+        self.cold.get(key).map(|(path, loc)| (Arc::clone(path), loc.offset, loc.len))
+    }
 }
 
 /// What the reader has done, for its own accounting: a read with nothing moved moves none of these.
@@ -90,6 +165,10 @@ pub struct Stats {
     pub unions_built: u64,
     pub bytes_read: u64,
     pub prefix_bytes: u64,
+    /// The members a start took up where they stood, their ledgers not read again.
+    pub stood: u64,
+    /// What reading those whole took, when they last were.
+    pub whole_ms: u64,
 }
 
 type Ident = (u64, u64, u64, i64, i64, i64, i64, u32, u64);
@@ -208,6 +287,23 @@ pub struct Generation {
     pub digest: String,
     pub observation: String,
     pub rows: BTreeMap<String, Arc<Row>>,
+    /// Cold-row byte slices for ended rows slimmed in `rows`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cold: BTreeMap<String, ColdLoc>,
+    /// The digest of the program text that folded the rows ([`member_code`]): another program folds them itself.
+    #[serde(default)]
+    pub code: String,
+    /// Where the fold stands in its ledger, for a start that need not read it again.
+    #[serde(default)]
+    pub stand: Option<Stand>,
+}
+
+/// The digest of the text that makes a member's rows. A reader of a row it does not name shows at the next [`Proof`].
+fn member_code() -> &'static str {
+    static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        fleetd_infra::crypto::digest_of_each([include_str!("union.rs"), include_str!("../../fleetd-infra/src/json.rs")])
+    });
+    &CODE
 }
 
 struct PendingEntry {
@@ -225,6 +321,49 @@ struct MemberEntry {
     generation: Generation,
 }
 
+/// One ledger to read and fold whole again beside its reader: where it is, and how far and over which bytes that reader stood.
+/// The fold is what finds one another program made: no list of the texts a fold rests on is ever whole.
+pub(crate) struct Proof {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub digest: String,
+    pub key: (u64, u64),
+}
+
+impl Proof {
+    pub(crate) fn of(ledger: &Ledger, limit: std::time::Duration) -> Option<Proof> {
+        let key = ledger.key().filter(|_| ledger.whole().is_some_and(|w| !w.within(limit)))?;
+        Some(Proof { path: ledger.path().to_path_buf(), offset: ledger.offset(), digest: ledger.digest_hex(), key })
+    }
+
+    /// Both reads, with no lock held: the ledger against its chain, then its rows into `take`. None: it is to be let go, and
+    /// why. `Err` is a file that moved meanwhile, for the next round to ask again.
+    pub(crate) fn again(&self, bounds: Bounds, take: impl FnMut(Option<Row>, u64, usize)) -> Result<Option<(Whole, Sha256Running)>, String> {
+        let Some(whole) = Ledger::prove_again(&self.path, bounds, self.offset, &self.digest, self.key).map_err(|f| fault(&self.path, f))? else {
+            self.say("does not prove the bytes that were read from it");
+            return Ok(None);
+        };
+        let mut run = Sha256Running::new();
+        Ledger::each_row(&self.path, 0, self.offset, &mut run, take).map_err(|f| fault(&self.path, f))?;
+        if run.hexdigest() != self.digest { return Err(format!("{} moved while it was folded", self.path.display())); }
+        Ok(Some((whole, run)))
+    }
+
+    /// Whether `ledger` still reads this file, with the rows it took since in `take` too: then the two folds must be one.
+    pub(crate) fn caught_up(&self, ledger: &Ledger, run: &mut Sha256Running, take: impl FnMut(Option<Row>, u64, usize)) -> bool {
+        ledger.key() == Some(self.key)
+            && Ledger::each_row(&self.path, self.offset, ledger.offset(), run, take).is_ok()
+            && run.hexdigest() == ledger.digest_hex()
+    }
+
+    pub(crate) fn say(&self, why: &str) {
+        eprintln!("fleetd: {} {why}; it is read whole again", self.path.display());
+    }
+}
+
+/// What the folds of a ledger that another program's kept fold differs from are told by.
+pub(crate) const OTHER_FOLD: &str = "folds to other rows than the fold that was kept of it";
+
 /// What [`Union::save_checkpoint`] answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveOutcome {
@@ -239,20 +378,56 @@ struct Member {
     path: PathBuf,
     ledger: Option<Ledger>,
     rows: HashMap<String, Arc<Row>>,
+    cold: HashMap<String, ColdLoc>,
     lines: u64,
     seen: Option<Ident>,
     observation: String,
     pending: Option<Generation>,
 }
 
+/// The one fold of a member's row: the latest of its id. Ended rows with prose beyond `CLOSED_HOT_FIELDS` keep only
+/// their hot header fields in RAM and record `(offset, size)` in `cold` for on-demand rehydration. False for no id.
+fn fold_row(
+    rows: &mut HashMap<String, Arc<Row>>,
+    cold: &mut HashMap<String, ColdLoc>,
+    row: Row,
+    offset: u64,
+    size: usize,
+) -> bool {
+    let Some(id) = row_id(&row) else { return false };
+    let cold_len = if is_ended_row(&row) && size > 0 && row.keys().any(|k| !CLOSED_HOT_FIELDS.contains(&k.as_str())) {
+        u32::try_from(size).ok()
+    } else {
+        None
+    };
+    if let Some(len) = cold_len {
+        let mut slim = Row::new();
+        for (k, v) in row {
+            if CLOSED_HOT_FIELDS.contains(&k.as_str()) {
+                slim.insert(k, v);
+            }
+        }
+        rows.insert(id.clone(), Arc::new(slim));
+        cold.insert(id, ColdLoc { offset, len });
+    } else {
+        cold.remove(&id);
+        rows.insert(id, Arc::new(row));
+    }
+    true
+}
+
 impl Member {
     fn new(path: PathBuf) -> Member {
-        Member { path, ledger: None, rows: HashMap::new(), lines: 0, seen: None, observation: "initial".into(), pending: None }
+        Member {
+            path, ledger: None, rows: HashMap::new(), cold: HashMap::new(),
+            lines: 0, seen: None, observation: "initial".into(), pending: None,
+        }
     }
 
     fn forget(&mut self) -> bool {
         let had = self.ledger.is_some() || !self.rows.is_empty();
-        (self.ledger, self.lines, self.seen, self.pending, self.rows) = (None, 0, None, None, HashMap::new());
+        (self.ledger, self.lines, self.seen, self.pending, self.rows, self.cold) =
+            (None, 0, None, None, HashMap::new(), HashMap::new());
         had
     }
 
@@ -286,7 +461,13 @@ impl Member {
                 changed |= had;
                 let diagnosed = matches!(how, "rewritten" | "rotated" | "truncated");
                 let ledger = if let Some(g) = pending {
-                    let (ledger, resumed) = if g.key.len() >= 2 {
+                    let stood = g.stand.filter(|_| g.code == member_code())
+                        .and_then(|stand| Ledger::open_standing(path.clone(), bounds, stand).ok())
+                        .filter(|l| l.offset() == g.offset && l.digest_hex() == g.digest);
+                    let stands = stood.is_some();
+                    let (ledger, resumed) = if let Some(ledger) = stood {
+                        (ledger, true)
+                    } else if g.key.len() >= 2 && g.code == member_code() {
                         Ledger::open_resuming(path.clone(), bounds, g.offset, &g.digest, g.key[0] as u64, g.key[1] as u64)
                             .map_err(|f| fault(&path, f))?
                     } else {
@@ -294,8 +475,14 @@ impl Member {
                     };
                     stats.bytes_read += ledger.verified_bytes();
                     if resumed {
-                        stats.prefix_bytes += g.offset;
-                        (self.rows, self.lines) = (g.rows.into_iter().collect(), g.lines);
+                        if stands {
+                            stats.stood += 1;
+                            stats.whole_ms += ledger.whole().map_or(0, |w| (w.took_s * 1e3) as u64);
+                        } else {
+                            stats.prefix_bytes += g.offset;
+                        }
+                        (self.rows, self.cold, self.lines) =
+                            (g.rows.into_iter().collect(), g.cold.into_iter().collect(), g.lines);
                     }
                     if !diagnosed { how = if resumed { "resumed" } else { "rewritten" }; }
                     ledger
@@ -328,7 +515,7 @@ impl Member {
                 continue;
             }
             let mut blanks = tail.blanks.iter().peekable();
-            for (i, (row, size)) in tail.rows.into_iter().zip(tail.sizes).enumerate() {
+            for (i, ((row, size), offset)) in tail.rows.into_iter().zip(tail.sizes).zip(tail.offsets).enumerate() {
                 if blanks.peek().is_some_and(|b| **b == i) {
                     return Err(format!("corrupt ledger line {} is not valid UTF-8 JSON", self.lines + 1));
                 }
@@ -336,13 +523,10 @@ impl Member {
                 let line = self.lines;
                 if size >= bounds.max_row_bytes { return Err(format!("corrupt ledger line {line} exceeds {} bytes", bounds.max_row_bytes)); }
                 let row = row.ok_or_else(|| format!("corrupt ledger line {line} is not valid UTF-8 JSON"))?;
-                let id = match row.get("id") {
-                    Some(Value::String(id)) if !id.is_empty() => id.clone(),
-                    Some(Value::Number(n)) if n.as_f64() != Some(0.0) => n.to_string(),
-                    _ => return Err(format!("corrupt ledger line {line} is not an object with a non-empty id")),
-                };
+                if !fold_row(&mut self.rows, &mut self.cold, row, offset, size) {
+                    return Err(format!("corrupt ledger line {line} is not an object with a non-empty id"));
+                }
                 stats.rows_folded += 1;
-                self.rows.insert(id, Arc::new(row));
                 changed = true;
             }
             if blanks.next().is_some() { return Err(format!("corrupt ledger line {} is not valid UTF-8 JSON", self.lines + 1)); }
@@ -352,11 +536,13 @@ impl Member {
         Ok(changed)
     }
 
-    fn generation(&self) -> Option<Generation> {
-        let ledger = self.ledger.as_ref()?;
+    fn generation(&mut self) -> Option<Generation> {
+        let ledger = self.ledger.as_mut()?;
         Some(Generation {
-            key: ident_vec(&self.seen?), offset: ledger.offset(), lines: self.lines, digest: ledger.digest_hex(),
-            observation: self.observation.clone(), rows: self.rows.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+            code: member_code().into(), stand: ledger.stand(), key: ident_vec(&self.seen?), offset: ledger.offset(), lines: self.lines, digest: ledger.digest_hex(),
+            observation: self.observation.clone(),
+            rows: self.rows.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+            cold: self.cold.iter().map(|(k, v)| (k.clone(), *v)).collect(),
         })
     }
 
@@ -366,7 +552,7 @@ impl Member {
     }
 }
 
-fn member_checkpoint(project: Option<&str>, m: &Member, cursors: &mut Vec<Cursor>, entries: &mut Vec<MemberEntry>) {
+fn member_checkpoint(project: Option<&str>, m: &mut Member, cursors: &mut Vec<Cursor>, entries: &mut Vec<MemberEntry>) {
     if let (Some(c), Some(g)) = (m.cursor(), m.generation()) {
         cursors.push(c);
         entries.push(MemberEntry { project: project.map(str::to_owned), path: m.path.to_string_lossy().into_owned(), generation: g });
@@ -430,13 +616,34 @@ pub fn union(
     projects: &BTreeMap<String, &HashMap<String, Arc<Row>>>,
     routes: &BTreeMap<String, Route>,
 ) -> Result<Rows, String> {
-    let (mut latest, mut homes, mut aliases) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let empty_cold = HashMap::new();
+    let empty_path = Arc::new(PathBuf::new());
+    let empty_proj: BTreeMap<String, (Arc<PathBuf>, &HashMap<String, ColdLoc>)> = BTreeMap::new();
+    union_with_cold(fleet, &empty_path, &empty_cold, projects, &empty_proj, routes)
+}
+
+fn union_with_cold(
+    fleet: &HashMap<String, Arc<Row>>,
+    fleet_path: &Arc<PathBuf>,
+    fleet_cold: &HashMap<String, ColdLoc>,
+    projects: &BTreeMap<String, &HashMap<String, Arc<Row>>>,
+    projects_cold: &BTreeMap<String, (Arc<PathBuf>, &HashMap<String, ColdLoc>)>,
+    routes: &BTreeMap<String, Route>,
+) -> Result<Rows, String> {
+    let (mut latest, mut latest_cold, mut homes, mut aliases) =
+        (BTreeMap::new(), HashMap::<String, (Arc<PathBuf>, ColdLoc)>::new(), BTreeMap::new(), BTreeMap::new());
     for (project, rows) in projects {
         let mut ids: Vec<&String> = rows.keys().collect();
         ids.sort();
+        let proj_cold = projects_cold.get(project);
         for rid in ids {
             if let Some(first) = homes.get(rid) { return Err(format!("{rid} is in both {first}'s and {project}'s own ledgers")); }
             latest.insert(rid.clone(), &rows[rid]);
+            if let Some((path, cmap)) = proj_cold {
+                if let Some(&loc) = cmap.get(rid) {
+                    latest_cold.insert(rid.clone(), (Arc::clone(path), loc));
+                }
+            }
             homes.insert(rid.clone(), project.clone());
         }
     }
@@ -449,24 +656,48 @@ pub fn union(
         aliases.extend(route.aliases.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     let mut out = BTreeMap::new();
+    let mut out_cold = HashMap::new();
     let mut ids: Vec<&String> = fleet.keys().collect();
     ids.sort();
     for old in ids {
         let target = aliases.get(old).unwrap_or(old);
-        if let Some(row) = latest.remove(target) { out.insert(target.clone(), Arc::clone(row)); }
-        else if aliases.contains_key(old) { return Err(format!("{old} was migrated to {target}, which its project's own ledger does not hold")); }
-        else { out.insert(old.clone(), Arc::clone(&fleet[old])); }
+        if let Some(row) = latest.remove(target) {
+            out.insert(target.clone(), Arc::clone(row));
+            if let Some(c) = latest_cold.remove(target) {
+                out_cold.insert(target.clone(), c);
+            }
+        } else if aliases.contains_key(old) {
+            return Err(format!("{old} was migrated to {target}, which its project's own ledger does not hold"));
+        } else {
+            out.insert(old.clone(), Arc::clone(&fleet[old]));
+            if let Some(&loc) = fleet_cold.get(old) {
+                out_cold.insert(old.clone(), (Arc::clone(fleet_path), loc));
+            }
+        }
     }
-    out.extend(latest.into_iter().map(|(k, v)| (k, Arc::clone(v))));
+    for (k, v) in latest {
+        out.insert(k.clone(), Arc::clone(v));
+        if let Some(c) = latest_cold.remove(&k) {
+            out_cold.insert(k, c);
+        }
+    }
     if !aliases.is_empty() { out = out.into_iter().map(|(k, row)| (k, relinked(&row, &aliases))).collect(); }
-    Ok(Rows { rows: out, aliases, homes, routes: routes.clone(), bound: false })
+    Ok(Rows { rows: out, aliases, homes, routes: routes.clone(), cold: out_cold, bound: false })
 }
 
 pub fn task_row(record: &Row) -> Row {
+    task_row_of(record, revision(record))
+}
+
+fn revision(record: &Row) -> String {
+    let text = fleetd_infra::json::encode_compact_sorted(&Value::Object(record.clone())).unwrap_or_default();
+    fleetd_infra::crypto::sha256_hex(text.as_bytes())
+}
+
+fn task_row_of(record: &Row, revision: String) -> Row {
     let mut row = record.clone();
     row.insert("last_updated".into(), record.get("ts").cloned().unwrap_or(Value::Null));
-    let text = fleetd_infra::json::encode_compact_sorted(&Value::Object(record.clone())).unwrap_or_default();
-    row.insert("native_revision".into(), Value::String(fleetd_infra::crypto::sha256_hex(text.as_bytes())));
+    row.insert("native_revision".into(), Value::String(revision));
     let status = match s(record, "state") {
         "open" | "orphaned" => "open",
         "active" | "late" | "met" => "in_progress",
@@ -500,7 +731,9 @@ pub fn current(rows: &Rows, native: &HashMap<&str, &Row>) -> View {
             None => (onward.and_then(|c| native.get(c)), onward.unwrap_or(key)),
         };
         if let Some(successor) = successor.filter(|n| n.get("state").is_some_and(|v| !v.is_null())) {
-            let mut laid = (**row).clone();
+            let mut laid = rows.cold.get(key)
+                .and_then(|(path, loc)| read_cold_row(path, *loc, key).ok())
+                .unwrap_or_else(|| (**row).clone());
             laid.extend(task_row(successor));
             merged.insert(rows.resolve(link).to_owned(), Arc::new(laid));
         } else if row.get("state").is_some_and(|v| !v.is_null()) || !row.get(CONTINUED_AS).is_some_and(truthy) {
@@ -513,7 +746,11 @@ pub fn current(rows: &Rows, native: &HashMap<&str, &Row>) -> View {
 /// The merged task view including native-only records: starts from [`current`] (each union row overlaid by its native
 /// successor, same id or `continued_as`, dropping continued-elsewhere rows with no native successor) and adds every
 /// remaining native record with a non-null `state` whose resolved id is not already in the view.
-pub fn current_with_native(rows: &Rows, native: &HashMap<&str, &Row>) -> View {
+/// The rows of the native record alone as a view holds them, by their own id: every write of the record builds the view
+/// anew, and a row whose `native_revision` is as it was is the same allocation in the old view and the new.
+pub type NativeRows = HashMap<String, Arc<Row>>;
+
+pub fn current_with_native(rows: &Rows, native: &HashMap<&str, &Row>, held: &mut NativeRows) -> View {
     let mut merged = current(rows, native);
     let mut extras: Vec<(&str, &str, &Row)> = native
         .iter()
@@ -527,18 +764,31 @@ pub fn current_with_native(rows: &Rows, native: &HashMap<&str, &Row>) -> View {
         .collect();
     // Canonical ids (id == resolved) win over aliases; tie-break by id for deterministic order.
     extras.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| (a.1 != a.0).cmp(&(b.1 != b.0))).then_with(|| a.1.cmp(b.1)));
-    for (resolved, _, record) in extras {
-        merged.entry(resolved.to_owned()).or_insert_with(|| Arc::new(task_row(record)));
+    let mut before = std::mem::take(held);
+    for (resolved, id, record) in extras {
+        let std::collections::btree_map::Entry::Vacant(place) = merged.entry(resolved.to_owned()) else { continue };
+        let revision = revision(record);
+        let row = before.remove(id).filter(|row| s(row, "native_revision") == revision).unwrap_or_else(|| {
+            let mut row = task_row_of(record, revision);
+            by_what_it_is_about(&mut row);
+            Arc::new(row)
+        });
+        held.insert(id.to_owned(), Arc::clone(&row));
+        place.insert(row);
     }
     for row in merged.values_mut() {
-        if s(row, "project").is_empty() {
-            let about = s(row, "about").to_owned();
-            if !about.is_empty() {
-                Arc::make_mut(row).insert("project".into(), Value::String(about));
-            }
+        if s(row, "project").is_empty() && !s(row, "about").is_empty() {
+            by_what_it_is_about(Arc::make_mut(row));
         }
     }
     merged
+}
+
+fn by_what_it_is_about(row: &mut Row) {
+    let about = s(row, "about").to_owned();
+    if s(row, "project").is_empty() && !about.is_empty() {
+        row.insert("project".into(), Value::String(about));
+    }
 }
 
 /// The resident's union reader: the members, the route index and the published union, each kept across reads.
@@ -552,17 +802,24 @@ pub struct Union {
     /// The merged view, kept against the union it was laid over, the native record's generation, and whether
     /// native-only rows were included.
     merged: Option<(Arc<Rows>, u64, bool, Arc<View>)>,
+    native_rows: NativeRows,
     pending: Vec<PendingEntry>,
     checkpointed: Option<Checkpointed>,
     /// [`Union::read_kept`]'s resume, tried once before the first read: how many entries it installed, or why none.
     resumed: Option<Result<usize, String>>,
+    /// [`Union::take_up_again`] is done: once a process, at its first save, which need not be its first reader's.
+    taken_up: bool,
     saved_at: Option<std::time::Instant>,
     /// What the saves said (crate::warmup): a failure once per change, the first round once.
     latch: crate::warmup::SaveLatch,
     pub stats: Stats,
 }
 
-type Checkpointed = (PathBuf, Vec<Cursor>, Option<(u64, u64, u64)>);
+type Checkpointed = (PathBuf, Vec<Cursor>, Option<(u64, u64, u64)>, Vec<Option<u64>>);
+
+fn proofs(entries: &[MemberEntry]) -> Vec<Option<u64>> {
+    entries.iter().map(|e| e.generation.stand.as_ref().map(|s| s.whole().at)).collect()
+}
 
 impl Union {
     pub fn ledgers(&self) -> usize {
@@ -610,10 +867,29 @@ impl Union {
         let every = std::time::Duration::from_secs(st.union_checkpoint_s);
         if save && self.saved_at.is_none_or(|at| at.elapsed() >= every) {
             self.saved_at = Some(std::time::Instant::now());
-            self.save_said(&ckpt, st, paths);
+            let saved = self.save_said(&ckpt, st, paths);
             if let Some(line) = self.latch.round_done() { eprintln!("{line}"); }
+            if saved && !self.taken_up && self.stats.rows_folded > HOLES_ROWS {
+                drop(rows);
+                return self.take_up_again(&ckpt, st, paths);
+            }
         }
         Ok(rows)
+    }
+
+    /// This fold, let go and taken up from the checkpoint it was just written to. Folding row after row leaves the few
+    /// that stay strewn among the holes of the many that went, and no purge gives those pages back: 85,421 rows for
+    /// 11,641 kept 188 MiB, and 20 after this, in 0.7 s. A checkpoint that does not read folds whole once more, as any
+    /// start.
+    fn take_up_again(&mut self, ckpt: &Path, st: &Settings, paths: &Paths) -> Result<Arc<Rows>, String> {
+        let mut old = std::mem::take(self);
+        let (resumed, saved_at, latch, stats) = (old.resumed.take(), old.saved_at, std::mem::take(&mut old.latch), old.stats);
+        drop(old);
+        fleetd_infra::alloc::trim();
+        let took = self.load_checkpoint(ckpt).and_then(|_| self.read(paths, st.ledger));
+        // What this start did stays what it says: it folded whole.
+        (self.resumed, self.saved_at, self.latch, self.stats, self.taken_up) = (resumed, saved_at, latch, stats, true);
+        took.or_else(|_| self.read(paths, st.ledger))
     }
 
     pub fn save_at_stop(&mut self, root: &Path, st: &Settings, paths: &Paths) {
@@ -623,14 +899,17 @@ impl Union {
     }
 
     /// One save of the one checkpoint, its failure said once per change (crate::warmup::SaveLatch).
-    fn save_said(&mut self, ckpt: &Path, st: &Settings, paths: &Paths) {
+    /// True when it wrote one.
+    fn save_said(&mut self, ckpt: &Path, st: &Settings, paths: &Paths) -> bool {
         use crate::warmup::Saved;
         let got = self.save_checkpoint(ckpt, paths, st.ledger, st.union_checkpoint_tail_bytes).map(|out| match out {
             SaveOutcome::Written(n) => Saved::Bytes(n),
             SaveOutcome::Unchanged => Saved::Word("unchanged".into()),
             SaveOutcome::NotFolded => Saved::Word("not folded".into()),
         });
+        let written = matches!(got, Ok(Saved::Bytes(_)));
         if let Some(line) = self.latch.record("tasks", got) { eprintln!("{line}"); }
+        written
     }
 
     fn gather(&mut self, paths: &Paths, bounds: Bounds) -> Result<Arc<Rows>, String> {
@@ -668,8 +947,11 @@ impl Union {
                 return Ok(Arc::clone(published));
             }
         }
+        let fleet = self.fleet.as_ref().expect("read above");
+        let fleet_path = Arc::new(fleet.path.clone());
         let folds = self.projects.iter().map(|(p, m)| (p.clone(), &m.rows)).collect();
-        let mut rows = union(&self.fleet.as_ref().expect("read above").rows, &folds, &self.routes.routes)?;
+        let folds_cold = self.projects.iter().map(|(p, m)| (p.clone(), (Arc::new(m.path.clone()), &m.cold))).collect();
+        let mut rows = union_with_cold(&fleet.rows, &fleet_path, &fleet.cold, &folds, &folds_cold, &self.routes.routes)?;
         rows.bound = bound;
         let rows = Arc::new(rows);
         self.stats.unions_built += 1;
@@ -690,7 +972,14 @@ impl Union {
             })?;
         self.read(paths, bounds)?;
         let member = self.member(ledger).ok_or_else(absent)?;
-        let prev = member.rows.get(id).ok_or_else(absent)?;
+        let prev_rehydrated;
+        let prev = match member.cold.get(id).copied() {
+            Some(loc) => {
+                prev_rehydrated = read_cold_row(&member.path, loc, id)?;
+                &prev_rehydrated
+            }
+            None => member.rows.get(id).ok_or_else(absent)?.as_ref(),
+        };
         let Some(row) = change(prev)? else { return Ok(false) };
         member.ledger.as_mut().ok_or_else(absent)?.append(&row).map_err(|f| match f {
             Fault::TooBig(cap) => format!("{id} would not append to {} (over {cap} bytes, tasks.archive_trigger_pct, or a short write)", ledger.display()),
@@ -714,7 +1003,7 @@ impl Union {
         if self.fleet.is_some() || !self.projects.is_empty() || self.published.is_some() { return Ok(0); }
         let count = entries.len();
         // The checkpoint resumed is the one on disk, so a save inside its tail writes nothing.
-        self.checkpointed = Some((path.to_path_buf(), cp.cursors.clone(), mark(path)));
+        self.checkpointed = Some((path.to_path_buf(), cp.cursors.clone(), mark(path), proofs(&entries)));
         self.pending = entries.into_iter().enumerate().map(|(i, e)| PendingEntry {
             cursor_path: cp.cursors.get(i).map(|c| c.path.clone()), project: e.project, path: e.path, generation: e.generation,
         }).collect();
@@ -724,18 +1013,50 @@ impl Union {
     pub fn save_checkpoint(&mut self, checkpoint: &Path, paths: &Paths, bounds: Bounds, tail_bytes: u64) -> Result<SaveOutcome, String> {
         self.read(paths, bounds)?;
         let (mut cursors, mut entries) = (Vec::new(), Vec::new());
-        if let Some(m) = &self.fleet { member_checkpoint(None, m, &mut cursors, &mut entries); }
-        for (project, m) in &self.projects { member_checkpoint(Some(project), m, &mut cursors, &mut entries); }
+        if let Some(m) = &mut self.fleet { member_checkpoint(None, m, &mut cursors, &mut entries); }
+        for (project, m) in &mut self.projects { member_checkpoint(Some(project), m, &mut cursors, &mut entries); }
         if cursors.is_empty() { return Ok(SaveOutcome::NotFolded); }
-        if self.checkpointed.as_ref().is_some_and(|(p, held, written)| {
-            p == checkpoint && still_written(checkpoint, *written) && within_tail(held, &cursors, tail_bytes)
+        if self.checkpointed.as_ref().is_some_and(|(p, held, written, proved)| {
+            p == checkpoint && still_written(checkpoint, *written) && within_tail(held, &cursors, tail_bytes) && *proved == proofs(&entries)
         }) {
             return Ok(SaveOutcome::Unchanged);
         }
         let payload = serde_json::to_vec(&entries).map_err(|e| format!("the checkpoint payload does not encode: {e}"))?;
         let written = checkpoint::save(checkpoint, "fleetd-tasks", &cursors, &payload)?;
-        self.checkpointed = Some((checkpoint.to_path_buf(), cursors, mark(checkpoint)));
+        self.checkpointed = Some((checkpoint.to_path_buf(), cursors, mark(checkpoint), proofs(&entries)));
         Ok(SaveOutcome::Written(written))
+    }
+
+    /// The members whose last whole read is `limit` old: what [`Ledger::prove_again`] asks of each.
+    pub(crate) fn aged(&self, limit: std::time::Duration) -> Vec<Proof> {
+        self.fleet.iter().chain(self.projects.values()).filter_map(|m| Proof::of(m.ledger.as_ref()?, limit)).collect()
+    }
+
+    /// Read and fold one of them whole again with no lock held, then judge the member by it under `union`: its proof is new,
+    /// or, for one that does not prove or folds to other rows, it is let go with every view made of it. -> whether it was.
+    pub(crate) fn prove(union: &std::sync::Mutex<Union>, proof: &Proof, bounds: Bounds) -> Result<bool, String> {
+        let (mut rows, mut cold) = (HashMap::new(), HashMap::new());
+        let mut take = |row: Option<Row>, offset, size| { row.map(|row| fold_row(&mut rows, &mut cold, row, offset, size)); };
+        let again = proof.again(bounds, &mut take)?;
+        let mut held = union.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(member) = held.member(&proof.path) else { return Ok(false) };
+        let Some(ledger) = member.ledger.as_mut().filter(|l| l.key() == Some(proof.key)) else { return Ok(false) };
+        if let Some((whole, mut run)) = again {
+            if !proof.caught_up(ledger, &mut run, &mut take) { return Ok(false); }
+            if rows == member.rows && cold == member.cold {
+                ledger.proved_again(proof.key, whole);
+                return Ok(false);
+            }
+            proof.say(OTHER_FOLD);
+        }
+        member.forget();
+        held.let_views_go();
+        Ok(true)
+    }
+
+    /// Every view made of a fold that was let go goes with it.
+    pub(crate) fn let_views_go(&mut self) {
+        (self.published, self.merged) = (None, None);
     }
 
     /// The member reading `ledger`: the fleet ledger or a routed project's own.
@@ -761,7 +1082,7 @@ impl Union {
         }
         let native: HashMap<&str, &Row> = record.records().map(|r| (s(r, "id"), r)).collect();
         let built = if include_native {
-            current_with_native(rows, &native)
+            current_with_native(rows, &native, &mut self.native_rows)
         } else {
             current(rows, &native)
         };
@@ -772,7 +1093,7 @@ impl Union {
 }
 
 fleetd_infra::heap_size!(Route; prefix, org, ledger, aliases);
-fleetd_infra::heap_size!(Member; path, rows, observation);
+fleetd_infra::heap_size!(Member; path, rows, cold, observation);
 
 /// What bounds the union's census reading: the tasks that exist (latest row per id), not their history.
 pub const CENSUS_BOUND: &str = "tasks (latest row per id)";
@@ -815,8 +1136,8 @@ impl Union {
 
     /// One published union's allocation: its `Arc`, its trees and side tables, and each row no member fold holds.
     fn rows_beyond(&self, rows: &Arc<Rows>) -> u64 {
-        use fleetd_infra::heap::{sampled, shallow_tree, HeapSize};
-        let own = arc_cell::<Rows>() + shallow_tree(&rows.rows) + rows.aliases.heap_bytes() + rows.homes.heap_bytes() + rows.routes.heap_bytes();
+        use fleetd_infra::heap::{sampled, shallow_hash, shallow_tree, HeapSize};
+        let own = arc_cell::<Rows>() + shallow_tree(&rows.rows) + shallow_hash(&rows.cold) + rows.aliases.heap_bytes() + rows.homes.heap_bytes() + rows.routes.heap_bytes();
         let unshared = sampled(rows.rows.len(), rows.rows.iter(), |(id, row)| {
             let held = self.members().any(|m| m.rows.get(id).is_some_and(|kept| Arc::ptr_eq(kept, row)));
             if held { 0 } else { row.heap_bytes() }

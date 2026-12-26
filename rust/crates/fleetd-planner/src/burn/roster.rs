@@ -329,9 +329,8 @@ pub(super) fn serve_certify(call: &Verb, args: &[String], now: f64) -> Read {
     }
     let skey = session_key(None);
     let wait_s = settings
-        .number("burn.certify_lock_wait_s")
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .map_or(5.0, |w| w.min(3600.0));
+        .spec()
+        .number(&fleetd_infra::settings_spec::planner::BURN_CERTIFY_LOCK_WAIT_S);
     let wait = fleetd_infra::time::safe_duration_secs(wait_s);
     let (store, _) = read_certifications(call.state_root);
     let prior = store.get("seats").and_then(|m| m.get(seat));

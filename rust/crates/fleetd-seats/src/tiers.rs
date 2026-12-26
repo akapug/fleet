@@ -1,21 +1,69 @@
 
-use std::path::Path;
+use fleetd_infra::filecache::FileStamp;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const TIER_TABLE_CACHE_CAP: usize = 16;
+
+type TierTableEntry = (PathBuf, FileStamp, Arc<Vec<serde_json::Value>>);
+
+fn tier_table_cache() -> &'static Mutex<Vec<TierTableEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<TierTableEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn empty_tier_table() -> Arc<Vec<serde_json::Value>> {
+    static EMPTY: OnceLock<Arc<Vec<serde_json::Value>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+/// Read the token-board tier table (`<global>/token-board/tier-table.json`) through a bounded stat-keyed
+/// cache (2 s racy-write settle guard, symlink-refusing, fail-closed on unreadable/corrupt).
+/// Returns an `Arc`-shared slice with zero disk reads and zero JSON parses while the settled stamp holds.
+pub fn load_tier_table_shared(global: &Path) -> Arc<Vec<serde_json::Value>> {
+    let path = global.join("token-board").join("tier-table.json");
+    let before = fleetd_infra::filecache::settled_file(&path);
+    if let Some((stamp, true)) = before {
+        let mut held = tier_table_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
+            let doc = Arc::clone(&held[pos].2);
+            fleetd_infra::filecache::touch(&mut held, pos);
+            return doc;
+        }
+    }
+    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) else {
+        return empty_tier_table();
+    };
+    let Ok(doc) = fleetd_infra::json::decode::<serde_json::Value>(&bytes) else {
+        return empty_tier_table();
+    };
+    let table = Arc::new(
+        doc.get("meters")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .or_else(|| doc.as_array().cloned())
+            .unwrap_or_default(),
+    );
+    if let Some((stamp, true)) = before {
+        if let Some((after_stamp, true)) = fleetd_infra::filecache::settled_file(&path) {
+            if after_stamp == stamp {
+                let mut held = tier_table_cache().lock().unwrap_or_else(|e| e.into_inner());
+                fleetd_infra::filecache::hold_newest(
+                    &mut held,
+                    TIER_TABLE_CACHE_CAP,
+                    (path, stamp, Arc::clone(&table)),
+                    |a, b| a.0 == b.0,
+                );
+            }
+        }
+    }
+    table
+}
 
 /// Read the token-board tier table (`<global>/token-board/tier-table.json`), once per reading pass.
 /// Absent or unreadable files return an empty list (fail closed: no seat is presumed tier-3).
 pub fn load_tier_table(global: &Path) -> Vec<serde_json::Value> {
-    let path = global.join("token-board").join("tier-table.json");
-    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) else {
-        return Vec::new();
-    };
-    let Ok(doc) = fleetd_infra::json::decode::<serde_json::Value>(&bytes) else {
-        return Vec::new();
-    };
-    doc.get("meters")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .or_else(|| doc.as_array().cloned())
-        .unwrap_or_default()
+    (*load_tier_table_shared(global)).clone()
 }
 
 /// Match a token-board `match.pool` label against a seat's family/cli/provider word.
@@ -181,5 +229,60 @@ mod tests {
         assert_eq!(seat_tier_from_table(&table, "ocgo-1", &["opencode-go"]), Some("scheduled"));
         assert_eq!(seat_tier_from_table(&table, "qwen-2", &["qwen4"]), Some("always-on"));
         assert_eq!(seat_tier_from_table(&table, "unknown-1", &["unlisted"]), None);
+    }
+
+    /// danger: stuck: stack-fab calls load_tier_table on every tick; unchanged settled tier-table.json must read ~0 bytes and still invalidate on edit or symlink swap.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn load_tier_table_caches_unchanged_settled_file_and_invalidates_on_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-tiers-cache-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let board = dir.join("token-board");
+        std::fs::create_dir_all(&board).unwrap();
+        let path = board.join("tier-table.json");
+        let make_doc = |tier: &str| {
+            let mut meters = vec![json!({"match": {"family": "qwen4"}, "tier": tier})];
+            let pad = "x".repeat(200);
+            for i in 0..400 {
+                meters.push(json!({"match": {"pool": format!("pad-{i:04} pool")}, "tier": "scheduled", "note": &pad}));
+            }
+            serde_json::to_vec(&json!({"meters": meters})).unwrap()
+        };
+        let bytes = make_doc("always-on");
+        assert!(bytes.len() > 80 * 1024);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let cold = load_tier_table(&dir);
+        assert_eq!(seat_tier_from_table(&cold, "s1", &["qwen4"]), Some("always-on"));
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..20 {
+            let warm = load_tier_table(&dir);
+            assert_eq!(seat_tier_from_table(&warm, "s1", &["qwen4"]), Some("always-on"));
+        }
+        let warm_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(
+            warm_bytes < 16 * 1024,
+            "20 warm load_tier_table calls on unchanged settled file must read < 16 KiB (read {warm_bytes} B)"
+        );
+
+        let stage = board.join("tier-table.json.tmp");
+        std::fs::write(&stage, make_doc("paced")).unwrap();
+        std::fs::rename(&stage, &path).unwrap();
+        let updated = load_tier_table(&dir);
+        assert_eq!(seat_tier_from_table(&updated, "s1", &["qwen4"]), Some("paced"));
+
+        let decoy = board.join("decoy.json");
+        std::fs::copy(&path, &decoy).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        assert!(load_tier_table(&dir).is_empty(), "symlinked tier-table.json must fail closed");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

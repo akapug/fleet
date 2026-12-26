@@ -736,9 +736,11 @@ fn check_work_waiting(executor_id: &str, node: &str, jobs: &[WorkCensusJob], dem
     for job in jobs.iter().filter(|j| !j.state.is_terminal()) {
         if !job.has_spec { return Err(PowerUnsafe::new("job specification custody UNKNOWN")); }
         let owner = job.executor_id.as_deref().ok_or_else(|| PowerUnsafe::new("job executor custody UNKNOWN"))?;
-        // A queued candidate cannot start through a drain. Never discount an assignment,
+        // A queued candidate cannot start through a drain, and work already assigned to
+        // another node does not need this one. Never discount an assignment to THIS node,
         // an unknown job, an outside demand or work on a normally sleepable node.
         if drained && job.state == JobState::Accepted && job.selected_node_id.is_none() { continue; }
+        if drained && job.selected_node_id.as_deref().is_some_and(|n| n != node) { continue; }
         if owner == executor_id && (job.selected_node_id.as_deref() == Some(node) || job.candidate_nodes.iter().any(|c| c == node)) {
             return Err(PowerUnsafe::new(format!("work needs this node: {} ({:?})", job.job_id, job.state)));
         }

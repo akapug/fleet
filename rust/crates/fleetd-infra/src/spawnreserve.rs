@@ -48,11 +48,26 @@ pub struct Take {
     pub seat: Option<String>,
     /// The session transcript folder the subagent's record will appear under, when the payload named it.
     pub root: Option<String>,
+    pub rows: Vec<String>,
+    /// Who started this take (`"in-agent"` or `"lane-fill"`), for refusal lines that name the holder.
+    pub kind: Option<String>,
 }
 
 impl Take {
     fn json(&self) -> serde_json::Value {
-        serde_json::json!({"at": self.at, "session": self.session, "seat": self.seat, "root": self.root})
+        let mut obj = serde_json::Map::from_iter([
+            ("at".into(), serde_json::json!(self.at)),
+            ("session".into(), serde_json::json!(self.session)),
+            ("seat".into(), serde_json::json!(self.seat)),
+            ("root".into(), serde_json::json!(self.root)),
+        ]);
+        if !self.rows.is_empty() {
+            obj.insert("rows".into(), serde_json::json!(self.rows));
+        }
+        if let Some(kind) = &self.kind {
+            obj.insert("kind".into(), serde_json::json!(kind));
+        }
+        serde_json::Value::Object(obj)
     }
 
     fn from_json(id: &str, v: &serde_json::Value) -> Option<Take> {
@@ -60,13 +75,34 @@ impl Take {
             None | Some(serde_json::Value::Null) => Some(None),
             Some(value) => value.as_str().map(|s| Some(s.to_owned())),
         };
+        let rows = match v.get("rows") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(a)) => a.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect(),
+            Some(_) => return None,
+        };
         Some(Take {
             id: id.to_owned(),
             at: v.get("at")?.as_f64().filter(|a| a.is_finite())?,
             session: text("session")?,
             seat: text("seat")?,
             root: text("root")?,
+            rows,
+            kind: text("kind")?,
         })
+    }
+
+    /// Whether this in-flight take works on `row` (`task/N`).
+    pub fn holds_row(&self, row: &str) -> bool {
+        self.rows.iter().any(|r| r == row)
+    }
+
+    /// Plain description of who holds this take, for refusal lines naming who has a row.
+    pub fn owner_words(&self) -> String {
+        let kind = self.kind.as_deref().unwrap_or("in-flight");
+        match self.seat.as_deref().filter(|s| !s.is_empty()) {
+            Some(seat) => format!("{kind} helper {} of {seat}", self.id),
+            None => format!("{kind} helper {}", self.id),
+        }
     }
 }
 
@@ -239,7 +275,7 @@ mod tests {
     }
 
     fn take(id: &str, root: Option<&Path>, at: f64) -> Take {
-        Take { id: id.into(), at, session: None, seat: Some("seat-a".into()), root: root.map(|r| r.to_string_lossy().into_owned()) }
+        Take { id: id.into(), at, session: None, seat: Some("seat-a".into()), root: root.map(|r| r.to_string_lossy().into_owned()), rows: Vec::new(), kind: None }
     }
 
     /// N writers at once: each takes one lane only while fewer than `cap` are held, all in one read-modify-write

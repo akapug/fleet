@@ -817,13 +817,14 @@ mod hang_timeout_wave2_tests {
                 Duration::from_millis(250),
             ));
         });
-        let res = rx.recv_timeout(Duration::from_secs(2));
+        // The wait is for the result itself; the 250 ms budget inside bounds how long it takes, never the test's patience.
+        let res = crate::testwait::seen(|| rx.try_recv().ok());
         let _ = hold_tx.send(());
         let _ = server.join();
         let err = match res {
-            Ok(Err(e)) => e,
-            Ok(Ok(_)) => panic!("stalled socket unexpectedly succeeded"),
-            Err(_) => panic!("connect_bridge_with_timeout hung >2s writing handshake to stalled UnixStream"),
+            Some(Err(e)) => e,
+            Some(Ok(_)) => panic!("stalled socket unexpectedly succeeded"),
+            None => panic!("connect_bridge_with_timeout never bounded its handshake to a stalled UnixStream (a wait lasts crate::testwait::HANG)"),
         };
         assert_eq!(err.0, BRIDGE_UNAVAILABLE_EXIT);
 

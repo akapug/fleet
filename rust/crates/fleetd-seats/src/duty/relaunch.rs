@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const RELAUNCH_USAGE: &str = "usage: fleet seat relaunch <seat> [--now [WHY]] [--no-drain] [--force] [--session ID | --fresh] [--cwd DIR] [--first-turn TEXT | --no-first-turn] [--keep-rest] [--expect-pid PID] [--dry-run] [--json]\n       fleet seat relaunch <seat> --call-off WHY [--asked-at TIME]";
+pub(super) const RELAUNCH_USAGE: &str = "usage: fleet seat relaunch <seat> [--now [WHY]] [--no-drain] [--force] [--session ID | --fresh] [--cwd DIR] [--first-turn TEXT | --no-first-turn] [--keep-rest] [--expect-pid PID] [--small-copy-over BYTES] [--dry-run] [--json]\n       fleet seat relaunch <seat> --call-off WHY [--asked-at TIME]";
 
 #[allow(clippy::too_many_arguments)] // the seat, its record, its cwd, the session asked, the node, the turn words, dry, and timers
 pub(super) fn build_relaunch_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Path, session: Option<&str>, node: Option<&str>, turn: &BTreeMap<&str, &str>, dry: bool, timers: bool) -> Result<crate::recipe::Start, String> {
@@ -56,8 +56,9 @@ pub(super) enum Asked {
     /// A request's or a kernel act's own.
     Now,
     /// A node's receive of the relaunch wire, which already holds the seat's one relaunch ([`SeatsDuty::hold_relaunch`])
-    /// across its before and after census (duty/noderelaunch.rs).
-    Held,
+    /// across its before and after census (duty/noderelaunch.rs). `cut_due` is set when an ordinary node relaunch
+    /// waited through the seat's helper door bounds (`seats.restart_helpers_wait_s` + `cut_s`).
+    Held { cut_due: bool },
     /// A kernel move worth making only between turns ([`SeatsDuty::relaunch_between_turns_as_kernel`]): its seat's process is
     /// ended only while its turn reads ended at the stop itself, else nothing is stopped or queued.
     BetweenTurns,
@@ -112,8 +113,14 @@ const RELAUNCH_TIMERS_TAIL_DEFAULT: u64 = 128 << 20;
 pub(super) const RELAUNCH_TIMERS_LINE: &str = "fleet_wake.relaunch_timers_line";
 pub const RELAUNCH_TIMERS_LINE_DEFAULT: &str = "This restart may have stopped these timers and watches of yours. Run CronList, then set again each CronCreate it does not list and each Monitor or background Bash you still need, with exactly this input:";
 
+/// Past this many bytes the CronCreate lines stand in a file the first turn names, one JSON array a script can set in one
+/// loop (0: never).
+pub(super) const RELAUNCH_TIMERS_INLINE_BYTES: &str = "fleet_wake.relaunch_timers_inline_bytes";
+const RELAUNCH_TIMERS_INLINE_DEFAULT: u64 = 4000;
+
 /// THE SESSION TIMERS A RELAUNCH STOPS, named in its first turn.
-pub(super) fn stopped_timers(record: &Map<String, Value>, session: &str, settings: &Map<String, Value>) -> Option<String> {
+// writes: fleet's own
+pub(super) fn stopped_timers(record: &Map<String, Value>, session: &str, settings: &Map<String, Value>, spill: Option<(&Path, bool)>) -> Option<String> {
     let bound = settings.get(RELAUNCH_TIMERS_TAIL_BYTES).and_then(Value::as_u64).unwrap_or(RELAUNCH_TIMERS_TAIL_DEFAULT);
     let head = settings.get(RELAUNCH_TIMERS_LINE).and_then(Value::as_str).unwrap_or(RELAUNCH_TIMERS_LINE_DEFAULT).trim();
     if bound == 0 || head.is_empty() || session.is_empty() { return None; }
@@ -125,13 +132,23 @@ pub(super) fn stopped_timers(record: &Map<String, Value>, session: &str, setting
     let covered = std::fs::metadata(&path).is_ok_and(|m| m.len() <= bound) || hist.iter().any(|(_, d)| d.pointer("/attachment/tasks").and_then(Value::as_array).is_some_and(|t| t.iter().any(|t| t.get("recurring") == Some(&Value::Bool(false)))));
     let now_ms = UtcTimestamp::now().map_or(0, |t| (t.as_unix_f64() * 1000.0) as i64);
     let timers = crate::fold::armed_timers(&hist, now_ms);
-    let lines = |missed: bool| timers.iter().filter(|t| t.missed == missed)
-        .map(|t| format!("\n- CronCreate {}", json!({"cron": t.cron, "prompt": t.prompt, "recurring": t.recurring}))).collect::<String>();
+    let calls = |missed: bool| timers.iter().filter(|t| t.missed == missed)
+        .map(|t| json!({"cron": t.cron, "prompt": t.prompt, "recurring": t.recurring})).collect::<Vec<_>>();
+    let lines = |missed: bool| calls(missed).iter().map(|c| format!("\n- CronCreate {c}")).collect::<String>();
     let mut said = Vec::new();
     // A record with no start time (a seat adopted by hand) is read back one day, as its restart door does.
     let since = record.get("started_at").and_then(Value::as_f64).unwrap_or(now_ms as f64 / 1000.0 - 86_400.0);
     let watches = running_watches(&hist, since, now_ms);
-    let (armed, missed) = (lines(false) + &watches, lines(true));
+    let (mut timed, missed) = (lines(false), lines(true));
+    let inline = settings.get(RELAUNCH_TIMERS_INLINE_BYTES).and_then(Value::as_u64).unwrap_or(RELAUNCH_TIMERS_INLINE_DEFAULT);
+    if let Some((file, dry)) = spill.filter(|_| inline > 0 && timed.len() as u64 > inline) {
+        let held = calls(false);
+        // A file that does not write keeps the lines in the turn.
+        if dry || crate::wake::write_atomic_json(file, &Value::Array(held.clone())).is_ok() {
+            timed = format!("\n- CronCreate, {} timers: their exact inputs are one JSON array in {}. Read it and call CronCreate with each element.", held.len(), file.display());
+        }
+    }
+    let armed = timed + &watches;
     if !armed.is_empty() { said.push(format!("{head}{armed}")); }
     if !missed.is_empty() { said.push(format!("MISSED: the time of each one-shot below passed during this restart, so it will not fire. Do what it says now:{missed}")); }
     if !covered { said.push(format!("Session timers: older timers may exist than the last {bound} bytes of your transcript show ({RELAUNCH_TIMERS_TAIL_BYTES}); your exit stopped every one. Check your own notes against CronList.")); }
@@ -192,31 +209,118 @@ fn notification(d: &Value) -> Option<&str> {
 
 const WATCH_MARKS: [&str; 4] = ["\"Monitor\"", "run_in_background", "TaskStop", "<task-notification>"];
 const TIMER_CACHE_CAP: usize = 32;
+const TIMER_CACHE_MAX_BYTES: usize = 16 << 20;
+const TIMER_PENDING_CAP: usize = 256;
 const TIMER_MARKS: [&str; 5] = ["session_cron_carry", "CronCreate", "CronDelete", "scheduled_task_fire", "scheduledTaskId"];
 
-#[derive(Clone)]
 struct CachedTimerRow {
     offset: u64,
     line_no: i64,
+    bytes: usize,
     value: Value,
 }
 
-#[derive(Clone)]
+impl CachedTimerRow {
+    fn new(offset: u64, line_no: i64, value: Value) -> Self {
+        let bytes = usize::try_from(fleetd_infra::heap::bytes_of(&value))
+            .unwrap_or(usize::MAX)
+            .saturating_add(std::mem::size_of::<Self>());
+        Self { offset, line_no, bytes, value }
+    }
+}
+
 struct CachedTimerScan {
     #[cfg(unix)]
     file_id: (u64, u64),
     start_offset: u64,
     read_to: u64,
     next_line_no: i64,
-    pending: Vec<String>,
+    pending: Vec<(String, bool)>,
     records: Vec<CachedTimerRow>,
+    rows_bytes: usize,
     tick: u64,
+}
+
+impl CachedTimerScan {
+    fn push_row(&mut self, row: CachedTimerRow) {
+        self.rows_bytes = self.rows_bytes.saturating_add(row.bytes);
+        self.records.push(row);
+    }
+
+    fn prune_before(&mut self, keep_from: u64) {
+        if keep_from <= self.start_offset {
+            return;
+        }
+        let drop_n = self.records.partition_point(|r| r.offset < keep_from);
+        if drop_n > 0 {
+            let mut dropped = 0usize;
+            for r in self.records.drain(..drop_n) {
+                dropped = dropped.saturating_add(r.bytes);
+            }
+            self.rows_bytes = self.rows_bytes.saturating_sub(dropped);
+            if self.records.capacity() > self.records.len().saturating_mul(2).max(64) {
+                self.records.shrink_to_fit();
+            }
+        }
+        self.start_offset = keep_from;
+    }
+
+    fn heap_bytes(&self, key: &Path) -> usize {
+        let vec_slack = self
+            .records
+            .capacity()
+            .saturating_sub(self.records.len())
+            .saturating_mul(std::mem::size_of::<CachedTimerRow>());
+        let pend_b: usize = self
+            .pending
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, bool)>())
+            .saturating_add(self.pending.iter().map(|(s, _)| s.capacity()).sum::<usize>());
+        self.rows_bytes
+            .saturating_add(vec_slack)
+            .saturating_add(pend_b)
+            .saturating_add(key.as_os_str().len())
+            .saturating_add(std::mem::size_of::<PathBuf>())
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(64)
+    }
+
+    fn collect_from(&self, window_start: u64) -> Vec<(i64, Value)> {
+        let first = self.records.partition_point(|r| r.offset < window_start);
+        self.records[first..]
+            .iter()
+            .map(|r| (r.line_no, r.value.clone()))
+            .collect()
+    }
 }
 
 #[derive(Default)]
 struct TimerCache {
     tick: u64,
     entries: BTreeMap<PathBuf, CachedTimerScan>,
+}
+
+impl TimerCache {
+    fn total_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .fold(0usize, |acc, (k, e)| acc.saturating_add(e.heap_bytes(k)))
+    }
+
+    fn evict_over_budget(&mut self, protect: Option<&Path>) {
+        while self.entries.len() > TIMER_CACHE_CAP || self.total_bytes() > TIMER_CACHE_MAX_BYTES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| protect.is_none_or(|p| k.as_path() != p))
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
 }
 
 fn timer_records_cache() -> &'static std::sync::Mutex<TimerCache> {
@@ -226,17 +330,18 @@ fn timer_records_cache() -> &'static std::sync::Mutex<TimerCache> {
             let r = fleetd_infra::heap::Reading::new(
                 "seats.relaunch.timers",
                 "duty/relaunch.rs:TIMER_RECORDS_CACHE",
-                "TIMER_CACHE_CAP",
+                "TIMER_CACHE_CAP / TIMER_CACHE_MAX_BYTES",
             )
-            .bound(TIMER_CACHE_CAP);
+            .bound(TIMER_CACHE_CAP)
+            .bound_bytes(TIMER_CACHE_MAX_BYTES as u64);
             let Some(m) = CACHE.get() else {
                 return Some(vec![r.entries(0)]);
             };
             match fleetd_infra::heap::peek(m) {
-                Ok(guard) => {
-                    let rows: usize = guard.entries.values().map(|e| e.records.len()).sum();
-                    Some(vec![r.entries(guard.entries.len()).bytes((rows * 256) as u64)])
-                }
+                Ok(guard) => Some(vec![
+                    r.entries(guard.entries.len())
+                        .bytes(guard.total_bytes() as u64),
+                ]),
                 Err(why) => Some(vec![r.skipped(why)]),
             }
         });
@@ -244,42 +349,206 @@ fn timer_records_cache() -> &'static std::sync::Mutex<TimerCache> {
     })
 }
 
-fn classify_timer_line(text: &str, pending: &mut Vec<String>) -> Option<Value> {
+fn pick_fields(obj: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for &k in keys {
+        if let Some(v) = obj.get(k) {
+            out.insert(k.to_owned(), v.clone());
+        }
+    }
+    out
+}
+
+fn compact_terminal_notification(said: &str) -> Option<String> {
+    let status = if said.contains("<status>completed</status>") {
+        "<status>completed</status>"
+    } else if said.contains("<status>failed</status>") {
+        "<status>failed</status>"
+    } else {
+        return None;
+    };
+    let mut compact = String::from("<task-notification>");
+    let mut rest = said;
+    let mut found_id = false;
+    while let Some(open) = rest.find("<task-id>") {
+        let after_open = &rest[open + "<task-id>".len()..];
+        let Some(close) = after_open.find("</task-id>") else {
+            break;
+        };
+        compact.push_str("<task-id>");
+        compact.push_str(&after_open[..close]);
+        compact.push_str("</task-id>");
+        found_id = true;
+        rest = &after_open[close + "</task-id>".len()..];
+    }
+    if !found_id {
+        return None;
+    }
+    compact.push_str(status);
+    compact.push_str("</task-notification>");
+    Some(compact)
+}
+
+fn push_pending(pending: &mut Vec<(String, bool)>, id: &str, is_cron_create: bool) {
+    if pending.iter().any(|(p, _)| p == id) {
+        return;
+    }
+    if pending.len() >= TIMER_PENDING_CAP {
+        pending.remove(0);
+    }
+    pending.push((id.to_owned(), is_cron_create));
+}
+
+fn classify_timer_line(text: &str, pending: &mut Vec<(String, bool)>) -> Option<Value> {
     let mark = TIMER_MARKS.iter().any(|m| text.contains(m));
-    let answer = !pending.is_empty() && text.contains("\"tool_use_id\"") && pending.iter().any(|id| text.contains(id.as_str()));
+    let answer = !pending.is_empty()
+        && text.contains("\"tool_use_id\"")
+        && pending.iter().any(|(id, _)| text.contains(id.as_str()));
     if !mark && !answer && !WATCH_MARKS.iter().any(|m| text.contains(m)) {
         return None;
     }
     let v = serde_json::from_str::<Value>(text).ok()?;
-    let mut matched = notification(&v).is_some();
+    let mut out = Map::new();
+    let mut need_timestamp = false;
+
+    if let Some(said) = notification(&v) {
+        if let Some(compact) = compact_terminal_notification(said) {
+            out.insert("content".into(), Value::String(compact));
+        }
+    }
+
+    if v.get("type").and_then(Value::as_str) == Some("attachment") {
+        if let Some(att) = v.get("attachment").and_then(Value::as_object) {
+            if att.get("type").and_then(Value::as_str) == Some("session_cron_carry") {
+                if let Some(tasks) = att.get("tasks").and_then(Value::as_array) {
+                    let proj_tasks: Vec<Value> = tasks
+                        .iter()
+                        .filter_map(|t| {
+                            t.as_object().map(|o| {
+                                Value::Object(pick_fields(
+                                    o,
+                                    &["id", "cron", "prompt", "recurring", "durable", "createdAt", "maxAgeMs"],
+                                ))
+                            })
+                        })
+                        .collect();
+                    let mut proj_att = Map::new();
+                    proj_att.insert("type".into(), Value::String("session_cron_carry".into()));
+                    proj_att.insert("tasks".into(), Value::Array(proj_tasks));
+                    out.insert("type".into(), Value::String("attachment".into()));
+                    out.insert("attachment".into(), Value::Object(proj_att));
+                    need_timestamp = true;
+                }
+            }
+        }
+    }
+
+    match (v.get("type").and_then(Value::as_str), v.get("subtype").and_then(Value::as_str)) {
+        (Some("system"), Some("scheduled_task_fire")) => {
+            if let Some(tid) = v.get("taskId").and_then(Value::as_str) {
+                out.insert("type".into(), Value::String("system".into()));
+                out.insert("subtype".into(), Value::String("scheduled_task_fire".into()));
+                out.insert("taskId".into(), Value::String(tid.to_owned()));
+            }
+        }
+        (Some("user"), _) if v.get("turnOrigin").and_then(Value::as_str) == Some("scheduled") => {
+            if let Some(tid) = v.get("scheduledTaskId").and_then(Value::as_str) {
+                out.insert("type".into(), Value::String("user".into()));
+                out.insert("turnOrigin".into(), Value::String("scheduled".into()));
+                out.insert("scheduledTaskId".into(), Value::String(tid.to_owned()));
+            }
+        }
+        _ => {}
+    }
+
+    let mut kept_blocks: Vec<Value> = Vec::new();
+    let mut matched_result = false;
+    let has_tur_id = v.pointer("/toolUseResult/id").and_then(Value::as_str).is_some();
     for block in v.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
         let word = |k: &str| block.get(k).and_then(Value::as_str);
         match (word("type"), word("name")) {
-            (Some("tool_use"), Some(name)) if matches!(name, "CronCreate" | "CronDelete") || block.get("input").is_some_and(|i| watch_call(name, i)) => {
-                matched |= !matches!(name, "CronCreate" | "CronDelete");
-                if let Some(id) = word("id").filter(|id| !id.is_empty()) {
-                    if !pending.iter().any(|p| p == id) {
-                        pending.push(id.to_owned());
+            (Some("tool_use"), Some(name)) => {
+                let is_timer = matches!(name, "CronCreate" | "CronDelete");
+                let is_watch = !is_timer && block.get("input").is_some_and(|i| watch_call(name, i));
+                if is_timer || is_watch {
+                    if let (Some(id), Some(input)) = (word("id").filter(|id| !id.is_empty()), block.get("input")) {
+                        push_pending(pending, id, name == "CronCreate");
+                        let proj_input = if is_timer {
+                            match input.as_object() {
+                                Some(o) => Value::Object(pick_fields(o, &["id", "cron", "prompt", "recurring", "durable"])),
+                                None => input.clone(),
+                            }
+                        } else {
+                            input.clone()
+                        };
+                        let mut blk = Map::new();
+                        blk.insert("type".into(), Value::String("tool_use".into()));
+                        blk.insert("id".into(), Value::String(id.to_owned()));
+                        blk.insert("name".into(), Value::String(name.to_owned()));
+                        blk.insert("input".into(), proj_input);
+                        kept_blocks.push(Value::Object(blk));
                     }
                 }
             }
             (Some("tool_result"), _) => {
                 if let Some(id) = word("tool_use_id") {
-                    let before = pending.len();
-                    pending.retain(|p| p != id);
-                    matched |= pending.len() < before;
+                    if let Some(pos) = pending.iter().position(|(p, _)| p == id) {
+                        let (_, is_cron_create) = pending.remove(pos);
+                        let is_error = block.get("is_error") == Some(&Value::Bool(true));
+                        let mut blk = Map::new();
+                        blk.insert("type".into(), Value::String("tool_result".into()));
+                        blk.insert("tool_use_id".into(), Value::String(id.to_owned()));
+                        if is_error {
+                            blk.insert("is_error".into(), Value::Bool(true));
+                        } else if is_cron_create && !has_tur_id {
+                            if let Some(jid) = block
+                                .get("content")
+                                .and_then(|c| crate::fold::scheduled_job_id(&crate::fold::text_of(c)))
+                            {
+                                blk.insert("content".into(), Value::String(format!("Created job {jid}")));
+                            }
+                        }
+                        kept_blocks.push(Value::Object(blk));
+                        matched_result = true;
+                    }
                 }
             }
             _ => {}
         }
     }
-    (mark || matched).then_some(v)
+
+    if !kept_blocks.is_empty() {
+        let mut msg = Map::new();
+        msg.insert("content".into(), Value::Array(kept_blocks));
+        out.insert("message".into(), Value::Object(msg));
+        need_timestamp = true;
+        if matched_result {
+            if let Some(tur) = v.get("toolUseResult").and_then(Value::as_object) {
+                let proj_tur = pick_fields(
+                    tur,
+                    &["id", "durable", "recurring", "maxAgeMs", "taskId", "backgroundTaskId", "persistent", "timeoutMs"],
+                );
+                if !proj_tur.is_empty() {
+                    out.insert("toolUseResult".into(), Value::Object(proj_tur));
+                }
+            }
+        }
+    }
+
+    if need_timestamp {
+        if let Some(ts) = v.get("timestamp").and_then(Value::as_str) {
+            out.insert("timestamp".into(), Value::String(ts.to_owned()));
+        }
+    }
+
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 /// The records of the last `bound` bytes of `path` that can arm, end, fire or carry a session timer or a watch, in order:
-/// a line that names a timer tool, a carry or a fire, a watch call or a task notification, and the line that answers such a
-/// call (it names that call's id).
-/// Every other line is passed over undecoded; a cut first line and a torn last one are skipped.
+/// a line that names a timer tool, a carry or a fire, a watch call or a terminal task notification, and the line that
+/// answers such a call (it names that call's id).
+/// Every other line is passed over undecoded; kept records are projected to the minimal fields `armed_timers` and
+/// `running_watches` read; a cut first line and a torn last one are skipped.
 ///
 /// Warm calls on an append-only transcript reuse the bounded `TIMER_RECORDS_CACHE` and scan only newly appended delta
 /// bytes instead of re-reading up to `128 MiB` per relaunch attempt, resetting cleanly on truncation, inode swap, or a
@@ -295,122 +564,150 @@ pub(super) fn timer_records(path: &Path, bound: u64) -> std::io::Result<Vec<(i64
     #[cfg(unix)]
     let file_id = (meta.dev(), meta.ino());
     let window_start = len.saturating_sub(bound);
+    let keep_from = len.saturating_sub(bound.max(RELAUNCH_TIMERS_TAIL_DEFAULT));
 
-    let cached = {
+    for attempt in 0..2 {
+        let incremental = if attempt == 0 {
+            let mut cache = timer_records_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.tick = cache.tick.wrapping_add(1);
+            let tick = cache.tick;
+            let hit = cache.entries.get_mut(path).and_then(|entry| {
+                #[cfg(unix)]
+                let same_file = entry.file_id == file_id;
+                #[cfg(not(unix))]
+                let same_file = true;
+                if same_file && len >= entry.read_to && entry.start_offset <= window_start {
+                    entry.tick = tick;
+                    if len == entry.read_to {
+                        return Some(Ok(entry.collect_from(window_start)));
+                    }
+                    return Some(Err((entry.start_offset, entry.read_to, entry.next_line_no, entry.pending.clone())));
+                }
+                None
+            });
+            match hit {
+                Some(Ok(out)) => return Ok(out),
+                Some(Err(cursor)) => Some(cursor),
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let is_incremental = incremental.is_some();
+        let (start_offset, mut read_to, mut next_line_no, mut pending) = match incremental {
+            Some(c) => c,
+            None => (window_start, window_start, 0i64, Vec::new()),
+        };
+        let orig_read_to = read_to;
+        let mut pos = read_to;
+        let to_read = len.saturating_sub(pos);
+        let mut new_rows: Vec<CachedTimerRow> = Vec::new();
+        let mut trailing_out: Vec<(i64, Value)> = Vec::new();
+
+        if to_read > 0 {
+            file.seek(SeekFrom::Start(pos))?;
+            let mut reader = std::io::BufReader::new(file.by_ref().take(to_read));
+            let mut line = Vec::new();
+            if pos > 0 && next_line_no == 0 && pos == start_offset {
+                let cut = reader.read_until(b'\n', &mut line)?;
+                pos += cut as u64;
+                read_to = pos;
+            }
+            loop {
+                line.clear();
+                let got = reader.read_until(b'\n', &mut line)?;
+                if got == 0 {
+                    break;
+                }
+                let line_offset = pos;
+                pos += got as u64;
+                let complete = line.ends_with(b"\n");
+                let line_no = next_line_no + 1;
+                if complete {
+                    next_line_no = line_no;
+                    read_to = pos;
+                    if let Ok(text) = std::str::from_utf8(&line) {
+                        if let Some(v) = classify_timer_line(text, &mut pending) {
+                            new_rows.push(CachedTimerRow::new(line_offset, line_no, v));
+                        }
+                    }
+                } else if let Ok(text) = std::str::from_utf8(&line) {
+                    let mut tmp_pending = pending.clone();
+                    if let Some(v) = classify_timer_line(text, &mut tmp_pending) {
+                        trailing_out.push((line_no, v));
+                    }
+                }
+            }
+        }
+
         let mut cache = timer_records_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.tick = cache.tick.wrapping_add(1);
         let tick = cache.tick;
-        let hit = cache.entries.get_mut(path).and_then(|entry| {
-            #[cfg(unix)]
-            let same_file = entry.file_id == file_id;
-            #[cfg(not(unix))]
-            let same_file = true;
-            if same_file && len >= entry.read_to && entry.start_offset <= window_start {
-                entry.tick = tick;
-                if len == entry.read_to {
-                    let out = entry
-                        .records
-                        .iter()
-                        .filter(|r| r.offset >= window_start)
-                        .map(|r| (r.line_no, r.value.clone()))
-                        .collect();
-                    return Some(Ok(out));
-                }
-                return Some(Err(entry.clone()));
-            }
-            None
-        });
-        match hit {
-            Some(Ok(out)) => return Ok(out),
-            Some(Err(state)) => Some(state),
-            None => None,
-        }
-    };
-
-    let (mut state, mut pos) = match cached {
-        Some(s) => {
-            let p = s.read_to;
-            (s, p)
-        }
-        None => (
-            CachedTimerScan {
+        if is_incremental {
+            if let Some(entry) = cache.entries.get_mut(path) {
                 #[cfg(unix)]
-                file_id,
-                start_offset: window_start,
-                read_to: window_start,
-                next_line_no: 0,
-                pending: Vec::new(),
-                records: Vec::new(),
-                tick: 0,
-            },
-            window_start,
-        ),
-    };
-
-    let to_read = len.saturating_sub(pos);
-    let mut trailing_out: Vec<(i64, Value)> = Vec::new();
-    if to_read > 0 {
-        file.seek(SeekFrom::Start(pos))?;
-        let mut reader = std::io::BufReader::new(file.take(to_read));
-        let mut line = Vec::new();
-        if pos > 0 && state.next_line_no == 0 && pos == state.start_offset {
-            let cut = reader.read_until(b'\n', &mut line)?;
-            pos += cut as u64;
-            state.read_to = pos;
-        }
-        loop {
-            line.clear();
-            let got = reader.read_until(b'\n', &mut line)?;
-            if got == 0 {
-                break;
-            }
-            let line_offset = pos;
-            pos += got as u64;
-            let complete = line.ends_with(b"\n");
-            let line_no = state.next_line_no + 1;
-            if complete {
-                state.next_line_no = line_no;
-                state.read_to = pos;
-                if let Ok(text) = std::str::from_utf8(&line) {
-                    if let Some(v) = classify_timer_line(text, &mut state.pending) {
-                        state.records.push(CachedTimerRow { offset: line_offset, line_no, value: v });
+                let same_file = entry.file_id == file_id;
+                #[cfg(not(unix))]
+                let same_file = true;
+                if same_file && entry.start_offset == start_offset && entry.read_to == orig_read_to {
+                    for row in new_rows {
+                        entry.push_row(row);
                     }
+                    entry.read_to = read_to;
+                    entry.next_line_no = next_line_no;
+                    entry.pending = pending;
+                    entry.tick = tick;
+                    entry.prune_before(keep_from);
+                    let mut out = entry.collect_from(window_start);
+                    out.extend(trailing_out);
+                    if entry.heap_bytes(path) > TIMER_CACHE_MAX_BYTES {
+                        cache.entries.remove(path);
+                    } else {
+                        cache.evict_over_budget(Some(path));
+                    }
+                    return Ok(out);
                 }
-            } else if let Ok(text) = std::str::from_utf8(&line) {
-                let mut tmp_pending = state.pending.clone();
-                if let Some(v) = classify_timer_line(text, &mut tmp_pending) {
-                    trailing_out.push((line_no, v));
+                if same_file && entry.read_to >= read_to && entry.start_offset <= window_start {
+                    entry.tick = tick;
+                    let mut out = entry.collect_from(window_start);
+                    if entry.read_to == read_to {
+                        out.extend(trailing_out);
+                    }
+                    return Ok(out);
                 }
             }
+            // Rare: entry was evicted or replaced while scanning delta; retry cold on attempt 1.
+            continue;
         }
+
+        let mut scan = CachedTimerScan {
+            #[cfg(unix)]
+            file_id,
+            start_offset,
+            read_to,
+            next_line_no,
+            pending,
+            records: Vec::with_capacity(new_rows.len()),
+            rows_bytes: 0,
+            tick,
+        };
+        for row in new_rows {
+            scan.push_row(row);
+        }
+        scan.prune_before(keep_from);
+        let mut out = scan.collect_from(window_start);
+        out.extend(trailing_out);
+        if scan.heap_bytes(path) <= TIMER_CACHE_MAX_BYTES {
+            cache.entries.insert(path.to_path_buf(), scan);
+            cache.evict_over_budget(Some(path));
+        } else {
+            cache.entries.remove(path);
+        }
+        return Ok(out);
     }
 
-    let mut out: Vec<(i64, Value)> = state
-        .records
-        .iter()
-        .filter(|r| r.offset >= window_start)
-        .map(|r| (r.line_no, r.value.clone()))
-        .collect();
-    out.extend(trailing_out);
-
-    {
-        let mut cache = timer_records_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.tick = cache.tick.wrapping_add(1);
-        state.tick = cache.tick;
-        if !cache.entries.contains_key(path) && cache.entries.len() >= TIMER_CACHE_CAP {
-            if let Some(oldest) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| k.clone())
-            {
-                cache.entries.remove(&oldest);
-            }
-        }
-        cache.entries.insert(path.to_path_buf(), state);
-    }
-
-    Ok(out)
+    unreachable!("second attempt always performs a cold scan and returns")
 }
 
 fn session_refusal(seat: &str, record: &Map<String, Value>, asked: &str) -> Option<CliAnswer> {
@@ -444,6 +741,9 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     if words.is_empty() || words.len() > if now_mode { 2 } else { 1 } { return CliAnswer::refuse(2, RELAUNCH_USAGE.into()); }
     let seat = words[0];
     let expect = match expect_pid(&flags) { Ok(pid) => pid, Err(refused) => return refused };
+    if let Some(word) = flags.get(super::restart_copy::OVER_FLAG).filter(|w| w.parse::<u64>().is_err()) {
+        return CliAnswer::refuse(2, format!("fleet seat relaunch: --small-copy-over wants a size in bytes, not {word:?}"));
+    }
     // --fresh: the seat's own start with no resume ([`fresh_start`]); --session names one to resume, so both is no ask.
     let fresh = bools.contains("--fresh");
     if fresh && flags.contains_key("--session") {
@@ -474,8 +774,8 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     };
     if let Err(why) = account_at_start(duty, seat, &mut record, "fleet seat relaunch", asker, bools.contains("--dry-run")) { return CliAnswer::refuse(1, why); }
     if bools.contains("--node-local") { return super::noderelaunch::receive(duty, call, seat, &words, &flags, &bools); }
-    let held = if bools.contains("--dry-run") || matches!(asked, Asked::Held | Asked::Moved) { None } else {
-        match duty.hold_relaunch(seat, call.caller_text("name").unwrap_or("caller")) {
+    let held = if bools.contains("--dry-run") || matches!(asked, Asked::Held { .. } | Asked::Moved) { None } else {
+        match duty.hold_start(seat, call.caller_text("name").unwrap_or("caller")) {
             Ok(held) => Some(held),
             Err(holder) => return CliAnswer::refuse(1, format!("fleet seat relaunch: refusing to relaunch {seat}: the relaunch {holder} asked is still running; nothing was typed, queued, stopped or started. Its outcome goes to {}", duty.state_root.join("seats").join(format!("{seat}.relaunch.log")).display())),
         }
@@ -639,8 +939,12 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         Some(pid) if !gone => Err(format!("the process {pid} that was asked about has ended, and {seat} is not proven to run nothing since")),
         _ => Ok(()),
     };
-    // A PLAN READS WHAT THE ASK WOULD. It holds, types, queues, renders and writes nothing, and what would refuse the
-    // ask it says as its `now:`.
+    let live = liveness == crate::wake::relaunch::ProcessGone::Live;
+    let pending_move = (live && !fold && !flags.contains_key("--cwd"))
+        .then(|| super::seatset::pending_to(&record).map(PathBuf::from))
+        .flatten();
+    // A drain types a Claude seat's exit from the queue, before the place walk below runs; every other stop asks it there.
+    let look = start_would_refuse(duty, seat, &record, session, &start, pending_move.as_deref(), live.then(|| !fold && drain && claude_harness(&record)));
     if dry {
         let how = if now_mode && headless_host {
             "none (--now, headless): its headless pane's process is ended, and waited on (seats.relaunch_now_exit_s)".to_owned()
@@ -649,6 +953,7 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         };
         // What would refuse the ask is said, never refused: a plan answers what it read.
         let waits = match (&pid_held, liveness) {
+            _ if look.is_err() => look.err().map(|why| format!("the ask would be refused: {why}")),
             (Err(why), _) => Some(format!("the ask would be refused: {why}")),
             (Ok(()), crate::wake::relaunch::ProcessGone::Unknown) => Some(format!("the ask would be refused: {unknown}, so whether its old process still runs is UNKNOWN")),
             (Ok(()), _) => drain_waits(duty, seat, &record, &census, liveness, drain && !fold, vendor, exit_text.as_deref(), bools.contains("--force"))
@@ -672,8 +977,17 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         return CliAnswer::out(0, lines);
     }
     if let Err(why) = pid_held { return CliAnswer::refuse(1, format!("fleet seat relaunch: {why}; nothing was typed, queued, stopped or started")); }
+    if let Err(why) = look {
+        // A move asked between turns queues nothing ([`Asked::BetweenTurns`]).
+        let kept = if live && !fold && matches!(asked, Asked::Now | Asked::Held { .. }) { hold_refused(duty, call, seat, &record, &census, rest, &why) } else { String::new() };
+        tell_refused(duty, call, seat, &record, &why);
+        return CliAnswer::refuse(1, format!("fleet seat relaunch: {why}; nothing was typed, stopped or started{kept}"));
+    }
     // Set where this relaunch may end the process only because its turn had ended: the stop asks that again.
     let mut turn_ended = asked == Asked::BetweenTurns && !gone;
+    // Set when a seat's helper door has passed its wait+cut bounds (plain vendor drain or ordinary node relaunch) so
+    // the stop may cut remaining helpers.
+    let mut cut_due = matches!(asked, Asked::Held { cut_due: true });
     // A headless pane has closed stdin and takes no typed input (`Headless::send` refuses), so `--now` ends its
     // pane's process directly (`Stop::End`, with SIGTERM -> SIGKILL escalation and verified exit).
     let mut stop = if now_mode {
@@ -695,26 +1009,79 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     }
     if stop.is_some() {
         match liveness {
-            crate::wake::relaunch::ProcessGone::Live if drain && vendor => match vendor_at_rest(duty, &record, between_turns(duty, seat), &seat_pids(duty, &record, &census, seat), bools.contains("--force")) {
-                Ok(()) => {
-                    stop = Some(exit_text.as_deref().map_or(crate::relaunchstop::Stop::Close, |t| crate::relaunchstop::Stop::Interrupt { exit_text: t }));
-                    (drain, turn_ended) = (false, true);
+            crate::wake::relaunch::ProcessGone::Live if drain && vendor => {
+                let pids = seat_pids(duty, &record, &census, seat);
+                let force = bools.contains("--force");
+                let turn = between_turns(duty, seat).or_else(|why| if cli_turn_closed(duty, &record, &pids) { Ok(()) } else { Err(why) });
+                match turn {
+                    Err(why) => return queue_turn_end(duty, call, seat, &record, &census, rest, exit_text.as_deref(), &why, outgrown.is_some(), None, false),
+                    Ok(()) => match if force { Ok(()) } else { crate::seatmem::processes_work(duty, &record, &pids) } {
+                        Ok(()) => {
+                            stop = Some(exit_text.as_deref().map_or(crate::relaunchstop::Stop::Close, |t| crate::relaunchstop::Stop::Interrupt { exit_text: t }));
+                            (drain, turn_ended) = (false, true);
+                        }
+                        Err(work_why) => {
+                            let by = call.caller_text("name").unwrap_or("caller");
+                            let mut version_held = None;
+                            let mut held_why = work_why.clone();
+                            let mut due = false;
+                            if let Some(at) = door_of_with(duty, &record, None, Some(&census), Some(&pids)) {
+                                let asked = crate::relaunchqueue::read(&at.records_dir, seat)
+                                    .and_then(|q| q.get(crate::relaunchqueue::QUEUED_AT).and_then(Value::as_f64))
+                                    .unwrap_or(at.now);
+                                let ask = crate::helperdoor::Ask { by, work: None, at_once: force, drain: false };
+                                let looked = open_door(duty, seat, &record, &at, ask, rest, asked, true).and_then(|opening| match opening {
+                                    Opening::Opened => step_door(duty, seat, &at, true, at.knobs.for_exit(force)),
+                                    Opening::Version(why) => { version_held = Some(why.clone()); Ok(crate::helperdoor::Step::Waits(why)) }
+                                    Opening::Lead(why) => Ok(crate::helperdoor::Step::Waits(why)),
+                                });
+                                match looked {
+                                    Ok(crate::helperdoor::Step::Due) if !vendor_unknown(&work_why) => due = true,
+                                    Ok(crate::helperdoor::Step::Due) => {}
+                                    Ok(crate::helperdoor::Step::Waits(until) | crate::helperdoor::Step::Unread(until)) => {
+                                        held_why = format!("{work_why}; {until}");
+                                    }
+                                    Err(why) => {
+                                        held_why = format!("{}: its restart door did not open ({why})", crate::relaunchqueue::UNKNOWN);
+                                    }
+                                }
+                            }
+                            if due {
+                                stop = Some(exit_text.as_deref().map_or(crate::relaunchstop::Stop::Close, |t| crate::relaunchstop::Stop::Interrupt { exit_text: t }));
+                                (drain, turn_ended, cut_due) = (false, true, true);
+                            } else {
+                                return queue_turn_end(duty, call, seat, &record, &census, rest, exit_text.as_deref(), &held_why, outgrown.is_some(), version_held.as_deref(), true);
+                            }
+                        }
+                    },
                 }
-                Err(why) => return queue_turn_end(duty, call, seat, &record, &census, rest, exit_text.as_deref(), &why, outgrown.is_some()),
-            },
+            }
             crate::wake::relaunch::ProcessGone::Live if drain => return queue_relaunch(duty, call, seat, &record, &census, rest, exit_text.as_deref(), bools.contains("--force"), None),
             _ => {}
         }
     }
     if gone { drain = false; }
+    let mut cuts = Vec::new();
     if stop.is_some() && liveness == crate::wake::relaunch::ProcessGone::Live {
-        match past_unread(duty, seat, &record, call.caller_text("name").unwrap_or("caller"), now_mode) {
-            Ok(None) => {}
-            Ok(Some(line)) => crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &line),
+        let by = call.caller_text("name").unwrap_or("caller");
+        let unread_line = match past_unread(duty, seat, &record, by, now_mode) {
+            Ok(line) => line,
             Err(why) => return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat}: {why}")),
+        };
+        // The owner passes inside `helpers_at_end`; `--force`, a due helper door (plain vendor drain), and the wall
+        // switch (`helperdoor::WALL_SWITCH`, covering Claude `--now` and Gemini wall `--no-drain` moves) pass at once.
+        let forced = bools.contains("--force") || cut_due || by == crate::helperdoor::WALL_SWITCH;
+        let on = format!("fleet seat relaunch {} --force", crate::recipe::join(rest));
+        cuts = match super::lifecycle::helpers_at_end(duty, call, seat, &record, "relaunch", forced, &on) {
+            Ok(cuts) => cuts,
+            Err(refused) => return CliAnswer::refuse(1, refused),
+        };
+        if let Some(line) = unread_line {
+            crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &line);
         }
     }
-    let prep = HomePrep { label: "fleet seat relaunch", seat, record: &record, cwd: &cwd, start: &start, mode: StartMode::Relaunch, no_install: false, model: None, lock_wait: crate::home::CLAUDE_LOCK_WAIT.min(call.left()), left: call.left() };
+    let defer_trust = pending_move.is_some();
+    let prep = HomePrep { label: "fleet seat relaunch", seat, record: &record, cwd: &cwd, start: &start, mode: StartMode::Relaunch, no_install: false, model: None, lock_wait: crate::home::CLAUDE_LOCK_WAIT.min(call.left()), left: call.left(), moving_to: pending_move.as_deref(), ask: false };
     if let Err(refused) = prepare_home(duty, prep) { return CliAnswer::refuse(1, refused); }
     let records_dir = duty.state_root.join("seats");
     let intent_path = crate::wake::relaunch::write_intent(&records_dir, seat, rest, call.caller_text("name").unwrap_or("caller"), now_mode, &crate::wake::relaunch::current_resident(&duty.proc_root)).ok();
@@ -735,9 +1102,9 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     };
     if let Some(why) = &outgrown { crate::wake::relaunch::append_log(&records_dir, seat, &format!("fresh: {why}")); }
     let work = Finish {
-        seat: seat.to_owned(), record, census, start, host_start, stop: stop.as_ref().map(StopHow::of), liveness, now_mode, turn_ended, gone, drain,
+        seat: seat.to_owned(), record, census, start, host_start, stop: stop.as_ref().map(StopHow::of), liveness, now_mode, turn_ended, cut_due, gone, drain,
         req_session: req_session.map(str::to_owned), session: session.map(str::to_owned), intent_path,
-        args: rest.to_vec(), by: call.caller_text("name").unwrap_or("caller").to_owned(), moved,
+        args: rest.to_vec(), by: call.caller_text("name").unwrap_or("caller").to_owned(), moved, defer_trust, cuts,
     };
     let deadline = match answer {
         RelaunchAnswer::AtEnd => return relaunch_finish(duty, host.as_ref(), work),
@@ -760,8 +1127,147 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     })
 }
 
+/// What the start of this relaunch would refuse, asked with nothing written: the start's own preparation
+/// ([`super::start::prepare_home`], asked), then its carry. `running`: the agent runs; true in it asks the pane host for
+/// the new pane's place too (used when a drain will type `/exit` before the place walk runs).
+fn start_would_refuse(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, session: Option<&str>, start: &crate::recipe::Start, pending_move: Option<&Path>, running: Option<bool>) -> Result<(), String> {
+    super::start::prepare_home(duty, super::start::HomePrep { label: "the start", seat, record, cwd: Path::new(&start.cwd), start, mode: StartMode::Relaunch,
+        no_install: false, model: None, lock_wait: std::time::Duration::ZERO, left: std::time::Duration::ZERO, moving_to: pending_move, ask: true })?;
+    if let Some(cwd) = pending_move.map_or(Some(Path::new(&start.cwd)), |to| to.is_dir().then_some(to)).filter(|_| running.is_some()) {
+        match duty.start_trust_refusal(seat, record, cwd) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Err(format!("the start: REFUSED - its folder trust: {why}")),
+            Err(err) => return Err(format!("the start: REFUSED - its folder trust: {err}")),
+        }
+    }
+    if let (Some(sid), Some(from), Some(home)) = (session, record.get("rehomed_from").and_then(Value::as_str), record.get("config_home").and_then(Value::as_str)) {
+        super::rehome::carry_would_in(Some(&duty.global_dir), record, Some(from), Path::new(home), sid).map_err(|why| format!("{seat}'s session cannot reach its new home{why}"))?;
+    }
+    if running == Some(true) {
+        let host = resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "relaunch")?;
+        placed(host.as_ref(), seat, record, start, true).map_err(|err| format!("{seat}'s pane host cannot place a new pane ({err})"))?;
+    }
+    Ok(())
+}
+
+/// Strip `--now` (and its optional second positional reason, converting it to `--why` when `--why` is absent) so a refused
+/// ask queued for the next turn end never interrupts a live turn or cuts running helpers when the refusal clears.
+fn without_now(args: &[String]) -> Vec<String> {
+    let Ok((words, flags, bools)) = crate::wake::relaunch::parse_args(args) else {
+        return args.iter().filter(|a| a.as_str() != "--now").cloned().collect();
+    };
+    if !bools.contains("--now") {
+        return args.to_vec();
+    }
+    let mut out = Vec::new();
+    let now_why = words.get(1).copied();
+    let has_why = flags.contains_key("--why");
+    let mut pos_seen = 0usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        let w = args[i].as_str();
+        if w == "--now" {
+            i += 1;
+            continue;
+        }
+        if flags.contains_key(w) && i + 1 < args.len() {
+            out.push(args[i].clone());
+            out.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if !w.starts_with("--") {
+            pos_seen += 1;
+            if pos_seen == 2 && now_why == Some(w) {
+                if !has_why {
+                    out.push("--why".to_owned());
+                    out.push(args[i].clone());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn refused_turn_edge(duty: &SeatsDuty, record: &Map<String, Value>, now: f64) -> Option<f64> {
+    let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    crate::gather::last_edge(&duty.global_dir, session, now).0
+}
+
+/// A refused ask over a running seat stays queued with its reason and nothing typed (crate::relaunchqueue `turn_end`): the
+/// seat waker asks it again at a new turn end (or after `seats.relaunch_drain_s` when hooks date no edges), never spinning
+/// on every idle tick, never stalling helper offers (`TAKEN_BACK`), and never carrying `--now` into a turn-end retry.
+fn hold_refused(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, rest: &[String], why: &str) -> String {
+    use crate::relaunchqueue as q;
+    let records_dir = duty.state_root.join("seats");
+    let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+    let edge = refused_turn_edge(duty, record, now);
+    let existing = q::read(&records_dir, seat);
+    if existing.as_ref().and_then(|d| d.get("held")).and_then(Value::as_str) != Some(why) {
+        crate::wake::relaunch::append_log(&records_dir, seat, &format!("relaunch refused before anything was typed: {why}"));
+    }
+    if let Some(mut doc) = existing {
+        doc.insert("held".into(), json!(why));
+        doc.insert(q::REFUSED_AT.into(), json!(now));
+        doc.entry(q::TAKEN_BACK).or_insert_with(|| json!(now));
+        if let Some(e) = edge {
+            doc.insert(q::REFUSED_EDGE.into(), json!(e));
+        }
+        let _ = q::write(&records_dir, seat, &doc);
+        return "; the relaunch already queued stays".to_owned();
+    }
+    let pane = resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "relaunch")
+        .and_then(|host| crate::relaunchstop::custody_pane(host.as_ref(), seat, record, census, &duty.proc_root, "fleet seat relaunch"));
+    let (handle, pids) = match pane { Ok(found) => found, Err(unread) => return format!("; it was not queued ({unread})") };
+    let (whose, at) = press(duty, call.caller_text("name").unwrap_or("caller"), crate::record::epoch_ts(now).unwrap_or_default(), None);
+    let queued_args = without_now(rest);
+    let mut doc = q::record(seat, &queued_args, &whose, &at, &handle, "", &pids, false);
+    doc.insert(q::TURN_END.into(), json!(true));
+    doc.insert(q::QUEUED_AT.into(), json!(now));
+    doc.insert(q::TAKEN_BACK.into(), json!(now));
+    doc.insert(q::REFUSED_AT.into(), json!(now));
+    if let Some(e) = edge {
+        doc.insert(q::REFUSED_EDGE.into(), json!(e));
+    }
+    doc.insert("held".into(), json!(why));
+    match q::write(&records_dir, seat, &doc) {
+        Ok(()) => format!("; it stays queued and is asked again at its turn end (`fleet seat status {seat}` shows why it waits)"),
+        Err(e) => format!("; it was not queued ({e})"),
+    }
+}
+
+/// The seat and its lead hear why a restart cannot start, once a day, unless they asked and so have the answer.
+fn tell_refused(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, why: &str) {
+    use crate::relaunchqueue as q;
+    let Some(tell) = &duty.seat_tell else { return };
+    let records_dir = duty.state_root.join("seats");
+    let asker = call.caller_text("name").unwrap_or("");
+    let day = (UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0) / 86_400.0) as i64;
+    if q::read(&records_dir, seat).and_then(|d| d.get(q::REFUSED_TOLD_DAY).and_then(Value::as_i64)) == Some(day) {
+        return;
+    }
+    let mut told_any = false;
+    for who in std::iter::once(seat.to_owned()).chain(lead_to_tell(duty, seat, record)).filter(|who| who != asker) {
+        let words = format!("[FYI] @{who} a restart of {seat} was refused before anything was typed: {why}. It runs on as it was.");
+        match tell(&who, &words, &format!("seats/restart-refused/{seat}@{day}/{who}")) {
+            Ok(()) => told_any = true,
+            Err(e) => crate::wake::relaunch::append_log(&records_dir, seat, &format!("{who} was not told of the refused restart ({e})")),
+        }
+    }
+    if told_any {
+        if let Some(mut doc) = q::read(&records_dir, seat) {
+            doc.insert(q::REFUSED_TOLD_DAY.into(), json!(day));
+            let _ = q::write(&records_dir, seat, &doc);
+        }
+    }
+}
+
 /// One seat's relaunch underway ([`SeatsDuty::hold_relaunch`]); dropping it frees the seat.
-pub(super) struct Underway { held: Arc<std::sync::Mutex<BTreeMap<String, String>>>, seat: String }
+pub(crate) struct Underway { held: Arc<std::sync::Mutex<BTreeMap<String, String>>>, seat: String }
 
 impl Drop for Underway {
     fn drop(&mut self) {
@@ -823,6 +1329,7 @@ fn relaunch_pending(w: &Finish, records_dir: &Path) -> CliAnswer {
         Some(StopHow::Interrupt(x)) if live && w.turn_ended => format!("its turn had ended, so {x} (its family's exit) goes into its pane"),
         Some(StopHow::Interrupt(x)) if live => format!("--now: Escape, then {x}, go into its pane once its input box holds no person's draft (seats.relaunch_draft_wait_s)"),
         Some(StopHow::Close) if live => "its pane's process is ended".to_owned(),
+        Some(StopHow::End) if live => "its pane's process is ended and its pane closed".to_owned(),
         _ if w.gone => "its process is gone, so nothing is stopped".to_owned(),
         _ => "it starts beside its live process, proves itself first, and then ends the old window".to_owned(),
     };
@@ -834,7 +1341,9 @@ fn relaunch_pending(w: &Finish, records_dir: &Path) -> CliAnswer {
         format!("; its old process ({}) is waited on up to seats.relaunch_now_exit_s before the new one starts", pids.iter().map(|p| format!("pid {p}")).collect::<Vec<_>>().join(", "))
     };
     let log = records_dir.join(format!("{seat}.relaunch.log"));
-    CliAnswer::out(0, vec![format!("fleet seat relaunch: {seat}: relaunch started ({how}{old}), and it was still running when this answer was due, so it runs on in fleetd. Its outcome goes to {}; `fleet seat status {seat}` shows the seat as it comes back", log.display())])
+    let mut lines = w.cuts.clone();
+    lines.push(format!("fleet seat relaunch: {seat}: relaunch started ({how}{old}), and it was still running when this answer was due, so it runs on in fleetd. Its outcome goes to {}; `fleet seat status {seat}` shows the seat as it comes back", log.display()));
+    CliAnswer::out(0, lines)
 }
 
 
@@ -850,6 +1359,7 @@ struct Finish {
     liveness: crate::wake::relaunch::ProcessGone,
     now_mode: bool,
     turn_ended: bool,
+    cut_due: bool,
     gone: bool,
     drain: bool,
     req_session: Option<String>,
@@ -860,17 +1370,44 @@ struct Finish {
     by: String,
     /// What a pending room move came to before this relaunch read its cwd ([`super::seatset::pending_at_start`]).
     moved: Option<String>,
+    /// True when `prepare_home` deferred folder-trust verification for a pending room move; if the move fails after stop and
+    /// we fall back to starting in OLD, verify OLD's trust before starting.
+    defer_trust: bool,
+    /// Running-helper lines from `lifecycle::helpers_at_end` when a forced, owner, or wall-switch end proceeds.
+    cuts: Vec<String>,
 }
 
 /// How [`relaunch_finish`] ends a live process: [`crate::relaunchstop::Stop`], owned.
-enum StopHow { Interrupt(String), Close }
+enum StopHow { Interrupt(String), Close, End }
 
 impl StopHow {
     fn of(stop: &crate::relaunchstop::Stop<'_>) -> StopHow {
-        match stop { crate::relaunchstop::Stop::Interrupt { exit_text } => StopHow::Interrupt((*exit_text).to_owned()), crate::relaunchstop::Stop::Close | crate::relaunchstop::Stop::End => StopHow::Close }
+        match stop {
+            crate::relaunchstop::Stop::Interrupt { exit_text } => StopHow::Interrupt((*exit_text).to_owned()),
+            crate::relaunchstop::Stop::Close => StopHow::Close,
+            crate::relaunchstop::Stop::End => StopHow::End,
+        }
     }
     fn as_stop(&self) -> crate::relaunchstop::Stop<'_> {
-        match self { StopHow::Interrupt(exit_text) => crate::relaunchstop::Stop::Interrupt { exit_text }, StopHow::Close => crate::relaunchstop::Stop::Close }
+        match self {
+            StopHow::Interrupt(exit_text) => crate::relaunchstop::Stop::Interrupt { exit_text },
+            StopHow::Close => crate::relaunchstop::Stop::Close,
+            StopHow::End => crate::relaunchstop::Stop::End,
+        }
+    }
+}
+
+#[cfg(test)]
+mod stop_how_tests {
+
+    use super::StopHow;
+    use crate::relaunchstop::Stop;
+
+    #[test]
+    fn every_admitted_stop_round_trips() {
+        assert!(matches!(StopHow::of(&Stop::End).as_stop(), Stop::End), "Stop::End must not collapse to Stop::Close");
+        assert!(matches!(StopHow::of(&Stop::Close).as_stop(), Stop::Close));
+        assert!(matches!(StopHow::of(&Stop::Interrupt { exit_text: "/exit" }).as_stop(), Stop::Interrupt { exit_text } if exit_text == "/exit"));
     }
 }
 
@@ -879,7 +1416,7 @@ impl StopHow {
 /// so one that ends after its request was answered ([`answer_by_deadline`]) is still read there.
 // writes: fleet's own
 fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish) -> CliAnswer {
-    let Finish { seat, record, census, mut start, mut host_start, stop, liveness, now_mode, turn_ended, gone, drain, req_session, session, intent_path, args, by, mut moved } = w;
+    let Finish { seat, record, census, mut start, mut host_start, stop, liveness, now_mode, turn_ended, cut_due, gone, drain, req_session, session, intent_path, args, by, mut moved, defer_trust, cuts } = w;
     let (seat, req_session, session) = (seat.as_str(), req_session.as_deref(), session.as_deref());
     let stop = stop.as_ref().map(StopHow::as_stop);
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
@@ -901,8 +1438,9 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
         let was = door_ending(duty, seat, &record, &by);
         let verb = if now_mode { "fleet seat relaunch --now" } else { "fleet seat relaunch" };
         // The home, the tree and the new pane's place were prepared since the turn was read: one may have started.
-        // A drain asks its helpers and tool calls again too; a caller that said --no-drain or --force ends them.
-        let drained = !args.iter().any(|a| a == "--no-drain" || a == "--force");
+        // A drain asks its helpers and tool calls again too; a caller that said --no-drain or --force, or a helper door
+        // whose bounds have passed (`cut_due`), cuts remaining helpers once the seat's own turn is still ended.
+        let drained = !args.iter().any(|a| a == "--no-drain" || a == "--force") && !cut_due;
         let still = || {
             if !turn_ended { return Ok(()); }
             vendor_at_rest(duty, &record, check_between_turns(duty.verdict_with_fresh_panes(seat)?.1), &seat_pids(duty, &record, &census, seat), !drained)
@@ -928,17 +1466,10 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
                 return not_started(&stopped, format!("{seat}: {detail}, so its pending room move was not applied and nothing was started"));
             }
             if let (Some(sid), Some(from), Some(home)) = (session, record.get("rehomed_from").and_then(Value::as_str), record.get("config_home").and_then(Value::as_str)) {
-                match carry_session(&record, Some(from), Path::new(home), sid) {
+                match super::rehome::carry_session_in(Some(&duty.global_dir), &record, Some(from), Path::new(home), sid) {
                     Ok(line) => {
                         crate::wake::relaunch::append_log(&records_dir, seat, &format!("relaunch{line}"));
-                        let register = duty.register();
-                        let cleared = register.get_map(seat).map_err(|e| e.to_string()).and_then(|r| r.ok_or_else(|| "no record".to_owned())).and_then(|mut r| {
-                            r.remove("rehomed_from");
-                            record::put_map(&register, seat, &mut r).map(|_| ()).map_err(|e| e.to_string())
-                        });
-                        if let Err(why) = cleared {
-                            crate::wake::relaunch::append_log(&records_dir, seat, &format!("relaunch carried session, but rehomed_from was not cleared ({why})"));
-                        }
+                        carry_consumed(duty, seat);
                         carried_before_move = true;
                     }
                     Err(why) => return not_started(&stopped, format!("{seat}'s session did not reach its new home{why}; nothing was started")),
@@ -954,7 +1485,16 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
                 let ended = stopped.as_ref().map(|typed| format!("its old process ended first: {}", typed.join(", "))).unwrap_or_default();
                 return restart_moved(duty, seat, &args, &by, &census, &record, format!("fleet seat relaunch: {seat}: {ended}; {line}"));
             }
-            Ok(Some((line, false))) | Err(line) => { crate::wake::relaunch::append_log(&records_dir, seat, &line); moved = Some(line); }
+            Ok(Some((line, false))) | Err(line) => {
+                crate::wake::relaunch::append_log(&records_dir, seat, &line);
+                if defer_trust && claude_harness(&record) {
+                    let cwd = Path::new(&start.cwd);
+                    if let Err(err) = duty.seed_for_start(seat, cwd, crate::home::CLAUDE_LOCK_WAIT).and_then(|_| duty.verify_start_trust(seat, cwd)) {
+                        return not_started(&stopped, format!("{seat}: {line}; its folder trust: {err}; nothing was started"));
+                    }
+                }
+                moved = Some(line);
+            }
             Ok(None) => {}
         }
     }
@@ -965,7 +1505,7 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
     let mut carried = false;
     if !carried_before_move {
         if let (Some(sid), Some(from), Some(home)) = (session, record.get("rehomed_from").and_then(Value::as_str), record.get("config_home").and_then(Value::as_str)) {
-            match carry_session(&record, Some(from), Path::new(home), sid) {
+            match super::rehome::carry_session_in(Some(&duty.global_dir), &record, Some(from), Path::new(home), sid) {
                 Ok(line) => { crate::wake::relaunch::append_log(&records_dir, seat, &format!("relaunch{line}")); carried = true; }
                 Err(why) => return not_started(&stopped, format!("{seat}'s session did not reach its new home{why}; nothing was started")),
             }
@@ -984,15 +1524,51 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
     let keep_home = || if let Some(line) = &home { crate::relaunchqueue::keep_home_line(&records_dir, seat, line); };
     let release_commit = super::settings::launch_release_commit(&duty.global_dir, seat);
     into_its_pane(duty, seat, &record, &census, &mut host_start);
-    if gone || stopped.is_some() {
+    let final_cut = if gone || stopped.is_some() {
         let unlisted = || (stopped.is_some() && claude_harness(&record) && door_of(duty, &record, session).is_none()).then(|| format!("Your old process was ended, and {UNLISTED}: look yourself for work you had handed out."));
-        start.set_helpers(final_helpers(duty, seat, &record, session).or_else(unlisted));
+        Some(final_helpers(duty, seat, &record, session).or_else(unlisted))
+    } else {
+        None
+    };
+    // A CONVERSATION FILE OVER THE LIMIT GOES ON AS A SMALL COPY (crate::duty::restart_copy), made only now: the old
+    // process has ended and `final_helpers` has carried its cut helpers into `old/subagents`, so the file and helpers are final.
+    // A `--session` ask names the conversation it wants and gets that one.
+    let mut small = None;
+    if let (Some(old), None, true, true) = (session, req_session, gone || stopped.is_some(), claude_harness(&record) && start.node.is_none()) {
+        let log = |line: String| crate::wake::relaunch::append_log(&records_dir, seat, &line);
+        match super::restart_copy::make(seat, &record, old, super::restart_copy::over(&duty.global_dir, &args)) {
+            None => {}
+            Some(Err(why)) => log(format!("no small copy: {why}; session {old} is resumed whole")),
+            Some(Ok(copy)) if super::restart_copy::swap(&mut start, old, &copy.session) => {
+                log(copy.said.clone());
+                start.add_to_turn(&copy.said);
+                host_start.line = start.line();
+                small = Some(copy);
+            }
+            Some(Ok(copy)) => {
+                copy.undo();
+                log(format!("no small copy: the start line does not name session {old}; it is resumed whole"));
+            }
+        }
+    }
+    if let Some(cut) = final_cut {
+        start.set_helpers(cut);
         host_start.line = start.line();
     }
     let started = crate::rehome::Started::on(&record);
+    // From here a window may come up that only this fleetd knows of: the intent says so to the next one, until the record
+    // names it (crate::wake::relaunch::Opening).
+    if let Some(p) = &intent_path {
+        let before = census.rows.iter().filter(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat)).map(|r| (r.pid, r.starttime)).collect();
+        let opening = crate::wake::relaunch::Opening { at: record::now_epoch(), session: published_session(&record, &start), before, carried, typed_turn: start.typed_turn.clone(), release_commit: release_commit.clone() };
+        if let Err(why) = crate::wake::relaunch::stamp_opening(p, &opening) {
+            crate::wake::relaunch::append_log(&records_dir, seat, &format!("its intent does not say that its new window opens ({why}); if this fleetd stops now, the next one may open a second"));
+        }
+    }
     let handle = match host.start_saying(&host_start, start.first_turn.as_deref()) {
         Ok(h) => h,
         Err(err) => {
+            if let Some(copy) = &small { copy.undo(); }
             let refused = not_started(&stopped, format!("host start failed: {err}"));
             keep_home();
             return refused;
@@ -1026,20 +1602,10 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
             return CliAnswer::refuse(1, format!("fleet seat relaunch: {why}"));
         }
     }
-    if let Some(p) = &intent_path { let _ = std::fs::remove_file(p); }
     let helpers = if gone || stopped.is_some() { door_started(duty, seat) } else { None };
     // The carry is consumed by the start it fed: a later relaunch resumes the new home's own transcript, never tops it up
     // from a home the seat left long ago.
-    if carried {
-        let register = duty.register();
-        let cleared = register.get_map(seat).map_err(|e| e.to_string()).and_then(|r| r.ok_or_else(|| "no record".to_owned())).and_then(|mut r| {
-            r.remove("rehomed_from");
-            record::put_map(&register, seat, &mut r).map(|_| ()).map_err(|e| e.to_string())
-        });
-        if let Err(why) = cleared {
-            crate::wake::relaunch::append_log(&records_dir, seat, &format!("relaunched, but rehomed_from was not cleared ({why})"));
-        }
-    }
+    if carried { carry_consumed(duty, seat); }
     // A start made by any path ends the turn-end relaunch it would have been (crate::relaunchqueue).
     crate::relaunchqueue::remove(&records_dir, seat);
     // The record names the pane the start made, the session and the process it proved, by the one publication every start
@@ -1055,6 +1621,7 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
     if let Err(why) = &recorded {
         crate::wake::relaunch::append_log(&records_dir, seat, &format!("relaunched onto {handle}, but its record did not take the start: {why}; `fleet seat rebind {seat} --apply` binds it"));
     }
+    if let Some(p) = &intent_path { let _ = std::fs::remove_file(p); }
     let old_window = if stop.is_none() && liveness == crate::wake::relaunch::ProcessGone::Live {
         let ended = if !runs { Err(format!("the new one in {handle} is not proven to run")) }
             else if let Err(why) = &recorded { Err(format!("the record did not take the new start: {why}")) }
@@ -1083,14 +1650,28 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
     let note = format!("{note}{old_window}{back}{typed}{}", helpers.map(|h| format!("; {h}")).unwrap_or_default());
     // The rc stays 0: the seat was replaced, and its callers queue another start on a refusal.
     let note = super::start::waits_at_page(duty, host, seat, &handle).map(|w| format!("{w}; ")).unwrap_or_default() + &note;
-    crate::wake::relaunch::append_log(&records_dir, seat, &note);
-    let mut lines = vec![format!("fleet seat relaunch: {seat}: {note}")];
+    crate::wake::relaunch::append_log(&records_dir, seat, &format!("{note} (asked by {by})"));
+    let mut lines = cuts;
+    lines.push(format!("fleet seat relaunch: {seat}: {note}"));
     lines.extend(moved.map(|line| format!("  {line}")));
+    lines.extend(small.map(|copy| format!("  {}", copy.said)));
     // Read after the home preparation above and before the pane starts: what is still untrusted now is what this start
     // meets, and the off-home move that asked this relaunch (the autoswitch) is told it as a start's caller is.
     lines.extend(duty.start_trust_warning(seat, &record, Path::new(&start.cwd)).map(|words| format!("  {words}")));
     if let Some(line) = pane_quota_line(duty, &record, seat, &handle) { lines.push(line); }
     CliAnswer::out(0, lines)
+}
+
+/// The transcript carried from the home the seat left is fed to its start: the record names that home no more.
+fn carry_consumed(duty: &SeatsDuty, seat: &str) {
+    let register = duty.register();
+    let cleared = register.get_map(seat).map_err(|e| e.to_string()).and_then(|r| r.ok_or_else(|| "no record".to_owned())).and_then(|mut r| {
+        r.remove("rehomed_from");
+        record::put_map(&register, seat, &mut r).map(|_| ()).map_err(|e| e.to_string())
+    });
+    if let Err(why) = cleared {
+        crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &format!("its transcript was carried, but rehomed_from was not cleared ({why})"));
+    }
 }
 
 /// A relaunch whose stop ended the seat's process and whose pending room move then applied ([`relaunch_finish`]), asked
@@ -1212,7 +1793,7 @@ pub(super) fn first_turn_plan(start: &crate::recipe::Start) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, rest: &[String], exit_text: Option<&str>, why: &str, fresh_start: bool) -> CliAnswer {
+fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, rest: &[String], exit_text: Option<&str>, why: &str, fresh_start: bool, version_held: Option<&str>, door_tried: bool) -> CliAnswer {
     use crate::host::Settings;
     use crate::relaunchqueue as q;
     let host = match resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "relaunch") { Ok(h) => h, Err(e) => return CliAnswer::refuse(1, e) };
@@ -1226,8 +1807,9 @@ fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<St
     let at = crate::record::epoch_ts(now).unwrap_or_default();
     // Asking again keeps the drain clock the first ask started, so a re-ask never hides an overdue drain.
     let queued = q::read(&records_dir, seat);
+    let first_asked = || first_version_ask(duty, seat, rest, &pids.keys().map(|p| i64::from(*p)).collect::<Vec<_>>());
     let since = queued.as_ref().filter(|d| d.get(q::TURN_END).and_then(Value::as_bool) == Some(true))
-        .and_then(|d| d.get(q::QUEUED_AT).and_then(Value::as_f64)).unwrap_or(now);
+        .and_then(|d| d.get(q::QUEUED_AT).and_then(Value::as_f64)).or_else(first_asked).unwrap_or(now);
     let exit = exit_text.unwrap_or("");
     let (whose, at) = press(duty, by, at, queued.as_ref());
     let mut doc = q::record(seat, rest, &whose, &at, &handle, exit, &pids, false);
@@ -1235,6 +1817,23 @@ fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<St
     doc.insert(q::QUEUED_AT.into(), json!(since));
     if fresh_start {
         doc.insert(q::FRESH_START.into(), json!(true));
+    }
+    let mut version_held = version_held.map(str::to_owned);
+    let pid_list: Vec<i32> = pids.keys().copied().collect();
+    if !door_tried {
+        if let Some(at_door) = door_of_with(duty, record, None, Some(census), Some(&pid_list)) {
+            let ask = crate::helperdoor::Ask { by, work: None, at_once: rest.iter().any(|a| a == "--force"), drain: false };
+            match open_door(duty, seat, record, &at_door, ask, rest, since, true) {
+                Ok(Opening::Opened) => {}
+                Ok(Opening::Version(reason)) => version_held = Some(reason),
+                Ok(Opening::Lead(reason)) => { doc.insert(q::DOOR_HELD.into(), json!(reason)); }
+                Err(err) => crate::wake::relaunch::append_log(&records_dir, seat, &format!("its restart door did not open ({err})")),
+            }
+        }
+    }
+    if let Some(reason) = &version_held {
+        doc.insert(q::TAKEN_BACK.into(), json!(now));
+        doc.insert(q::DOOR_HELD.into(), json!(reason));
     }
     if let Err(e) = q::write(&records_dir, seat, &doc) {
         return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat}'s turn has not ended ({why}), and its queued record did not write ({e}); nothing was typed or queued"));
@@ -1366,32 +1965,181 @@ fn tail_lines(duty: &SeatsDuty) -> usize {
     hs.number("seats.pane_tail_lines").unwrap_or_else(|_| super::settings::shipped_num("seats.pane_tail_lines")).max(1.0) as usize
 }
 
-/// A Claude Code seat of this host at its restart door (crate::helperdoor): where its record stands, where its helpers'
-/// files are, when the process that ran them started, and the bound census reader (`census.rs`).
+pub(super) enum DoorSource {
+    Claude {
+        dirs: Vec<PathBuf>,
+        census: Option<crate::helperdoor::SubagentCensus>,
+    },
+    Counted {
+        reading: crate::helperdoor::Reading,
+        /// Whether this vendor's CLI can refuse a new helper by PreToolUse hook.
+        can_refuse_spawn: bool,
+    },
+}
+
+/// A seat of this host at its restart door (crate::helperdoor): where its record stands, its helper source (Claude
+/// transcripts or Devin/agy `helper_census`), when the process that ran them started, and the door's bounds.
 pub(super) struct DoorOf {
     pub records_dir: PathBuf,
-    pub dirs: Vec<PathBuf>,
     pub session: String,
     pub since: f64,
     pub knobs: crate::helperdoor::Knobs,
     pub now: f64,
-    pub census: Option<crate::helperdoor::SubagentCensus>,
+    pub source: DoorSource,
 }
 
-/// The door of `seat` on `session` (its record's own when None); None for another harness, a seat on a node, or a session
-/// with no transcript here, which has no helper files to read.
+impl DoorOf {
+    pub(super) fn reading_summary(&self) -> crate::helperdoor::Reading {
+        match &self.source {
+            DoorSource::Claude { dirs, census } => crate::helperdoor::living_summary(dirs, self.since, census.as_ref()),
+            DoorSource::Counted { reading, .. } => reading.clone(),
+        }
+    }
+
+    pub(super) fn open(&self, seat: &str, ask: crate::helperdoor::Ask<'_>) -> Result<crate::helperdoor::Door, String> {
+        match &self.source {
+            DoorSource::Claude { dirs, census } => crate::helperdoor::open(&self.records_dir, seat, &self.session, dirs, self.since, ask, self.knobs, self.now, census.as_ref()),
+            DoorSource::Counted { reading, .. } => crate::helperdoor::open_counted(&self.records_dir, seat, &self.session, reading.clone(), self.since, ask, self.knobs, self.now),
+        }
+    }
+
+    fn step(&self, seat: &str, busy: bool, knobs: crate::helperdoor::Knobs) -> Result<crate::helperdoor::Step, String> {
+        match &self.source {
+            DoorSource::Claude { dirs, census } => crate::helperdoor::step(&self.records_dir, seat, dirs, busy, knobs, self.now, census.as_ref()),
+            DoorSource::Counted { reading, .. } => crate::helperdoor::step_counted(&self.records_dir, seat, reading.clone(), busy, knobs, self.now),
+        }
+    }
+
+    fn ending(&self, was: Option<crate::helperdoor::Door>, seat: &str) -> crate::helperdoor::Door {
+        match &self.source {
+            DoorSource::Claude { dirs, .. } => crate::helperdoor::ending(was, seat, &self.session, dirs, self.since, self.now),
+            DoorSource::Counted { .. } => crate::helperdoor::ending_counted(was, seat, &self.session, self.since, self.now),
+        }
+    }
+
+    fn stopped(&self, seat: &str) -> Result<crate::helperdoor::Door, String> {
+        match &self.source {
+            DoorSource::Claude { dirs, .. } => crate::helperdoor::stopped(&self.records_dir, seat, &self.session, dirs, self.since, self.now),
+            DoorSource::Counted { .. } => crate::helperdoor::stopped_counted(&self.records_dir, seat, &self.session, self.since, self.now),
+        }
+    }
+
+    fn is_counted(&self) -> bool {
+        matches!(self.source, DoorSource::Counted { .. })
+    }
+
+    fn can_refuse_spawn(&self) -> bool {
+        match self.source {
+            DoorSource::Claude { .. } => true,
+            DoorSource::Counted { can_refuse_spawn, .. } => can_refuse_spawn,
+        }
+    }
+
+    fn fallback_dir_note(&self) -> String {
+        match &self.source {
+            DoorSource::Claude { dirs, .. } => format!("its helpers' own files under {} stand", dirs[0].display()),
+            DoorSource::Counted { .. } => "its helper count was read from its family's census".to_owned(),
+        }
+    }
+}
+
+/// Whether `why` from `seatmem::processes_work` / `helperdoor` names an unreadable (UNKNOWN) state.
+fn vendor_unknown(why: &str) -> bool {
+    crate::relaunchqueue::unknown(why) || why.contains("UNKNOWN")
+}
+
 pub(super) fn door_of(duty: &SeatsDuty, record: &Map<String, Value>, session: Option<&str>) -> Option<DoorOf> {
-    if !claude_harness(record) || crate::census::remote_node(&Value::Object(record.clone())).is_some() { return None; }
-    let session = session.or_else(|| record.get("session").and_then(Value::as_str)).filter(|s| !s.is_empty())?;
+    door_of_with(duty, record, session, None, None)
+}
+
+fn door_of_with(duty: &SeatsDuty, record: &Map<String, Value>, session: Option<&str>, census: Option<&crate::census::Census>, pids: Option<&[i32]>) -> Option<DoorOf> {
+    if crate::census::remote_node(&Value::Object(record.clone())).is_some() { return None; }
     let now = record::now_epoch();
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     // A record with no start time (a seat adopted by hand) is read back one day.
     let since = record.get("started_at").and_then(Value::as_f64).unwrap_or(now - 86_400.0);
+    let knobs = crate::helperdoor::Knobs::read(&hs);
+    if claude_harness(record) {
+        let session = session.or_else(|| record.get("session").and_then(Value::as_str)).filter(|s| !s.is_empty())?;
+        return Some(DoorOf {
+            records_dir: duty.state_root.join("seats"),
+            session: session.to_owned(),
+            since,
+            knobs,
+            now,
+            source: DoorSource::Claude {
+                dirs: crate::helperdoor::folders(record, session, since)?,
+                census: duty.helper_census().map(|c| Arc::clone(&c.claude_rows)),
+            },
+        });
+    }
+    let family = crate::recipe::program_row(record).filter(|f| matches!(f.name, "devin" | "agy"))?;
+    if family.name == "devin" && crate::devinstore::store_of(record).is_none() {
+        return None;
+    }
+    let session = session.or_else(|| record.get("session").and_then(Value::as_str)).unwrap_or("");
+    let reading = crate::helperdoor::counted_reading(family.name, duty.vendor_helper_count(record, family.name, census, pids));
     Some(DoorOf {
-        records_dir: duty.state_root.join("seats"), dirs: crate::helperdoor::folders(record, session, since)?, session: session.to_owned(),
-        since, knobs: crate::helperdoor::Knobs::read(&hs), now,
-        census: duty.helper_census().map(|c| Arc::clone(&c.claude_rows)),
+        records_dir: duty.state_root.join("seats"),
+        session: session.to_owned(),
+        since,
+        knobs,
+        now,
+        source: DoorSource::Counted {
+            reading,
+            can_refuse_spawn: family.hooks.is_some(),
+        },
     })
+}
+
+/// Like [`door_of`] when finalizing an already-ended process: skips the live PID census for counted vendor seats whose
+/// process is gone (their door record already holds the helpers read while the process lived).
+fn door_of_ended(duty: &SeatsDuty, record: &Map<String, Value>, session: Option<&str>) -> Option<DoorOf> {
+    if claude_harness(record) {
+        return door_of(duty, record, session);
+    }
+    if crate::census::remote_node(&Value::Object(record.clone())).is_some() { return None; }
+    let family = crate::recipe::program_row(record).filter(|f| matches!(f.name, "devin" | "agy"))?;
+    let now = record::now_epoch();
+    let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
+    let since = record.get("started_at").and_then(Value::as_f64).unwrap_or(now - 86_400.0);
+    let session = session.or_else(|| record.get("session").and_then(Value::as_str)).unwrap_or("");
+    Some(DoorOf {
+        records_dir: duty.state_root.join("seats"),
+        session: session.to_owned(),
+        since,
+        knobs: crate::helperdoor::Knobs::read(&hs),
+        now,
+        source: DoorSource::Counted {
+            reading: crate::helperdoor::Reading::default(),
+            can_refuse_spawn: family.hooks.is_some(),
+        },
+    })
+}
+
+/// Step the door and, when a counted vendor door transitions `Wait -> Cut` with running helpers, tell the seat once
+/// beside the per-helper hook notice (`helperdoor::tell`) so helpers in long calls or silent parents also hear it.
+pub(super) fn step_door(duty: &SeatsDuty, seat: &str, at: &DoorOf, busy: bool, knobs: crate::helperdoor::Knobs) -> Result<crate::helperdoor::Step, String> {
+    let was_wait = at.is_counted()
+        && crate::helperdoor::read(&at.records_dir, seat).is_some_and(|d| d.counted && d.phase == crate::helperdoor::Phase::Wait);
+    let res = at.step(seat, busy, knobs)?;
+    if was_wait {
+        if let Some(d) = crate::helperdoor::read(&at.records_dir, seat).filter(|d| d.counted && d.phase == crate::helperdoor::Phase::Cut) {
+            let left = d.helpers.iter().filter(|h| h.fate == crate::helperdoor::Fate::Running).count();
+            if left > 0 {
+                if let Some(tell) = &duty.seat_tell {
+                    let words = format!(
+                        "[ACT] @{seat} your restart's helper wait ({}) ended with {left} helper(s) still running; each is told to commit, and the restart fires at {} ({}).",
+                        crate::helperdoor::WAIT_S,
+                        crate::helperdoor::clock(d.until),
+                        crate::helperdoor::CUT_S,
+                    );
+                    let _ = tell(seat, &words, &format!("seats/restart-door-cut/{seat}@{}", d.asked_at as i64));
+                }
+            }
+        }
+    }
+    Ok(res)
 }
 
 impl SeatsDuty {
@@ -1399,6 +2147,36 @@ impl SeatsDuty {
     pub fn live_seat_pids(&self, record: &Map<String, Value>, seat: &str) -> Vec<i32> {
         let census = self.walk_census_cached();
         seat_pids(self, record, &census, seat)
+    }
+
+    /// Count running helpers of a counted vendor family (`agy` or `devin`) through the ONE bound `helper_census`
+    /// (falling back to `seatmem` in crate-local unit tests). `Err(why)` is UNKNOWN, never 0.
+    fn vendor_helper_count(&self, record: &Map<String, Value>, family: &str, census: Option<&crate::census::Census>, pids: Option<&[i32]>) -> Result<usize, String> {
+        let owned_pids;
+        let pids: &[i32] = match pids {
+            Some(p) => p,
+            None => {
+                let seat = record.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("its record names no seat")?;
+                let owned_census;
+                let census = match census {
+                    Some(c) => c,
+                    None => {
+                        owned_census = self.walk_census_cached();
+                        &owned_census
+                    }
+                };
+                owned_pids = seat_pids(self, record, census, seat);
+                &owned_pids
+            }
+        };
+        if let Some(hc) = self.helper_census() {
+            return (hc.seat_helpers)(record, pids, &self.proc_root);
+        }
+        match family {
+            "agy" => crate::seatmem::agy_subagents(self, pids),
+            "devin" => crate::seatmem::devin_helpers(self, record, pids),
+            other => Err(format!("family {other} has no helper census")),
+        }
     }
 
     /// How many helpers of the seat run now: asks the ONE bound `census.rs` reader (`helper_census`) across Claude, agy,
@@ -1416,47 +2194,19 @@ impl SeatsDuty {
         if crate::census::remote_node(&Value::Object(record.clone())).is_some() {
             return None;
         }
-        if let Some(hc) = self.helper_census() {
-            let pids = if claude_harness(record) {
-                Vec::new()
-            } else {
-                let seat = record.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-                let owned;
-                let census = match census {
-                    Some(c) => c,
-                    None => {
-                        owned = self.walk_census_cached();
-                        &owned
-                    }
-                };
-                seat_pids(self, record, census, seat)
-            };
-            return (hc.seat_helpers)(record, &pids, &self.proc_root).ok();
-        }
         if claude_harness(record) {
+            if let Some(hc) = self.helper_census() {
+                return (hc.seat_helpers)(record, &[], &self.proc_root).ok();
+            }
             let at = door_of(self, record, None)?;
-            let reading = crate::helperdoor::living(&at.dirs, at.since, at.census.as_ref());
+            let reading = at.reading_summary();
             return reading.unknown().is_none().then_some(reading.helpers.len());
         }
         let family = crate::recipe::program_row(record).map(|f| f.name)?;
         if !matches!(family, "agy" | "devin") {
             return None;
         }
-        let seat = record.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-        let owned;
-        let census = match census {
-            Some(c) => c,
-            None => {
-                owned = self.walk_census_cached();
-                &owned
-            }
-        };
-        let pids = seat_pids(self, record, census, seat);
-        match family {
-            "agy" => crate::seatmem::agy_subagents(self, &pids).ok(),
-            "devin" => crate::seatmem::devin_helpers(self, record, &pids).ok(),
-            _ => None,
-        }
+        self.vendor_helper_count(record, family, census, None).ok()
     }
 }
 
@@ -1540,7 +2290,7 @@ fn open_door(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, at: &Doo
     use crate::helperdoor as door;
     let version = holds_for_version(duty, args, asked, at.now);
     let shut = !ask.at_once && (version || door::waiting(&at.records_dir, seat, at.now).is_none());
-    if version && (busy || !door::living(&at.dirs, at.since, at.census.as_ref()).idle() || turn_runs(duty, record, at.now)) {
+    if version && (busy || !at.reading_summary().idle() || turn_runs(duty, record, at.now)) {
         let days = version_days(duty);
         let held = ((at.now - asked) / 86_400.0).max(0.0) as i64;
         let (ever, then) = if crate::harnessver::asked(args) && days > 0.0 {
@@ -1562,7 +2312,19 @@ fn open_door(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, at: &Doo
     } else {
         None
     };
-    door::open(&at.records_dir, seat, &at.session, &at.dirs, at.since, ask, at.knobs, at.now, at.census.as_ref())?;
+    let opened = at.open(seat, ask)?;
+    // If this vendor cannot refuse a new helper by hook, tell the seat in one line and still count it.
+    if shut && !at.can_refuse_spawn() {
+        if let Some(tell) = &duty.seat_tell {
+            let words = format!(
+                "[ACT] @{seat} a restart of this seat was asked by {} (your CLI cannot refuse a new helper by hook): start no new helper; those that run are waited for until {} ({}), then told to commit before the restart fires.",
+                ask.by,
+                door::clock(opened.until),
+                door::WAIT_S,
+            );
+            let _ = tell(seat, &words, &format!("seats/restart-door-no-hook/{seat}@{}", opened.asked_at as i64));
+        }
+    }
     // Its version's ask just outlived its days: whoever leads it hears that helpers may be cut now.
     if shut && !version && version_only(args) {
         if let (Some(tell), Some(lead)) = (&duty.seat_tell, lead_to_tell(duty, seat, record)) {
@@ -1574,9 +2336,9 @@ fn open_door(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, at: &Doo
     Ok(Opening::Opened)
 }
 
-/// What the helpers' own files say holds the seat: who runs, or why that is UNKNOWN; None when none runs.
+/// What the helpers' own files or family census say holds the seat: who runs, or why that is UNKNOWN; None when none runs.
 fn helpers_hold(at: &DoorOf) -> Option<String> {
-    let found = crate::helperdoor::living(&at.dirs, at.since, at.census.as_ref());
+    let found = at.reading_summary();
     (!found.idle()).then(|| found.unknown().unwrap_or_else(|| format!("{} helper(s) of it run", found.helpers.len())))
 }
 
@@ -1584,7 +2346,7 @@ fn helpers_hold(at: &DoorOf) -> Option<String> {
 /// first seen in the exit dialog was not part of the cut that allowed typing the exit.
 fn version_dialog_helpers(at: &DoorOf, seat: &str, still_waiting: bool) -> Result<(), String> {
     use crate::helperdoor as door;
-    let found = door::living(&at.dirs, at.since, at.census.as_ref());
+    let found = at.reading_summary();
     if let Some(why) = found.unknown() { return Err(why); }
     if found.helpers.is_empty() { return Ok(()); }
     if !still_waiting && door::read(&at.records_dir, seat).is_some_and(|d| {
@@ -1597,19 +2359,19 @@ fn version_dialog_helpers(at: &DoorOf, seat: &str, still_waiting: bool) -> Resul
 
 /// What a start's first turn says of the helpers its seat's last process cut ([`crate::helperdoor::first_turn`]); reads only.
 pub(super) fn cut_helpers(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, session: Option<&str>) -> Option<String> {
-    let at = door_of(duty, record, session)?;
+    let at = door_of_ended(duty, record, session)?;
     // A fold's start beside its live process cuts none of them: they run on there.
     if record.get("session").and_then(Value::as_str).is_some_and(|own| own != at.session) && duty.process_gone(seat, record, &duty.walk_census()).0 == crate::wake::relaunch::ProcessGone::Live { return None; }
-    let door = crate::helperdoor::ending(crate::helperdoor::read(&at.records_dir, seat), seat, &at.session, &at.dirs, at.since, at.now);
+    let door = at.ending(crate::helperdoor::read(&at.records_dir, seat), seat);
     crate::helperdoor::first_turn(&door, &at.records_dir)
 }
 
 /// The list made final, its seat's process ended and the next not started; a failure is said in the relaunch log.
 pub(super) fn door_stopped(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, session: Option<&str>) -> Option<crate::helperdoor::Door> {
-    let at = door_of(duty, record, session)?;
-    match crate::helperdoor::stopped(&at.records_dir, seat, &at.session, &at.dirs, at.since, at.now) {
+    let at = door_of_ended(duty, record, session)?;
+    match at.stopped(seat) {
         Ok(door) => Some(door),
-        Err(why) => { crate::wake::relaunch::append_log(&at.records_dir, seat, &format!("its helper list was not written ({why}); its helpers' own files under {} stand", at.dirs[0].display())); None }
+        Err(why) => { crate::wake::relaunch::append_log(&at.records_dir, seat, &format!("its helper list was not written ({why}); {}", at.fallback_dir_note())); None }
     }
 }
 
@@ -1621,9 +2383,9 @@ pub(super) fn final_helpers(duty: &SeatsDuty, seat: &str, record: &Map<String, V
     }
 }
 
-/// Ok when the files of `seat`'s helpers read, whoever they name; Err in the words of a count that is UNKNOWN.
+/// Ok when the files or census of `seat`'s helpers read, whoever they name; Err in the words of a count that is UNKNOWN.
 fn helpers_read(duty: &SeatsDuty, record: &Map<String, Value>) -> Result<(), String> {
-    door_of(duty, record, None).and_then(|at| crate::helperdoor::living(&at.dirs, at.since, at.census.as_ref()).unknown()).map_or(Ok(()), Err)
+    door_of(duty, record, None).and_then(|at| at.reading_summary().unknown()).map_or(Ok(()), Err)
 }
 
 fn past_unread(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, by: &str, now_mode: bool) -> Result<Option<String>, String> {
@@ -1650,7 +2412,7 @@ pub(super) fn door_ending(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     // Other background work an ask that still stands had read is not lost by this one, which reads none.
     let work = was.as_ref().filter(|d| d.coming()).and_then(|d| d.work.clone());
     let ask = crate::helperdoor::Ask { by, work: work.as_deref(), at_once: true, drain: false };
-    if let Err(why) = crate::helperdoor::open(&at.records_dir, seat, &at.session, &at.dirs, at.since, ask, at.knobs, at.now, at.census.as_ref()) {
+    if let Err(why) = at.open(seat, ask) {
         crate::wake::relaunch::append_log(&records_dir, seat, &format!("its helpers were not listed before its end ({why}); the list is made as it ends"));
     }
     was
@@ -1665,11 +2427,12 @@ pub(super) fn door_kept(duty: &SeatsDuty, seat: &str, was: Option<crate::helperd
 }
 
 /// The helpers of `seat` that its end would cut, by name, and why it is UNKNOWN whether there are more; both None for one
-/// that runs none, or is no Claude Code seat.
+/// that runs none, or has no helper door.
 pub(super) fn would_cut(duty: &SeatsDuty, record: &Map<String, Value>) -> (Option<String>, Option<String>) {
-    if !claude_harness(record) { return (None, None); }
-    let Some(at) = door_of(duty, record, None) else { return (None, Some(UNLISTED.to_owned())) };
-    let found = crate::helperdoor::living(&at.dirs, at.since, at.census.as_ref());
+    let Some(at) = door_of(duty, record, None) else {
+        return (None, claude_harness(record).then(|| UNLISTED.to_owned()));
+    };
+    let found = at.reading_summary();
     let named = found.helpers.iter().map(|h| format!("{} ({})", h.what, h.id)).collect::<Vec<_>>().join(", ");
     ((!found.helpers.is_empty()).then(|| format!("{} helper(s) of it run{}: {named}", found.helpers.len(), crate::helperdoor::silent(&found.helpers))), found.unknown())
 }
@@ -1687,13 +2450,32 @@ pub(super) fn door_started(duty: &SeatsDuty, seat: &str) -> Option<String> {
     }
 }
 
+fn promise_since(hs: &DutyHostSettings<'_>, records_dir: &Path, seat: &str, quiet: f64) -> f64 {
+    let knobs = crate::helperdoor::Knobs::read(hs);
+    let door_end = crate::helperdoor::read(records_dir, seat)
+        .filter(crate::helperdoor::Door::coming)
+        .map(|d| if d.phase == crate::helperdoor::Phase::Wait { d.until + knobs.cut_s } else { d.until });
+    door_end.map_or(quiet, |end| quiet.max(end))
+}
+
 /// THE ONE READER of the seat's own background work a draining relaunch waits on, asked at the ask ([`drain_custody`]),
 /// at the queue's look ([`SeatsDuty::queued_turn_end`]) and at the exit dialog ([`SeatsDuty::queued_dialog`]): the agent
 /// rows of its pane's `tail`, else its session transcript (crate::relaunchqueue::live_work), `own` its processes. Ok when
 /// none runs; Err names it, or why that is UNKNOWN.
 pub(super) fn background_work(duty: &SeatsDuty, record: &Map<String, Value>, tail: Option<&str>, own: &[i64]) -> Result<(), String> {
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    crate::relaunchqueue::live_work(record, tail, &setting_words_of(&hs, crate::relaunchqueue::AGENT_MARKS), duty.background_census(), Some((&duty.proc_root, own)))
+    use crate::host::Settings;
+    use crate::relaunchqueue as q;
+    let records_dir = duty.state_root.join("seats");
+    let promise = hs.number(q::PROMISE_S).unwrap_or(600.0);
+    let over = promise > 0.0
+        && record.get("seat").and_then(Value::as_str).is_some_and(|seat| {
+            let Some(doc) = q::read(&records_dir, seat) else { return false };
+            if doc.contains_key(q::TAKEN_BACK) { return false; }
+            let Some(quiet) = doc.get(q::QUIET_AT).and_then(Value::as_f64) else { return false };
+            record::now_epoch() - promise_since(&hs, &records_dir, seat, quiet) >= promise
+        });
+    q::live_work(record, tail, &setting_words_of(&hs, q::AGENT_MARKS), duty.background_census(), Some((&duty.proc_root, own)), over)
 }
 
 /// A Claude Code drain's custody, read by the ask and the plan both.
@@ -1732,7 +2514,16 @@ fn drain_waits(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, census
     use crate::wake::relaunch::ProcessGone;
     match liveness {
         ProcessGone::Gone => Ok(Some("its process is gone, so nothing is waited on: it would start now".to_owned())),
-        ProcessGone::Live if draining && vendor => Ok(vendor_at_rest(duty, record, between_turns(duty, seat), &seat_pids(duty, record, census, seat), force).err().map(|why| format!("its turn has not ended ({why}), so it would be queued to its turn end with nothing typed"))),
+        ProcessGone::Live if draining && vendor => {
+            let pids = seat_pids(duty, record, census, seat);
+            Ok(vendor_at_rest(duty, record, between_turns(duty, seat), &pids, force).err().map(|why| {
+                let at = door_of_with(duty, record, None, Some(census), Some(&pids));
+                match at.filter(|_| !force && !vendor_unknown(&why)) {
+                    Some(at) => format!("its turn has not ended ({why}), so it would be queued to its turn end with nothing typed: once its restart door is open helpers get {} s to end by themselves (seats.restart_helpers_wait_s), then {} s to commit (seats.restart_helpers_cut_s), then the restart fires", at.knobs.wait_s, at.knobs.cut_s),
+                    None => format!("its turn has not ended ({why}), so it would be queued to its turn end with nothing typed"),
+                }
+            }))
+        }
         ProcessGone::Live if draining && exit.is_some() && claude_harness(record) => {
             let Custody { handle, waits, narrow, .. } = drain_custody(duty, seat, record, census, force, false)?;
             let at = door_of(duty, record, None);
@@ -1841,7 +2632,7 @@ pub(super) fn queue_relaunch(duty: &SeatsDuty, call: &Call<'_>, seat: &str, reco
     if let Some(at) = &door {
         let asked = crate::relaunchqueue::read(&at.records_dir, seat).and_then(|q| q.get(crate::relaunchqueue::QUEUED_AT).and_then(Value::as_f64)).unwrap_or(at.now);
         let looked = open_door(duty, seat, record, at, ask, rest, asked, waits.is_some()).and_then(|opening| match opening {
-            Opening::Opened => crate::helperdoor::step(&at.records_dir, seat, &at.dirs, waits.is_some() && !narrow, at.knobs.for_exit(force), at.now, at.census.as_ref()),
+            Opening::Opened => step_door(duty, seat, at, waits.is_some() && !narrow, at.knobs.for_exit(force)),
             Opening::Version(why) => { version_held = Some(why.clone()); Ok(crate::helperdoor::Step::Waits(why)) }
             Opening::Lead(why) => Ok(crate::helperdoor::Step::Waits(why)),
         });
@@ -2042,7 +2833,7 @@ fn tail_readable_in_pass(host: &dyn crate::host::PaneHost, handle: &str, lines: 
     res
 }
 
-fn own_turn_over_for(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, now: f64) -> bool {
+pub(super) fn own_turn_over_for(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, now: f64) -> bool {
     use crate::host::Settings;
     if !claude_harness(record) || crate::census::remote_node(&Value::Object(record.clone())).is_some() {
         return false;
@@ -2081,12 +2872,41 @@ impl SeatsDuty {
     }
 
     /// Hold `seat` for one relaunch asked by `by` -> the hold, released when it drops, or who holds it now.
-    pub(super) fn hold_relaunch(&self, seat: &str, by: &str) -> Result<Underway, String> {
+    pub(crate) fn hold_relaunch(&self, seat: &str, by: &str) -> Result<Underway, String> {
         let mut held = self.relaunching.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(holder) = held.get(seat) { return Err(holder.clone()); }
         let at = UtcTimestamp::now().and_then(|t| crate::record::epoch_ts(t.as_unix_f64())).unwrap_or_default();
         held.insert(seat.to_owned(), format!("{by} at {at}"));
         Ok(Underway { held: Arc::clone(&self.relaunching), seat: seat.to_owned() })
+    }
+
+    /// [`Self::hold_relaunch`] for one that starts the seat: refused too while another fleetd's relaunch of it is under way
+    /// ([`crate::wake::relaunch::begun_elsewhere`]), which this one's memory does not know.
+    pub(super) fn hold_start(&self, seat: &str, by: &str) -> Result<Underway, String> {
+        let held = self.hold_relaunch(seat, by)?;
+        crate::wake::relaunch::begun_elsewhere(&self.state_root.join("seats"), seat, &self.proc_root).map_or(Ok(held), Err)
+    }
+
+    /// The window a relaunch had asked for when its fleetd was replaced, put on the record as that relaunch's own end would
+    /// have -> its line; None while no process of it stands. Its helpers are counted from the record
+    /// ([`Self::count_helpers`]).
+    fn adopt_opened(&self, seat: &str, record: &Map<String, Value>, opening: &crate::wake::relaunch::Opening, census: &crate::census::Census) -> Option<String> {
+        let (handle, proven) = crate::wake::rebind::opened_window(census, &self.proc_root, seat, opening)?;
+        let pid = proven.pid;
+        let role = start_role(self, seat, record);
+        let started = crate::rehome::Started::on(record);
+        let launch = crate::wake::rebind::Launch { handle: &handle, pane_key: None, by: "relaunch", session: opening.session.as_deref(), role: role.as_deref(), started: started.as_ref() };
+        let recorded = crate::wake::rebind::record_start_with_release(&self.register(), seat, record, &launch, Some(proven), opening.release_commit.as_deref());
+        if opening.carried { carry_consumed(self, seat); }
+        crate::relaunchqueue::remove(&self.state_root.join("seats"), seat);
+        let mut line = format!("its new window had opened (handle={handle}, pid {pid}), so nothing more was started");
+        if let Err(why) = recorded { line += &format!("; its record did not take it: {why}; `fleet seat rebind {seat} --apply` binds it"); }
+        if opening.before.iter().any(|(pid, born)| !crate::relaunchstop::ended(&self.proc_root, *pid, Some(*born))) {
+            line += "; ITS OLD WINDOW STILL STANDS: look at it, and close it yourself once you do not need it";
+        }
+        if let Some(turn) = &opening.typed_turn { line += &format!("; {}", arm_typed_turn(self, seat, &handle, turn)); }
+        if let Some(watch) = arm_prompt_answer(self, seat, &handle, record) { line += &format!("; {watch}"); }
+        Some(line)
     }
 
     pub fn relaunch_by_kernel(&self, seat: &str, args: &[String]) -> (Option<i32>, String) {
@@ -2125,7 +2945,7 @@ impl SeatsDuty {
 
     pub fn lost_relaunches(&self, call: &Call<'_>) -> Vec<String> {
         let (records_dir, reg) = (self.state_root.join("seats"), self.register());
-        crate::wake::relaunch::replay_lost(&records_dir, &reg, &self.proc_root, || self.walk_census(), |_s, args| {
+        crate::wake::relaunch::replay_lost(&records_dir, &reg, &self.proc_root, || self.walk_census(), |seat, record, opening, census| self.adopt_opened(seat, record, opening, census), |_s, args| {
             let ans = relaunch_with(self, call, args, RelaunchAnswer::AtEnd, Asked::Ended);
             if ans.rc == 0 { Ok(ans.lines.join("\n")) } else { Err(ans.lines.into_iter().chain(ans.notes).collect::<Vec<_>>().join(" ")) }
         })
@@ -2158,6 +2978,20 @@ impl SeatsDuty {
                 if self.process_gone(&seat, &record, &self.walk_census_cached()).0 != crate::wake::relaunch::ProcessGone::Live { return None; }
                 let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
                 door = crate::helperdoor::started(records_dir, &seat, crate::helperdoor::Knobs::read(&hs), at).ok().flatten()?;
+            }
+            if door.counted {
+                let census = self.walk_census_cached();
+                if self.process_gone(&seat, &record, &census).0 != crate::wake::relaunch::ProcessGone::Live {
+                    return None;
+                }
+                let family = crate::recipe::program_row(&record).map(|f| f.name).unwrap_or("vendor");
+                let after = self.vendor_helper_count(&record, family, Some(&census), None);
+                let line = match crate::helperdoor::count_counted(records_dir, &seat, after, record::now_epoch()) {
+                    Ok(line) => line?,
+                    Err(why) => format!("its helpers were not counted: {why}"),
+                };
+                crate::wake::relaunch::append_log(records_dir, &seat, &line);
+                return Some(format!("{seat}: {line}"));
             }
             // A `--fresh` start goes on in another conversation: a helper begun again stands there.
             let own = record.get("session").and_then(Value::as_str).filter(|s| *s != door.session);
@@ -2198,6 +3032,13 @@ impl SeatsDuty {
         if let Some(down) = crate::wake::rest::down_of(&record) {
             q::remove(records_dir, seat);
             return say(format!("its queued relaunch was dropped: the seat is marked {} and a marked-down seat is never started; `fleet seat up {seat}` clears the mark", crate::wake::rest::describe_down(&down)));
+        }
+        // THE SAME FOR A SEAT STOPPED ON PURPOSE: `fleet seat stop` leaves its mark and removes the queue itself
+        // (duty/lifecycle.rs `seat_stop`); this look drops one that outlives the removal — queued before the stop,
+        // or written by a hand in between — since firing it would bring the seat back the stop put down.
+        if crate::wake::rest::stop_words(&record).is_some() {
+            q::remove(records_dir, seat);
+            return say(format!("its queued relaunch was dropped: the seat was stopped on purpose after it was queued; `fleet seat resume {seat}` starts it again on purpose"));
         }
         let args: Vec<String> = doc.get("args").and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect();
         if !valid_relaunch_args(seat, &args) {
@@ -2305,11 +3146,19 @@ impl SeatsDuty {
     /// door's bounds stays taken back. -> what holds the door shut, if anything does.
     fn queued_door(&self, records_dir: &Path, seat: &str, record: &Map<String, Value>, doc: &mut Map<String, Value>, args: &[String], now: f64) -> Result<Option<Opening>, String> {
         use crate::relaunchqueue as q;
-        let waits = doc.get(q::TURN_END).and_then(Value::as_bool) == Some(true) && doc.contains_key(q::WAITS);
+        let turn_end = doc.get(q::TURN_END).and_then(Value::as_bool) == Some(true);
+        let waits = if claude_harness(record) {
+            turn_end && doc.contains_key(q::WAITS)
+        } else {
+            turn_end && !doc.contains_key(q::REFUSED_AT)
+        };
         let asked = doc.get(q::QUEUED_AT).and_then(Value::as_f64).unwrap_or(now);
         let version = holds_for_version(self, args, asked, now);
         if !waits || !version && doc.contains_key(q::TAKEN_BACK) && !doc.contains_key(q::DOOR_HELD) { return Ok(None); }
-        let Some(at) = door_of(self, record, None).filter(|at| version || crate::helperdoor::waiting(&at.records_dir, seat, at.now).is_none()) else { return Ok(None) };
+        let pids: Vec<i32> = q::pids(doc).into_iter().map(|(p, _)| p).collect();
+        let Some(at) = door_of_with(self, record, None, None, (!pids.is_empty()).then_some(pids.as_slice()))
+            .filter(|at| version || crate::helperdoor::waiting(&at.records_dir, seat, at.now).is_none())
+        else { return Ok(None) };
         let shells = doc.get(q::WAITS).and_then(Value::as_str).and_then(q::shells_in);
         let ask = crate::helperdoor::Ask { by: doc.get("by").and_then(Value::as_str).unwrap_or("?"), work: shells.as_deref(), at_once: args.iter().any(|a| a == "--force"), drain: false };
         match open_door(self, seat, record, &at, ask, args, asked, true)? {
@@ -2329,9 +3178,16 @@ impl SeatsDuty {
     #[allow(clippy::too_many_arguments)] // the queue, its seat and the look's reading
     fn hold_version(&self, records_dir: &Path, seat: &str, record: &Map<String, Value>, doc: &mut Map<String, Value>, why: &str, asked: f64, now: f64) -> Result<(), String> {
         use crate::relaunchqueue as q;
-        if !doc.contains_key(q::TAKEN_BACK) { doc.insert(q::TAKEN_BACK.into(), json!(now)); }
-        doc.insert(q::DOOR_HELD.into(), json!(why));
-        q::write(records_dir, seat, doc)?;
+        let mut dirty = false;
+        if !doc.contains_key(q::TAKEN_BACK) {
+            doc.insert(q::TAKEN_BACK.into(), json!(now));
+            dirty = true;
+        }
+        if doc.get(q::DOOR_HELD).and_then(Value::as_str) != Some(why) {
+            doc.insert(q::DOOR_HELD.into(), json!(why));
+            dirty = true;
+        }
+        if dirty { q::write(records_dir, seat, doc)?; }
         crate::helperdoor::called_off(records_dir, seat, now)?;
         if now - doc.get(q::SAID_AT).and_then(Value::as_f64).unwrap_or(0.0) < 86_400.0 { return Ok(()); }
         let Some(tell) = &self.seat_tell else { return Ok(()) };
@@ -2362,16 +3218,25 @@ impl SeatsDuty {
         let since = doc.get(q::QUEUED_AT).and_then(Value::as_f64).unwrap_or(now);
         let census = pass.turn_census.get_or_insert_with(|| self.walk_census_cached());
         let facts_pass = pass.facts_pass.get_or_insert_with(|| self.beacon_facts_pass());
+        let own: Vec<i32> = q::pids(&doc).into_iter().map(|(p, _)| p).collect();
+        let is_claude = claude_harness(record);
+        let door_active = if is_claude { doc.contains_key(q::WAITS) } else { !doc.contains_key(q::REFUSED_AT) };
         // The door's bounds run whatever the turn does (a lead's helpers read as its turn): past them the relaunch is asked
-        // again now, and Claude Code holds the exit it types to the end of the lead's own turn.
-        let door = doc.contains_key(q::WAITS).then(|| door_of(self, record, None)).flatten().filter(|at| crate::helperdoor::read(&at.records_dir, seat).is_some_and(|d| d.coming()));
+        // again now; Claude holds the exit it types to the end of its own turn, and a vendor CLI fires at its own turn end.
+        let door_slot = door_active
+            .then(|| door_of_with(self, record, None, Some(census), (!own.is_empty()).then_some(own.as_slice())))
+            .flatten();
+        let door = door_slot.as_ref().filter(|at| crate::helperdoor::read(&at.records_dir, seat).is_some_and(|d| d.coming()));
         let force = args.iter().any(|a| a == "--force");
-        let look = |busy: bool| door.as_ref().map(|at| crate::helperdoor::step(&at.records_dir, seat, &at.dirs, busy, at.knobs.for_exit(force), at.now, at.census.as_ref()));
-        let (mut over, mut until, mut unread) = (false, shut.clone().unwrap_or_default(), None);
+        let look = |busy: bool| door.map(|at| step_door(self, seat, at, busy, at.knobs.for_exit(force)));
+        let (mut over, mut until, mut unread, mut busy_held) = (false, shut.clone().unwrap_or_default(), None, false);
         match look(true) {
             None => {}
             Some(Ok(crate::helperdoor::Step::Due)) => over = true,
-            Some(Ok(crate::helperdoor::Step::Waits(words))) => until = words,
+            Some(Ok(crate::helperdoor::Step::Waits(words))) => {
+                busy_held = !words.contains("helper(s) of it run");
+                until = words;
+            }
             Some(Ok(crate::helperdoor::Step::Unread(why))) => unread = Some(why),
             Some(Err(why)) => until = format!("its restart door did not read ({why})"),
         }
@@ -2379,27 +3244,58 @@ impl SeatsDuty {
             self.tell_unread(records_dir, seat, record, &mut doc, &why);
             return self.queued_held(records_dir, seat, doc, &format!("its time is up, and {why}. That is never read as none, so nothing was typed and nothing ended; only `fleet seat relaunch {seat} --now \"WHY\"` from the owner or its lead goes past it"));
         }
-        let own: Vec<i32> = q::pids(&doc).into_iter().map(|(p, _)| p).collect();
         let own_turn_ended = own_turn_over_for(self, seat, record, census, now);
-        if !over && !own_turn_ended && between_turns_with(self, seat, census, facts_pass).is_err() && !cli_turn_closed(self, record, &own) {
-            let hold = if until.is_empty() { "its turn has not ended".to_owned() } else { format!("{until}, so its turn has not ended") };
+        let turn_open = !own_turn_ended && between_turns_with(self, seat, census, facts_pass).is_err() && !cli_turn_closed(self, record, &own);
+        if turn_open && (!over || !is_claude) {
+            let helpers_lead = until.contains("helper(s) of it run");
+            let hold = if until.is_empty() {
+                "its turn has not ended".to_owned()
+            } else if helpers_lead {
+                format!("{until}, so its turn has not ended")
+            } else {
+                format!("its turn has not ended; {until}")
+            };
             if now - since <= drain_s {
                 return self.queued_held(records_dir, seat, doc, &hold);
             }
             let live = q::pids(&doc).into_iter().filter(|(p, born)| !crate::relaunchstop::ended(&self.proc_root, *p, *born)).map(|(p, _)| p.to_string()).collect::<Vec<_>>().join(", ");
-            let bound = if until.is_empty() { until } else { format!("; {until}") };
-            let why = format!("{hold} within seats.relaunch_drain_s ({}s) and its pid {live} still runs, so nothing was typed, stopped or started; it stays queued and fires at its next turn end{bound} ({})", drain_s as i64, crate::relaunchstop::cuts_the_turn(seat, doc.get("exit").and_then(Value::as_str).filter(|x| !x.is_empty())));
+            let (lead, bound) = if helpers_lead {
+                (hold, String::new())
+            } else {
+                ("its turn has not ended".to_owned(), if until.is_empty() { until } else { format!("; {until}") })
+            };
+            let why = format!("{lead} within seats.relaunch_drain_s ({}s) and its pid {live} still runs, so nothing was typed, stopped or started; it stays queued and fires at its next turn end{bound} ({})", drain_s as i64, crate::relaunchstop::cuts_the_turn(seat, doc.get("exit").and_then(Value::as_str).filter(|x| !x.is_empty())));
             return self.queued_held(records_dir, seat, doc, &why);
         }
         if !over { stamp_quiet(records_dir, seat, &mut doc, now); }
-        // A vendor CLI's helpers and tool calls outlive its turn: said once while they run, never ended for it.
         if !doc.contains_key(q::WAITS) {
-            let own: Vec<i32> = q::pids(&doc).into_iter().map(|(p, _)| p).collect();
-            if let Err(why) = vendor_at_rest(self, record, Ok(()), &own, args.iter().any(|a| a == "--force")) {
+            let past = over || force;
+            let work = vendor_at_rest(self, record, Ok(()), &own, force)
+                .or_else(|why| if past && !vendor_unknown(&why) { Ok(()) } else { Err(why) });
+            let work = work.and_then(|()| {
+                shut.as_ref()
+                    .and_then(|_| door_of_with(self, record, None, Some(census), (!own.is_empty()).then_some(own.as_slice())))
+                    .as_ref()
+                    .and_then(helpers_hold)
+                    .map_or(Ok(()), Err)
+            });
+            let work = work
+                .map_err(|why| if until.is_empty() { why } else { format!("{why}; {until}") })
+                .and_then(|()| match (!over).then(|| look(false)).flatten() {
+                    None | Some(Ok(crate::helperdoor::Step::Due)) => Ok(()),
+                    Some(Ok(crate::helperdoor::Step::Waits(why) | crate::helperdoor::Step::Unread(why))) => Err(why),
+                    Some(Err(why)) => Err(format!("its restart door did not read ({why})")),
+                });
+            if let Err(why) = work {
+                let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
+                if vendor_unknown(&why) && (over || now - since > crate::helperdoor::Knobs::read(&hs).wait_s) {
+                    self.tell_unread(records_dir, seat, record, &mut doc, &why);
+                }
                 let held = match self.helpers_running_with_census(record, census).filter(|&n| n > 0) {
                     Some(n) => {
                         let word = if n == 1 { "helper" } else { "helpers" };
-                        format!("its turn has ended; waits for {n} {word} ({why}), so nothing was typed; it fires at the first look that reads none")
+                        let tail = if !until.is_empty() { ", or past that" } else { "" };
+                        format!("its turn has ended; waits for {n} {word} ({why}), so nothing was typed; it fires at the first look that reads none{tail}")
                     }
                     None => format!("its turn has ended, and {why}, so nothing was typed; it fires at the first look that reads none"),
                 };
@@ -2425,22 +3321,41 @@ impl SeatsDuty {
             let past = over || force;
             let work = background_work(self, record, tail.as_deref(), &own).or_else(|why| if past && !q::unknown(&why) { Ok(()) } else { Err(why) });
             // Its door is shut, so nothing else reads its helpers' own files here.
-            let work = work.and_then(|()| shut.as_ref().and_then(|_| door_of(self, record, None)).as_ref().and_then(helpers_hold).map_or(Ok(()), Err));
-            let work = work.map_err(|why| if until.is_empty() { why } else { format!("{why}; {until}") }).and_then(|()| match (!over).then(|| look(false)).flatten() {
-                None | Some(Ok(crate::helperdoor::Step::Due)) => Ok(()),
-                Some(Ok(crate::helperdoor::Step::Waits(why) | crate::helperdoor::Step::Unread(why))) => Err(why),
-                Some(Err(why)) => Err(format!("its restart door did not read ({why})")),
+            let mut shut_summary: Option<crate::helperdoor::Reading> = None;
+            let work = work.and_then(|()| {
+                shut.as_ref()
+                    .and(door_slot.as_ref())
+                    .and_then(|at| {
+                        let found = at.reading_summary();
+                        let hold = (!found.idle()).then(|| found.unknown().unwrap_or_else(|| format!("{} helper(s) of it run", found.helpers.len())));
+                        shut_summary = Some(found);
+                        hold
+                    })
+                    .map_or(Ok(()), Err)
+            });
+            let work = work.map_err(|why| if until.is_empty() { why } else { format!("{why}; {until}") }).and_then(|()| {
+                // `look(false)` only differs from `look(true)` when `look(true)` waited on `busy` alone (0 running helpers).
+                if over { return Ok(()); }
+                if !busy_held {
+                    return if door.is_some() && !until.is_empty() { Err(until.clone()) } else { Ok(()) };
+                }
+                match look(false) {
+                    None | Some(Ok(crate::helperdoor::Step::Due)) => Ok(()),
+                    Some(Ok(crate::helperdoor::Step::Waits(why) | crate::helperdoor::Step::Unread(why))) => Err(why),
+                    Some(Err(why)) => Err(format!("its restart door did not read ({why})")),
+                }
             });
             if let Err(why) = work {
                 let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
                 if q::unknown(&why) && (over || now - since > crate::helperdoor::Knobs::read(&hs).wait_s) { self.tell_unread(records_dir, seat, record, &mut doc, &why); }
                 let running_helpers = if !over && !q::unknown(&why) {
-                    door.as_ref()
-                        .and_then(|at| crate::helperdoor::read(&at.records_dir, seat))
+                    door.and_then(|at| crate::helperdoor::read(&at.records_dir, seat))
                         .map(|d| d.helpers.iter().filter(|h| h.fate == crate::helperdoor::Fate::Running).count())
+                        .or_else(|| shut_summary.as_ref().map(|found| found.helpers.len()))
                         .or_else(|| {
-                            door_of(self, record, None)
-                                .map(|at| crate::helperdoor::living(&at.dirs, at.since, at.census.as_ref()).helpers.len())
+                            door_slot
+                                .as_ref()
+                                .map(|at| at.reading_summary().helpers.len())
                         })
                         .unwrap_or(0)
                 } else {
@@ -2452,6 +3367,20 @@ impl SeatsDuty {
                     format!("{when}, and {why}, so nothing was typed; its exit is typed at the first look that reads none, or past that")
                 };
                 return self.queued_held(records_dir, seat, doc, &held);
+            }
+        }
+        // A restart held by `hold_refused` is re-asked only when a NEW turn edge occurred since the last refusal (or after
+        // `seats.relaunch_drain_s` when hooks date no edges), so idle ticks never busy-loop `relaunch_seat` or spam logs.
+        if let Some(refused_at) = doc.get(q::REFUSED_AT).and_then(Value::as_f64) {
+            let cur_edge = refused_turn_edge(self, record, now);
+            let prev_edge = doc.get(q::REFUSED_EDGE).and_then(Value::as_f64);
+            let new_turn = match (cur_edge, prev_edge) {
+                (Some(cur), Some(prev)) => cur > prev,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !new_turn && (prev_edge.is_some() || now - refused_at < drain_s.max(60.0)) {
+                return None;
             }
         }
         let ans = relaunch_seat(self, call, args, RelaunchAnswer::AtEnd);
@@ -2516,17 +3445,15 @@ impl SeatsDuty {
             }
             return None;
         };
-        if now - quiet < bound { return None; }
-        let knobs = crate::helperdoor::Knobs::read(&hs);
-        let bounded = |d: &crate::helperdoor::Door| d.coming() && now < if d.phase == crate::helperdoor::Phase::Wait { d.until + knobs.cut_s } else { d.until };
-        if crate::helperdoor::read(records_dir, seat).is_some_and(|d| bounded(&d)) { return None; }
+        let since = promise_since(&hs, records_dir, seat, quiet);
+        if now - since < bound { return None; }
         doc.insert(q::TAKEN_BACK.into(), json!(now));
         if let Err(why) = q::write(records_dir, seat, doc) {
             return Some(format!("its restart is overdue, and taking back its word did not write ({why}), so nothing was said"));
         }
         let by = doc.get("by").and_then(Value::as_str).unwrap_or("?").to_owned();
         let held = doc.get("held").and_then(Value::as_str).unwrap_or("nothing said why").to_owned();
-        let minutes = ((now - quiet) / 60.0) as i64;
+        let minutes = ((now - since) / 60.0) as i64;
         let mut line = format!("the restart {by} asked did not come within {minutes} min of its quiet turn ({held}), so fleet took back its word; it stays queued");
         match crate::helperdoor::called_off(records_dir, seat, now) {
             Ok(told) if told.is_empty() => {}
@@ -3007,5 +3934,265 @@ mod queued_scaling_tests {
             said.iter().any(|l| l.contains("steady-0") && l.contains("its process ended and the start was refused:")),
             "ended PID must still trigger a fresh process_gone walk inside census TTL (not stale Live or Unknown): {said:?}"
         );
+    }
+
+    #[test]
+    fn background_work_respects_helper_door_end_and_taken_back_for_unmatched_shell() {
+        let root = unique_dir("bg-promise-bounds");
+        let proc_root = root.join("proc");
+        let home = root.join("home");
+        let proj = home.join("projects/-w-p");
+        let seats = root.join("seats");
+        for d in [&proc_root, &proj, &seats] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(root.join("settings.json"), r#"{"seats.restart_promise_s": 600}"#).unwrap();
+
+        let now = record::now_epoch();
+        let pid: i64 = 41_000;
+        let child: i64 = 41_001;
+        for (p, kids, cmd) in [
+            (pid, format!("{child}\n"), "claude\0".to_owned()),
+            (child, String::new(), "/bin/bash\0-c\0source /h/shell-snapshots/snapshot-bash-1.sh && eval 'cargo build >/tmp/out 2>&1'\0".to_owned()),
+        ] {
+            let pdir = proc_root.join(p.to_string());
+            std::fs::create_dir_all(pdir.join("task").join(p.to_string())).unwrap();
+            std::fs::create_dir_all(pdir.join("fd")).unwrap();
+            std::fs::write(pdir.join("task").join(p.to_string()).join("children"), kids).unwrap();
+            std::fs::write(pdir.join("cmdline"), cmd).unwrap();
+            std::fs::write(pdir.join("stat"), format!("{p} (bash) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0")).unwrap();
+        }
+        let sid = "sess-unmatched";
+        let lines = [
+            json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_bg1", "name": "Bash",
+                "input": {"command": "cargo build >/tmp/out 2>&1", "run_in_background": true, "description": "a redirected build"}}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_bg1", "content": "started"}]},
+                "toolUseResult": {"backgroundTaskId": "bash_bg1"}}),
+            json!({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "started"}]}}),
+        ];
+        std::fs::write(proj.join(format!("{sid}.jsonl")), lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let rec = json!({"seat": "s1", "config_home": home.display().to_string(), "session": sid});
+        let rec = rec.as_object().unwrap();
+        let mut duty = SeatsDuty::new(&root, &root, None);
+        duty.proc_root = proc_root;
+
+        // 1. Control: quiet_at is older than restart_promise_s (700s ago) with no helperdoor and no TAKEN_BACK:
+        //    the unmatched shell yields past the restart promise.
+        let mut qdoc = Map::new();
+        qdoc.insert("seat".into(), json!("s1"));
+        qdoc.insert(crate::relaunchqueue::QUIET_AT.into(), json!(now - 700.0));
+        crate::relaunchqueue::write(&seats, "s1", &qdoc).unwrap();
+        assert!(crate::relaunchqueue::read(&seats, "s1").is_some(), "queued doc must read back");
+        assert_eq!(
+            background_work(&duty, rec, None, &[pid]),
+            Ok(()),
+            "control: past restart_promise_s with no helperdoor or TAKEN_BACK, an unmatched shell yields"
+        );
+
+        // 2. Same old quiet_at (700s ago), BUT helperdoor ended only 30s ago:
+        //    the restart promise counts from max(quiet_at, door_end), so an unmatched running shell MUST still hold.
+        let door = crate::helperdoor::Door {
+            seat: "s1".into(),
+            session: sid.into(),
+            by: "fleetd".into(),
+            phase: crate::helperdoor::Phase::Cut,
+            asked_at: now - 700.0,
+            until: now - 30.0,
+            since: now - 700.0,
+            started_at: None,
+            work: None,
+            drain_at: None,
+            unread: Vec::new(),
+            helpers: Vec::new(),
+            counted: false,
+            told_agents: Vec::new(),
+            after_helpers: None,
+        };
+        let door_path = crate::helperdoor::path(&seats, "s1");
+        std::fs::write(&door_path, serde_json::to_vec(&door).unwrap()).unwrap();
+        assert!(
+            background_work(&duty, rec, None, &[pid]).is_err(),
+            "unmatched running shell must hold while now - max(quiet_at, door_end) < restart_promise_s"
+        );
+
+        // 3. Once TAKEN_BACK is recorded (seat was told to go on working; restart waits for nothing running),
+        //    a still-running unmatched shell MUST hold rather than being dropped immediately.
+        let _ = std::fs::remove_file(&door_path);
+        qdoc.insert(crate::relaunchqueue::TAKEN_BACK.into(), json!(now - 10.0));
+        crate::relaunchqueue::write(&seats, "s1", &qdoc).unwrap();
+        assert!(
+            background_work(&duty, rec, None, &[pid]).is_err(),
+            "after TAKEN_BACK there is no active restart promise, so an unmatched running shell must still hold"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: stuck: seat-wake queued_relaunches reads 8 MiB CALLS_BYTES per active helper on every 30s tick (relaunch.rs living() + helperdoor::step) and re-reads all settled .meta.json files, breaching the 600ms bones clock job bar
+    #[test]
+    fn queued_relaunches_skip_calls_window_and_cache_settled_metas_for_active_helpers() {
+        use crate::atrest::HelperVerdict;
+        use crate::helperdoor::Runs;
+        use crate::host::{HostError, Pane, PaneHost, Start};
+
+        struct RowHost;
+        impl PaneHost for RowHost {
+            fn name(&self) -> &str { "fake" }
+            fn present(&self) -> bool { true }
+            fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(Vec::new()) }
+            fn start(&self, _: &Start) -> Result<String, HostError> { Ok("p1".into()) }
+            fn tail(&self, _: &str, _: usize) -> Result<String, HostError> {
+                Ok("footer\n◯ builder Polling agent status 2m\n".into())
+            }
+            fn send(&self, _: &str, _: &str, _: bool) -> Result<(), HostError> { Ok(()) }
+            fn stop(&self, _: &str) -> Result<(), HostError> { Ok(()) }
+        }
+
+        let root = unique_dir("queued-active-helpers-fast");
+        let (proc_root, seats, home) = (root.join("proc"), root.join("seats"), root.join("home"));
+        for d in [&proc_root, &seats, &home] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(proc_root.join("stat"), "btime 1700000000\n").unwrap();
+        std::fs::write(root.join("settings.json"), json!({
+            "seats.stale_binary_relaunch": true, "seats.version_restart_days": 0,
+            "seats.relaunch_agent_row_marks": ["◯"], "seats.restart_helpers_wait_s": 900, "seats.restart_helpers_cut_s": 120
+        }).to_string()).unwrap();
+
+        let now = record::now_epoch();
+        let filler = format!("{}\n", json!({"type": "progress", "timestamp": record::epoch_ts(now - 30.0).unwrap(), "pad": "x".repeat(4000)})).repeat(2300);
+        let u = json!({"type": "user", "timestamp": record::epoch_ts(now - 40.0).unwrap(), "message": {"content": "work"}});
+        let a = json!({"type": "assistant", "timestamp": record::epoch_ts(now - 5.0).unwrap(), "cwd": root, "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "echo ok"}}]}});
+        let big = format!("{u}\n{filler}{a}\n");
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let mut all_rows: std::collections::HashMap<PathBuf, Vec<(String, PathBuf, HelperVerdict)>> = Default::default();
+
+        let mut setup = |seat: &str, pid: i32, sid: &str, active_n: usize| {
+            write_proc_pid(&proc_root, pid, 100, Some(seat));
+            let proj = home.join(format!("projects/-p-{seat}"));
+            let sub = proj.join(sid).join("subagents");
+            std::fs::create_dir_all(&sub).unwrap();
+            let main_t = proj.join(format!("{sid}.jsonl"));
+            std::fs::write(&main_t, format!("{}\n", json!({"type": "assistant", "timestamp": record::epoch_ts(now - 600.0).unwrap(), "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}}))).unwrap();
+            let _ = std::fs::File::options().write(true).open(&main_t).unwrap().set_modified(old_mtime);
+            let cp = crate::gather::counters_path(&root, sid);
+            std::fs::create_dir_all(cp.parent().unwrap()).unwrap();
+            std::fs::write(&cp, json!({"turn-ended-at": now - 600.0}).to_string()).unwrap();
+            let mut rows = Vec::new();
+            for i in 0..200 {
+                let mp = sub.join(format!("agent-old{i:03}.meta.json"));
+                std::fs::write(&mp, json!({"description": format!("old {i}"), "finished": true}).to_string()).unwrap();
+                let _ = std::fs::File::options().write(true).open(&mp).unwrap().set_modified(old_mtime);
+            }
+            for i in 0..active_n {
+                let id = format!("act{i:02}");
+                std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": format!("active {i}"), "agentType": "general-purpose"}).to_string()).unwrap();
+                let tp = sub.join(format!("agent-{id}.jsonl"));
+                std::fs::write(&tp, &big).unwrap();
+                rows.push((id, tp, HelperVerdict::Runs(Runs::Working)));
+            }
+            all_rows.insert(sub.clone(), rows);
+            std::fs::write(seats.join(format!("{seat}.json")), json!({
+                "seat": seat, "program": "claude", "harness": "claude-native", "pane_host": "fake",
+                "handle": format!("pane-{seat}"), "config_home": home.display().to_string(),
+                "session": sid, "started_at": now - 3600.0, "pid": pid
+            }).to_string()).unwrap();
+            sub
+        };
+
+        let _sub_a = setup("ver-seat", 51001, "11111111-1111-1111-1111-111111111111", 7);
+        let sub_b = setup("door-seat", 51002, "22222222-2222-2222-2222-222222222222", 3);
+
+        let mut qa = crate::relaunchqueue::record("ver-seat", &["ver-seat".into(), "--expect-pid".into(), "51001".into(), "--why".into(), "stale binary (seats.stale_binary_relaunch)".into()], "fleetd", &record::epoch_ts(now - 600.0).unwrap(), "pane-ver-seat", "/exit", &BTreeMap::from([(51001, Some(100))]), false);
+        for (k, v) in [(crate::relaunchqueue::TURN_END, json!(true)), (crate::relaunchqueue::WAITS, json!("live background work (agent row \"◯ builder\")")), (crate::relaunchqueue::QUEUED_AT, json!(now - 600.0)), (crate::relaunchqueue::QUIET_AT, json!(now - 500.0)), (crate::relaunchqueue::SAID_AT, json!(now - 500.0)), (crate::relaunchqueue::TAKEN_BACK, json!(now - 500.0))] { qa.insert(k.into(), v); }
+        crate::relaunchqueue::write(&seats, "ver-seat", &qa).unwrap();
+
+        let mut qb = crate::relaunchqueue::record("door-seat", &["door-seat".into(), "--why".into(), "refresh".into()], "door-seat", &record::epoch_ts(now - 60.0).unwrap(), "pane-door-seat", "/exit", &BTreeMap::from([(51002, Some(100))]), false);
+        for (k, v) in [(crate::relaunchqueue::TURN_END, json!(true)), (crate::relaunchqueue::WAITS, json!("live background work (agent row \"◯ builder\")")), (crate::relaunchqueue::QUEUED_AT, json!(now - 60.0)), (crate::relaunchqueue::QUIET_AT, json!(now - 50.0))] { qb.insert(k.into(), v); }
+        crate::relaunchqueue::write(&seats, "door-seat", &qb).unwrap();
+
+        let rows_map = all_rows.clone();
+        let claude_rows: crate::atrest::ClaudeHelperRows = Arc::new(move |dir: &Path| Ok(rows_map.get(dir).cloned().unwrap_or_default()));
+        crate::helperdoor::open(&seats, "door-seat", "22222222-2222-2222-2222-222222222222", &[sub_b], now - 3600.0, crate::helperdoor::Ask { by: "door-seat", work: None, at_once: false, drain: false }, crate::helperdoor::Knobs { wait_s: 900.0, cut_s: 120.0, back_s: 1800.0 }, now - 60.0, Some(&claude_rows)).unwrap();
+
+        let mut duty = SeatsDuty::new(&root, &root, None);
+        duty.proc_root = proc_root;
+        duty.host_fn = Some(Arc::new(|_| Ok(Box::new(RowHost))));
+        duty.helper_census = Some(crate::atrest::HelperCensus { claude_rows, seat_helpers: Arc::new(|_, _, _| Ok(0)), devin_sessions: Arc::new(|_, _, _| Ok(BTreeMap::new())) });
+
+        let _ = duty.queued_relaunches_as_kernel();
+        let held_a = crate::relaunchqueue::read(&seats, "ver-seat").unwrap()["held"].as_str().unwrap_or("").to_owned();
+        let held_b = crate::relaunchqueue::read(&seats, "door-seat").unwrap()["held"].as_str().unwrap_or("").to_owned();
+        assert!(held_a.contains("waits for 7 helpers"), "ver-seat held: {held_a}");
+        assert!(held_b.contains("waits for 3 helpers"), "door-seat held: {held_b}");
+
+        // Simulate active helpers writing 1 new line between 30s ticks (busting settled digest_cache, as live helpers do).
+        let tick_line = format!("{}\n", json!({"type": "assistant", "timestamp": record::epoch_ts(now - 1.0).unwrap(), "message": {"content": [{"type": "text", "text": "tick"}]}}));
+        for rows in all_rows.values() {
+            for (_, tp, _) in rows {
+                use std::io::Write as _;
+                std::fs::OpenOptions::new().append(true).open(tp).unwrap().write_all(tick_line.as_bytes()).unwrap();
+            }
+        }
+        let (cpu0, r0, t0) = (fleetd_infra::proc::thread_cpu(), fleetd_infra::proc::thread_read_bytes(), std::time::Instant::now());
+        let _ = duty.queued_relaunches_as_kernel();
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let cpu_ms = cpu0.zip(fleetd_infra::proc::thread_cpu()).map_or(0.0, |(a, b)| b.saturating_sub(a).as_secs_f64() * 1000.0);
+        let read_b = r0.zip(fleetd_infra::proc::thread_read_bytes()).map_or(0, |(a, b)| b.saturating_sub(a));
+        eprintln!("MEASURED queued_relaunches pass2 (7+3 active 9.3MiB helpers + 400 settled metas): cpu={cpu_ms:.1}ms wall={wall_ms:.1}ms read={:.2}MiB", read_b as f64 / (1024.0 * 1024.0));
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read_b < 4 * 1024 * 1024, "warm queued_relaunches pass over 10 active 9.3 MiB helpers must not read CALLS_BYTES (< 4 MiB, got {read_b} B, cpu={cpu_ms:.1}ms)");
+    }
+
+    // danger: release: prevents TIMER_RECORDS_CACHE from retaining stale rows past its window or growing past TIMER_CACHE_MAX_BYTES
+    #[test]
+    fn timer_cache_prunes_old_offsets_and_evicts_over_byte_budget() {
+        let mut scan = CachedTimerScan {
+            #[cfg(unix)]
+            file_id: (1, 1),
+            start_offset: 0,
+            read_to: 1000,
+            next_line_no: 4,
+            pending: Vec::new(),
+            records: Vec::new(),
+            rows_bytes: 0,
+            tick: 1,
+        };
+        for i in 0..4u64 {
+            scan.push_row(CachedTimerRow::new(i * 250, i as i64 + 1, json!({"content": format!("row-{i}")})));
+        }
+        let before = scan.rows_bytes;
+        assert_eq!(scan.records.len(), 4);
+        scan.prune_before(500);
+        assert_eq!(scan.start_offset, 500);
+        assert_eq!(scan.records.len(), 2);
+        assert!(scan.rows_bytes < before && scan.rows_bytes > 0);
+        assert_eq!(scan.records[0].offset, 500);
+
+        let mut cache = TimerCache::default();
+        let big_val = json!({"content": "X".repeat(6 << 20)});
+        for i in 0..4u64 {
+            let p = PathBuf::from(format!("/tmp/t{i}.jsonl"));
+            let mut s = CachedTimerScan {
+                #[cfg(unix)]
+                file_id: (1, i),
+                start_offset: 0,
+                read_to: 100,
+                next_line_no: 1,
+                pending: Vec::new(),
+                records: Vec::new(),
+                rows_bytes: 0,
+                tick: i + 1,
+            };
+            s.push_row(CachedTimerRow::new(0, 1, big_val.clone()));
+            cache.entries.insert(p.clone(), s);
+            cache.evict_over_budget(Some(&p));
+        }
+        assert!(
+            cache.total_bytes() <= TIMER_CACHE_MAX_BYTES,
+            "cache must evict oldest entries to stay <= TIMER_CACHE_MAX_BYTES ({} > {TIMER_CACHE_MAX_BYTES})",
+            cache.total_bytes()
+        );
+        assert!(cache.entries.contains_key(Path::new("/tmp/t3.jsonl")), "most recent entry must be retained");
+        assert!(!cache.entries.contains_key(Path::new("/tmp/t0.jsonl")), "oldest entry must be evicted under byte pressure");
     }
 }
